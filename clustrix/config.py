@@ -1,16 +1,19 @@
 import collections.abc as collections_abc
 import contextlib
 import contextvars
+import hashlib
+import hmac
+import http.client
 import json
 import logging
 import re
 import secrets as _secrets
+import socket
 import stat
 import ssl
 import threading
 import time
 import urllib.parse
-import urllib.request
 import warnings
 import yaml
 import os
@@ -2479,15 +2482,20 @@ def split_config_kwargs(
 
 
 def load_config(
-    config_path: str, *, ssl_context: Optional[ssl.SSLContext] = None
+    config_path: str,
+    *,
+    sha256: Optional[str] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
 ) -> None:
     """
     Load configuration from a file (JSON or YAML), or from an ``https://`` URL.
 
     A URL is fetched by ``read_config_url`` (``ssl_context`` is passed to
-    it) and read as ``CONFIG_SOURCE_URL``, an *untrusted* source: the
-    settings only a trusted source may set are removed with a warning, and
-    no credential is offered to the host it names. See
+    it). Without ``sha256`` it is read as ``CONFIG_SOURCE_URL``, an
+    *untrusted* source: the settings only a trusted source may set are
+    removed with a warning, and no credential is offered to the host it
+    names. With ``sha256``, see ``config_document_from_url``: content
+    whose digest the calling code pinned counts as chosen by that code. See
     :ref:`configuration from a URL <config-from-a-url>`.
 
     Runs under ``_DEFAULT_CONFIG_LOCK``, which is not decoration. The lazy
@@ -2515,6 +2523,8 @@ def load_config(
 
     Args:
         config_path: Path to configuration file, or an ``https://`` URL
+        sha256: The SHA-256 digest, in hex, the file's bytes must have; a
+            mismatch raises ``ValueError`` and nothing is loaded.
         ssl_context: For a URL only: the ``ssl.SSLContext`` to verify the
             server with, e.g. one trusting a private CA. Default: the
             system's trusted certificates.
@@ -2522,14 +2532,58 @@ def load_config(
     if is_config_url(config_path):
         # Fetched before the lock is taken: the network is slow, and the
         # lock serialises every reader of the live configuration.
-        document = read_config_url(config_path, ssl_context=ssl_context)
+        document, source = config_document_from_url(
+            config_path, sha256=sha256, ssl_context=ssl_context
+        )
         with _DEFAULT_CONFIG_LOCK:
-            _adopt_config_document(
-                document, CONFIG_SOURCE_URL, display_url(config_path)
-            )
+            _adopt_config_document(document, source, display_url(config_path))
         return
+    if sha256 is not None:
+        check_sha256(Path(config_path).expanduser().read_bytes(), sha256, config_path)
     with _DEFAULT_CONFIG_LOCK:
         _load_config_locked(config_path)
+
+
+def config_document_from_url(
+    url: str,
+    *,
+    sha256: Optional[str] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+) -> Tuple[Any, str]:
+    """The document at ``url`` and the source a configuration built from it has.
+
+    **Trust follows who chose the content.** Without ``sha256`` nobody did:
+    the server's owner can change the bytes between one run and the next,
+    unseen, so the source is ``CONFIG_SOURCE_URL`` and untrusted. With
+    ``sha256``, the digest is in the caller's own code and fixes the content
+    exactly, as if its text had been pasted into the call; the bytes are
+    checked against it (a mismatch raises, naming both digests) and the
+    source is ``CONFIG_SOURCE_RUNTIME``, the same as ``configure(...)``. There
+    is no other way to lift the untrusted mark from a URL.
+
+    Either way a ``config_sources`` record in the document is dropped: a
+    document does not get to say where it came from.
+    """
+    document = read_config_url(url, sha256=sha256, ssl_context=ssl_context)
+    if isinstance(document, dict):
+        document = {k: v for k, v in document.items() if k != CONFIG_SOURCES_KEY}
+    return document, (CONFIG_SOURCE_RUNTIME if sha256 else CONFIG_SOURCE_URL)
+
+
+def check_sha256(content: bytes, sha256: str, where: str) -> None:
+    """Raise ``ValueError`` unless ``content`` has the SHA-256 digest ``sha256``."""
+    expected = str(sha256).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError(
+            f"sha256={sha256!r} is not a SHA-256 digest (64 hexadecimal digits)."
+        )
+    actual = hashlib.sha256(content).hexdigest()
+    if not hmac.compare_digest(actual, expected):
+        raise ValueError(
+            f"{display_url(where) if is_config_url(where) else where} has "
+            f"SHA-256 {actual}, not {expected}, the digest it was loaded with; "
+            "nothing was loaded."
+        )
 
 
 #: The largest configuration :func:`read_config_url` accepts, in bytes. The
@@ -2538,12 +2592,17 @@ def load_config(
 #: not sending one.
 URL_CONFIG_MAX_BYTES = 256_000
 
-#: How long :func:`read_config_url` may take in all -- every redirect and
-#: every byte -- in seconds.
+#: How long :func:`read_config_url` may take in all -- connecting, TLS,
+#: every redirect, every header and every byte -- in seconds.
 URL_CONFIG_TIMEOUT_SECONDS = 10.0
+
+#: How many redirects :func:`read_config_url` follows.
+URL_CONFIG_MAX_REDIRECTS = 5
 
 #: How much :func:`read_config_url` asks the socket for at a time.
 _URL_READ_CHUNK = 16_384
+
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 def is_config_url(location: object) -> bool:
@@ -2562,10 +2621,13 @@ def display_url(url: str) -> str:
     A user name and password, a query (``?token=...``) and a fragment are
     left out, because what is shown ends up in tracebacks, notebook outputs
     and the profile store's error messages. The one helper every message
-    about a configuration URL goes through.
+    about a configuration URL goes through. It never raises.
     """
-    parts = urllib.parse.urlsplit(url)
-    host = parts.hostname or ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+    except ValueError:
+        return "<a URL that does not parse>"
     if ":" in host:
         host = f"[{host}]"
     try:
@@ -2598,30 +2660,6 @@ class _NoAliasesLoader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
-class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
-    """Follow a redirect only to another ``https://`` URL, before ``deadline``.
-
-    urllib follows ``https`` to ``http`` without comment, which would undo
-    the scheme check on the first request. It also gives each hop the whole
-    timeout again, so the time left is handed on instead: urllib opens the
-    next hop with ``req.timeout``.
-    """
-
-    def __init__(self, deadline: float):
-        super().__init__()
-        self.deadline = deadline
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
-            raise ValueError(
-                f"{display_url(req.full_url)} redirected to "
-                f"{display_url(newurl)}, which is not https; a configuration "
-                "is only fetched over https."
-            )
-        req.timeout = _time_left(self.deadline, req.full_url)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
 def _time_left(deadline: float, url: str) -> float:
     """Seconds until ``deadline``; ``TimeoutError`` when there are none."""
     left = deadline - time.monotonic()
@@ -2633,31 +2671,25 @@ def _time_left(deadline: float, url: str) -> float:
     return left
 
 
-def read_config_url(url: str, *, ssl_context: Optional[ssl.SSLContext] = None) -> Any:
-    """The parsed configuration document at an ``https://`` URL.
+def _https_parts(url: str, original: str) -> urllib.parse.SplitResult:
+    """``url`` split, or ``ValueError`` if it may not be fetched.
 
-    Only ``https``, so the server is authenticated and the bytes cannot be
-    changed on the way; a redirect is followed only to another ``https``
-    URL. A URL carrying a user name or password is refused. The whole fetch,
-    redirects included, must finish within
-    :data:`URL_CONFIG_TIMEOUT_SECONDS`, and a response larger than
-    :data:`URL_CONFIG_MAX_BYTES` is refused without being read further. A
-    path ending in ``.json`` is parsed as JSON, anything else as YAML
-    without anchors or aliases. Messages show the URL through
-    :func:`display_url`.
-
-    This only fetches and parses. What the document may set is decided by
-    whoever builds a configuration from it, under
-    :data:`CONFIG_SOURCE_URL`.
-
-    Raises ``ValueError`` for another scheme, credentials in the URL, an
-    oversized response, text that is not UTF-8, or a document that does not
-    parse; ``OSError`` (``urllib.error.URLError``, ``TimeoutError``) when the
-    server cannot be reached, answers with an error, or is too slow.
+    ``original`` is the URL the caller gave; it differs from ``url`` after a
+    redirect, and the message says so.
     """
     shown = display_url(url)
+    if any(c <= " " or c > "~" for c in url):
+        raise ValueError(
+            f"Refusing to fetch a configuration from {shown}: the URL contains "
+            "a space, a control or a non-ASCII character; percent-encode it."
+        )
     parts = urllib.parse.urlsplit(url)
     if parts.scheme.lower() != "https":
+        if url != original:
+            raise ValueError(
+                f"{display_url(original)} redirected to {shown}, which is not "
+                "https; a configuration is only fetched over https."
+            )
         raise ValueError(
             f"Refusing to fetch a configuration from {shown}: only https:// "
             "URLs are accepted, because over any other scheme the content "
@@ -2669,42 +2701,198 @@ def read_config_url(url: str, *, ssl_context: Optional[ssl.SSLContext] = None) -
             "carries a user name or password, which would be shown wherever "
             "the URL is."
         )
-    deadline = time.monotonic() + URL_CONFIG_TIMEOUT_SECONDS
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(
-            context=ssl_context or ssl.create_default_context()
-        ),
-        _HttpsOnlyRedirects(deadline),
-    )
-    chunks: List[bytes] = []
-    received = 0
-    with opener.open(fullurl=url, timeout=_time_left(deadline, url)) as response:
-        # A socket timeout bounds one wait, and a server sending a byte at a
-        # time never trips it; so the deadline is checked between reads and
-        # each wait is given only the time that is left.
-        sock = getattr(getattr(response.fp, "raw", None), "_sock", None)
-        # http.client closes the connection once the body is complete.
+    try:
+        parts.port
+    except ValueError:
+        raise ValueError(f"{shown}: the port is not a number from 0 to 65535") from None
+    if not parts.hostname:
+        raise ValueError(f"{shown} names no host.")
+    return parts
+
+
+class _Fetch:
+    """One fetch, run on a worker thread so the caller can stop it.
+
+    A socket timeout bounds one wait, so a server answering a byte at a time
+    -- in the headers as much as in the body -- never trips it. The caller
+    therefore waits for the thread only until the deadline and then shuts
+    the connection, which ends any read in progress.
+    """
+
+    def __init__(self, url: str, context: ssl.SSLContext, deadline: float):
+        self.url = url
+        self.context = context
+        self.deadline = deadline
+        self.body: Optional[bytes] = None
+        self.error: Optional[BaseException] = None
+        self._lock = threading.Lock()
+        self._connection: Optional[http.client.HTTPSConnection] = None
+        self._stopped = False
+
+    def run(self) -> None:
+        try:
+            self.body = self._fetch()
+        except BaseException as e:  # handed to the caller's thread
+            self.error = e
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            connection = self._connection
+        if connection is not None:
+            if connection.sock is not None:
+                try:
+                    connection.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            connection.close()
+
+    def _fetch(self) -> bytes:
+        current = self.url
+        for _ in range(URL_CONFIG_MAX_REDIRECTS + 1):
+            parts = _https_parts(current, self.url)
+            connection = http.client.HTTPSConnection(
+                parts.hostname or "",
+                parts.port,
+                timeout=_time_left(self.deadline, self.url),
+                context=self.context,
+            )
+            with self._lock:
+                if self._stopped:
+                    raise TimeoutError("stopped")
+                self._connection = connection
+            try:
+                target = urllib.parse.urlunsplit(
+                    ("", "", parts.path or "/", parts.query, "")
+                )
+                connection.request(
+                    "GET",
+                    target,
+                    headers={"Accept-Encoding": "identity", "User-Agent": "clustrix"},
+                )
+                response = connection.getresponse()
+                if response.status in _REDIRECT_STATUSES:
+                    # The body of a redirect is never read: nothing in it is
+                    # wanted, and reading it is time and memory a server
+                    # could make unbounded.
+                    location = response.getheader("Location")
+                    if not location:
+                        raise OSError(
+                            f"{display_url(current)} answered {response.status} "
+                            "without saying where to"
+                        )
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+                if response.status != 200:
+                    raise OSError(
+                        f"{display_url(current)} answered HTTP {response.status} "
+                        f"{response.reason}"
+                    )
+                return self._read(connection, response)
+            except http.client.InvalidURL:
+                raise ValueError(f"{display_url(current)} is not a valid URL") from None
+            except http.client.HTTPException as e:
+                raise OSError(
+                    f"{display_url(current)} did not answer as an HTTPS server "
+                    f"({type(e).__name__})"
+                ) from None
+            except UnicodeError:
+                raise ValueError(
+                    f"{display_url(current)} names a host that cannot be encoded"
+                ) from None
+            finally:
+                connection.close()
+        raise ValueError(
+            f"{display_url(self.url)} took more than {URL_CONFIG_MAX_REDIRECTS} "
+            "redirects."
+        )
+
+    def _read(self, connection, response) -> bytes:
+        chunks: List[bytes] = []
+        received = 0
+        # http.client closes the response once the body is complete.
         while received <= URL_CONFIG_MAX_BYTES and not response.isclosed():
-            left = _time_left(deadline, url)
-            if sock is not None:
-                sock.settimeout(left)
+            left = _time_left(self.deadline, self.url)
+            if connection.sock is not None:
+                connection.sock.settimeout(left)
             chunk = response.read1(_URL_READ_CHUNK)
             if not chunk:
                 break
             chunks.append(chunk)
             received += len(chunk)
-    if received > URL_CONFIG_MAX_BYTES:
-        raise ValueError(
-            f"{shown} is larger than {URL_CONFIG_MAX_BYTES} bytes, which no "
-            "clustrix configuration is; it was not read."
+        if received > URL_CONFIG_MAX_BYTES:
+            raise ValueError(
+                f"{display_url(self.url)} is larger than {URL_CONFIG_MAX_BYTES} "
+                "bytes, which no clustrix configuration is; it was not read."
+            )
+        return b"".join(chunks)
+
+
+def fetch_config_url(
+    url: str, *, ssl_context: Optional[ssl.SSLContext] = None
+) -> bytes:
+    """The bytes at an ``https://`` URL, fetched within every limit below.
+
+    Only ``https``, so the server is authenticated and the bytes cannot be
+    changed on the way. A URL carrying a user name or password, a space, a
+    control or a non-ASCII character is refused before anything is sent.
+    Redirects are followed by this function, not by urllib: at most
+    :data:`URL_CONFIG_MAX_REDIRECTS`, each to ``https`` only, and a
+    redirect's body is never read. Everything -- connecting, TLS, headers,
+    redirects, body -- must finish within :data:`URL_CONFIG_TIMEOUT_SECONDS`
+    in all, and a body larger than :data:`URL_CONFIG_MAX_BYTES` is refused
+    without being read further. Messages show the URL through
+    :func:`display_url`.
+
+    Raises ``ValueError`` for a URL that may not be fetched, too many
+    redirects or an oversized body; ``TimeoutError`` past the deadline;
+    another ``OSError`` when the server cannot be reached, fails TLS
+    verification or answers with anything but 200.
+    """
+    _https_parts(url, url)
+    deadline = time.monotonic() + URL_CONFIG_TIMEOUT_SECONDS
+    fetch = _Fetch(url, ssl_context or ssl.create_default_context(), deadline)
+    worker = threading.Thread(target=fetch.run, name="clustrix-config-url", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        fetch.stop()
+        raise TimeoutError(
+            f"Fetching {display_url(url)} took longer than "
+            f"{URL_CONFIG_TIMEOUT_SECONDS} s in all."
         )
+    if fetch.error is not None:
+        raise fetch.error
+    return fetch.body or b""
+
+
+def read_config_url(
+    url: str,
+    *,
+    sha256: Optional[str] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+) -> Any:
+    """The parsed configuration document at an ``https://`` URL.
+
+    Fetched by :func:`fetch_config_url`. With ``sha256``, the bytes must
+    have that digest (:func:`check_sha256`). A path ending in ``.json`` is
+    parsed as JSON, anything else as YAML without anchors or aliases.
+
+    This only fetches and parses. What the document may set is decided by
+    the source a configuration is built under; see
+    ``config_document_from_url``.
+    """
+    body = fetch_config_url(url, ssl_context=ssl_context)
+    if sha256 is not None:
+        check_sha256(body, sha256, url)
+    shown = display_url(url)
     try:
-        text = b"".join(chunks).decode("utf-8")
-        if parts.path.lower().endswith(".json"):
+        text = body.decode("utf-8")
+        if urllib.parse.urlsplit(url).path.lower().endswith(".json"):
             return json.loads(text)
         return yaml.load(text, Loader=_NoAliasesLoader)
     except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{shown} is not a YAML or JSON document: {e}") from e
+        raise ValueError(f"{shown} is not a YAML or JSON document: {e}") from None
 
 
 def _load_config_locked(

@@ -9,8 +9,10 @@ store and the credential gate.
 """
 
 import datetime
+import hashlib
 import http.server
 import ipaddress
+import os
 import ssl
 import threading
 import time
@@ -23,6 +25,7 @@ import yaml
 from clustrix.config import (
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
+    CONFIG_SOURCE_RUNTIME,
     CONFIG_SOURCE_WORKING_DIRECTORY,
     config_source_for_saved_entry,
     set_config_source,
@@ -151,6 +154,36 @@ class _Server:
                         self.wfile.write(bytes([byte]))
                         self.wfile.flush()
                         time.sleep(0.2)
+                    return
+                if self.path == "/redirect-with-slow-body":
+                    body = b"#" * 40
+                    self.send_response(302)
+                    self.send_header("Location", "/a.yml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    for byte in body:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                    return
+                if self.path == "/slow-headers.yml":
+                    self.send_response(200)
+                    for i in range(20):
+                        self.send_header(f"X-Slow-{i}", "x")
+                        self.flush_headers()
+                        time.sleep(0.2)
+                    body = b"cluster_type: local\n"
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/fasthop/"):
+                    left = int(self.path.rsplit("/", 1)[1])
+                    self.send_response(302)
+                    self.send_header(
+                        "Location", "/a.yml" if left == 0 else f"/fasthop/{left - 1}"
+                    )
+                    self.end_headers()
                     return
                 if self.path.startswith("/hop/"):
                     # A redirect chain, each hop answered after a pause.
@@ -631,3 +664,196 @@ def test_a_url_is_shown_without_credentials_query_or_fragment(
     )
     print(told)
     assert "a.yml" in told and "SECRET" not in told
+
+
+# -- second review: each of these failed before its fix -----------------------
+
+
+def test_a_redirect_body_is_not_read(served, monkeypatch):
+    """urllib read the whole body of a redirect before following it, with
+    no cap and no deadline; a redirect's body is never wanted."""
+    import clustrix.config as config_module
+
+    root, server, context = served
+    _publish(root, "a.yml", {"cluster_type": "local"})
+    monkeypatch.setattr(config_module, "URL_CONFIG_TIMEOUT_SECONDS", 1.0)
+    started = time.monotonic()
+    assert read_config_url(
+        f"{server.base}/redirect-with-slow-body", ssl_context=context
+    ) == {"cluster_type": "local"}
+    assert time.monotonic() - started < 1.0
+
+
+def test_at_most_five_redirects_are_followed(served):
+    root, server, context = served
+    _publish(root, "a.yml", {"cluster_type": "local"})
+    # /fasthop/4 is five redirects, then the file.
+    assert read_config_url(f"{server.base}/fasthop/4", ssl_context=context) == {
+        "cluster_type": "local"
+    }
+    with pytest.raises(ValueError, match="more than 5 redirects") as raised:
+        read_config_url(f"{server.base}/fasthop/5", ssl_context=context)
+    print(raised.value)
+
+
+def test_slow_headers_count_against_the_deadline(served, monkeypatch):
+    import clustrix.config as config_module
+
+    _, server, context = served
+    monkeypatch.setattr(config_module, "URL_CONFIG_TIMEOUT_SECONDS", 1.0)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError) as raised:
+        read_config_url(f"{server.base}/slow-headers.yml", ssl_context=context)
+    elapsed = time.monotonic() - started
+    print("refused after", round(elapsed, 2), "s:", raised.value)
+    assert elapsed < 2.0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/a b.yml?token=SECRET-Q",
+        "/a\tb.yml?token=SECRET-Q",
+        "/\u00e9.yml?token=SECRET-Q",
+    ],
+)
+def test_a_url_with_a_space_control_or_non_ascii_character_is_refused(served, path):
+    _, server, context = served
+    with pytest.raises(ValueError, match="space, a control or a non-ASCII") as raised:
+        read_config_url(f"{server.base}{path}", ssl_context=context)
+    print(raised.value)
+    assert "SECRET" not in str(raised.value)
+    assert server.requests == []
+
+
+def test_an_http_client_error_names_the_url_without_its_query(served):
+    _, server, context = served
+    host = server.base.split("://", 1)[1].split(":")[0]
+    with pytest.raises(ValueError) as raised:
+        read_config_url(
+            f"https://{host}:99999/a.yml?token=SECRET-Q", ssl_context=context
+        )
+    print(raised.value)
+    assert "SECRET" not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+def _flavor_widget():
+    pytest.importorskip("ipywidgets")
+    from clustrix.modern_notebook_widget import ModernClustrixWidget
+
+    return ModernClustrixWidget()
+
+
+def test_the_widget_shows_and_saves_an_older_hf_hardware_as_the_flavor(widget_home):
+    form = _flavor_widget()
+    form._load_config_to_widgets(
+        ClusterConfig(cluster_type="huggingface", hf_hardware="cpu-upgrade")
+    )
+    assert form.widgets["hf_flavor"].value == "cpu-upgrade"
+    saved = form._get_config_from_widgets()
+    assert saved.hf_flavor == "cpu-upgrade"
+    assert saved.hf_hardware is None
+
+
+def test_a_flavor_chosen_in_the_menu_is_saved_even_if_it_is_the_first(widget_home):
+    form = _flavor_widget()
+    form._load_config_to_widgets(ClusterConfig(cluster_type="huggingface"))
+    assert form.widgets["hf_flavor"].value == "cpu-basic"
+    assert form._get_config_from_widgets().hf_flavor is None
+    form.widgets["hf_flavor"].value = "cpu-upgrade"
+    form.widgets["hf_flavor"].value = "cpu-basic"
+    assert form._get_config_from_widgets().hf_flavor == "cpu-basic"
+
+
+# -- a URL pinned by its SHA-256 digest ---------------------------------------
+
+
+def _digest(root: Path, name: str) -> str:
+    return hashlib.sha256((root / name).read_bytes()).hexdigest()
+
+
+def test_a_pinned_url_is_trusted_like_configure(served):
+    """The digest is in the caller's code, so the content is the caller's:
+    nothing is removed, the host is offered the key file, and auto_add is
+    honoured -- exactly as configure(**document) would be."""
+    root, server, context = served
+    name = _publish(root, "pinned.yml", GATED_DOCUMENT)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing is stripped, so no warning
+        load_config(
+            f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
+        )
+    live = get_config()
+    assert get_config_source(live) == CONFIG_SOURCE_RUNTIME
+    assert config_source_is_trusted(live)
+    for setting in REMOVED_WHEN_READ:
+        assert getattr(live, setting) == GATED_DOCUMENT[setting], setting
+    assert host_key_policy_name(live) == "auto_add"
+
+    release = release_credential(
+        CredentialTarget.for_config(live), config=live, sources=("config-field",)
+    )
+    print("release:", release.method, release.key_path, release.refusal)
+    assert release.refusal is None
+    assert release.key_path == os.path.expanduser(GATED_DOCUMENT["key_file"])
+
+
+def test_a_digest_mismatch_raises_and_loads_nothing(served):
+    root, server, context = served
+    name = _publish(root, "pinned.yml", GATED_DOCUMENT)
+    wrong = "0" * 64
+    before = get_config().cluster_type
+    url = f"{server.base}/{name}?token=SECRET-Q"
+    with pytest.raises(ValueError) as raised:
+        load_config(url, sha256=wrong, ssl_context=context)
+    message = str(raised.value)
+    print(message)
+    assert _digest(root, name) in message and wrong in message
+    assert f"{server.base}/{name}" in message and "SECRET" not in message
+    assert get_config().cluster_type == before
+
+    with pytest.raises(ValueError, match="not a SHA-256 digest"):
+        load_config(url, sha256="abc", ssl_context=context)
+
+
+def test_without_a_digest_the_same_document_is_still_stripped(served):
+    root, server, context = served
+    name = _publish(root, "pinned.yml", GATED_DOCUMENT)
+    with pytest.warns(UserWarning, match="url configuration"):
+        load_config(f"{server.base}/{name}", ssl_context=context)
+    assert get_config().module_loads == []
+    assert not config_source_is_trusted(get_config())
+
+
+def test_a_pinned_document_cannot_record_another_source(served):
+    root, server, context = served
+    document = {"cluster_type": "local", "config_sources": "working-directory"}
+    name = _publish(root, "claims.yml", document)
+    load_config(
+        f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
+    )
+    assert get_config_source(get_config()) == CONFIG_SOURCE_RUNTIME
+
+
+def test_a_pinned_profile_is_the_callers(served, manager):
+    root, server, context = served
+    name = _publish(root, "03_ssh_cluster.yml", GATED_DOCUMENT)
+    imported = manager.import_profile(
+        f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
+    )
+    profile = manager.profiles[imported]
+    assert get_config_source(profile) == CONFIG_SOURCE_RUNTIME
+    assert profile.module_loads == GATED_DOCUMENT["module_loads"]
+
+
+def test_a_local_file_is_checked_against_its_digest(tmp_path, manager):
+    path = tmp_path / "local.yml"
+    path.write_text("cluster_type: local\n", encoding="utf-8")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert manager.import_profile(str(path), sha256=digest) == "local"
+    load_config(str(path), sha256=digest)
+    with pytest.raises(ValueError, match="SHA-256"):
+        load_config(str(path), sha256="f" * 64)
+    with pytest.raises(ValueError, match="SHA-256"):
+        manager.import_profile(str(path), "other", sha256="f" * 64)

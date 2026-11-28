@@ -286,12 +286,18 @@ starts from it. See :doc:`cli`.
 How it is fetched:
 
 - Only ``https://``. ``http://`` and every other scheme are refused before
-  anything is sent, a redirect is followed only to another ``https://`` URL,
-  and a URL holding a user name or password is refused. The server's
+  anything is sent, and so is a URL holding a user name or password, a
+  space, a control or a non-ASCII character (percent-encode it). Redirects
+  are followed by clustrix, not urllib: at most five
+  (``URL_CONFIG_MAX_REDIRECTS``), each only to another ``https://`` URL, and
+  the body of a redirect is never read. The server's
   certificate is checked against the system's trusted certificates, or
   against the ``ssl.SSLContext`` passed as ``ssl_context=``.
-- The whole fetch, redirects included, must finish within 10 seconds
-  (``clustrix.config.URL_CONFIG_TIMEOUT_SECONDS``), and a response larger
+- The whole fetch -- connecting, TLS, every redirect, every header and
+  every byte -- must finish within 10 seconds in all
+  (``clustrix.config.URL_CONFIG_TIMEOUT_SECONDS``); it runs on a worker
+  thread whose connection is shut at the deadline, so a server that answers
+  a byte at a time cannot hold it open. And a response larger
   than 256,000 bytes (``URL_CONFIG_MAX_BYTES``) is refused unread.
 - A path ending in ``.json`` is parsed as JSON; anything else as YAML, with
   anchors and aliases refused, because an alias repeats a node without
@@ -330,7 +336,31 @@ warning at the top of this page): no stored credential is released to it,
 the ``key_file`` from the configuration is not offered to it, and
 ``configure(cluster_host=...)`` naming the same host does not lift that. A
 URL configuration naming an ``ssh`` or ``slurm`` host therefore describes
-the connection but cannot, by itself, log in to it.
+the connection but cannot, by itself, log in to it -- unless it is pinned.
+
+**Pinning a URL by its digest.** ``sha256=`` names the SHA-256 digest, in
+hex, that the fetched bytes must have:
+
+.. code-block:: python
+
+   # cluster-required: fetches a file from the network
+   load_config(
+       "https://example.org/lab/clustrix.yml",
+       sha256="b11d3f9a41b0e700c67bd1eda9826d80b4f75183a7b0ecd1d5ce85d18a2a33a1",
+   )
+
+A mismatch raises ``ValueError`` naming both digests and the URL, and
+nothing is loaded. A match makes the configuration trusted, with source
+``runtime``, the same as ``configure(...)``: nothing is reset, its host is
+offered your key file and stored credentials, and ``ssh_host_key_policy``
+and ``hf_image`` are honoured. The reasoning is that trust follows who chose
+the content. Without a digest, whoever controls the server chose it; with
+one, the digest in your own code fixes the content exactly, as if you had
+pasted its text into the call. A ``config_sources`` record in a pinned
+document is dropped as well. There is no other way to make a URL
+configuration trusted. ``import_profile`` and
+:meth:`~clustrix.ModernClustrixWidget.load_url` take ``sha256=`` too, and
+``load_config`` and ``import_profile`` check it for a local path as well.
 
 ``load_config`` goes further and suggests the field you probably meant:
 

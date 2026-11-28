@@ -22,7 +22,6 @@ from .config import (
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
-    CONFIG_SOURCE_URL,
     CONFIG_SOURCES,
     UNTRUSTED_CONFIG_SOURCES,
     ClusterConfig,
@@ -30,10 +29,11 @@ from .config import (
     config_source_for_discovered_path,
     get_config_dir,
     get_config_source,
+    check_sha256,
+    config_document_from_url,
     display_url,
     is_config_url,
     normalize_hostname,
-    read_config_url,
     set_config_source,
     strip_secret_fields,
     without_defaults,
@@ -1119,15 +1119,19 @@ class ProfileManager:
         filepath: str,
         profile_name: Optional[str] = None,
         *,
+        sha256: Optional[str] = None,
         ssl_context: Optional[ssl.SSLContext] = None,
     ) -> str:
         """Import a single profile from a file or an ``https://`` URL.
 
-        A URL is fetched by :func:`clustrix.config.read_config_url`
-        (``ssl_context`` is passed to it) and the profile is
+        A URL is fetched and given its source by
+        ``clustrix.config.config_document_from_url`` (``sha256`` and
+        ``ssl_context`` are passed to it). Without ``sha256`` the profile is
         ``CONFIG_SOURCE_URL``, untrusted: the settings only a trusted source
         may set are removed with a warning, and the store records the source
-        so that it stays untrusted after a restart.
+        so that it stays untrusted after a restart. With it, the bytes must
+        have that digest and the profile is the caller's, as from
+        ``configure()``. For a file, ``sha256`` is checked the same way.
 
         The name defaults to the file's (or the URL path's) stem. A profile
         of that name is replaced by the import only when it came from the
@@ -1139,14 +1143,17 @@ class ProfileManager:
         """
         config_dict: Any
         if is_config_url(filepath):
-            config_dict = read_config_url(filepath, ssl_context=ssl_context)
-            source = CONFIG_SOURCE_URL
+            config_dict, source = config_document_from_url(
+                filepath, sha256=sha256, ssl_context=ssl_context
+            )
             stem = Path(urllib.parse.urlsplit(filepath).path).stem
             origin = display_url(filepath)
         else:
             filepath_obj = Path(filepath)
             if not filepath_obj.exists():
                 raise FileNotFoundError(f"Configuration file '{filepath}' not found")
+            if sha256 is not None:
+                check_sha256(filepath_obj.read_bytes(), sha256, filepath)
             with open(filepath_obj, "r", encoding="utf-8") as f:
                 if filepath_obj.suffix.lower() == ".json":
                     config_dict = json.load(f)
