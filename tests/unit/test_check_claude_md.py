@@ -45,7 +45,10 @@ def test_the_real_claude_md_holds():
 
 def test_the_script_exits_0_on_the_real_file():
     run = subprocess.run(
-        [sys.executable, str(SCRIPT)], capture_output=True, text=True, cwd=REPO_ROOT
+        [sys.executable, str(SCRIPT)],
+        capture_output=True,
+        encoding="utf-8",
+        cwd=REPO_ROOT,
     )
     print(run.stdout, run.stderr)
     assert run.returncode == 0
@@ -105,7 +108,7 @@ def test_a_broken_claim_is_reported(tmp_path, old, new, expected):
     run = subprocess.run(
         [sys.executable, str(SCRIPT), "--claude-md", str(copy)],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         cwd=REPO_ROOT,
     )
     print(run.stdout, run.stderr)

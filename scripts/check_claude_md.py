@@ -143,7 +143,7 @@ def _defined_anywhere(root: Path, name: str) -> List[str]:
         re.MULTILINE,
     )
     return [
-        str(path.relative_to(root))
+        path.relative_to(root).as_posix()
         for path in sorted((root / "clustrix").rglob("*.py"))
         if pattern.search(path.read_text(encoding="utf-8"))
     ]
@@ -265,7 +265,7 @@ def check_counts(text: str, root: Path) -> List[str]:
     pattern = re.compile(grep.group(1))
     modules = _test_modules(root)
     matching = sorted(
-        str(p.relative_to(root))
+        p.relative_to(root).as_posix()
         for p in modules
         if pattern.search(p.read_text(encoding="utf-8", errors="replace"))
     )
@@ -304,13 +304,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--claude-md", type=Path, default=REPO_ROOT / "CLAUDE.md")
     parser.add_argument("--root", type=Path, default=REPO_ROOT)
     options = parser.parse_args(None if argv is None else list(argv))
+    # Problems quote CLAUDE.md, which is UTF-8; a Windows console defaults to
+    # a code page that cannot print all of it.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     problems = check(options.claude_md, options.root.resolve())
     if problems:
-        print(f"❌ {options.claude_md}: {len(problems)} claim(s) do not hold:")
+        print(f"FAILED: {options.claude_md}: {len(problems)} claim(s) do not hold:")
         for problem in problems:
             print(f"  - {problem}")
         return 1
-    print(f"✅ {options.claude_md}: every checked claim holds")
+    print(f"OK: {options.claude_md}: every checked claim holds")
     return 0
 
 
