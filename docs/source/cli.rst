@@ -95,11 +95,78 @@ Values are validated, and nothing is saved when one is refused:
    Error: default_cores=0 is not valid: use a positive number of cores, or -1 for every core available.
    $ echo $?
    1
+   $ clustrix config --memory lots
+   Error: default_memory='lots' is not valid: expected a size such as '16GB' or '512MB', above zero.
+   $ clustrix config --time forever
+   Error: default_time='forever' is not valid: expected a duration such as '04:00:00' (HH:MM:SS, or D-HH:MM:SS) with minutes and seconds below 60.
+
+The same rule applies to ``default_memory`` and ``default_time`` in
+``configure()``, ``ClusterConfig(...)``, a configuration file and the
+notebook widget.
+
+**What is saved.** Only the settings that differ from their defaults are
+written. After the first example above the file holds:
+
+.. code-block:: console
+
+   $ cat ~/.clustrix/config.yml
+   cluster_host: 127.0.0.1
+   cluster_type: slurm
+   default_cores: 2
+   default_memory: 4GB
+   default_time: 00:30:00
+   username: clx
+
+**Back to this machine.** ``--cluster-type local`` with no ``--cluster-host``
+clears the host, since ``local`` takes none; naming a host as well is
+refused:
+
+.. code-block:: console
+
+   $ clustrix config --cluster-type local
+   Configuration updated successfully!
+   Configuration saved to /home/researcher/.clustrix/config.yml
+   $ clustrix config --cluster-type local --cluster-host h
+   Error: configure() names a cluster_host together with cluster_type='local', which runs on this machine: the host would be ignored and the work would run here. Say which it is: cluster_type='ssh' for one remote machine, cluster_type='slurm' for a SLURM scheduler, or cluster_host=None to run on this machine.
+
+``--cluster-type ssh`` or ``slurm`` with no host is saved, but a
+``@cluster`` call made under it raises ``ValueError`` (there is nowhere to
+send the job) rather than running on this machine.
 
 There is no ``--api-key`` option. Secrets are never written
 to the configuration file: passwords, tokens and environment-variable
 mappings are left out of what is saved. The file is created with mode
 ``0600`` in a directory with mode ``0700``.
+
+A file you wrote by hand can hold one of them. When the file being replaced
+holds a ``password``, a token or ``environment_variables``, ``clustrix
+config`` and ``clustrix load`` write it back if it is the value in use, and
+otherwise change nothing and say what would be lost:
+
+.. code-block:: console
+
+   $ cat ~/.clustrix/config.yml
+   cluster_type: ssh
+   cluster_host: 127.0.0.1
+   username: clx
+   password: hunter2
+   $ clustrix config --memory 16GB
+   Configuration updated successfully!
+   Configuration saved to /home/researcher/.clustrix/config.yml
+   $ cat ~/.clustrix/config.yml
+   cluster_host: 127.0.0.1
+   cluster_type: ssh
+   default_memory: 16GB
+   password: hunter2
+   username: clx
+   $ cat site.yml
+   cluster_type: ssh
+   cluster_host: 127.0.0.1
+   username: clx
+   $ clustrix load site.yml
+   Error: Saving to /home/researcher/.clustrix/config.yml would remove the password it holds: passwords, tokens and environment_variables are never written by a save. Nothing was changed. Edit /home/researcher/.clustrix/config.yml by hand instead (a password can also come from password_env_var).
+   $ echo $?
+   1
 
 If the per-user file holds named profiles saved by the notebook widget,
 ``clustrix config`` refuses to overwrite it and says so.
@@ -264,7 +331,9 @@ Manages the credential file ``<config dir>/.env``.
    💡 No credentials configured. Run 'clustrix credentials setup' to get started.
 
 Two credential kinds exist, ``SSH`` and ``HUGGINGFACE``. An environment
-variable overrides the same name in ``.env``.
+variable overrides the same name in ``.env``, except ``SSH_HOST``: the host
+a stored credential names comes only from ``.env``, and only when the secret
+it vouches for came from there too. An exported ``SSH_HOST`` names no host.
 
 Values in ``.env`` are written in single quotes and read literally. A value
 such as ``pa$$word`` or ``${HOME}`` is used exactly as written; there is no

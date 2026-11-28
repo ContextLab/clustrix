@@ -55,7 +55,12 @@ The directory is created mode ``700`` and contains:
    * - ``error_venv1_deserialize.pkl``, ``error_venv2_execute.pkl``, ``error_venv1_serialize.pkl``
      - per-stage errors. The **first** stage to fail claims ``error.pkl``; these say which stage it was
    * - ``.clustrix_result_key``
-     - the per-job signing key, mode ``600``
+     - the per-job signing key, mode ``600``. The job script reads it and
+       deletes it before anything else runs, so after a job has started it
+       is no longer there; see :ref:`execution-model`
+   * - ``job.exit``
+     - the job script's exit status, written last; the ``ssh`` and ``slurm``
+       status checks read it
 
 Scheduler output lands in the same directory:
 

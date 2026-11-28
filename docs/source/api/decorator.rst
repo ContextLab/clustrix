@@ -95,7 +95,9 @@ Decided on every call from the live configuration:
      - The call runs
    * - ``cluster_type="huggingface"``
      - As a HuggingFace job.
-   * - No ``cluster_host`` (whatever ``cluster_type`` says)
+   * - ``cluster_type="ssh"`` or ``"slurm"``, no ``cluster_host``
+     - Nowhere: the call raises ``ValueError``.
+   * - ``cluster_type="local"`` (the default)
      - On this machine. A loop that qualifies is divided among ``cores``
        worker processes (every CPU when neither ``cores`` nor
        ``default_cores`` was given), each given one GPU in turn when

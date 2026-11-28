@@ -28,9 +28,10 @@ anything.
      - Prints the backend ``@cluster`` would use now and its default
        resources; for ``ssh`` and ``slurm`` also the host, user and work
        directory. The backend is the one in effect, not the ``cluster_type``
-       field: with no ``cluster_host`` an ``ssh`` or ``slurm`` configuration
-       runs the function in this process, and is reported as ``local (no
-       cluster host set; cluster_type is 'slurm')``. Returns nothing.
+       field: an ``ssh`` or ``slurm`` configuration with no ``cluster_host``
+       is reported as ``local (no cluster host set; cluster_type is
+       'slurm')``, although a ``@cluster`` call made under it raises
+       ``ValueError`` rather than running here. Returns nothing.
        ``%clustrix`` alone does the same.
    * - ``%clustrix config``
      - Prints the same summary and returns the ``ClusterConfig``.
