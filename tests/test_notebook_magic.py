@@ -243,6 +243,32 @@ class TestStatus:
             f"{fresh.default_memory}, {fresh.default_time}",
         ]
 
+    @pytest.mark.parametrize(
+        "given, reported",
+        [
+            # Only memory set: the core count is still nobody's choice.
+            ({"default_memory": "2GB"}, f"every CPU ({available_cpus()} here)"),
+            # -1 is the number for every CPU; "-1 cores" said nothing true.
+            ({"default_cores": -1}, f"every CPU ({available_cpus()} here)"),
+            # A 4 somebody wrote does cap a local loop at four workers.
+            ({"default_cores": 4}, "4 cores"),
+        ],
+    )
+    def test_the_local_core_count_is_what_a_loop_here_uses(
+        self, loaded, given, reported
+    ):
+        configure(**_fields(ClusterConfig()))
+        configure(**given)
+
+        with capture_output() as captured:
+            loaded.run_line_magic("clustrix", "status")
+        print(captured.stdout)
+
+        assert captured.stdout.splitlines()[1] == (
+            f"resources    : {reported}, {get_config().default_memory}, "
+            f"{get_config().default_time}"
+        )
+
     def test_a_host_that_is_set_but_not_used_is_reported_as_local(self, loaded):
         configure(
             cluster_type="ssh",

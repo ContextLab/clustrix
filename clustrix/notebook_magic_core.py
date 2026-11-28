@@ -99,8 +99,10 @@ def _status_summary(config) -> str:
     if remote and config.username:
         lines.append(f"username     : {config.username}")
     cores = f"{config.default_cores} cores"
-    if not remote and not default_cores_were_given(config):
-        # What a divided loop here uses when nobody gave a number.
+    if not remote and (
+        config.default_cores == -1 or not default_cores_were_given(config)
+    ):
+        # What a divided loop here uses for -1, or when nobody gave a number.
         cores = f"every CPU ({available_cpus()} here)"
     lines.append(
         f"resources    : {cores}, {config.default_memory}, {config.default_time}"

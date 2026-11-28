@@ -17,7 +17,11 @@ pytest.importorskip("ipywidgets")
 
 from dataclasses import asdict  # noqa: E402
 
-from clustrix.config import ClusterConfig, configure  # noqa: E402
+from clustrix.config import (  # noqa: E402
+    ClusterConfig,
+    configure,
+    default_cores_were_given,
+)
 from clustrix.modern_notebook_widget import ModernClustrixWidget  # noqa: E402
 from clustrix.profile_manager import ProfileManager  # noqa: E402
 
@@ -82,13 +86,13 @@ class TestSwitchingProfiles:
         """The reported symptom: type something, switch away, come back, gone."""
         widget.widgets["profile_dropdown"].value = "A"
         widget.widgets["host"].value = "edited.edu"
-        widget.widgets["cpus"].value = 64
+        widget.widgets["cpus"].value = "64"
 
         widget.widgets["profile_dropdown"].value = "B"
         widget.widgets["profile_dropdown"].value = "A"
 
         assert widget.widgets["host"].value == "edited.edu"
-        assert widget.widgets["cpus"].value == 64
+        assert widget.widgets["cpus"].value == "64"
 
     def test_edits_do_not_leak_into_the_other_profile(self, widget):
         widget.widgets["profile_dropdown"].value = "A"
@@ -160,25 +164,27 @@ class TestEditingIsADraft:
         assert revert.disabled is True
         assert widget.widgets["profile_state"].value == ""
 
-        widget.widgets["cpus"].value = 64
+        widget.widgets["cpus"].value = "64"
         assert revert.disabled is False
 
-        widget.widgets["cpus"].value = widget.profile_manager.load_profile(
-            "A"
-        ).default_cores
+        # A sets no core count, so its CPUs field is empty, and emptying it
+        # again is the undo; a typed 4 would be a different setting.
+        assert not default_cores_were_given(widget.profile_manager.load_profile("A"))
+        widget.widgets["cpus"].value = ""
         assert revert.disabled is True, "undoing the edit by hand is not an edit"
 
     def test_revert_restores_the_profile_as_saved(self, widget):
         widget.widgets["profile_dropdown"].value = "A"
         widget.widgets["cluster_type"].value = "huggingface"
         widget.widgets["host"].value = "edited.edu"
-        widget.widgets["cpus"].value = 64
+        widget.widgets["cpus"].value = "64"
 
         widget._on_revert_profile(widget.widgets["revert_btn"])
 
         assert widget.widgets["cluster_type"].value == "slurm"
         assert widget.widgets["host"].value == "a.edu"
-        assert widget.widgets["cpus"].value == _on_disk(widget, "A").default_cores
+        assert not default_cores_were_given(_on_disk(widget, "A"))
+        assert widget.widgets["cpus"].value == "", "A sets no core count"
         assert widget.widgets["revert_btn"].disabled is True
         assert widget.widgets["profile_state"].value == ""
 
@@ -198,7 +204,7 @@ class TestEditingIsADraft:
     def test_apply_is_what_saves_the_form_to_the_profile(self, widget):
         widget.widgets["profile_dropdown"].value = "A"
         widget.widgets["host"].value = "applied.example.edu"
-        widget.widgets["cpus"].value = 12
+        widget.widgets["cpus"].value = "12"
         assert _on_disk(widget, "A").cluster_host == "a.edu"
 
         widget._on_apply_config(widget.widgets["apply_btn"])
@@ -235,12 +241,12 @@ class TestAddingAndRemoving:
     def test_add_clones_what_is_on_screen(self, widget):
         """Cloning the *stored* profile silently threw away every edit."""
         widget.widgets["profile_dropdown"].value = "A"
-        widget.widgets["cpus"].value = 99
+        widget.widgets["cpus"].value = "99"
         widget.widgets["host"].value = "onscreen.edu"
 
         widget._on_add_profile(widget.widgets["add_profile_btn"])
 
-        assert widget.widgets["cpus"].value == 99
+        assert widget.widgets["cpus"].value == "99"
         assert widget.widgets["host"].value == "onscreen.edu"
 
     def test_add_leaves_the_original_as_it_was_saved(self, widget):
@@ -253,7 +259,7 @@ class TestAddingAndRemoving:
         """
         widget.widgets["profile_dropdown"].value = "A"
         saved = widget.profile_manager.load_profile("A").default_cores
-        widget.widgets["cpus"].value = 99
+        widget.widgets["cpus"].value = "99"
         before = widget.profile_manager.get_profile_names()
 
         widget._on_add_profile(widget.widgets["add_profile_btn"])
@@ -265,7 +271,7 @@ class TestAddingAndRemoving:
         # ...and the original's unapplied edit went with the copy, not back
         # onto the original's form.
         widget.widgets["profile_dropdown"].value = "A"
-        assert widget.widgets["cpus"].value == saved
+        assert widget.widgets["cpus"].value == "", "A sets no core count"
         assert _on_disk(widget, "A").default_cores == saved
         assert _on_disk(widget, copy_name).default_cores == 99
 
@@ -415,7 +421,7 @@ class TestTheWidgetAgreesWithTheLibrary:
         stored = widget.profile_manager.load_profile(name)
 
         assert widget.widgets["ram"].value == stored.default_memory
-        assert widget.widgets["cpus"].value == stored.default_cores
+        assert widget.widgets["cpus"].value == str(stored.default_cores)
 
     def test_apply_replaces_rather_than_merges(self):
         """Applying ssh then local left cluster_host pointing at the old host."""

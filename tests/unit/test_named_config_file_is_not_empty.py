@@ -44,7 +44,7 @@ from tests.widget_console import pill, press  # noqa: E402
 WIDGET_LOGGER = "clustrix.modern_notebook_widget"
 
 #: A core count no built-in profile has, typed and left unapplied.
-DRAFT_CORES = 23
+DRAFT_CORES = "23"  # as typed into the CPUs field
 
 running_as_root = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0,

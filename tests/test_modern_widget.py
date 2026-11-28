@@ -860,7 +860,7 @@ class TestApply:
         controls["cluster_type"].value = "huggingface"
         controls["hf_namespace"].value = "contextlab"
         controls["hf_flavor"].value = "cpu-upgrade"
-        controls["cpus"].value = 2
+        controls["cpus"].value = "2"
 
         told = _click(widget, "apply_btn", capsys)
 
@@ -904,11 +904,11 @@ class TestApply:
         widget = ModernClustrixWidget()
         button = widget.widgets["apply_btn"]
 
-        widget.widgets["cpus"].value = 0
+        widget.widgets["cpus"].value = "0"
         _click(widget, "apply_btn", capsys)
         assert (button.description, button.disabled) == ("Apply", False)
 
-        widget.widgets["cpus"].value = 2
+        widget.widgets["cpus"].value = "2"
         _click(widget, "apply_btn", capsys)
         assert (button.description, button.disabled) == ("Apply", False)
 
@@ -946,7 +946,7 @@ class TestTheTwoIndicators:
         widget = ModernClustrixWidget()
 
         assert widget.widgets["profile_dropdown"].value == "Local single-core"
-        assert get_config().default_cores != widget.widgets["cpus"].value
+        assert str(get_config().default_cores) != widget.widgets["cpus"].value
         assert applied(widget) == "not applied"
         assert pill(widget) == ""
 
@@ -962,14 +962,14 @@ class TestTheTwoIndicators:
         widget = ModernClustrixWidget()
 
         assert widget.widgets["host"].value == "hpc.example.edu"
-        assert widget.widgets["cpus"].value == 7
+        assert widget.widgets["cpus"].value == "7"
         assert applied(widget) == "in use"
         assert "slurm on hpc.example.edu" in widget.widgets["in_use"].value
 
     def test_an_edit_makes_it_not_applied_and_apply_makes_it_in_use(
         self, in_use, capsys
     ):
-        in_use.widgets["cpus"].value = 3
+        in_use.widgets["cpus"].value = "3"
         assert applied(in_use) == "not applied"
 
         _click(in_use, "apply_btn", capsys)
@@ -981,7 +981,7 @@ class TestTheTwoIndicators:
         one, and neither does anything still printed in the console."""
         assert pill(in_use) == "applied"
 
-        in_use.widgets["cpus"].value = 3
+        in_use.widgets["cpus"].value = "3"
 
         assert pill(in_use) == ""
         assert not any(
@@ -1001,7 +1001,7 @@ class TestTheTwoIndicators:
     def test_a_refused_action_does_not_change_whether_the_form_is_in_use(
         self, in_use, capsys
     ):
-        in_use.widgets["cpus"].value = 0
+        in_use.widgets["cpus"].value = "0"
 
         _click(in_use, "apply_btn", capsys)
 
@@ -1212,7 +1212,7 @@ class TestProfileButtons:
         _click(widget, "remove_profile_btn", capsys)
 
         if interruption == "edit":
-            controls["cpus"].value = 9
+            controls["cpus"].value = "9"
         elif interruption == "switch profile":
             controls["profile_dropdown"].value = "Local all cores"
         else:

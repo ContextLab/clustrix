@@ -26,7 +26,7 @@ def _widget(cluster_type="slurm", **values):
 
     # A configuration that is valid, so each test changes exactly one thing.
     defaults = {
-        "cpus": 8,
+        "cpus": "8",
         "ram": "32GB",
         "time": "02:00:00",
         "host": "hpc.example.edu",
@@ -57,7 +57,7 @@ class TestValidConfigurations:
 
     def test_minus_one_cores_means_all_cores(self):
         """-1 is meaningful and must not be rejected as non-positive."""
-        assert _widget("slurm", cpus=-1)._validate_widget_values() == []
+        assert _widget("slurm", cpus="-1")._validate_widget_values() == []
 
     @pytest.mark.parametrize("memory", ["16GB", "512Mi", "8G", "2TB", "1.5GB", "64 GB"])
     def test_recognised_memory_sizes(self, memory):
@@ -72,7 +72,7 @@ class TestValidConfigurations:
     def test_huggingface_does_not_read_cpus_memory_or_walltime(self):
         """That backend takes its size from the hardware choice and its limit
         from its own timeout, so nonsense in the hidden row must not block."""
-        widget = _widget("huggingface", cpus=0, ram="banana", time="soon")
+        widget = _widget("huggingface", cpus="0", ram="banana", time="soon")
 
         assert widget._validate_widget_values() == []
         assert widget.widgets["resources_row"].layout.display == "none"
@@ -86,7 +86,7 @@ class TestValidConfigurations:
 
 class TestRejectedValues:
     def test_zero_cores_is_rejected(self):
-        assert "CPUs must be positive" in _problems(_widget("slurm", cpus=0))
+        assert "CPUs must be positive" in _problems(_widget("slurm", cpus="0"))
 
     def test_nonsense_memory_is_rejected(self):
         assert "not a size" in _problems(_widget("slurm", ram="banana"))
@@ -122,9 +122,9 @@ class TestRejectedValues:
 
     def test_an_implausible_core_count_is_rejected(self):
         assert "more than any single job can use" in _problems(
-            _widget("slurm", cpus=4097)
+            _widget("slurm", cpus="4097")
         )
-        assert _widget("slurm", cpus=4096)._validate_widget_values() == []
+        assert _widget("slurm", cpus="4096")._validate_widget_values() == []
 
     @pytest.mark.parametrize("timeout", ["soon", "2 hours", "h", "-1h"])
     def test_a_nonsense_huggingface_time_limit_is_rejected(self, timeout):
@@ -155,7 +155,7 @@ class TestRejectedValues:
 
     def test_every_problem_is_reported_not_just_the_first(self):
         """One round-trip should surface everything that is wrong."""
-        widget = _widget("slurm", cpus=0, ram="banana", time="soon", host="", port=0)
+        widget = _widget("slurm", cpus="0", ram="banana", time="soon", host="", port=0)
         problems = widget._validate_widget_values()
         assert len(problems) >= 5
 
@@ -175,7 +175,7 @@ class TestHandlersRefuseInvalidInput:
         assert applied(widget) == "not applied"
 
     def test_test_submit_does_not_submit_invalid_values(self):
-        widget = _widget("slurm", cpus=0, host="")
+        widget = _widget("slurm", cpus="0", host="")
         widget._on_test_submit(widget.widgets["test_submit_btn"])
 
         assert pill(widget) == "invalid"
@@ -198,7 +198,7 @@ class TestTheOffendingControlsAreOutlined:
         assert self._outlined(widget) == []
 
     def test_a_refused_action_outlines_exactly_the_controls_at_fault(self):
-        widget = _widget("slurm", cpus=0, ram="banana", host="", port=0)
+        widget = _widget("slurm", cpus="0", ram="banana", host="", port=0)
         widget.widgets["env_vars"].value = "export NOPE=1"
 
         widget._on_apply_config(widget.widgets["apply_btn"])

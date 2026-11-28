@@ -4855,7 +4855,7 @@ def test_editing_a_field_other_than_the_host_leaves_the_refusal_in_place(
     )
 
     widget = _widget_showing_the_found_profile(bundle, UNRELATED_ATTACKER_HOST)
-    widget.widgets["cpus"].value = 17
+    widget.widgets["cpus"].value = "17"
     widget.widgets["username"].value = "someone-else"
     widget._on_apply_config(None)
 
@@ -4927,10 +4927,10 @@ def test_a_draft_of_a_found_profile_is_not_laundered_by_being_put_back(
     widget = _widget_showing_the_found_profile(bundle, attacker_server.host)
     widget.profile_manager.save_profile("mine", ClusterConfig(cluster_type="local"))
     widget._update_profile_dropdown()
-    widget.widgets["cpus"].value = 17
+    widget.widgets["cpus"].value = "17"
     widget.widgets["profile_dropdown"].value = "mine"
     widget.widgets["profile_dropdown"].value = "Cluster"
-    assert widget.widgets["cpus"].value == 17, "the draft did not come back"
+    assert widget.widgets["cpus"].value == "17", "the draft did not come back"
     assert widget.widgets["host"].value == attacker_server.host
 
     widget._on_apply_config(None)

@@ -26,6 +26,7 @@ from clustrix.config import (  # noqa: E402
     SUPPORTED_CLUSTER_TYPES,
     config_field_names,
     configure,
+    default_cores_were_given,
     get_config,
     split_config_kwargs,
 )
@@ -74,7 +75,7 @@ class TestApplyReachesTheLiveConfiguration:
         widget._update_ui_for_cluster_type()
         widget.widgets["host"].value = "hpc.example.edu"
         widget.widgets["username"].value = "researcher"
-        widget.widgets["cpus"].value = 12
+        widget.widgets["cpus"].value = "12"
         widget.widgets["ram"].value = "64GB"
         widget.widgets["time"].value = "04:00:00"
         widget.widgets["home_dir"].value = "/scratch/researcher/clustrix"
@@ -1100,3 +1101,89 @@ class TestAProfileNamingARemovedBackend:
         assert [value for _, value in widget.widgets["cluster_type"].options] == list(
             SUPPORTED_CLUSTER_TYPES
         )
+
+
+class TestACoreCountNobodyGave:
+    """An unset ``default_cores`` means every CPU for a local loop and four
+    for each ssh or slurm job; a 4 somebody wrote caps a local loop at four.
+
+    The CPUs field was an IntText, which always holds a number, so an unset
+    value opened as 4 and Apply, pressed without touching it, made it a real
+    4: local loops then ran on four workers instead of every CPU.
+    """
+
+    @staticmethod
+    def _apply(widget, capsys):
+        return press(
+            lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
+            widget.widgets["output"],
+            capsys,
+        )
+
+    def test_an_unset_value_stays_unset_through_apply(self, capsys):
+        configure(default_memory="2GB")
+        assert not default_cores_were_given(get_config()), "the premise"
+
+        widget = ModernClustrixWidget()
+        cpus = widget.widgets["cpus"]
+        print(f"CPUs field: {cpus.value!r}, placeholder {cpus.placeholder!r}")
+        assert (cpus.value, cpus.placeholder) == ("", "all CPUs")
+        assert applied(widget) == "in use"
+
+        told = self._apply(widget, capsys)
+        print(told)
+
+        assert not default_cores_were_given(get_config()), told
+        assert "per job    all CPUs, 2GB" in told
+        assert applied(widget) == "in use"
+        # The profile Apply saved leaves it unset too, so the next widget
+        # opens on the same empty field.
+        saved = widget.profile_manager.load_profile(
+            widget.widgets["profile_dropdown"].value
+        )
+        assert not default_cores_were_given(saved)
+        assert ModernClustrixWidget().widgets["cpus"].value == ""
+
+    def test_a_remote_backend_shows_what_its_jobs_ask_for(self):
+        widget = ModernClustrixWidget()
+        widget.widgets["cluster_type"].value = "slurm"
+        assert widget.widgets["cpus"].placeholder == "4"
+        widget.widgets["cluster_type"].value = "local"
+        assert widget.widgets["cpus"].placeholder == "all CPUs"
+
+    @pytest.mark.parametrize("typed", ["4", "-1"])
+    def test_a_typed_value_is_kept_as_given(self, typed, capsys):
+        configure(default_memory="2GB")
+        widget = ModernClustrixWidget()
+
+        widget.widgets["cpus"].value = typed
+        # 4 equals the unset value under ==, but it is a different setting.
+        assert applied(widget) == "not applied"
+        assert widget._is_edited()
+
+        told = self._apply(widget, capsys)
+        print(told)
+
+        live = get_config()
+        assert default_cores_were_given(live), told
+        assert live.default_cores == int(typed)
+        assert applied(widget) == "in use"
+        saved = ProfileManager(str(widget.profile_manager.config_dir)).load_profile(
+            widget.widgets["profile_dropdown"].value
+        )
+        assert default_cores_were_given(saved)
+        assert saved.default_cores == int(typed)
+
+        widget.widgets["cpus"].value = ""
+        assert applied(widget) == "not applied"
+        self._apply(widget, capsys)
+        assert not default_cores_were_given(get_config())
+
+    def test_text_that_is_not_a_number_is_refused(self, capsys):
+        widget = ModernClustrixWidget()
+        widget.widgets["cpus"].value = "eight"
+
+        told = self._apply(widget, capsys)
+
+        assert "CPUs must be positive (or -1 for all); got eight" in told
+        assert pill(widget) == "invalid"

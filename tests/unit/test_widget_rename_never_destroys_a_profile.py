@@ -157,7 +157,7 @@ def test_a_profile_cannot_be_renamed_to_nothing(blank, capsys):
 def test_a_refused_rename_does_not_cost_the_unapplied_edits_either(capsys):
     """Neither the draft on screen nor a draft parked on the occupant."""
     widget = _widget_selecting(OCCUPANT)
-    widget.widgets["cpus"].value = 31
+    widget.widgets["cpus"].value = "31"
     widget.widgets["profile_dropdown"].value = RENAMED
     widget.widgets["hf_namespace"].value = "typed-not-applied"
 
@@ -166,7 +166,7 @@ def test_a_refused_rename_does_not_cost_the_unapplied_edits_either(capsys):
     assert pill(widget) == "not renamed"
     assert widget.widgets["hf_namespace"].value == "typed-not-applied"
     widget.widgets["profile_dropdown"].value = OCCUPANT
-    assert widget.widgets["cpus"].value == 31
+    assert widget.widgets["cpus"].value == "31"
 
 
 def test_a_rename_that_is_allowed_keeps_what_was_on_screen(capsys):
@@ -179,7 +179,7 @@ def test_a_rename_that_is_allowed_keeps_what_was_on_screen(capsys):
     """
     widget = _widget_selecting(OCCUPANT)
     saved_cores = widget.profile_manager.profiles[OCCUPANT].default_cores
-    widget.widgets["cpus"].value = 12
+    widget.widgets["cpus"].value = "12"
 
     told = _type_name(widget, "My cluster", capsys)
 
@@ -189,7 +189,7 @@ def test_a_rename_that_is_allowed_keeps_what_was_on_screen(capsys):
     assert profiles["My cluster"].password == "only-in-this-session"
     assert profiles["My cluster"].default_cores == saved_cores != 12
     assert widget.widgets["profile_dropdown"].value == "My cluster"
-    assert widget.widgets["cpus"].value == 12, "the rename discarded the draft"
+    assert widget.widgets["cpus"].value == "12", "the rename discarded the draft"
     assert widget.widgets["revert_btn"].disabled is False
     assert "Could not rename" not in told
     # The draft follows the profile through a second rename and a detour.
@@ -198,7 +198,7 @@ def test_a_rename_that_is_allowed_keeps_what_was_on_screen(capsys):
     assert widget.widgets["profile_dropdown"].value == "Padded"
     widget.widgets["profile_dropdown"].value = RENAMED
     widget.widgets["profile_dropdown"].value = "Padded"
-    assert widget.widgets["cpus"].value == 12
+    assert widget.widgets["cpus"].value == "12"
     # And Apply saves it under the name the profile has now.
     widget._on_apply_config(widget.widgets["apply_btn"])
     assert widget.profile_manager.profiles["Padded"].default_cores == 12

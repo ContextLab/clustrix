@@ -74,7 +74,7 @@ def _widget_holding_every_secret():
     controls["profile_dropdown"].value = "SSH remote machine"
     controls["host"].value = "cluster.example.edu"
     controls["username"].value = "researcher"
-    controls["cpus"].value = 6
+    controls["cpus"].value = "6"
     controls["home_dir"].value = "/scratch/researcher/clustrix"
     controls["password"].value = SENTINELS["password"]
     controls["local_env_var"].value = "MY_CLUSTER_PASSWORD"

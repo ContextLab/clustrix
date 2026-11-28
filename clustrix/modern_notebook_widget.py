@@ -48,6 +48,7 @@ from .config import (
     SUPPORTED_CLUSTER_TYPES,
     config_source_for_discovered_path,
     configure,
+    default_cores_were_given,
     get_config,
     get_config_dir,
     split_config_kwargs,
@@ -148,7 +149,7 @@ def test_job():
 BACKEND_DESCRIPTIONS = {
     "local": (
         "Runs on this machine. A loop the function can divide is spread "
-        "over CPUs worker processes (-1: every CPU), each given one GPU in "
+        "over CPUs worker processes (empty or -1: every CPU), each given one GPU in "
         "turn when there are NVIDIA GPUs. Memory and walltime are not "
         "enforced here."
     ),
@@ -217,6 +218,31 @@ STATUS_STATES = ("idle", "busy", "ok", "error")
 
 #: Above this, a core count is a typo rather than a request.
 MAX_PLAUSIBLE_CORES = 4096
+
+#: ``default_cores`` as nobody set it: every CPU for a local loop, four for
+#: each ssh or slurm job (``config._CoresNotGiven``). An empty CPUs field.
+UNSET_CORES = ClusterConfig().default_cores
+
+
+def _cores_given(value: Any) -> bool:
+    """Whether a ``default_cores`` value is one somebody chose.
+
+    :func:`clustrix.config.default_cores_were_given` asks this of a
+    configuration; the form also holds values that are not on one yet.
+    """
+    return type(value) is not type(UNSET_CORES)
+
+
+def _comparable(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """``data`` as compared for "the same settings".
+
+    The unset ``default_cores`` equals 4 under ``==``, but only a 4 that was
+    written caps a local loop at four workers, so the two must not compare
+    equal: Revert, the header pill and adopting the live configuration all
+    ask this question.
+    """
+    cores = data.get("default_cores")
+    return {**data, "default_cores": (_cores_given(cores), cores)}
 
 
 def _is_walltime(text: str) -> bool:
@@ -547,7 +573,10 @@ class ModernClustrixWidget:
         w["cluster_type"].add_class("cx-backend")
         w["backend_hint"] = widgets.HTML()
         w["backend_hint"].add_class("cx-hint")
-        w["cpus"] = widgets.IntText(description="CPUs per job", value=1)
+        # Text, not IntText: an IntText always holds a number, so an unset
+        # default_cores opened as 4 and Apply made it a real 4. Empty means
+        # unset; the placeholder says what that means for the backend.
+        w["cpus"] = self._text("CPUs per job")
         w["ram"] = self._text("Memory per job", "e.g. 16GB")
         w["time"] = self._text("Time limit per job", "HH:MM:SS")
         w["partition"] = self._text("Partition", "the scheduler's default")
@@ -935,12 +964,14 @@ class ModernClustrixWidget:
         settings, _ = split_config_kwargs(
             self._config_data_for_backend(), reset_fields=WIDGET_MANAGED_FIELDS
         )
-        live = asdict(get_config())
-        return all(live[name] == value for name, value in settings.items())
+        live = _comparable(asdict(get_config()))
+        return all(live[name] == value for name, value in _comparable(settings).items())
 
     def _is_edited(self) -> bool:
         """True when the form differs from the selected profile as saved."""
-        return self._config_data_from_widgets() != self._baseline
+        return _comparable(self._config_data_from_widgets()) != _comparable(
+            self._baseline
+        )
 
     def _refresh_state(self) -> None:
         """Bring every indicator in line with the form, the profile and live."""
@@ -1011,6 +1042,9 @@ class ModernClustrixWidget:
         show("partition", cluster_type == "slurm")
         # Nothing to connect to, and a job "here" proves nothing.
         show("test_connect_btn", cluster_type != "local")
+        w["cpus"].placeholder = (
+            "all CPUs" if cluster_type == "local" else str(int(UNSET_CORES))
+        )
         w["backend_hint"].value = html.escape(
             BACKEND_DESCRIPTIONS.get(cluster_type, "")
         )
@@ -1084,14 +1118,14 @@ class ModernClustrixWidget:
         the templates.
         """
         live = get_config()
-        if asdict(live) != asdict(ClusterConfig()):
+        if _comparable(asdict(live)) != _comparable(asdict(ClusterConfig())):
             # Never overwrite a profile of this name left by an earlier
             # session: it may hold settings the live config does not.
             name = LIVE_PROFILE_NAME
             existing = self.profile_manager.get_profile_names()
-            if name in existing and asdict(
-                self.profile_manager.load_profile(name)
-            ) != asdict(live):
+            if name in existing and _comparable(
+                asdict(self.profile_manager.load_profile(name))
+            ) != _comparable(asdict(live)):
                 suffix = 2
                 while f"{name} ({suffix})" in existing:
                     suffix += 1
@@ -1555,8 +1589,13 @@ class ModernClustrixWidget:
             if live.cluster_type == "huggingface":
                 print(f"  namespace  {live.hf_namespace} ({live.hf_flavor})")
             else:
+                cpus = f"{live.default_cores} CPUs"
+                if live.cluster_type == "local" and (
+                    live.default_cores == -1 or not default_cores_were_given(live)
+                ):
+                    cpus = "all CPUs"
                 print(
-                    f"  per job    {live.default_cores} CPUs, {live.default_memory}, "
+                    f"  per job    {cpus}, {live.default_memory}, "
                     f"{live.default_time}"
                 )
             if name:
@@ -1900,9 +1939,11 @@ class ModernClustrixWidget:
         cluster_type = w["cluster_type"].value
 
         if cluster_type != "huggingface":
-            cores = w["cpus"].value
-            # -1 is meaningful: "use every core on the node".
-            if not isinstance(cores, int) or cores == 0 or cores < -1:
+            cores = self._cores_on_screen()
+            # -1 is meaningful: "use every core on the node". Empty is too.
+            if not _cores_given(cores):
+                pass
+            elif not isinstance(cores, int) or cores == 0 or cores < -1:
                 problems.append(
                     ("cpus", f"CPUs must be positive (or -1 for all); got {cores}")
                 )
@@ -2102,6 +2143,17 @@ class ModernClustrixWidget:
             **{**self._settings_without_a_control(), **self._config_data_from_widgets()}
         )
 
+    def _cores_on_screen(self) -> Any:
+        """The CPUs field as ``default_cores``: :data:`UNSET_CORES` when it is
+        empty, the number typed, or the text itself for validation to name."""
+        text = str(self.widgets["cpus"].value).strip()
+        if not text:
+            return UNSET_CORES
+        try:
+            return int(text)
+        except ValueError:
+            return text
+
     def _config_data_from_widgets(self) -> Dict[str, Any]:
         """The configuration currently shown, as the fields the widget set.
 
@@ -2122,7 +2174,7 @@ class ModernClustrixWidget:
         cluster_type = w["cluster_type"].value
         return {
             "cluster_type": cluster_type,
-            "default_cores": w["cpus"].value,
+            "default_cores": self._cores_on_screen(),
             "default_memory": text("ram"),
             "default_time": text("time"),
             "default_partition": text("partition") or None,
@@ -2190,7 +2242,10 @@ class ModernClustrixWidget:
             value = data.get(field)
             return fallback if value is None else value
 
-        w["cpus"].value = number("default_cores", defaults.default_cores)
+        cores = data.get("default_cores")
+        w["cpus"].value = (
+            str(cores) if cores is not None and _cores_given(cores) else ""
+        )
         w["ram"].value = str(data.get("default_memory") or defaults.default_memory)
         w["time"].value = str(data.get("default_time") or defaults.default_time)
         w["partition"].value = data.get("default_partition") or ""
