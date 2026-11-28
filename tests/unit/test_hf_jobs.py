@@ -2,11 +2,13 @@
 
 These exercise the parts that do not need the network: the bootstrap program
 the container runs, the integrity check applied to results, the cost guard on
-GPU flavors, and the payload contract. No mocks -- everything here runs the
-real functions against real bytes.
+GPU flavors, and the payload contract. No mocks or stand-ins -- everything
+here runs the real functions against real bytes.
 
-The end-to-end path (a real job in a real container) is covered by
-tests/real_world/test_hf_jobs_real.py, which is opt-in because it costs money.
+What ``submit_job`` hands HuggingFace (environment and secrets, carried or
+staged payload) is checked on real jobs by
+tests/real_world/test_hf_jobs_submission_real.py, which skips without a
+token because it costs money.
 """
 
 import base64
@@ -15,14 +17,12 @@ import hmac
 
 import dill
 import pytest
-from types import SimpleNamespace
 
 from clustrix.config import ClusterConfig
 from clustrix.hf_jobs import (
     DEFAULT_FLAVOR,
     ERROR_BEGIN,
     ERROR_END,
-    MAX_PAYLOAD_BYTES,
     RESULT_BEGIN,
     RESULT_END,
     HFJobsManager,
@@ -265,64 +265,11 @@ class TestImageSelection:
 
 
 class TestPayload:
-    def test_oversized_payload_is_staged_rather_than_refused(self, monkeypatch):
-        """HuggingFace rejects very large environment variables, which capped
-        arguments at a few hundred kilobytes. Oversized payloads now go to a
-        private dataset instead of the caller being told to restructure."""
-        mgr = _manager()
-        calls = {}
-
-        def fake_stage(encoded):
-            calls["size"] = len(encoded)
-            return {"repo_id": "ns/clustrix-payloads", "path_in_repo": "payloads/x.b64"}
-
-        def fake_run_job(**kwargs):
-            calls["env"] = kwargs["env"]
-            calls["secrets"] = kwargs["secrets"]
-            return SimpleNamespace(id="job-1")
-
-        monkeypatch.setattr(mgr, "_stage_payload", fake_stage)
-        monkeypatch.setattr(mgr, "_unstage_payload", lambda staged: None)
-        monkeypatch.setattr(
-            type(mgr),
-            "api",
-            property(lambda self: SimpleNamespace(run_job=fake_run_job)),
-        )
-        mgr._token = "hf_fake"
-
-        big = b"x" * MAX_PAYLOAD_BYTES
-        mgr.submit_job({"function": big, "args": b"", "kwargs": b""}, {})
-
-        assert calls["size"] > MAX_PAYLOAD_BYTES
-        # The payload is named, not carried.
-        assert "CLUSTRIX_PAYLOAD" not in calls["env"]
-        assert calls["env"]["CLUSTRIX_PAYLOAD_REPO"] == "ns/clustrix-payloads"
-        assert calls["env"]["CLUSTRIX_PAYLOAD_FILE"] == "payloads/x.b64"
-        assert "huggingface_hub" in calls["env"]["CLUSTRIX_PACKAGES"]
-        # The token travels as a secret, never as plain environment.
-        assert calls["secrets"]["CLUSTRIX_HF_TOKEN"] == "hf_fake"
-
-    def test_an_ordinary_payload_carries_no_credentials(self, monkeypatch):
-        """Only staged jobs need a token; a normal job must never get one."""
-        mgr = _manager()
-        calls = {}
-
-        def fake_run_job(**kwargs):
-            calls.update(env=kwargs["env"], secrets=kwargs["secrets"])
-            return SimpleNamespace(id="job-2")
-
-        monkeypatch.setattr(
-            type(mgr),
-            "api",
-            property(lambda self: SimpleNamespace(run_job=fake_run_job)),
-        )
-        mgr._token = "hf_fake"
-
-        mgr.submit_job({"function": b"small", "args": b"", "kwargs": b""}, {})
-
-        assert "CLUSTRIX_PAYLOAD" in calls["env"]
-        assert "CLUSTRIX_PAYLOAD_REPO" not in calls["env"]
-        assert "CLUSTRIX_HF_TOKEN" not in calls["secrets"]
+    # What submit_job hands run_job (the payload carried or staged, and
+    # which secrets go with it) is checked on real jobs in
+    # tests/real_world/test_hf_jobs_submission_real.py. It is built inside
+    # submit_job and passed straight to the HuggingFace API, so there is
+    # nothing to observe without one.
 
     def test_namespace_falls_back_to_username(self):
         assert _manager(hf_username="someone")._namespace() == "someone"

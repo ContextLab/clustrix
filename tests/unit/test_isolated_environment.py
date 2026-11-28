@@ -3,7 +3,9 @@
 Every test here runs the real generated build script with a real ``bash``.
 The script really downloads the pinned uv from its GitHub release, uv really
 downloads a CPython, and the packages really come from PyPI, so these tests
-need the network and fail without it. The "host" is a temporary directory
+need the network: the ``network`` fixture fails them, naming the host it
+could not reach, rather than skipping -- CI has the network, and this module
+runs there. The "host" is a temporary directory
 and a ``PATH`` holding the system directories only: no conda, no uv, and no
 Python of the version asked for is given to the script.
 
@@ -120,8 +122,42 @@ class Host:
         return done.stdout.strip()
 
 
+#: Where a build downloads from: uv and CPython from GitHub releases, the
+#: packages from PyPI.
+DOWNLOAD_HOSTS = ("github.com", "pypi.org", "files.pythonhosted.org")
+
+
 @pytest.fixture(scope="module")
-def built(tmp_path_factory):
+def network():
+    """Fail, naming the host, when a build could not download anything.
+
+    Not a skip: CI's runners have the network, so a missing connection there
+    is a fault to see, and a skip would hide that this module tested
+    nothing. Without this, an offline run failed deep inside a build log.
+    With an HTTPS proxy set, the proxy is what must be reachable.
+    """
+    import socket
+    from urllib.parse import urlsplit
+
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if proxy:
+        parts = urlsplit(proxy if "://" in proxy else f"http://{proxy}")
+        targets = [(parts.hostname, parts.port or 80)]
+    else:
+        targets = [(host, 443) for host in DOWNLOAD_HOSTS]
+    for host, port in targets:
+        try:
+            socket.create_connection((host, port), timeout=10).close()
+        except OSError as error:
+            pytest.fail(
+                f"These tests build real environments and need the network: "
+                f"cannot reach {host}:{port} ({error}).",
+                pytrace=False,
+            )
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory, network):
     """One environment, built once from an empty work directory."""
     host = Host(tmp_path_factory.mktemp("host"))
     host.first_build = host.build(REQUIREMENTS)
@@ -331,7 +367,7 @@ def test_a_host_that_cannot_download_uv_says_which_archive_it_needs(
 
 
 def test_the_submitting_machine_uploads_uv_to_a_host_that_cannot_download_it(
-    tmp_path, path_without_a_downloader
+    tmp_path, path_without_a_downloader, network
 ):
     """Over real SSH and SFTP: the host has no curl and no wget, so this
     machine downloads the archive, checks it, uploads it, and the build is run
@@ -391,7 +427,7 @@ SERIALIZERS = {name: REQUIREMENTS[name] for name in ("dill", "cloudpickle")}
 
 
 @pytest.fixture
-def account(tmp_path, cluster_tools):
+def account(network, tmp_path, cluster_tools):
     """A real connection to a real SSH server, and a job directory on it.
 
     The uv and CPython downloads are the session's (``cluster_tools``); each

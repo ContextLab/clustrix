@@ -7,21 +7,21 @@ This directory contains essential utility scripts for development and maintenanc
 ### Code Quality and Formatting
 
 #### `check_quality.py` 
-**Purpose**: Comprehensive code quality checker  
+**Purpose**: The checks of `pre_push_check.py`, changing no file  
 **Usage**: `python scripts/check_quality.py`  
 **Features**: 
-- Runs black, flake8, mypy, and pytest
-- Provides clear pass/fail status with colored output
-- Generates coverage reports and badge URLs
-- Used by CI/CD pipeline for quality gates
+- Calls `pre_push_check.py --check --coverage`: black in check-only mode, then flake8, mypy and pytest once each
+- Writes `coverage.json` and prints the total
+- Not run by CI
 
 #### `pre_push_check.py`
-**Purpose**: Pre-push validation script with automatic retry  
-**Usage**: `python scripts/pre_push_check.py`  
+**Purpose**: Runs the checks GitHub Actions runs, before you push  
+**Usage**: `python scripts/pre_push_check.py [--check] [--coverage]`  
 **Features**:
-- Runs all quality checks repeatedly until they pass (max 5 attempts)
-- Automatically applies black formatting
-- Prevents pushing code that will fail GitHub Actions
+- Formats `clustrix/ tests/ scripts/` with black, repeating until `black --check` is clean (at most 5 passes); `--check` only checks
+- Fails if black changed anything, so the reformatted files get committed before the push
+- Runs flake8, mypy and `pytest tests/ -m "not real_world" --ignore=tests/real_world` once each; a failure is not retried
+- `--coverage` writes `coverage.json` and prints the total
 - **CRITICAL**: Run before every push to avoid CI failures
 
 #### `auto_format_and_check.py`

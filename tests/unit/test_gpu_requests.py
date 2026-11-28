@@ -353,15 +353,30 @@ def test_without_gpus_a_divided_loop_sets_no_device():
 
 
 @no_gpu_here
-def test_looking_for_gpus_on_a_machine_without_nvidia_smi_is_asked_once():
-    """A divided loop asks on every call; the missing program is remembered."""
-    import time
+def test_looking_for_gpus_on_a_machine_without_nvidia_smi_is_asked_once(
+    tmp_path, monkeypatch
+):
+    """A divided loop asks on every call; the missing program is remembered.
 
+    Checked by what would happen if it were asked again, not by how long
+    1000 calls take: once the first answer is in, a real ``nvidia-smi`` is
+    put on ``PATH`` that leaves a file behind when it runs. It must never
+    run.
+    """
     local_gpu_devices()
-    started = time.perf_counter()
+
+    ran = tmp_path / "nvidia-smi-ran"
+    tripwire = tmp_path / "bin" / "nvidia-smi"
+    tripwire.parent.mkdir()
+    tripwire.write_text(f"#!/bin/sh\ntouch '{ran}'\n")
+    tripwire.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tripwire.parent}{os.pathsep}{os.environ['PATH']}")
+    if shutil.which("nvidia-smi") is None:
+        pytest.skip("this platform cannot run a shell script as nvidia-smi")
+
     for _ in range(1000):
         assert local_gpu_devices() == []
-    assert time.perf_counter() - started < 0.5
+    assert not ran.exists(), "nvidia-smi was looked for again"
 
 
 def test_asking_for_no_gpus_looks_for_none():
