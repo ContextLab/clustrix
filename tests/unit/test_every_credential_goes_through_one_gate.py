@@ -221,11 +221,11 @@ ENVIRONMENT_BULK_READ_ALLOWLIST = {
     # sent to a host, and no configuration chooses the recipient.
     ("loop_workers.py", "_Worker.__init__"),
     # The same environment again, as it is at the moment of a call, sent
-    # down the pipe to those same local workers (``WorkerPool.map``) and
+    # down the pipe to those same local workers (``WorkerPool._map``) and
     # applied there (``_adopt``): workers are kept between calls, and a
     # variable the caller set since they started must be the one the loop
     # body sees, as it would in a direct call.
-    ("loop_workers.py", "WorkerPool.map"),
+    ("loop_workers.py", "WorkerPool._map"),
     ("loop_workers.py", "_adopt"),
     # A membership test over five thread-count variable names
     # (OMP_NUM_THREADS and friends), to leave alone the ones the user set.
