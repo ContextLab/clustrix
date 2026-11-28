@@ -96,9 +96,11 @@ What it does not do
   GPU partition of a university SLURM cluster, and HuggingFace Jobs with
   ``hf_flavor="t4-small"`` computed on a ``Tesla T4``. Locally, with no
   ``gpus``, a divided loop on a machine with eight RTX A6000s gave each of
-  its 64 workers one of the eight. Not run: ``gpus=N`` counting on a local
-  machine that has GPUs, more than one GPU per job, and any other
-  HuggingFace GPU flavor. ``auto_gpu_parallel`` does nothing.
+  its 64 workers one of the eight. ``gpus=2`` has been run on that ``ssh``
+  host, with ``cluster_type="local"`` on it, and for a function with no
+  loop on the SLURM GPU partition; each job or piece saw two devices. Not
+  run: more than two GPUs per job, a divided loop with ``gpus=2`` on SLURM,
+  and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does nothing.
 - It does not find a path that is computed at run time, does not stage files
   for HuggingFace Jobs or asynchronous calls, and does not delete staged
   data.

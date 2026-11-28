@@ -1572,3 +1572,337 @@ hf-gpu           PASSED   20/20 correct
                  not run  input_file: this case is about ssh and slurm targets; this one is hf
                  not run  environment_variables: this case is about ssh and slurm targets; this one is hf
                  not run  gpu_loop: this case is about ssh and slurm targets; this one is hf
+caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+cases : provenance, gpu_pair, gpu_pair_loop, gpu_too_many
+
+==============================================================================
+TARGET: SSH+GPU · $CLUSTRIX_TEST_SSH_HOST
+==============================================================================
+
+configuration used (secrets redacted):
+
+  configure(
+      auto_parallel=False,
+      cluster_host='tensor01.dartmouth.edu',
+      cluster_type='ssh',
+      default_cores=1,
+      default_memory='4GB',
+      default_time='00:15:00',
+      job_poll_interval=5,
+      key_file='~/.ssh/id_ed25519_clustrix_f002d6b_test_tensor01_gpu',
+      remote_work_dir='~/.clustrix/usecases',
+      username='f002d6b',
+      venv_setup_timeout=1800,
+  )
+
+submitting to tensor01.dartmouth.edu
+
+--- case: provenance ------------------------------------------------
+def whoami(_):
+    import os
+    import platform
+    import socket
+    import sys
+
+    return {
+        "host": socket.gethostname(),
+        "pid": os.getpid(),
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "executable": sys.executable,
+    }
+
+call: whoami(0)
+  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=44608 macOS-26.6.2-arm64-arm-64bit
+  worker: tensor01.dartmouth.edu pid=95469 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at /home/f002d6b/.clustrix/usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
+  OK — ran on a different machine
+
+--- case: gpu_pair --------------------------------------------------
+def sum_of_squares_on_each_gpu(n):
+    import os
+
+    try:
+        import torch
+    except ImportError as error:
+        return {"torch": None, "why": str(error)}
+    seen = {
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "torch": torch.__version__,
+        "device_count": torch.cuda.device_count(),
+        "devices": [],
+    }
+    for index in range(torch.cuda.device_count()):
+        device = torch.device("cuda", index)
+        values = torch.arange(n, dtype=torch.float64, device=device)
+        seen["devices"].append(
+            {
+                "index": index,
+                "name": torch.cuda.get_device_name(index),
+                "total": float((values * values).sum().item()),
+                "bytes_on_device": int(torch.cuda.max_memory_allocated(device)),
+            }
+        )
+    return seen
+
+call: sum_of_squares_on_each_gpu(100000)
+  actual  : {'CUDA_VISIBLE_DEVICES': '0,1', 'torch': '2.15.0+cu132', 'device_count': 2, 'devices': [{'index': 0, 'name': 'NVIDIA RTX A6000', 'total': 333328333350000.0, 'bytes_on_device': 1601024}, {'index': 1, 'name': 'NVIDIA RTX A6000', 'total': 333328333350000.0, 'bytes_on_device': 1601024}]}
+  OK — 2 devices, CUDA_VISIBLE_DEVICES='0,1', computed on each: NVIDIA RTX A6000, NVIDIA RTX A6000
+
+--- case: gpu_pair_loop ---------------------------------------------
+  plan: device_pairs_for_each:
+  plan:   line 778: `for label in labels` -- SPLIT
+  plan:       collected in order: seen
+  plan:       read-only (checked at run time): os, socket
+  plan:       private to each iteration: counted, label, torch
+  plan:   code before the loop runs in the caller
+  plan:   code after the loop runs in the caller
+def device_pairs_for_each(labels):
+    import os
+    import socket
+
+    seen = []
+    for label in labels:
+        # Imported in the loop: the first iteration of each piece is
+        # where NumPy is first imported, which a divided loop must allow.
+        try:
+            import torch
+
+            counted = torch.cuda.device_count()
+        except ImportError:
+            counted = None
+        seen.append(
+            (
+                label,
+                socket.gethostname(),
+                os.getpid(),
+                os.environ.get("CUDA_VISIBLE_DEVICES"),
+                counted,
+            )
+        )
+    return seen
+
+call: device_pairs_for_each(['i0', 'i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7'])
+  actual  : [('i0', 'tensor01.dartmouth.edu', 96556, '0,1', 2), ('i1', 'tensor01.dartmouth.edu', 96556, '0,1', 2), ('i2', 'tensor01.dartmouth.edu', 96812, '2,3', 2), ('i3', 'tensor01.dartmouth.edu', 96812, '2,3', 2), ('i4', 'tensor01.dartmouth.edu', 97068, '4,5', 2), ('i5', 'tensor01.dartmouth.edu', 97068, '4,5', 2), ('i6', 'tensor01.dartmouth.edu', 97324, '6,7', 2), ('i7', 'tensor01.dartmouth.edu', 97324, '6… (list, len=8)
+  OK — 4 piece(s), each with 2 devices torch counts, as (host, pid, devices): [('tensor01.dartmouth.edu', 96556, '0,1'), ('tensor01.dartmouth.edu', 96812, '2,3'), ('tensor01.dartmouth.edu', 97068, '4,5'), ('tensor01.dartmouth.edu', 97324, '6,7')]
+
+--- case: gpu_too_many ----------------------------------------------
+  @cluster(gpus=9) on a target with 8 GPUs
+def one_more_than_there_are(n):
+    import os
+
+    return {"ran": True, "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES")}
+
+call: one_more_than_there_are(0)
+  actual  : {'raised': 'ValueError: gpus=9 was requested and 8 GPU(s) were found on tensor01.dartmouth.edu'}
+  OK — refused: ValueError: gpus=9 was requested and 8 GPU(s) were found on tensor01.dartmouth.edu
+
+SSH+GPU · $CLUSTRIX_TEST_SSH_HOST: 4/4 cases returned the correct answer
+
+==============================================================================
+SUMMARY
+==============================================================================
+gpu-1            PASSED   4/4 correct
+caller: tensor01.dartmouth.edu · python 3.12.16
+cases : provenance, gpu_loop, gpu_pair_loop, gpu_too_many
+
+==============================================================================
+TARGET: Local · this machine
+==============================================================================
+
+configuration used (secrets redacted):
+
+  configure(
+      auto_parallel=False,
+  )
+
+submitting to this machine (tensor01.dartmouth.edu), cluster_type='local'
+
+--- case: provenance ------------------------------------------------
+def whoami(_):
+    import os
+    import platform
+    import socket
+    import sys
+
+    return {
+        "host": socket.gethostname(),
+        "pid": os.getpid(),
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "executable": sys.executable,
+    }
+
+call: whoami(0)
+  caller: tensor01.dartmouth.edu pid=101054 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
+  worker: tensor01.dartmouth.edu pid=101054 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at /home/f002d6b/clustrix_local_gpu_eval/src/../venv/bin/python
+  NOT APPLICABLE — the local backend runs on the caller's machine
+
+--- case: gpu_loop --------------------------------------------------
+  plan: device_for_each:
+  plan:   line 639: `for label in labels` -- SPLIT
+  plan:       collected in order: seen
+  plan:       read-only (checked at run time): os, socket
+  plan:       private to each iteration: label
+  plan:   code before the loop runs in the caller
+  plan:   code after the loop runs in the caller
+def device_for_each(labels):
+    import os
+    import socket
+
+    seen = []
+    for label in labels:
+        seen.append(
+            (
+                label,
+                socket.gethostname(),
+                os.getpid(),
+                os.environ.get("CUDA_VISIBLE_DEVICES"),
+            )
+        )
+    return seen
+
+call: device_for_each(['i0', 'i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7', 'i8', 'i9', 'i10', 'i11', 'i12', 'i13', 'i14', 'i15'])
+  actual  : [('i0', 'tensor01.dartmouth.edu', 101065, '7'), ('i1', 'tensor01.dartmouth.edu', 101065, '7'), ('i2', 'tensor01.dartmouth.edu', 101064, '6'), ('i3', 'tensor01.dartmouth.edu', 101064, '6'), ('i4', 'tensor01.dartmouth.edu', 101063, '5'), ('i5', 'tensor01.dartmouth.edu', 101063, '5'), ('i6', 'tensor01.dartmouth.edu', 101062, '4'), ('i7', 'tensor01.dartmouth.edu', 101062, '4'), ('i8', 'tensor01.dartmo… (list, len=16)
+  OK — 8 piece(s), as (host, pid, device): [('tensor01.dartmouth.edu', 101058, '0'), ('tensor01.dartmouth.edu', 101059, '1'), ('tensor01.dartmouth.edu', 101060, '2'), ('tensor01.dartmouth.edu', 101061, '3'), ('tensor01.dartmouth.edu', 101062, '4'), ('tensor01.dartmouth.edu', 101063, '5'), ('tensor01.dartmouth.edu', 101064, '6'), ('tensor01.dartmouth.edu', 101065, '7')]
+
+--- case: gpu_pair_loop ---------------------------------------------
+  plan: device_pairs_for_each:
+  plan:   line 778: `for label in labels` -- SPLIT
+  plan:       collected in order: seen
+  plan:       read-only (checked at run time): os, socket
+  plan:       private to each iteration: counted, label, torch
+  plan:   code before the loop runs in the caller
+  plan:   code after the loop runs in the caller
+def device_pairs_for_each(labels):
+    import os
+    import socket
+
+    seen = []
+    for label in labels:
+        # Imported in the loop: the first iteration of each piece is
+        # where NumPy is first imported, which a divided loop must allow.
+        try:
+            import torch
+
+            counted = torch.cuda.device_count()
+        except ImportError:
+            counted = None
+        seen.append(
+            (
+                label,
+                socket.gethostname(),
+                os.getpid(),
+                os.environ.get("CUDA_VISIBLE_DEVICES"),
+                counted,
+            )
+        )
+    return seen
+
+call: device_pairs_for_each(['i0', 'i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7', 'i8', 'i9', 'i10', 'i11', 'i12', 'i13', 'i14', 'i15'])
+  actual  : [('i0', 'tensor01.dartmouth.edu', 101141, '6,7', 2), ('i1', 'tensor01.dartmouth.edu', 101141, '6,7', 2), ('i2', 'tensor01.dartmouth.edu', 101141, '6,7', 2), ('i3', 'tensor01.dartmouth.edu', 101141, '6,7', 2), ('i4', 'tensor01.dartmouth.edu', 101140, '4,5', 2), ('i5', 'tensor01.dartmouth.edu', 101140, '4,5', 2), ('i6', 'tensor01.dartmouth.edu', 101140, '4,5', 2), ('i7', 'tensor01.dartmouth.edu', 10… (list, len=16)
+  OK — 4 piece(s), each with 2 devices torch counts, as (host, pid, devices): [('tensor01.dartmouth.edu', 101138, '0,1'), ('tensor01.dartmouth.edu', 101139, '2,3'), ('tensor01.dartmouth.edu', 101140, '4,5'), ('tensor01.dartmouth.edu', 101141, '6,7')]
+
+--- case: gpu_too_many ----------------------------------------------
+  @cluster(gpus=9) on a target with 8 GPUs
+def one_more_than_there_are(n):
+    import os
+
+    return {"ran": True, "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES")}
+
+call: one_more_than_there_are(0)
+  actual  : {'raised': 'ValueError: gpus=9 was requested and 8 GPU(s) were found on this machine'}
+  OK — refused: ValueError: gpus=9 was requested and 8 GPU(s) were found on this machine
+
+Local · this machine: 3/3 cases returned the correct answer; 1 not run or not established
+
+==============================================================================
+SUMMARY
+==============================================================================
+local            PASSED   3/3 correct
+                 not run  provenance: local backend
+caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+cases : provenance, gpu_pair
+
+==============================================================================
+TARGET: SLURM · $CLUSTRIX_TEST_SLURM_HOST
+==============================================================================
+
+configuration used (secrets redacted):
+
+  configure(
+      auto_parallel=False,
+      cluster_host='discovery.dartmouth.edu',
+      cluster_type='slurm',
+      default_cores=1,
+      default_memory='4GB',
+      default_partition='gpuq',
+      default_time='00:15:00',
+      job_poll_interval=5,
+      password='<redacted>',
+      remote_work_dir='/dartfs-hpc/scratch/f002d6b/clustrix_usecases',
+      username='f002d6b',
+      venv_setup_timeout=1800,
+  )
+
+submitting to discovery.dartmouth.edu
+
+--- case: provenance ------------------------------------------------
+def whoami(_):
+    import os
+    import platform
+    import socket
+    import sys
+
+    return {
+        "host": socket.gethostname(),
+        "pid": os.getpid(),
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "executable": sys.executable,
+    }
+
+call: whoami(0)
+  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=45463 macOS-26.6.2-arm64-arm-64bit
+  worker: a01.hpcc.dartmouth.edu pid=3285399 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at /dartfs-hpc/scratch/f002d6b/clustrix_usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
+  OK — ran on a different machine
+
+--- case: gpu_pair --------------------------------------------------
+def sum_of_squares_on_each_gpu(n):
+    import os
+
+    try:
+        import torch
+    except ImportError as error:
+        return {"torch": None, "why": str(error)}
+    seen = {
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "torch": torch.__version__,
+        "device_count": torch.cuda.device_count(),
+        "devices": [],
+    }
+    for index in range(torch.cuda.device_count()):
+        device = torch.device("cuda", index)
+        values = torch.arange(n, dtype=torch.float64, device=device)
+        seen["devices"].append(
+            {
+                "index": index,
+                "name": torch.cuda.get_device_name(index),
+                "total": float((values * values).sum().item()),
+                "bytes_on_device": int(torch.cuda.max_memory_allocated(device)),
+            }
+        )
+    return seen
+
+call: sum_of_squares_on_each_gpu(100000)
+  actual  : {'CUDA_VISIBLE_DEVICES': 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc,MIG-11a73d44-1fd5-5d90-aa63-55d015e0788f', 'torch': '2.15.0+cu132', 'device_count': 2, 'devices': [{'index': 0, 'name': 'NVIDIA A100 80GB PCIe MIG 3g.40gb', 'total': 333328333350000.0, 'bytes_on_device': 1601024}, {'index': 1, 'name': 'NVIDIA A100 80GB PCIe MIG 3g.40gb', 'total': 333328333350000.0, 'bytes_on_device': 1601024}]}
+  OK — 2 devices, CUDA_VISIBLE_DEVICES='MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc,MIG-11a73d44-1fd5-5d90-aa63-55d015e0788f', computed on each: NVIDIA A100 80GB PCIe MIG 3g.40gb, NVIDIA A100 80GB PCIe MIG 3g.40gb
+
+SLURM · $CLUSTRIX_TEST_SLURM_HOST: 2/2 cases returned the correct answer
+
+==============================================================================
+SUMMARY
+==============================================================================
+slurm-1          PASSED   2/2 correct

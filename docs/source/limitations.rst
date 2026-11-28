@@ -41,9 +41,13 @@ Loop parallelisation
   ``2.15.0+cu132`` (``docs/evidence/usecase-matrix.txt``). Locally, with no
   ``gpus``, a divided loop on a machine with eight RTX A6000s and 64 CPUs
   ran as 64 workers whose ``CUDA_VISIBLE_DEVICES`` were ``0`` to ``7``,
-  eight each, each seeing one device. Not run: ``gpus=N`` counting with
-  ``cluster_type="local"`` on a machine that has GPUs, more than one GPU per
-  job, and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does
+  eight each, each seeing one device. ``gpus=2`` has been run on that
+  ``ssh`` host (a function with no loop saw two devices; a divided loop ran
+  as 4 pieces of two), with ``cluster_type="local"`` on it (``gpus=1``: 8
+  pieces of one; ``gpus=2``: 4 pieces of two; ``gpus=9`` refused), and on
+  the SLURM GPU partition (a function with no loop saw two MIG instances).
+  Not run: more than two GPUs per job, a divided loop with ``gpus=2`` on
+  SLURM, and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does
   nothing.
 * Locally, a function with no loop that can be divided runs once in the
   calling process whatever ``cores`` says, and a warning says so.

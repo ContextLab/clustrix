@@ -20,6 +20,10 @@ Usage::
     python scripts/verify_cluster_usecases.py                 # every target
     python scripts/verify_cluster_usecases.py hf              # one target
     python scripts/verify_cluster_usecases.py --case closure  # one case
+    python scripts/verify_cluster_usecases.py local --case gpu_loop  # on a GPU host
+
+``local`` is never in "every target": it runs the local backend on the
+machine the script runs on, so it is named, and run there.
 
 Nothing about a cluster is hardcoded. Each target is described by
 environment variables -- ``scripts/cluster_test.env.example`` lists them all
@@ -170,7 +174,7 @@ class NotApplicable(Exception):
     """This case cannot be run on this target; the reason is the message."""
 
 
-#: What the target being run is: "ssh", "slurm" or "hf", and how many GPUs
+#: What the target being run is: "ssh", "slurm", "hf" or "local", and how many GPUs
 #: one job may ask it for (0: it was not said to have any).
 TARGET: Dict[str, Any] = {"kind": None, "gpus": 0}
 
@@ -621,9 +625,10 @@ def case_gpu_loop(decorate):
     """A divided loop with ``gpus=1``: every piece has a device of its own.
 
     On an ssh host clustrix hands the devices out itself; under SLURM the
-    scheduler does. Either way an iteration must see exactly one.
+    scheduler does; locally (``local`` target) clustrix again, among its
+    worker processes. Either way an iteration must see exactly one.
     """
-    _only_on("ssh", "slurm")
+    _only_on("ssh", "slurm", "local")
     _needs_gpus()
 
     def device_for_each(labels):
@@ -643,7 +648,11 @@ def case_gpu_loop(decorate):
         return seen
 
     labels = ["a", "b", "c", "d"]
-    remote = cluster(cores=1, gpus=1, parallel=True)(device_for_each)
+    if TARGET["kind"] == "local":
+        # Twice as many iterations as devices, so the GPUs, not the list,
+        # are what limits the number of pieces.
+        labels = [f"i{n}" for n in range(2 * _needs_gpus())]
+    remote = cluster(cores=_loop_cores(), gpus=1, parallel=True)(device_for_each)
     print(textwrap.indent(explain(remote), "  plan: "))
 
     def check(actual):
@@ -653,9 +662,205 @@ def case_gpu_loop(decorate):
         if without:
             return False, f"an iteration did not see exactly one device: {without}"
         pieces = sorted({tuple(row[1:]) for row in actual})
+        if TARGET["kind"] == "local":
+            problem = _pieces_problem(pieces, 1)
+            if problem:
+                return False, problem
         return True, f"{len(pieces)} piece(s), as (host, pid, device): {pieces}"
 
     return remote, device_for_each, (labels,), {}, check
+
+
+def _loop_cores() -> int:
+    """``cores`` for a divided-loop case: one per job remotely, where each
+    piece is its own job; every CPU locally, where ``cores`` is the number
+    of worker processes and one would leave the loop undivided."""
+    return -1 if TARGET["kind"] == "local" else 1
+
+
+def _pieces_problem(pieces, per_piece: int) -> Optional[str]:
+    """What is wrong with how a divided loop's pieces got their devices.
+
+    ``pieces`` are ``(host, pid, CUDA_VISIBLE_DEVICES)``. On a host with no
+    scheduler clustrix hands the devices out, so there may be no more pieces
+    than ``GPUs // per_piece`` and no device may be in two of them.
+    """
+    most = _needs_gpus() // per_piece
+    if len(pieces) > most:
+        return f"{len(pieces)} pieces for {_needs_gpus()} GPUs; at most {most}"
+    owners: Dict[str, Any] = {}
+    for piece in pieces:
+        for device in piece[2].split(","):
+            if device in owners and owners[device] != piece:
+                return f"device {device} was given to two pieces: {pieces}"
+            owners[device] = piece
+    return None
+
+
+def case_gpu_pair(decorate):
+    """``gpus=2`` and no loop: the one job sees two devices and uses both.
+
+    The same sum of squares as ``gpu_computation``, done once on each
+    device the job was given; ``torch.cuda.device_count()`` must be 2,
+    not every GPU on the host.
+    """
+    _only_on("ssh", "slurm")
+    if _needs_gpus() < 2:
+        raise NotApplicable("this target was said to have fewer than 2 GPUs a job")
+
+    def sum_of_squares_on_each_gpu(n):
+        import os
+
+        try:
+            import torch
+        except ImportError as error:
+            return {"torch": None, "why": str(error)}
+        seen = {
+            "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "torch": torch.__version__,
+            "device_count": torch.cuda.device_count(),
+            "devices": [],
+        }
+        for index in range(torch.cuda.device_count()):
+            device = torch.device("cuda", index)
+            values = torch.arange(n, dtype=torch.float64, device=device)
+            seen["devices"].append(
+                {
+                    "index": index,
+                    "name": torch.cuda.get_device_name(index),
+                    "total": float((values * values).sum().item()),
+                    "bytes_on_device": int(torch.cuda.max_memory_allocated(device)),
+                }
+            )
+        return seen
+
+    n = 100_000
+
+    def check(actual):
+        if actual.get("torch") is None:
+            return None, f"PyTorch is not on the worker ({actual.get('why')})"
+        if actual["device_count"] != 2:
+            return False, f"torch saw {actual['device_count']} device(s), not 2"
+        expected = float((n - 1) * n * (2 * n - 1) // 6)
+        wrong = [
+            d
+            for d in actual["devices"]
+            if d["total"] != expected or d["bytes_on_device"] <= 0
+        ]
+        if wrong:
+            return False, f"expected total {expected} on each device: {wrong}"
+        names = ", ".join(d["name"] for d in actual["devices"])
+        return True, (
+            f"2 devices, CUDA_VISIBLE_DEVICES={actual['CUDA_VISIBLE_DEVICES']!r}, "
+            f"computed on each: {names}"
+        )
+
+    remote = cluster(cores=1, gpus=2)(sum_of_squares_on_each_gpu)
+    return remote, sum_of_squares_on_each_gpu, (n,), {}, check
+
+
+def case_gpu_pair_loop(decorate):
+    """A divided loop with ``gpus=2``: every piece has two devices of its own.
+
+    Each iteration reports ``CUDA_VISIBLE_DEVICES`` and what PyTorch counts
+    under it. On an ssh host and locally clustrix hands the devices out, so
+    there are at most ``GPUs // 2`` pieces and no device is in two.
+    """
+    _only_on("ssh", "slurm", "local")
+    if _needs_gpus() < 2:
+        raise NotApplicable("this target was said to have fewer than 2 GPUs a job")
+
+    def device_pairs_for_each(labels):
+        import os
+        import socket
+
+        seen = []
+        for label in labels:
+            # Imported in the loop: the first iteration of each piece is
+            # where NumPy is first imported, which a divided loop must allow.
+            try:
+                import torch
+
+                counted = torch.cuda.device_count()
+            except ImportError:
+                counted = None
+            seen.append(
+                (
+                    label,
+                    socket.gethostname(),
+                    os.getpid(),
+                    os.environ.get("CUDA_VISIBLE_DEVICES"),
+                    counted,
+                )
+            )
+        return seen
+
+    labels = [f"i{n}" for n in range(8)]
+    if TARGET["kind"] == "local":
+        labels = [f"i{n}" for n in range(2 * _needs_gpus())]
+    remote = cluster(cores=_loop_cores(), gpus=2, parallel=True)(device_pairs_for_each)
+    print(textwrap.indent(explain(remote), "  plan: "))
+
+    def check(actual):
+        if [row[0] for row in actual] != labels:
+            return False, "the labels did not come back in order"
+        if any(row[4] is None for row in actual):
+            return None, "PyTorch is not on the worker"
+        wrong = [
+            row
+            for row in actual
+            if row[4] != 2 or not row[3] or len(set(row[3].split(","))) != 2
+        ]
+        if wrong:
+            return False, f"an iteration did not see exactly two devices: {wrong}"
+        pieces = sorted({tuple(row[1:4]) for row in actual})
+        if TARGET["kind"] in ("ssh", "local"):
+            problem = _pieces_problem(pieces, 2)
+            if problem:
+                return False, problem
+        return True, (
+            f"{len(pieces)} piece(s), each with 2 devices torch counts, "
+            f"as (host, pid, devices): {pieces}"
+        )
+
+    return remote, device_pairs_for_each, (labels,), {}, check
+
+
+def case_gpu_too_many(decorate):
+    """One more GPU than the target has: the call is refused, nothing runs.
+
+    Locally and on an ssh host nothing else stands between the request and
+    the hardware, so clustrix must say it cannot be met rather than run the
+    function without them.
+    """
+    _only_on("ssh", "local")
+    asked = _needs_gpus() + 1
+
+    def one_more_than_there_are(n):
+        import os
+
+        return {
+            "ran": True,
+            "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        }
+
+    remote = cluster(cores=_loop_cores(), gpus=asked)(one_more_than_there_are)
+    print(f"  @cluster(gpus={asked}) on a target with {_needs_gpus()} GPUs")
+
+    def attempt(n):
+        try:
+            return remote(n)
+        except ValueError as error:
+            return {"raised": f"{type(error).__name__}: {error}"}
+
+    def check(actual):
+        if "raised" not in actual:
+            return False, f"the call ran with {asked} GPUs asked for: {actual}"
+        if "GPU(s) were found" not in actual["raised"]:
+            return False, f"refused, but not for the GPU count: {actual['raised']}"
+        return True, f"refused: {actual['raised']}"
+
+    return attempt, one_more_than_there_are, (0,), {}, check
 
 
 CASES = {
@@ -683,6 +888,9 @@ CASES = {
     "gpu_visible": case_gpu_visible,
     "gpu_computation": case_gpu_computation,
     "gpu_loop": case_gpu_loop,
+    "gpu_pair": case_gpu_pair,
+    "gpu_pair_loop": case_gpu_pair_loop,
+    "gpu_too_many": case_gpu_too_many,
 }
 
 
@@ -822,7 +1030,21 @@ def configure_hf_gpu() -> str:
     return where
 
 
+def configure_local() -> str:
+    """The local backend, on whatever machine runs this script.
+
+    Run it *on* the GPU host: what is being shown is how clustrix divides
+    that machine's devices among its own worker processes.
+    """
+    configure(cluster_type="local", auto_parallel=False)
+    TARGET.update(
+        kind="local", gpus=int(os.environ.get("CLUSTRIX_TEST_LOCAL_GPUS", "0"))
+    )
+    return f"this machine ({socket.gethostname()}), cluster_type='local'"
+
+
 TARGETS = {
+    "local": ("Local · this machine", configure_local),
     "slurm-1": ("SLURM · $CLUSTRIX_TEST_SLURM_HOST", configure_slurm_primary),
     "slurm-2": ("SLURM · $CLUSTRIX_TEST_SLURM_HOST_2", configure_slurm_secondary),
     "gpu-1": ("SSH+GPU · $CLUSTRIX_TEST_SSH_HOST", configure_gpu_primary),
@@ -930,6 +1152,12 @@ def _run_provenance(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
     print(f"  caller: {local['host']} pid={local['pid']} {local['platform']}")
     print(f"  worker: {actual['host']} pid={actual['pid']} {actual['platform']}")
     print(f"          python {actual['python']} at {actual['executable']}")
+
+    if TARGET["kind"] == "local":
+        # The local backend runs here by design; what the later cases show
+        # is how it divides this machine, not that work left it.
+        print("  NOT APPLICABLE — the local backend runs on the caller's machine")
+        return {"case": "provenance", "ok": None, "detail": "local backend"}
 
     elsewhere = actual["host"] != local["host"] and actual["pid"] != local["pid"]
     if elsewhere:
@@ -1068,7 +1296,7 @@ def run_target(key: str, case_names: List[str]) -> Dict[str, Any]:
             results.append({"case": name, "ok": False, "detail": "harness error"})
 
         # Remoteness underwrites every later claim on this target.
-        if name == "provenance" and not results[-1]["ok"]:
+        if name == "provenance" and results[-1]["ok"] is False:
             print("\nABANDONING this target: remoteness was not established.")
             return {
                 "target": key,
@@ -1115,7 +1343,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    targets = args.targets or list(TARGETS)
+    # `local` is run by name, on the machine it is about.
+    targets = args.targets or [t for t in TARGETS if t != "local"]
     cases = args.cases or list(CASES)
 
     unknown = [c for c in cases if c not in CASES]

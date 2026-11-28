@@ -77,15 +77,18 @@ Each of these exists because the mistake was made. Check every example you write
 
 ### GPUs: `@cluster(gpus=N)`
 
-Per job. SLURM: `#SBATCH --gres=gpu:N`. `ssh`/local: a divided loop gets one device group per piece via `CUDA_VISIBLE_DEVICES` (`utils.gpu_device_groups`, from ids given by `utils.usable_gpu_devices`), never more pieces than `GPUs // N`; too few GPUs raises on every local and ssh route. Without `gpus`, locally, a divided loop's workers get one device each in turn (`utils.one_gpu_per_worker`). HuggingFace ignores `gpus` with a warning (`hf_flavor` is the hardware).
+Per job. SLURM: `#SBATCH --gres=gpu:N`. `ssh`/local: a divided loop gets one device group per piece via `CUDA_VISIBLE_DEVICES` (`utils.gpu_device_groups`, from ids given by `utils.usable_gpu_devices`), never more pieces than `GPUs // N`; an undivided `ssh` job gets the first N (two such calls at once both get them: there is no scheduler); too few GPUs raises on every local and ssh route. Without `gpus`, locally, a divided loop's workers get one device each in turn (`utils.one_gpu_per_worker`). HuggingFace ignores `gpus` with a warning (`hf_flavor` is the hardware).
 
 **What has been run** (`docs/evidence/usecase-matrix.txt`; SLURM request path also via `scripts/setup_local_slurm.sh` and `tests/real_world/test_gpu_requests_real.py`):
 - `ssh` host, eight RTX A6000s: 24/24 correct; computation on `NVIDIA RTX A6000`, torch `2.15.0+cu132`; a divided loop with `gpus=1` ran as 4 pieces with `CUDA_VISIBLE_DEVICES` `0`–`3`.
 - University SLURM GPU partition: 24/24; computation on `NVIDIA A100 80GB PCIe MIG 3g.40gb`; the 4 loop pieces (each its own job) reported two different MIG device ids between them (three the same). `standard` partition: 21/21, the 3 GPU cases not run.
 - HF Jobs `hf_flavor="t4-small"`: 20/20 applicable; computation on `Tesla T4`, torch `2.15.0+cu132`.
 - Local, eight RTX A6000s and 64 CPUs, no `gpus`: 64 workers, `CUDA_VISIBLE_DEVICES` `0`–`7` eight each, each saw one device (`tests/real_world/test_local_gpu_assignment_real.py`).
+- `gpus=2`, same `ssh` host: a function with no loop saw `CUDA_VISIBLE_DEVICES` `0,1`, torch counted 2 and computed on both; a divided loop ran as 4 pieces with `0,1`, `2,3`, `4,5`, `6,7`, torch counting 2 in each; `gpus=9` raised `ValueError`. Before the fix in `decorator.py` the undivided job saw all eight.
+- `cluster_type="local"` run on that host: a divided loop with `gpus=1` ran as 8 pieces with `0`–`7`; with `gpus=2` as 4 pieces with `0,1`…`6,7`, torch counting 2 in each; `gpus=9` raised `ValueError`.
+- `gpus=2` on the SLURM GPU partition (`gpuq`, whose QoS allows 2 GPUs a user): a function with no loop saw two `NVIDIA A100 80GB PCIe MIG 3g.40gb` instances; torch counted 2 and computed on each.
 
-**Not run:** `gpus=N` counting with `cluster_type="local"` on a machine that has GPUs; more than one GPU per job (`gpus=2`+); any HF GPU flavor other than `t4-small`. Do not write otherwise until each has.
+**Not run:** more than two GPUs per job (`gpus=3`+); a divided loop with `gpus=2` on SLURM; any HF GPU flavor other than `t4-small`. Do not write otherwise until each has.
 
 ### Code, dependencies, data
 

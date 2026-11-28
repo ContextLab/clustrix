@@ -373,7 +373,10 @@ Mutation
 
 Hidden randomness
    The state of the global ``random`` and NumPy generators is compared around
-   each piece, which catches a helper that draws from them.
+   each piece, which catches a helper that draws from them. When NumPy is
+   installed it is imported before the comparison, so a loop that imports it
+   for the first time (``import torch`` does) is not mistaken for one that
+   drew from it.
 
 Identity
    An object that existed before the loop is not copied into what the loop
@@ -512,12 +515,14 @@ that means each piece.
        it has (once per Python session) and raises if there are fewer than
        ``N``. When a loop is divided, each piece is given its own devices
        through ``CUDA_VISIBLE_DEVICES``, and there are no more pieces than
-       ``GPUs // N``. A function whose loop is not divided is checked and
-       then left alone: it sees every GPU the host shows it.
+       ``GPUs // N``. A function whose loop is not divided is one job,
+       given the first ``N`` devices. Nothing stops two such calls made at
+       once from both being given them: there is no scheduler.
    * - local
      - The same, with worker processes in place of jobs: at most
        ``min(cores, GPUs // N)`` workers, each started seeing only its own
-       devices.
+       devices. A function that is not divided runs in this process and
+       sees every GPU it does.
    * - local, ``gpus`` not given
      - A divided loop keeps one worker per CPU, and each worker is started
        with one of the GPUs this process may use in ``CUDA_VISIBLE_DEVICES``,
@@ -573,11 +578,23 @@ host the variable is read from the environment a job would start in.
    eight of them, and each saw exactly one device
    (``tests/real_world/test_local_gpu_assignment_real.py``).
 
-   **Not run:** ``gpus=N`` on a local machine that has GPUs, where what was
-   run is the refusal when there is none, the rules for
-   ``CUDA_VISIBLE_DEVICES`` against the text ``nvidia-smi`` prints, and real
-   worker processes started with given device ids; more than one GPU per
-   job (``gpus=2`` or more); and any HuggingFace GPU flavor other than
+   ``gpus=2``, on the same ``ssh`` host: a function with no loop saw
+   ``CUDA_VISIBLE_DEVICES`` ``0,1``, PyTorch counted 2 devices, and the
+   computation ran on each. A divided loop ran as 4 pieces whose devices
+   were ``0,1``, ``2,3``, ``4,5`` and ``6,7``, PyTorch counting 2 in each.
+   ``gpus=9`` raised ``ValueError``.
+
+   With ``cluster_type="local"``, run on that host: a divided loop with
+   ``gpus=1`` ran as 8 pieces, one device each, ``0`` to ``7``; with
+   ``gpus=2`` as 4 pieces, ``0,1`` to ``6,7``, PyTorch counting 2 in each;
+   ``gpus=9`` raised ``ValueError``.
+
+   ``gpus=2`` on the SLURM GPU partition: a function with no loop was given
+   two ``NVIDIA A100 80GB PCIe MIG 3g.40gb`` instances; PyTorch counted 2
+   and the computation ran on each.
+
+   **Not run:** more than two GPUs per job (``gpus=3`` or more); a divided
+   loop with ``gpus=2`` on SLURM; and any HuggingFace GPU flavor other than
    ``t4-small``, on which a computation ran on a ``Tesla T4`` with torch
    ``2.15.0+cu132`` (there the flavor is the hardware and ``gpus`` has no
    effect). Check ``CUDA_VISIBLE_DEVICES`` in your first job.

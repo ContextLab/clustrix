@@ -205,7 +205,8 @@ Remote jobs:
 - **`@cluster(gpus=N)`**: GPUs per job. `--gres=gpu:N` on SLURM; on `ssh`
   and locally, each piece of a divided loop is given its own devices through
   `CUDA_VISIBLE_DEVICES` and no more pieces run at once than there are
-  devices for. Too few GPUs raises instead of running without one, on every
+  devices for; on `ssh` a function that is not divided is given the first
+  `N`. Too few GPUs raises instead of running without one, on every
   local and `ssh` route: a function with no loop, `cores=1`,
   `parallel=False` and `async_submit=True` are checked like a divided loop,
   before anything is submitted (on `ssh`, one remote command per host per
@@ -222,11 +223,18 @@ Remote jobs:
   HuggingFace Jobs `t4-small`, the computation on a `Tesla T4` with torch
   `2.15.0+cu132`; locally, with no `gpus`, on a machine with eight RTX A6000s
   and 64 CPUs, 64 workers given `CUDA_VISIBLE_DEVICES` `0` to `7` eight times
-  each, each seeing exactly one device. **Not run: `gpus=N` counting with
-  `cluster_type="local"` on a machine that has GPUs** (what was run locally
-  is the refusal when there is none, and the id rules against the text
-  `nvidia-smi` prints), **more than one GPU per job, and any HuggingFace GPU
-  flavor other than `t4-small`.**
+  each, each seeing exactly one device. With `gpus=2`, on that `ssh` host, a
+  function with no loop saw `CUDA_VISIBLE_DEVICES` `0,1`, torch counted 2
+  and computed on both, and a divided loop ran as 4 pieces with `0,1`,
+  `2,3`, `4,5` and `6,7`, torch counting 2 in each; with
+  `cluster_type="local"` run on the same host, a divided loop with `gpus=1`
+  ran as 8 pieces, `0` to `7`, and with `gpus=2` as 4 pieces of two, torch
+  counting 2 in each; on the SLURM GPU partition, a function with no loop
+  was given two `NVIDIA A100 80GB PCIe MIG 3g.40gb` instances, torch
+  counting 2 and computing on each. `gpus=9` on the 8-GPU host raised
+  `ValueError` over `ssh` and locally. **Not run: more than two GPUs per
+  job, a divided loop with `gpus=2` on SLURM, and any HuggingFace GPU flavor
+  other than `t4-small`.**
 - **Automatic staging of input files** on `ssh` and `slurm`
   (`clustrix.auto_stage`; `ClusterConfig.auto_stage`, default on;
   `auto_stage_max_bytes`, default 1 GB; `@cluster(data=[...], no_data=[...])`).
@@ -405,6 +413,18 @@ Remote jobs:
 
 ### Fixed
 
+- **An `ssh` job with `gpus=N` and no divided loop saw every GPU on the
+  host.** On an eight-GPU host a `gpus=2` function counted 8 devices:
+  nothing set `CUDA_VISIBLE_DEVICES` for a job run whole. It is now given
+  the first `N` devices the host lists (two such calls at once are both
+  given them; there is no scheduler on a plain host).
+- **A loop that imported NumPy for the first time was never divided.** The
+  run-time check on the global random state hashed NumPy's generator only
+  when NumPy was already loaded, so a loop whose iterations ran
+  `import torch` (which imports NumPy) had no NumPy state before the piece
+  and one after, and was run in order for "changing the global random
+  number generator". NumPy is now imported, when installed, before the
+  state is taken; a helper that seeds it is still caught.
 - **A shadowed copy of a package set the remote pin.** When one distribution
   was installed twice on `sys.path` (Colab ships numpy 2.4.6 and a Debian
   numpy 1.26.4), the last copy found was pinned, and uv compiled the older one
@@ -753,10 +773,9 @@ The test suite and CI:
 
 ### Known limitations
 
-- **GPU paths not run:** `gpus=N` device counting with
-  `cluster_type="local"` on a machine that has GPUs, more than one GPU per
-  job (`gpus=2` or more), and any HuggingFace GPU flavor other than
-  `t4-small`. What was run is under `@cluster(gpus=N)` in "Added".
+- **GPU paths not run:** more than two GPUs per job (`gpus=3` or more), a
+  divided loop with `gpus=2` on SLURM, and any HuggingFace GPU flavor other
+  than `t4-small`. What was run is under `@cluster(gpus=N)` in "Added".
 - Only a `for` loop at the top level of the decorated function is divided,
   and only when it can be read from source. The run-time checks behind the
   analysis do not see state outside the values the loop was handed; see

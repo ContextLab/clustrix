@@ -247,8 +247,15 @@ GPUs (`@cluster(gpus=N)`, per job):
   Locally, with no `gpus`, a divided loop on a machine with eight RTX A6000s
   ran as 64 workers given `CUDA_VISIBLE_DEVICES` `0` to `7` in turn, each
   seeing one device.
-- Not run: `gpus=N` counting locally on a machine that has GPUs, more than
-  one GPU per job, and any other HuggingFace GPU flavor.
+- Run with `gpus=2`: on that `ssh` host, a function with no loop saw devices
+  `0,1` and computed on both, and a divided loop ran as 4 pieces of two
+  (`0,1` to `6,7`); with `cluster_type="local"` on the same host, a divided
+  loop with `gpus=1` ran as 8 pieces of one and with `gpus=2` as 4 pieces of
+  two; on the SLURM GPU partition, a function with no loop saw two
+  `NVIDIA A100 80GB PCIe MIG 3g.40gb` instances. `gpus=9` on the 8-GPU host
+  raised `ValueError`, over `ssh` and locally.
+- Not run: more than two GPUs per job, a divided loop with `gpus=2` on SLURM,
+  and any other HuggingFace GPU flavor.
 - `auto_gpu_parallel` is accepted and does nothing.
 
 Files:
