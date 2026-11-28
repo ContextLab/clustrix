@@ -1,5 +1,6 @@
 import click
 import getpass
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -50,7 +51,15 @@ class _CleanErrorGroup(click.Group):
 @click.group(cls=_CleanErrorGroup)
 def cli():
     """Clustrix CLI - Distributed computing for Python functions."""
-    pass
+    # The commands' output carries symbols (a key, a check mark) that a
+    # stream in a legacy code page cannot encode -- stdout piped or
+    # redirected on Windows is cp1252 -- and a print of one raised
+    # UnicodeEncodeError before the command did anything. Replace what
+    # cannot be encoded rather than crash on it.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
 
 
 def _save_configuration(config_file=None) -> Path:
