@@ -305,3 +305,22 @@ def test_status_names_huggingface_without_claiming_a_connection():
     assert result.returncode == 0
     assert result.stdout.splitlines()[0] == "backend      : huggingface"
     assert "Connected" not in result.stdout and "not checked" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "option,value,named",
+    [
+        ("--memory", "lots", "default_memory='lots'"),
+        ("--memory", "0GB", "default_memory='0GB'"),
+        ("--time", "forever", "default_time='forever'"),
+        ("--time", "01:75:00", "default_time='01:75:00'"),
+    ],
+)
+def test_a_memory_or_time_that_is_not_one_is_refused(option, value, named):
+    """G10: only the widget checked these."""
+    result = clustrix("config", option, value)
+
+    assert result.returncode == 1
+    assert named in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not default_config_file().exists()

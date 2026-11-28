@@ -877,6 +877,18 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
             "not valid: a divided loop needs at least one job."
         )
 
+    for name, default in _RESOURCE_LIMIT_DEFAULTS.items():
+        # The defaults are skipped, not trusted: ``_config = ClusterConfig()``
+        # is built while this module is still being imported, before the
+        # widget's parser can be, and the defaults are checked against it in
+        # the tests instead.
+        if name in values and values[name] != default:
+            problem = resource_limit_problem(name, values[name])
+            if problem:
+                raise ValueError(
+                    f"{label(name)}={values[name]!r} is not valid: {problem}."
+                )
+
     if "cluster_type" in values:
         validate_cluster_type(values["cluster_type"], source=label("cluster_type"))
 
@@ -913,6 +925,41 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
             f"unquoted 0x7f000001 or 1e5 as a number, so quote a hostname "
             f"that could be read as one."
         )
+
+
+def resource_limit_problem(name: str, value: Any) -> Optional[str]:
+    """What is wrong with ``default_memory`` or ``default_time``, if anything.
+
+    The notebook widget's rule, not a second copy of it: the size is read by
+    ``utils.MEMORY_PATTERN`` (a bare number is gigabytes, as everywhere
+    else) and must be above zero, and the limit by the widget's
+    ``_is_walltime``. Imported here rather than at the top because both
+    modules import this one.
+    """
+    text = str(value).strip()
+    if name == "default_memory":
+        from .utils import MEMORY_PATTERN
+
+        matched = MEMORY_PATTERN.match(text)
+        if not matched or float(matched.group(1)) <= 0:
+            return "expected a size such as '16GB' or '512MB', above zero"
+        return None
+    from .modern_notebook_widget import _is_walltime
+
+    if not _is_walltime(text):
+        return (
+            "expected a duration such as '04:00:00' (HH:MM:SS, or D-HH:MM:SS) "
+            "with minutes and seconds below 60"
+        )
+    return None
+
+
+#: The two settings :func:`resource_limit_problem` judges, with their defaults.
+_RESOURCE_LIMIT_DEFAULTS: Dict[str, Any] = {
+    f.name: f.default
+    for f in fields(ClusterConfig)
+    if f.name in ("default_memory", "default_time")
+}
 
 
 #: Defaults for :data:`DEAD_BUT_ACCEPTED_FIELDS`, read from the dataclass
