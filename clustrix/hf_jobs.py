@@ -503,7 +503,11 @@ class HFJobsManager:
         configured = getattr(self.config, "hf_payload_repo", None)
         if configured:
             return str(configured)
-        return f"{self._namespace()}/{PAYLOAD_REPO_NAME}"
+        # Without a namespace the job runs under the token's own account
+        # (HfApi.run_job resolves namespace=None the same way), so the
+        # payload goes there too rather than to a repo named "None/...".
+        namespace = self._namespace() or self.api.whoami()["name"]
+        return f"{namespace}/{PAYLOAD_REPO_NAME}"
 
     def _stage_payload(self, encoded: str) -> Dict[str, str]:
         """Put an oversized payload in a private dataset and describe where.

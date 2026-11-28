@@ -64,6 +64,7 @@ from .profile_manager import (
     _mkdir_private,
     carry_profile_provenance,
 )
+from .hf_jobs import DEFAULT_FLAVOR as HF_DEFAULT_FLAVOR
 from .ssh_security import HostKeyVerificationError, trust_offered_host_key
 from .widget_controls import set_choice
 from .widget_style import STYLESHEET
@@ -110,6 +111,11 @@ WIDGET_MANAGED_FIELDS = frozenset(
         "pre_execution_commands",
     }
 )
+
+
+#: Where a Hugging Face job runs when no namespace is set: HfApi.run_job
+#: takes ``namespace=None`` as ``whoami()["name"]``.
+HF_TOKEN_ACCOUNT = "the token's own account"
 
 
 #: What an empty secret field says, and what it says once something has been
@@ -954,7 +960,7 @@ class ModernClustrixWidget:
         """Say in the header what ``@cluster`` will do right now."""
         live = get_config()
         if live.cluster_type == "huggingface":
-            where = f"Hugging Face ({live.hf_namespace or 'no namespace'})"
+            where = f"Hugging Face ({live.hf_namespace or HF_TOKEN_ACCOUNT})"
         elif live.cluster_type in ("ssh", "slurm") and live.cluster_host:
             where = f"{live.cluster_type} on {live.cluster_host}"
         else:
@@ -1643,7 +1649,10 @@ class ModernClustrixWidget:
             if live.cluster_host:
                 print(f"  host       {live.username}@{live.cluster_host}")
             if live.cluster_type == "huggingface":
-                print(f"  namespace  {live.hf_namespace} ({live.hf_flavor})")
+                print(
+                    f"  namespace  {live.hf_namespace or HF_TOKEN_ACCOUNT} "
+                    f"({live.hf_flavor or live.hf_hardware or HF_DEFAULT_FLAVOR})"
+                )
             else:
                 cpus = f"{live.default_cores} CPUs"
                 if live.cluster_type == "local" and (
@@ -1690,14 +1699,16 @@ class ModernClustrixWidget:
         button, does that. Raises what the fetch or the configuration
         raises.
         """
-        name = self.profile_manager.import_profile(
+        loaded = self.profile_manager.import_profile(
             url, name, sha256=sha256, ssl_context=ssl_context
         )
         # A draft of an earlier load under this name is not what was fetched.
-        self._drafts.pop(name, None)
-        self._show_profile(name)
-        self._report("ok", "loaded", f"Loaded profile '{name}' from {display_url(url)}")
-        return name
+        self._drafts.pop(loaded, None)
+        self._show_profile(loaded)
+        self._report(
+            "ok", "loaded", f"Loaded profile '{loaded}' from {display_url(url)}"
+        )
+        return loaded
 
     def apply(self) -> ClusterConfig:
         """Press **Apply** from code: validate the form, save it to its
@@ -1735,7 +1746,9 @@ class ModernClustrixWidget:
             name = account.get("name", "unknown")
             lines = [f"Authenticated to HuggingFace as {name}."]
             namespaces = {name} | {org.get("name") for org in account.get("orgs", [])}
-            if config.hf_namespace not in namespaces:
+            if not config.hf_namespace:
+                lines.append(f"No namespace set: jobs run under {name}'s account.")
+            elif config.hf_namespace not in namespaces:
                 lines.append(
                     f"Note: {config.hf_namespace!r} is not this account or one of "
                     "its organisations; jobs there may be refused."
@@ -2101,14 +2114,8 @@ class ModernClustrixWidget:
                 )
 
         if cluster_type == "huggingface":
-            if not str(w["hf_namespace"].value).strip():
-                problems.append(
-                    (
-                        "hf_namespace",
-                        "A HuggingFace namespace is required: your username, "
-                        "or an organisation you can run jobs in",
-                    )
-                )
+            # No namespace is not a problem: Hugging Face then runs the job
+            # under the token's own account, as configure() allows.
             timeout = str(w["hf_timeout"].value).strip()
             if timeout and not re.fullmatch(r"\d+(\.\d+)?[smhd]?", timeout):
                 problems.append(

@@ -51,11 +51,11 @@ A shorter page sits beside them:
 The read-only ``cluster_*`` helpers for looking at files on a cluster are
 described, with examples, in :doc:`../api/filesystem`.
 
-Tutorials 2 to 5 keep their configuration in a file in the
+Tutorials 2 to 5 and 7 keep their configuration in a file in the
 repository, ``docs/source/tutorials/configs/``, and load it into the
 notebook widget straight from GitHub, pinned by the file's SHA-256 digest
 (see :ref:`configuration from a URL <config-from-a-url>`), then apply it
-from code. Tutorials 1 and 7 call ``configure()`` directly. ``configure()`` with
+from code. Tutorial 1 calls ``configure()`` directly. ``configure()`` with
 the same settings is what a script would use instead.
 
 To run a tutorial yourself, download the ``.ipynb`` from

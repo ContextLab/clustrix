@@ -148,10 +148,24 @@ class TestRejectedValues:
         assert "SLURM needs a host" in _problems(_widget("slurm", host=""))
         assert "SSH needs a username" in _problems(_widget("ssh", username=""))
 
-    def test_huggingface_requires_a_namespace(self):
-        """The personal account usually cannot run jobs; an org is needed."""
+    def test_huggingface_needs_no_namespace(self, capsys):
+        """configure() accepts a huggingface configuration without
+        hf_namespace, and Hugging Face then runs the job under the token's
+        own account (HfApi.run_job: namespace=None means whoami()["name"]).
+        This test used to assert the opposite -- that the widget refuses such
+        a profile -- which made the widget stricter than the backend."""
+        from clustrix import get_config
+
         widget = _widget("huggingface", hf_namespace="")
-        assert "namespace is required" in _problems(widget)
+        assert widget._validate_widget_values() == []
+        live = widget.apply()
+        assert live.cluster_type == "huggingface"
+        assert live.hf_namespace is None
+        assert get_config().hf_namespace is None
+        printed = capsys.readouterr().out
+        print(printed)
+        assert "the token's own account" in printed
+        assert "None" not in printed
 
     def test_every_problem_is_reported_not_just_the_first(self):
         """One round-trip should surface everything that is wrong."""
