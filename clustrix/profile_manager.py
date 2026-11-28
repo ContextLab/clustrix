@@ -4,7 +4,9 @@ import contextlib
 import json
 import os
 import stat
+import ssl
 import time
+import urllib.parse
 import warnings
 import yaml
 from pathlib import Path
@@ -31,6 +33,10 @@ from .config import (
     config_source_for_discovered_path,
     get_config_dir,
     get_config_source,
+    check_sha256,
+    config_document_from_url,
+    display_url,
+    is_config_url,
     normalize_hostname,
     set_config_source,
     strip_secret_fields,
@@ -1137,46 +1143,101 @@ class ProfileManager:
         self._announce_dropped_secrets({profile_name: config_data})
         write_config_file_securely(Path(filepath), config_data)
 
-    def import_profile(self, filepath: str, profile_name: Optional[str] = None) -> str:
-        """Import a single profile from a file."""
-        filepath_obj = Path(filepath)
+    def import_profile(
+        self,
+        filepath: str,
+        profile_name: Optional[str] = None,
+        *,
+        sha256: Optional[str] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> str:
+        """Import a single profile from a file or an ``https://`` URL.
 
-        if not filepath_obj.exists():
-            raise FileNotFoundError(f"Configuration file '{filepath}' not found")
+        A URL is fetched and given its source by
+        ``clustrix.config.config_document_from_url`` (``sha256`` and
+        ``ssl_context`` are passed to it). Without ``sha256`` the profile is
+        ``CONFIG_SOURCE_URL``, untrusted: the settings only a trusted source
+        may set are removed with a warning, and the store records the source
+        so that it stays untrusted after a restart. With it, the bytes must
+        have that digest and the profile is the caller's, as from
+        ``configure()``. For a file, ``sha256`` is checked the same way.
 
-        # Load configuration
+        The name defaults to the file's (or the URL path's) stem. A profile
+        of that name is replaced by the import only when it came from the
+        same source, holds every setting the file makes, and holds nothing
+        else but defaults -- so importing the same file again, as re-running
+        a notebook does, does not add a copy each time, and an import never
+        overwrites a setting somebody made. Otherwise a free name is made by
+        adding `` (1)``, `` (2)``...
+        """
         config_dict: Any
-        if filepath_obj.suffix.lower() == ".json":
+        if is_config_url(filepath):
+            config_dict, source = config_document_from_url(
+                filepath, sha256=sha256, ssl_context=ssl_context
+            )
+            stem = Path(urllib.parse.urlsplit(filepath).path).stem
+            origin = display_url(filepath)
+        else:
+            filepath_obj = Path(filepath)
+            if not filepath_obj.exists():
+                raise FileNotFoundError(f"Configuration file '{filepath}' not found")
+            if sha256 is not None:
+                check_sha256(filepath_obj.read_bytes(), sha256, filepath)
             with open(filepath_obj, "r", encoding="utf-8") as f:
-                config_dict = json.load(f)
-        else:  # Assume YAML
-            with open(filepath_obj, "r", encoding="utf-8") as f:
-                config_dict = yaml.safe_load(f)
+                if filepath_obj.suffix.lower() == ".json":
+                    config_dict = json.load(f)
+                else:  # Assume YAML
+                    config_dict = yaml.safe_load(f)
+            # The caller named this path, so it is ``explicit-file`` -- but
+            # it is still a file, so the source is passed rather than left
+            # to ``__post_init__``'s ``runtime`` default.
+            source = CONFIG_SOURCE_EXPLICIT_FILE
+            stem = filepath_obj.stem
+            origin = filepath
 
-        # Create config object. The caller named this path, so it is
-        # ``explicit-file`` -- but it is still a file, so the source is
-        # passed rather than left to ``__post_init__``'s ``runtime`` default.
-        # A record the file carries may lower it: from_file_content handles
-        # CONFIG_SOURCES_KEY itself.
-        config = ClusterConfig.from_file_content(
-            config_dict, CONFIG_SOURCE_EXPLICIT_FILE, origin=str(filepath_obj)
-        )
+        # Where the existing profiles came from, read *before* the import:
+        # it records the hostname it names as the import's, and from then on
+        # get_config_source() of an existing profile naming the same host
+        # answers with the import's source -- which would make a trusted
+        # profile look like one the import may replace.
+        sources_before = {
+            name: get_config_source(profile) for name, profile in self.profiles.items()
+        }
+        # A record the file carries may lower the source: from_file_content
+        # handles CONFIG_SOURCES_KEY itself.
+        config = ClusterConfig.from_file_content(config_dict, source, origin=origin)
+        # The source stamped on the object, not the hostname-adjusted answer.
+        incoming = getattr(config, "_clustrix_config_source", None)
 
-        # Generate profile name if not provided
         if profile_name is None:
-            profile_name = filepath_obj.stem
+            profile_name = stem or "Imported"
         self._check_new_profile(profile_name)
 
-        # Ensure unique name
         original_name = profile_name
         counter = 1
-        while profile_name in self.profiles:
+        while profile_name in self.profiles and not (
+            sources_before[profile_name] == incoming
+            and self._holds_the_same(self.profiles[profile_name], config, config_dict)
+        ):
             profile_name = f"{original_name} ({counter})"
             counter += 1
 
-        # Add profile
         self.profiles[profile_name] = config
         self.active_profile = profile_name
 
         self._persist()
         return profile_name
+
+    def _holds_the_same(
+        self, existing: ClusterConfig, config: ClusterConfig, document: Any
+    ) -> bool:
+        """Whether replacing ``existing`` with ``config`` loses nothing:
+        they agree on every setting ``document`` makes, and every other
+        setting of ``existing`` is its default. Compared as saved, so
+        secrets are not compared."""
+        old, new = self._persisted_form(existing), self._persisted_form(config)
+        defaults = self._persisted_form(ClusterConfig())
+        return all(
+            old.get(key) == (new.get(key) if key in document else defaults.get(key))
+            for key in old
+        )

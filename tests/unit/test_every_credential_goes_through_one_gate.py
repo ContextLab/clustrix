@@ -1103,6 +1103,11 @@ PROVENANCE_GOVERNED_READER_ALLOWLIST = {
     # magic shares the one definition (finding G1).
     ("ssh_host_key_policy", "profile_manager.py", ""),  # module scope
     ("hf_image", "profile_manager.py", ""),  # module scope
+    # Not readers either: URL_SETTINGS_REMOVED_AT_LOAD names both so that a
+    # configuration fetched from a URL has them *reset to the default* when
+    # it is read, and so cannot aim anything.
+    ("ssh_host_key_policy", "config.py", ""),  # module scope
+    ("hf_image", "config.py", ""),  # module scope
 }
 
 

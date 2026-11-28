@@ -326,12 +326,38 @@ In code
    ['add_profile_btn', 'advanced_section', 'advanced_toggle', 'applied_pill', 'apply_btn']
    local
 
+A profile can be loaded into the form from an ``https://`` URL, and
+applied, from code:
+
+.. code-block:: python
+
+   # cluster-required: fetches a file from the network
+   from clustrix import ModernClustrixWidget
+
+   form = ModernClustrixWidget()
+   form.load_url("https://example.org/lab/clustrix.yml")   # shows it; applies nothing
+   # or, pinned to the file's SHA-256 digest, so that it is trusted:
+   # form.load_url(url, sha256="b11d3f9a...")
+   form.display()
+   form.apply()   # exactly what the Apply button does
+
+``load_url`` imports the file as a profile named after it (``clustrix`` here)
+and selects it; loading the same file again replaces that profile rather
+than adding a copy, unless it has settings the file does not make.
+Without ``sha256=`` the profile is untrusted, and stays so after a restart:
+what a URL configuration may not set, and why a host it names is not logged
+in to with your credentials, is in :ref:`configuration from a URL
+<config-from-a-url>`. With ``sha256=`` the download must have that digest,
+and the profile is then trusted as ``configure()`` is; the tutorials load
+their configurations this way. ``apply()`` raises
+``RuntimeError`` when the form is not applied, and the Result box says why.
+
 ``display_modern_widget()`` and its alias ``show_widget()`` display a new
 widget and return ``None``. ``create_modern_cluster_widget()`` returns the
 container without displaying it.
 
 .. autoclass:: clustrix.ModernClustrixWidget
-   :members: get_widget, display, set_status
+   :members: get_widget, display, set_status, load_url, apply
    :no-undoc-members:
    :no-special-members:
 

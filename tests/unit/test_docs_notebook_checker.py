@@ -728,3 +728,55 @@ def test_every_committed_notebook_yields_at_least_one_check(name):
     for block in blocks:
         assert block.cell_index is not None
         assert block.where.startswith("cell ")
+
+
+# ---------------------------------------------------------------------------
+# A tutorial's configuration: loaded from the checkout, pinned by its digest
+# ---------------------------------------------------------------------------
+
+TUTORIAL_DIR = REPO_ROOT / "docs" / "source" / "tutorials"
+CONFIG_02 = TUTORIAL_DIR / "configs" / "02_parallel_loops.yml"
+
+
+def _pinned_load_cell(digest):
+    return code_cell(
+        'CLUSTRIX_BRANCH = "no-such-branch-on-github"\n'
+        'CONFIG_URL = f"https://raw.githubusercontent.com/ContextLab/clustrix/'
+        '{CLUSTRIX_BRANCH}/docs/source/tutorials/configs/02_parallel_loops.yml"\n'
+        f'CONFIG_SHA256 = "{digest}"\n'
+        "from clustrix import get_config\n"
+        "from clustrix.config import load_config\n"
+        "load_config(CONFIG_URL, sha256=CONFIG_SHA256)\n"
+        "print(get_config().cluster_type)\n"
+    )
+
+
+def test_a_tutorial_configuration_url_is_read_from_the_checkout(tmp_path):
+    """The branch named does not exist on GitHub, so this passes only if the
+    checker reads the file in this checkout instead of fetching it: CI then
+    tests the configuration being changed, not the one already pushed."""
+    import hashlib
+
+    digest = hashlib.sha256(CONFIG_02.read_bytes()).hexdigest()
+    path = write_notebook(tmp_path / "pinned.ipynb", [_pinned_load_cell(digest)])
+    results = check(path)
+    print(details(results))
+    assert not failures(results), details(results)
+
+
+def test_a_digest_that_does_not_match_the_repository_file_fails(tmp_path):
+    path = write_notebook(tmp_path / "stale.ipynb", [_pinned_load_cell("0" * 64)])
+    bad = failures(check(path))
+    print(details(bad))
+    assert any(
+        "02_parallel_loops.yml" in r.detail and "0" * 64 in r.detail for r in bad
+    )
+
+
+def test_every_tutorial_digest_matches_its_configuration_file():
+    pinned = 0
+    for notebook in sorted(TUTORIAL_DIR.glob("*.ipynb")):
+        problems = checker._config_pin_problems(notebook)
+        assert problems == [], (notebook.name, problems)
+        pinned += checker._read_notebook(notebook).__repr__().count("CONFIG_SHA256 =")
+    assert pinned == 5

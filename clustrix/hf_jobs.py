@@ -103,6 +103,17 @@ def is_gpu_flavor(flavor: str) -> bool:
 
 
 DEFAULT_FLAVOR = "cpu-basic"
+
+
+def job_namespace(config: Any) -> Optional[str]:
+    """The namespace a job for ``config`` is submitted to: ``hf_namespace``,
+    else the older ``hf_username``. ``None`` means neither is set, and
+    Hugging Face then runs the job, and bills it, under the token's own
+    account. The one definition; whatever reports where a job goes reads it
+    here."""
+    return getattr(config, "hf_namespace", None) or getattr(config, "hf_username", None)
+
+
 DEFAULT_TIMEOUT = "30m"
 
 #: A job that has only just finished may still be flushing its log stream.
@@ -376,9 +387,7 @@ class HFJobsManager:
         return self._api
 
     def _namespace(self) -> Optional[str]:
-        return getattr(self.config, "hf_namespace", None) or getattr(
-            self.config, "hf_username", None
-        )
+        return job_namespace(self.config)
 
     def _image(self) -> str:
         """Container image, defaulting to the local Python minor version.
@@ -515,7 +524,11 @@ class HFJobsManager:
         configured = getattr(self.config, "hf_payload_repo", None)
         if configured:
             return str(configured)
-        return f"{self._namespace()}/{PAYLOAD_REPO_NAME}"
+        # Without a namespace the job runs under the token's own account
+        # (HfApi.run_job resolves namespace=None the same way), so the
+        # payload goes there too rather than to a repo named "None/...".
+        namespace = self._namespace() or self.api.whoami()["name"]
+        return f"{namespace}/{PAYLOAD_REPO_NAME}"
 
     def _stage_payload(self, encoded: str) -> Dict[str, str]:
         """Put an oversized payload in a private dataset and describe where.

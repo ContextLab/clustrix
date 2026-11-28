@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import re
+import ssl
 import warnings
 from contextlib import contextmanager
 from typing import (
@@ -50,6 +51,7 @@ from .config import (
     config_source_for_discovered_path,
     configure,
     default_cores_were_given,
+    display_url,
     get_config,
     get_config_dir,
     split_config_kwargs,
@@ -62,6 +64,8 @@ from .profile_manager import (
     _mkdir_private,
     carry_profile_provenance,
 )
+from .hf_jobs import DEFAULT_FLAVOR as HF_DEFAULT_FLAVOR
+from .hf_jobs import job_namespace
 from .ssh_security import HostKeyVerificationError, trust_offered_host_key
 from .widget_controls import set_choice
 from .widget_style import STYLESHEET
@@ -108,6 +112,11 @@ WIDGET_MANAGED_FIELDS = frozenset(
         "pre_execution_commands",
     }
 )
+
+
+#: Where a Hugging Face job runs when no namespace is set: HfApi.run_job
+#: takes ``namespace=None`` as ``whoami()["name"]``.
+HF_TOKEN_ACCOUNT = "the token's own account"
 
 
 #: What an empty secret field says, and what it says once something has been
@@ -488,6 +497,10 @@ class ModernClustrixWidget:
         # The settings with no control that the last Apply took from its
         # profile, so the next Apply of another profile can take them back.
         self._carried_by_last_apply: Dict[str, Any] = {}
+        # Whether the profile on screen set no flavor at all (neither
+        # hf_flavor nor its older spelling hf_hardware) and nobody has chosen
+        # one in the menu since; see _config_data_from_widgets.
+        self._flavor_unset = True
         self.widgets: Dict[str, Any] = {}
 
         self._create_controls()
@@ -948,7 +961,7 @@ class ModernClustrixWidget:
         """Say in the header what ``@cluster`` will do right now."""
         live = get_config()
         if live.cluster_type == "huggingface":
-            where = f"Hugging Face ({live.hf_namespace or 'no namespace'})"
+            where = f"Hugging Face ({job_namespace(live) or HF_TOKEN_ACCOUNT})"
         elif live.cluster_type in ("ssh", "slurm") and live.cluster_host:
             where = f"{live.cluster_type} on {live.cluster_host}"
         else:
@@ -1015,6 +1028,10 @@ class ModernClustrixWidget:
             return
         if change.get("owner") is self.widgets["host"]:
             self._split_user_at_host()
+        if change.get("owner") is self.widgets["hf_flavor"]:
+            # A flavor chosen in the menu is saved even when it is the one
+            # an unset profile was showing.
+            self._flavor_unset = False
         # Whatever the console says was about the form as it was.
         self._clear_result()
         self._mark_invalid(())
@@ -1564,10 +1581,16 @@ class ModernClustrixWidget:
         return True
 
     def _on_apply_config(self, button) -> None:
-        """Save the form to its profile and make ``@cluster`` use it."""
+        self._apply_form()
+
+    def _apply_form(self) -> bool:
+        """Save the form to its profile and make ``@cluster`` use it.
+
+        What **Apply** does, and :meth:`apply`. True when it was applied.
+        """
         with self._action("apply_btn", "Applying…", "applying…"):
             if self._refuse_if_invalid("apply"):
-                return
+                return False
             name = self.widgets["profile_dropdown"].value
             try:
                 if name:
@@ -1597,6 +1620,10 @@ class ModernClustrixWidget:
                 # back to its default, unless code has changed it since: it
                 # was that profile's setting, not this one's.
                 live = get_config()
+                if live.hf_hardware is not None:
+                    # Shown and applied as hf_flavor; left set, it would be
+                    # a second flavor that the form does not show.
+                    settings["hf_hardware"] = None
                 for field, value in self._carried_by_last_apply.items():
                     if field not in carried and getattr(live, field) == value:
                         settings[field] = defaults[field]
@@ -1611,7 +1638,7 @@ class ModernClustrixWidget:
             except (ValueError, TypeError, OSError) as e:
                 print(f"Not applied: {e}")
                 self.set_status("error", "not applied")
-                return
+                return False
             if name:
                 self._drafts.pop(name, None)
                 self._baseline = self._config_data_from_widgets()
@@ -1623,7 +1650,10 @@ class ModernClustrixWidget:
             if live.cluster_host:
                 print(f"  host       {live.username}@{live.cluster_host}")
             if live.cluster_type == "huggingface":
-                print(f"  namespace  {live.hf_namespace} ({live.hf_flavor})")
+                print(
+                    f"  namespace  {job_namespace(live) or HF_TOKEN_ACCOUNT} "
+                    f"({live.hf_flavor or live.hf_hardware or HF_DEFAULT_FLAVOR})"
+                )
             else:
                 cpus = f"{live.default_cores} CPUs"
                 if live.cluster_type == "local" and (
@@ -1644,6 +1674,58 @@ class ModernClustrixWidget:
             if unrecognised:
                 print("Ignored, not a clustrix setting: " + ", ".join(unrecognised))
             self.set_status("ok", "applied")
+        return True
+
+    # -- from code ---------------------------------------------------------
+
+    def load_url(
+        self,
+        url: str,
+        name: Optional[str] = None,
+        *,
+        sha256: Optional[str] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> str:
+        """Fetch the configuration at an ``https://`` URL into a profile and
+        show it in the form. Returns the profile's name.
+
+        Through ``ProfileManager.import_profile``. Without ``sha256`` the
+        profile is untrusted (``CONFIG_SOURCE_URL``): what only a trusted
+        source may set is removed with a warning, and no credential is
+        offered to the host it names. With ``sha256`` the fetched bytes must
+        have that SHA-256 digest, and then the profile counts as chosen by
+        the calling code -- the digest fixes its content, as if its text had
+        been typed into ``configure(...)`` -- so nothing is removed. A local
+        path works too. Nothing is applied; :meth:`apply`, or the Apply
+        button, does that. Raises what the fetch or the configuration
+        raises.
+        """
+        loaded = self.profile_manager.import_profile(
+            url, name, sha256=sha256, ssl_context=ssl_context
+        )
+        # A draft of an earlier load under this name is not what was fetched.
+        self._drafts.pop(loaded, None)
+        self._show_profile(loaded)
+        self._report(
+            "ok", "loaded", f"Loaded profile '{loaded}' from {display_url(url)}"
+        )
+        return loaded
+
+    def apply(self) -> ClusterConfig:
+        """Press **Apply** from code: validate the form, save it to its
+        profile and make it the live configuration. Returns that
+        configuration.
+
+        Exactly what the button does, so a notebook can apply what it shows
+        without anyone clicking. Raises ``RuntimeError`` when the form was
+        not applied; the widget's Result box says why.
+        """
+        if not self._apply_form():
+            raise RuntimeError(
+                "The widget did not apply this configuration; its Result box "
+                "says why."
+            )
+        return get_config()
 
     @staticmethod
     def _check_connection(config: ClusterConfig) -> List[str]:
@@ -1665,9 +1747,12 @@ class ModernClustrixWidget:
             name = account.get("name", "unknown")
             lines = [f"Authenticated to HuggingFace as {name}."]
             namespaces = {name} | {org.get("name") for org in account.get("orgs", [])}
-            if config.hf_namespace not in namespaces:
+            namespace = job_namespace(config)
+            if not namespace:
+                lines.append(f"No namespace set: jobs run under {name}'s account.")
+            elif namespace not in namespaces:
                 lines.append(
-                    f"Note: {config.hf_namespace!r} is not this account or one of "
+                    f"Note: {namespace!r} is not this account or one of "
                     "its organisations; jobs there may be refused."
                 )
             return lines
@@ -2031,14 +2116,8 @@ class ModernClustrixWidget:
                 )
 
         if cluster_type == "huggingface":
-            if not str(w["hf_namespace"].value).strip():
-                problems.append(
-                    (
-                        "hf_namespace",
-                        "A HuggingFace namespace is required: your username, "
-                        "or an organisation you can run jobs in",
-                    )
-                )
+            # No namespace is not a problem: Hugging Face then runs the job
+            # under the token's own account, as configure() allows.
             timeout = str(w["hf_timeout"].value).strip()
             if timeout and not re.fullmatch(r"\d+(\.\d+)?[smhd]?", timeout):
                 problems.append(
@@ -2164,7 +2243,8 @@ class ModernClustrixWidget:
         return {
             field: value
             for field, value in saved.items()
-            if field not in WIDGET_MANAGED_FIELDS
+            # hf_hardware is shown, and saved, as hf_flavor.
+            if field not in WIDGET_MANAGED_FIELDS and field != "hf_hardware"
         }
 
     def _with_the_profiles_provenance(self, config: ClusterConfig) -> ClusterConfig:
@@ -2253,7 +2333,10 @@ class ModernClustrixWidget:
             "remote_work_dir": text("home_dir") or ClusterConfig().remote_work_dir,
             # HuggingFace
             "hf_namespace": text("hf_namespace") or None,
-            "hf_flavor": w["hf_flavor"].value,
+            # The menu shows its first entry for a profile that chose no
+            # flavor; saving that entry would add a setting nobody made. Any
+            # flavor the profile set, or the user picked, is saved as shown.
+            "hf_flavor": None if self._flavor_unset else w["hf_flavor"].value,
             "hf_job_timeout": text("hf_timeout") or None,
             "hf_token": self.secret("hf_token") or None,
             "hf_allow_gpu_flavors": bool(w["hf_allow_gpu"].value),
@@ -2323,7 +2406,13 @@ class ModernClustrixWidget:
         # validated, so a saved value newer than this menu must widen it
         # rather than make the widget unopenable.
         w["hf_namespace"].value = data.get("hf_namespace") or ""
-        set_choice(w["hf_flavor"], data.get("hf_flavor") or HF_FLAVORS[0])
+        # hf_hardware is the older spelling and is what a job uses when
+        # hf_flavor is unset, so the menu shows it; Apply then writes it as
+        # hf_flavor and clears hf_hardware.
+        flavor = data.get("hf_flavor") or data.get("hf_hardware")
+        set_choice(w["hf_flavor"], flavor or HF_FLAVORS[0])
+        # After the menu is set: setting it counts as a choice otherwise.
+        self._flavor_unset = not flavor
         w["hf_timeout"].value = data.get("hf_job_timeout") or ""
         self._set_secret("hf_token", data.get("hf_token") or "")
         w["hf_allow_gpu"].value = bool(data.get("hf_allow_gpu_flavors"))
