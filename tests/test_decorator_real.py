@@ -127,7 +127,6 @@ class TestClusterDecoratorReal:
             partition="compute",
             parallel=False,
             auto_gpu_parallel=False,
-            environment="test_env",
         )
         def complex_analysis(data_size, iterations):
             """Perform complex analysis with full configuration."""
@@ -165,7 +164,6 @@ class TestClusterDecoratorReal:
         assert config["partition"] == "compute"
         assert config["parallel"] is False
         assert config["auto_gpu_parallel"] is False
-        assert config["environment"] == "test_env"
 
         # Execute with full config
         result = complex_analysis(100, 5)

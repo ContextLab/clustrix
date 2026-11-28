@@ -89,9 +89,11 @@ What it does not do
   ``if``/``with``/``try``, or whose iterations depend on each other.
 - It cannot see side effects outside the values a loop was given (module
   state, files, databases, GPU random state).
-- It does not use SLURM job arrays. ``@cluster(gpus=N)`` requests GPUs, and
-  the request has been run against a real scheduler, but no computation has
-  been run on a real GPU in this release. ``auto_gpu_parallel`` does nothing.
+- It does not use SLURM job arrays. ``@cluster(gpus=N)`` requests GPUs;
+  ``gpus=1`` has been run on an ``ssh`` host with eight RTX A6000s and on a
+  GPU partition of a university SLURM cluster. Not run: GPU counting on a
+  local machine that has GPUs, more than one GPU per job, and any
+  HuggingFace GPU flavor. ``auto_gpu_parallel`` does nothing.
 - It does not find a path that is computed at run time, does not stage files
   for HuggingFace Jobs or asynchronous calls, and does not delete staged
   data.

@@ -343,44 +343,23 @@ class TestNetworkEdgeCases:
 
         Network timeouts should be handled gracefully.
 
-        `connection_timeout` is not a real ClusterConfig field (the actual
-        field is `ssh_connect_timeout`, default 30s) -- setting it here just
-        creates an unused attribute, direct attribute assignment on a
-        dataclass instance never validates against declared fields. Worse:
-        `ClusterExecutor.connect()` -> `setup_ssh_connection()`
-        (clustrix/executor_connections.py) never passes a `timeout` to
-        `paramiko.SSHClient.connect()` at all, so `ssh_connect_timeout` isn't
-        honored on this path either -- see the defect note in this sweep's
-        report. Without *some* bound, connecting to a black-holed address
-        (TEST-NET-1) can hang past any reasonable test timeout, as it did
-        here (observed hanging >20s).
-
-        `socket.setdefaulttimeout()` is the real fix available from a test:
-        paramiko's `connect()` falls back to `socket.create_connection(...,
-        timeout=None)`, and a freshly constructed socket with no explicit
-        timeout inherits the *process-wide* default timeout. This is not a
-        mock -- it is the standard library's own real, global timeout knob,
-        exercised against a real (blocked) TCP connection attempt.
+        ``ssh_connect_timeout`` bounds the wait for a host that never answers
+        (TEST-NET-1 is black-holed on most networks, refused on others). The
+        attempt is a real TCP connection; nothing is mocked.
         """
         config = ClusterConfig()
         config.cluster_type = "ssh"
         config.cluster_host = "192.0.2.1"  # TEST-NET-1 (should never respond)
         config.cluster_port = 22
         config.username = "testuser"
+        config.ssh_connect_timeout = 5
 
         executor = ClusterExecutor(config)
 
-        import socket
-
-        previous_timeout = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(5)
-        try:
-            start = time.time()
-            with pytest.raises((TimeoutError, ConnectionError, OSError)):
-                executor.connect()
-            duration = time.time() - start
-        finally:
-            socket.setdefaulttimeout(previous_timeout)
+        start = time.time()
+        with pytest.raises((TimeoutError, ConnectionError, OSError)):
+            executor.connect()
+        duration = time.time() - start
 
         # Should timeout within reasonable time
         assert duration < 10  # Should timeout within 10 seconds

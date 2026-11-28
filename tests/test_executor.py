@@ -272,6 +272,11 @@ class TestClusterExecutor:
     ):
         """Real generator, real output -- create_job_script is pure."""
         config = ClusterConfig(cluster_type=cluster_type, remote_work_dir="/scratch/w")
+        # What a submission records once the job's environment is built.
+        config.venv_info = {
+            "venv1_path": "/scratch/w/envs/k/venv1_serialization",
+            "venv2_path": "/scratch/w/envs/k/venv2_execution",
+        }
 
         script = create_job_script(
             cluster_type=cluster_type,
@@ -294,7 +299,7 @@ class TestClusterExecutor:
             cluster_type="ssh",
             job_config={"cores": 4, "memory": "8GB", "time": "01:00:00"},
             remote_job_dir="/scratch/w/job_1",
-            config=ClusterConfig(cluster_type="ssh", remote_work_dir="/scratch/w"),
+            config=config,
         )
         assert directive not in ssh_script
         assert "#SBATCH" not in ssh_script
@@ -408,19 +413,31 @@ class TestClusterExecutor:
         assert job_id not in executor.active_jobs
 
     def test_cancel_job_slurm(self, ssh_server):
-        """`scancel` really crosses the wire.
+        """`scancel` really crosses the wire, and a cancellation the host
+        refused is an error that keeps the job tracked.
 
         Was: a Mock recorded the string clustrix handed it, and the test read
         it back off the Mock. Now the command is observed at the far end of a
-        real socket, by a real SSH server that really received it.
+        real socket, by a real SSH server that really received it and really
+        ran it. This machine has no SLURM, so what the shell really answers
+        is "command not found" (exit 127), and that is what is asserted.
+        ``scancel`` stopping a real job is run against a real scheduler in
+        ``tests/real_world/test_stopped_jobs_real.py``.
         """
         executor = ClusterExecutor(_real_config(ssh_server, key_file=None))
+        executor.active_jobs["12345"] = {"manager": "scheduler", "job_id": "12345"}
         executor.connect()
         try:
-            executor.cancel_job("12345")
-            assert "scancel 12345" in ssh_server.commands
+            with pytest.raises(RuntimeError) as refused:
+                executor.cancel_job("12345")
         finally:
             executor.disconnect()
+
+        assert "scancel 12345" in ssh_server.commands
+        assert "exit 127" in str(refused.value)
+        assert "scancel 12345" in str(refused.value)
+        # Not cancelled, so not forgotten.
+        assert "12345" in executor.active_jobs
 
     def test_cancel_job_that_cannot_be_reached_stays_tracked(self, executor):
         """A job clustrix failed to cancel must stay tracked.
@@ -708,7 +725,7 @@ class TestOverARealConnection:
             connected._download_file("/no/such/remote/file.bin", str(target))
 
     def test_execute_runs_the_job_on_the_far_side_of_the_connection(
-        self, ssh_server, tmp_path
+        self, ssh_server, tmp_path, cluster_tools
     ):
         """Submission, the generated job script, polling and the signed result.
 
@@ -721,9 +738,8 @@ class TestOverARealConnection:
             ssh_server,
             cluster_type="ssh",
             key_file=None,
-            remote_work_dir=str(work_dir),
+            remote_work_dir=cluster_tools(work_dir),
             replicate_local_environment=False,
-            python_executable=sys.executable,
             cleanup_on_success=False,
         )
 
@@ -747,15 +763,14 @@ class TestOverARealConnection:
         assert any("job" in command for command in ssh_server.commands)
 
     def test_a_remote_job_that_raised_re_raises_the_original_exception(
-        self, ssh_server
+        self, ssh_server, cluster_tools
     ):
         config = _real_config(
             ssh_server,
             cluster_type="ssh",
             key_file=None,
-            remote_work_dir=str(ssh_server.root_path / "jobs"),
+            remote_work_dir=cluster_tools(ssh_server.root_path / "jobs"),
             replicate_local_environment=False,
-            python_executable=sys.executable,
         )
 
         def refuse_negative(x):
@@ -768,7 +783,7 @@ class TestOverARealConnection:
                 executor.execute(refuse_negative, (-5,), {})
 
     def test_a_function_from_a_module_the_far_side_lacks_arrives_by_value(
-        self, ssh_server
+        self, ssh_server, cluster_tools
     ):
         """``_double`` lives in this test module, which the worker cannot import.
 
@@ -779,9 +794,8 @@ class TestOverARealConnection:
             ssh_server,
             cluster_type="ssh",
             key_file=None,
-            remote_work_dir=str(ssh_server.root_path / "jobs"),
+            remote_work_dir=cluster_tools(ssh_server.root_path / "jobs"),
             replicate_local_environment=False,
-            python_executable=sys.executable,
         )
 
         with ClusterExecutor(config) as executor:
@@ -790,14 +804,15 @@ class TestOverARealConnection:
             )
             assert executor.wait_for_result(job_id) == 42
 
-    def test_execute_ships_a_local_module_function_by_value_too(self, ssh_server):
+    def test_execute_ships_a_local_module_function_by_value_too(
+        self, ssh_server, cluster_tools
+    ):
         config = _real_config(
             ssh_server,
             cluster_type="ssh",
             key_file=None,
-            remote_work_dir=str(ssh_server.root_path / "jobs"),
+            remote_work_dir=cluster_tools(ssh_server.root_path / "jobs"),
             replicate_local_environment=False,
-            python_executable=sys.executable,
         )
 
         with ClusterExecutor(config) as executor:

@@ -137,6 +137,11 @@ def test_queue_never_reaches_the_job_config_the_backends_read(monkeypatch):
 def test_a_slurm_script_asks_for_a_partition_and_knows_no_queue(tmp_path):
     """Proof the removed knob had no consumer: only ``partition`` reaches SLURM."""
     config = ClusterConfig(cluster_type="slurm", remote_work_dir=str(tmp_path))
+    # What a submission records once the job's environment is built.
+    config.venv_info = {
+        "venv1_path": "/w/envs/k/venv1_serialization",
+        "venv2_path": "/w/envs/k/venv2_execution",
+    }
 
     script = create_job_script(
         "slurm",

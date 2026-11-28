@@ -27,7 +27,7 @@ SSH_PASSWORD = "clustrix-test-password"
 
 
 @pytest.fixture
-def ssh_cluster(tmp_path):
+def ssh_cluster(tmp_path, cluster_tools):
     """clustrix configured for a real SSH server that lives for one test."""
     remote = tmp_path / "remote"
     remote.mkdir()
@@ -40,9 +40,8 @@ def ssh_cluster(tmp_path):
             username="tester",
             password=SSH_PASSWORD,
             ssh_host_key_policy="auto_add",
-            remote_work_dir=str(remote / "jobs"),
+            remote_work_dir=cluster_tools(remote / "jobs"),
             replicate_local_environment=False,
-            python_executable=sys.executable,
         )
         yield server
 

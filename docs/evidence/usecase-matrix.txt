@@ -1,5 +1,5 @@
-caller: vpn-two-factor-general-229-128-226.dartmouth.edu · python 3.11.16
-cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises
+caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
 
 ==============================================================================
 TARGET: SLURM · $CLUSTRIX_TEST_SLURM_HOST
@@ -8,20 +8,21 @@ TARGET: SLURM · $CLUSTRIX_TEST_SLURM_HOST
 configuration used (secrets redacted):
 
   configure(
-      auto_gpu_parallel=False,
       auto_parallel=False,
-      cluster_host='ndoli.dartmouth.edu',
+      cluster_host='discovery.dartmouth.edu',
+      cluster_type='slurm',
       default_cores=1,
       default_memory='4GB',
+      default_partition='standard',
       default_time='00:15:00',
       job_poll_interval=5,
       password='<redacted>',
-      remote_work_dir='~/clustrix_usecases',
+      remote_work_dir='/dartfs-hpc/scratch/f002d6b/clustrix_usecases',
       username='f002d6b',
       venv_setup_timeout=1800,
   )
 
-submitting to ndoli.dartmouth.edu
+submitting to discovery.dartmouth.edu
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -39,14 +40,9 @@ def whoami(_):
     }
 
 call: whoami(0)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  caller: vpn-two-factor-general-229-128-226.dartmouth.edu pid=48209 macOS-26.5.2-arm64-arm-64bit
-  worker: s12.hpcc.dartmouth.edu pid=2430724 Linux-4.18.0-553.154.1.el8_10.x86_64-x86_64-with-glibc2.28
-          python 3.11.15 at /dartfs-hpc/rc/home/b/f002d6b/.conda/envs/clustrix_venv2_py311_7f8559e2681c/bin/python
+  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=16701 macOS-26.6.2-arm64-arm-64bit
+  worker: q01.hpcc.dartmouth.edu pid=3210915 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at /dartfs-hpc/scratch/f002d6b/clustrix_usecases/envs/py312_4f8f0db55e71/venv2_execution/bin/python
   OK — ran on a different machine
 
 --- case: arithmetic ------------------------------------------------
@@ -54,13 +50,8 @@ def total(n):
     return sum(i * i for i in range(n))
 
 call: total(1000)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: 332833500
   actual  : 332833500
+  expected: 332833500
   OK — values match
 
 --- case: closure ---------------------------------------------------
@@ -68,13 +59,8 @@ def scaled(values):
     return [v * scale + offset for v in values]
 
 call: scaled([1, 2, 3, 4, 5])
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: [20, 23, 26, 29, 32]
   actual  : [20, 23, 26, 29, 32]
+  expected: [20, 23, 26, 29, 32]
   OK — values match
 
 --- case: module_global ---------------------------------------------
@@ -82,13 +68,8 @@ def with_tax(amount):
     return amount * TAX_RATE
 
 call: with_tax(11)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: 77
   actual  : 77
+  expected: 77
   OK — values match
 
 --- case: helper_call -----------------------------------------------
@@ -96,13 +77,8 @@ def billed(amount):
     return _apply_rate(amount) + 1
 
 call: billed(6)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: 43
   actual  : 43
+  expected: 43
   OK — values match
 
 --- case: custom_class ----------------------------------------------
@@ -110,13 +86,8 @@ def translate(point, dx, dy):
     return Point(point.x + dx, point.y + dy)
 
 call: translate(Point(x=2, y=3), 10, 20)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: Point(x=12, y=23)
   actual  : Point(x=12, y=23)
+  expected: Point(x=12, y=23)
   OK — values match
 
 --- case: local_module_function -------------------------------------
@@ -124,13 +95,8 @@ def scaled_up(value):
     return triple(value) + SCALE
 
 call: scaled_up(4)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: 17
   actual  : 17
+  expected: 17
   OK — values match
 
 --- case: local_module_class ----------------------------------------
@@ -138,27 +104,17 @@ def widget_value(n):
     return Widget(n).value()
 
 call: widget_value(3)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: 15
   actual  : 15
+  expected: 15
   OK — values match
 
 --- case: local_instance_argument -----------------------------------
 def doubled(widget):
     return widget.value() * 2
 
-call: doubled(<mypkg.mathutils.Widget object at 0x10b04ed10>)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: 20
+call: doubled(<mypkg.mathutils.Widget object at 0x1089799a0>)
   actual  : 20
+  expected: 20
   OK — values match
 
 --- case: disk_roundtrip --------------------------------------------
@@ -184,13 +140,8 @@ def through_disk(rows):
     }
 
 call: through_disk([['alpha', 3], ['beta', 4], ['gamma', 5]])
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
   actual  : {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
+  expected: {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
   OK — values match
 
 --- case: external_library ------------------------------------------
@@ -201,28 +152,17 @@ def via_yaml(mapping):
     return {"roundtrip": yaml.safe_load(text), "text_lines": len(text.splitlines())}
 
 call: via_yaml({'b': [1, 2], 'a': 'x'})
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
   actual  : {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
+  expected: {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
   OK — values match
 
 --- case: large_argument --------------------------------------------
 def checksum(data):
-    return {"n": len(data), "total": sum(data), "first": data[0], "last": data[-1]}Job 9248711 failed according to sacct: state=FAILED exit_code=1:0 node=s12 workdir=/dartfs-hpc/rc/home/b/f002d6b/clustrix_usecases/job_1787448075_091aeccb
-
+    return {"n": len(data), "total": sum(data), "first": data[0], "last": data[-1]}
 
 call: checksum([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,… (list, len=100000))
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
   actual  : {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
+  expected: {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
   OK — values match
 
 --- case: third_party_import ----------------------------------------
@@ -237,13 +177,8 @@ def stats(values):
     }
 
 call: stats([1.0, 2.0, 3.0, 4.0, 5.0])
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
   actual  : {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
+  expected: {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
   OK — values match
 
 --- case: returns_none ----------------------------------------------
@@ -252,13 +187,8 @@ def side_effect_only(x):
     return None
 
 call: side_effect_only(21)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: None
   actual  : None
+  expected: None
   OK — values match
 
 --- case: large_return ----------------------------------------------
@@ -266,13 +196,8 @@ def expand(n):
     return {"values": list(range(n)), "count": n}
 
 call: expand(50000)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
+  actual  : {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99… (dict, len=2)
   expected: {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, … (dict, len=2)
-  actual  : {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, … (dict, len=2)
   OK — values match
 
 --- case: keyword_arguments -----------------------------------------
@@ -280,13 +205,8 @@ def combine(a, b=10, *, c=100):
     return a + b + c
 
 call: combine(1, b=20, c=300)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: 321
   actual  : 321
+  expected: 321
   OK — values match
 
 --- case: nested_data -----------------------------------------------
@@ -297,13 +217,8 @@ def summarise(records):
     return {g: {"n": len(v), "sum": sum(v)} for g, v in sorted(by_group.items())}
 
 call: summarise([{'group': 'a', 'value': 1}, {'group': 'b', 'value': 2}, {'group': 'a', 'value': 3}, {'group': 'b', 'value': 4… (list, len=4))
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
-  expected: {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
   actual  : {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
+  expected: {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
   OK — values match
 
 --- case: raises ----------------------------------------------------
@@ -311,21 +226,437 @@ def explode(x):
     raise ValueError(f"deliberate failure with x={x}")
 
 call: explode(5)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-No GPUs detected, using standard VENV2 setup...
   local raised : ValueError: deliberate failure with x=5
   remote raised: ValueError: deliberate failure with x=5
   OK — original type and message both preserved
 
-SLURM · $CLUSTRIX_TEST_SLURM_HOST: 18/18 cases returned the correct answer
+--- case: loop_divided ----------------------------------------------
+  plan: squares_up_to_each:
+  plan:   line 482: `for limit in limits` -- SPLIT
+  plan:       collected in order: ran_in, totals
+  plan:       read-only (checked at run time): os, socket
+  plan:       private to each iteration: limit
+  plan:   code before the loop runs in the caller
+  plan:   code after the loop runs in the caller
+def squares_up_to_each(limits):
+    import os
+    import socket
+
+    totals = []
+    ran_in = []
+    for limit in limits:
+        totals.append(sum(i * i for i in range(limit)))
+        ran_in.append((socket.gethostname(), os.getpid()))
+    return totals, ran_in
+
+call: squares_up_to_each([200000, 300000, 400000, 500000, 600000, 700000])
+  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('s08.hpcc.dartmouth.edu', 4136476), ('s08.hpcc.dartmouth.edu', 4136498), ('s08.hpcc.dartmouth.edu', 4136494), ('s08.hpcc.dartmouth.edu', 4136527), ('s14.hpcc.dartmouth.edu', 1339027), ('s08.hpcc.dartmouth.edu', 4136795)])
+  OK — same totals, from 6 processes: [('s08.hpcc.dartmouth.edu', 4136476), ('s08.hpcc.dartmouth.edu', 4136494), ('s08.hpcc.dartmouth.edu', 4136498), ('s08.hpcc.dartmouth.edu', 4136527), ('s08.hpcc.dartmouth.edu', 4136795), ('s14.hpcc.dartmouth.edu', 1339027)]
+
+--- case: input_file ------------------------------------------------
+def checksum(path):
+    import hashlib
+
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+call: checksum('/var/folders/tp/qtzc39jx5w556wl5w3dj21wr0000gn/T/clustrix-usecase-9e7k3wa9/measurements.txt')
+  actual  : '8c5dcd32c91ad49b04fd24ada2cef1b84fa236630a2bb0f57e3e348571528354'
+  expected: '8c5dcd32c91ad49b04fd24ada2cef1b84fa236630a2bb0f57e3e348571528354'
+  OK — values match
+
+--- case: environment_variables -------------------------------------
+def read_variables(names):
+    import os
+
+    return [os.environ.get(name) for name in names]
+
+call: read_variables(['CLUSTRIX_USECASE_PLAIN', 'CLUSTRIX_USECASE_HIDDEN'])
+  actual  : ['f12b5bc69217752a with a space', 'ec6fae8c16107221']
+  OK — both values arrived as they were set
+
+--- case: gpu_visible -----------------------------------------------
+  SKIPPED — this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+
+--- case: gpu_computation -------------------------------------------
+  SKIPPED — this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+
+--- case: gpu_loop --------------------------------------------------
+  SKIPPED — this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+
+SLURM · $CLUSTRIX_TEST_SLURM_HOST: 21/21 cases returned the correct answer; 3 not run or not established
 
 ==============================================================================
-TARGET: SLURM · $CLUSTRIX_TEST_SLURM_HOST_2
+SUMMARY
 ==============================================================================
-SKIPPED: CLUSTRIX_TEST_SLURM_HOST_2 is not set; export it to a reachable SLURM host
+slurm-1          PASSED   21/21 correct
+                 not run  gpu_visible: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+                 not run  gpu_computation: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+                 not run  gpu_loop: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
+
+==============================================================================
+TARGET: SLURM · $CLUSTRIX_TEST_SLURM_HOST
+==============================================================================
+
+configuration used (secrets redacted):
+
+  configure(
+      auto_parallel=False,
+      cluster_host='discovery.dartmouth.edu',
+      cluster_type='slurm',
+      default_cores=1,
+      default_memory='4GB',
+      default_partition='gpuq',
+      default_time='00:15:00',
+      job_poll_interval=5,
+      password='<redacted>',
+      remote_work_dir='/dartfs-hpc/scratch/f002d6b/clustrix_usecases',
+      username='f002d6b',
+      venv_setup_timeout=1800,
+  )
+
+submitting to discovery.dartmouth.edu
+
+--- case: provenance ------------------------------------------------
+def whoami(_):
+    import os
+    import platform
+    import socket
+    import sys
+
+    return {
+        "host": socket.gethostname(),
+        "pid": os.getpid(),
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "executable": sys.executable,
+    }
+
+call: whoami(0)
+  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=18101 macOS-26.6.2-arm64-arm-64bit
+  worker: l40sx8.hpcc.dartmouth.edu pid=15759 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at /dartfs-hpc/scratch/f002d6b/clustrix_usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
+  OK — ran on a different machine
+
+--- case: arithmetic ------------------------------------------------
+def total(n):
+    return sum(i * i for i in range(n))
+
+call: total(1000)
+  actual  : 332833500
+  expected: 332833500
+  OK — values match
+
+--- case: closure ---------------------------------------------------
+def scaled(values):
+    return [v * scale + offset for v in values]
+
+call: scaled([1, 2, 3, 4, 5])
+  actual  : [20, 23, 26, 29, 32]
+  expected: [20, 23, 26, 29, 32]
+  OK — values match
+
+--- case: module_global ---------------------------------------------
+def with_tax(amount):
+    return amount * TAX_RATE
+
+call: with_tax(11)
+  actual  : 77
+  expected: 77
+  OK — values match
+
+--- case: helper_call -----------------------------------------------
+def billed(amount):
+    return _apply_rate(amount) + 1
+
+call: billed(6)
+  actual  : 43
+  expected: 43
+  OK — values match
+
+--- case: custom_class ----------------------------------------------
+def translate(point, dx, dy):
+    return Point(point.x + dx, point.y + dy)
+
+call: translate(Point(x=2, y=3), 10, 20)
+  actual  : Point(x=12, y=23)
+  expected: Point(x=12, y=23)
+  OK — values match
+
+--- case: local_module_function -------------------------------------
+def scaled_up(value):
+    return triple(value) + SCALE
+
+call: scaled_up(4)
+  actual  : 17
+  expected: 17
+  OK — values match
+
+--- case: local_module_class ----------------------------------------
+def widget_value(n):
+    return Widget(n).value()
+
+call: widget_value(3)
+  actual  : 15
+  expected: 15
+  OK — values match
+
+--- case: local_instance_argument -----------------------------------
+def doubled(widget):
+    return widget.value() * 2
+
+call: doubled(<mypkg.mathutils.Widget object at 0x109e4b6e0>)
+  actual  : 20
+  expected: 20
+  OK — values match
+
+--- case: disk_roundtrip --------------------------------------------
+def through_disk(rows):
+    import csv
+    import os
+    import tempfile
+
+    path = os.path.join(tempfile.mkdtemp(), "data.csv")
+    with open(path, "w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["name", "value"])
+        writer.writerows(rows)
+
+    with open(path) as handle:
+        parsed = list(csv.DictReader(handle))
+
+    return {
+        "rows": len(parsed),
+        "total": sum(int(r["value"]) for r in parsed),
+        "names": [r["name"] for r in parsed],
+        "bytes_on_disk": os.path.getsize(path),
+    }
+
+call: through_disk([['alpha', 3], ['beta', 4], ['gamma', 5]])
+  actual  : {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
+  expected: {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
+  OK — values match
+
+--- case: external_library ------------------------------------------
+def via_yaml(mapping):
+    import yaml
+
+    text = yaml.safe_dump(mapping, sort_keys=True)
+    return {"roundtrip": yaml.safe_load(text), "text_lines": len(text.splitlines())}
+
+call: via_yaml({'b': [1, 2], 'a': 'x'})
+  actual  : {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
+  expected: {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
+  OK — values match
+
+--- case: large_argument --------------------------------------------
+def checksum(data):
+    return {"n": len(data), "total": sum(data), "first": data[0], "last": data[-1]}
+
+call: checksum([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,… (list, len=100000))
+  actual  : {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
+  expected: {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
+  OK — values match
+
+--- case: third_party_import ----------------------------------------
+def stats(values):
+    import numpy as np
+
+    arr = np.array(values, dtype=float)
+    return {
+        "mean": round(float(arr.mean()), 6),
+        "std": round(float(arr.std()), 6),
+        "shape": list(arr.shape),
+    }
+
+call: stats([1.0, 2.0, 3.0, 4.0, 5.0])
+  actual  : {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
+  expected: {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
+  OK — values match
+
+--- case: returns_none ----------------------------------------------
+def side_effect_only(x):
+    _ = x * 2
+    return None
+
+call: side_effect_only(21)
+  actual  : None
+  expected: None
+  OK — values match
+
+--- case: large_return ----------------------------------------------
+def expand(n):
+    return {"values": list(range(n)), "count": n}
+
+call: expand(50000)
+  actual  : {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99… (dict, len=2)
+  expected: {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, … (dict, len=2)
+  OK — values match
+
+--- case: keyword_arguments -----------------------------------------
+def combine(a, b=10, *, c=100):
+    return a + b + c
+
+call: combine(1, b=20, c=300)
+  actual  : 321
+  expected: 321
+  OK — values match
+
+--- case: nested_data -----------------------------------------------
+def summarise(records):
+    by_group: Dict[str, List[int]] = {}
+    for record in records:
+        by_group.setdefault(record["group"], []).append(record["value"])
+    return {g: {"n": len(v), "sum": sum(v)} for g, v in sorted(by_group.items())}
+
+call: summarise([{'group': 'a', 'value': 1}, {'group': 'b', 'value': 2}, {'group': 'a', 'value': 3}, {'group': 'b', 'value': 4… (list, len=4))
+  actual  : {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
+  expected: {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
+  OK — values match
+
+--- case: raises ----------------------------------------------------
+def explode(x):
+    raise ValueError(f"deliberate failure with x={x}")
+
+call: explode(5)
+  local raised : ValueError: deliberate failure with x=5
+  remote raised: ValueError: deliberate failure with x=5
+  OK — original type and message both preserved
+
+--- case: loop_divided ----------------------------------------------
+  plan: squares_up_to_each:
+  plan:   line 482: `for limit in limits` -- SPLIT
+  plan:       collected in order: ran_in, totals
+  plan:       read-only (checked at run time): os, socket
+  plan:       private to each iteration: limit
+  plan:   code before the loop runs in the caller
+  plan:   code after the loop runs in the caller
+def squares_up_to_each(limits):
+    import os
+    import socket
+
+    totals = []
+    ran_in = []
+    for limit in limits:
+        totals.append(sum(i * i for i in range(limit)))
+        ran_in.append((socket.gethostname(), os.getpid()))
+    return totals, ran_in
+
+call: squares_up_to_each([200000, 300000, 400000, 500000, 600000, 700000])
+  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('l40sx8.hpcc.dartmouth.edu', 17222), ('a01.hpcc.dartmouth.edu', 3138612), ('l40sx8.hpcc.dartmouth.edu', 17292), ('a01.hpcc.dartmouth.edu', 3138743), ('a01.hpcc.dartmouth.edu', 3138748), ('a01.hpcc.dartmouth.edu', 3138788)])
+  OK — same totals, from 6 processes: [('a01.hpcc.dartmouth.edu', 3138612), ('a01.hpcc.dartmouth.edu', 3138743), ('a01.hpcc.dartmouth.edu', 3138748), ('a01.hpcc.dartmouth.edu', 3138788), ('l40sx8.hpcc.dartmouth.edu', 17222), ('l40sx8.hpcc.dartmouth.edu', 17292)]
+
+--- case: input_file ------------------------------------------------
+def checksum(path):
+    import hashlib
+
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+call: checksum('/var/folders/tp/qtzc39jx5w556wl5w3dj21wr0000gn/T/clustrix-usecase-yqqlhjtu/measurements.txt')
+  actual  : '1d0ceb860563469bfe4bcbed5feb2c5d6ae3b660cddaad8383baafa8d358f8c5'
+  expected: '1d0ceb860563469bfe4bcbed5feb2c5d6ae3b660cddaad8383baafa8d358f8c5'
+  OK — values match
+
+--- case: environment_variables -------------------------------------
+def read_variables(names):
+    import os
+
+    return [os.environ.get(name) for name in names]
+
+call: read_variables(['CLUSTRIX_USECASE_PLAIN', 'CLUSTRIX_USECASE_HIDDEN'])
+  actual  : ['285ddd8b5fe9de02 with a space', '707cd574c3deb956']
+  OK — both values arrived as they were set
+
+--- case: gpu_visible -----------------------------------------------
+def devices_seen(_):
+    import os
+    import subprocess
+
+    try:
+        listing = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        found, problem = listing.stdout.strip().splitlines(), listing.stderr[:300]
+    except OSError as error:
+        found, problem = [], str(error)
+    return {
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "nvidia-smi": found,
+        "problem": problem.strip(),
+    }
+
+call: devices_seen(0)
+  actual  : {'CUDA_VISIBLE_DEVICES': 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc', 'nvidia-smi': ['0, NVIDIA A100 80GB PCIe, 81920 MiB'], 'problem': ''}
+  OK — 1 device(s) listed
+
+--- case: gpu_computation -------------------------------------------
+def sum_of_squares_on_the_gpu(n):
+    try:
+        import torch
+    except ImportError as error:
+        return {"torch": None, "why": str(error)}
+    if not torch.cuda.is_available():
+        return {"torch": torch.__version__, "cuda": False}
+    values = torch.arange(n, dtype=torch.float64, device="cuda")
+    total = float((values * values).sum().item())
+    return {
+        "torch": torch.__version__,
+        "cuda": True,
+        "device": torch.cuda.get_device_name(0),
+        "total": total,
+        "bytes_on_device": int(torch.cuda.max_memory_allocated()),
+    }
+
+call: sum_of_squares_on_the_gpu(100000)
+  actual  : {'torch': '2.15.0+cu132', 'cuda': True, 'device': 'NVIDIA A100 80GB PCIe MIG 3g.40gb', 'total': 333328333350000.0, 'bytes_on_device': 1601024}
+  OK — computed on NVIDIA A100 80GB PCIe MIG 3g.40gb
+
+--- case: gpu_loop --------------------------------------------------
+  plan: device_for_each:
+  plan:   line 654: `for label in labels` -- SPLIT
+  plan:       collected in order: seen
+  plan:       read-only (checked at run time): os, socket
+  plan:       private to each iteration: label
+  plan:   code before the loop runs in the caller
+  plan:   code after the loop runs in the caller
+def device_for_each(labels):
+    import os
+    import socket
+
+    seen = []
+    for label in labels:
+        seen.append(
+            (
+                label,
+                socket.gethostname(),
+                os.getpid(),
+                os.environ.get("CUDA_VISIBLE_DEVICES"),
+            )
+        )
+    return seen
+
+call: device_for_each(['a', 'b', 'c', 'd'])
+  actual  : [('a', 'a01.hpcc.dartmouth.edu', 3139069, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('b', 'a01.hpcc.dartmouth.edu', 3139175, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('c', 'a01.hpcc.dartmouth.edu', 3139170, 'MIG-1fbe8f19-4ee9-54d7-996f-ab93e57ec63f'), ('d', 'a01.hpcc.dartmouth.edu', 3139266, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc')]
+  OK — 4 piece(s), as (host, pid, device): [('a01.hpcc.dartmouth.edu', 3139069, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('a01.hpcc.dartmouth.edu', 3139170, 'MIG-1fbe8f19-4ee9-54d7-996f-ab93e57ec63f'), ('a01.hpcc.dartmouth.edu', 3139175, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('a01.hpcc.dartmouth.edu', 3139266, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc')]
+
+SLURM · $CLUSTRIX_TEST_SLURM_HOST: 24/24 cases returned the correct answer
+
+==============================================================================
+SUMMARY
+==============================================================================
+slurm-1          PASSED   24/24 correct
+caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
 
 ==============================================================================
 TARGET: SSH+GPU · $CLUSTRIX_TEST_SSH_HOST
@@ -334,12 +665,14 @@ TARGET: SSH+GPU · $CLUSTRIX_TEST_SSH_HOST
 configuration used (secrets redacted):
 
   configure(
-      auto_gpu_parallel=False,
       auto_parallel=False,
       cluster_host='tensor01.dartmouth.edu',
       cluster_type='ssh',
+      default_cores=1,
+      default_memory='4GB',
+      default_time='00:15:00',
       job_poll_interval=5,
-      password='<redacted>',
+      key_file='~/.ssh/id_ed25519_clustrix_f002d6b_test_tensor01_gpu',
       remote_work_dir='~/.clustrix/usecases',
       username='f002d6b',
       venv_setup_timeout=1800,
@@ -363,14 +696,9 @@ def whoami(_):
     }
 
 call: whoami(0)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  caller: vpn-two-factor-general-229-128-226.dartmouth.edu pid=48209 macOS-26.5.2-arm64-arm-64bit
-  worker: tensor01.dartmouth.edu pid=2961867 Linux-4.18.0-553.89.1.el8_10.x86_64-x86_64-with-glibc2.28
-          python 3.11.15 at /home/f002d6b/.conda/envs/clustrix_venv2_py311_7f8559e2681c/bin/python
+  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=16665 macOS-26.6.2-arm64-arm-64bit
+  worker: tensor01.dartmouth.edu pid=1857353 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at /home/f002d6b/.clustrix/usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
   OK — ran on a different machine
 
 --- case: arithmetic ------------------------------------------------
@@ -378,13 +706,8 @@ def total(n):
     return sum(i * i for i in range(n))
 
 call: total(1000)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: 332833500
   actual  : 332833500
+  expected: 332833500
   OK — values match
 
 --- case: closure ---------------------------------------------------
@@ -392,13 +715,8 @@ def scaled(values):
     return [v * scale + offset for v in values]
 
 call: scaled([1, 2, 3, 4, 5])
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: [20, 23, 26, 29, 32]
   actual  : [20, 23, 26, 29, 32]
+  expected: [20, 23, 26, 29, 32]
   OK — values match
 
 --- case: module_global ---------------------------------------------
@@ -406,13 +724,8 @@ def with_tax(amount):
     return amount * TAX_RATE
 
 call: with_tax(11)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: 77
   actual  : 77
+  expected: 77
   OK — values match
 
 --- case: helper_call -----------------------------------------------
@@ -420,13 +733,8 @@ def billed(amount):
     return _apply_rate(amount) + 1
 
 call: billed(6)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: 43
   actual  : 43
+  expected: 43
   OK — values match
 
 --- case: custom_class ----------------------------------------------
@@ -434,13 +742,8 @@ def translate(point, dx, dy):
     return Point(point.x + dx, point.y + dy)
 
 call: translate(Point(x=2, y=3), 10, 20)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: Point(x=12, y=23)
   actual  : Point(x=12, y=23)
+  expected: Point(x=12, y=23)
   OK — values match
 
 --- case: local_module_function -------------------------------------
@@ -448,13 +751,8 @@ def scaled_up(value):
     return triple(value) + SCALE
 
 call: scaled_up(4)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: 17
   actual  : 17
+  expected: 17
   OK — values match
 
 --- case: local_module_class ----------------------------------------
@@ -462,27 +760,17 @@ def widget_value(n):
     return Widget(n).value()
 
 call: widget_value(3)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: 15
   actual  : 15
+  expected: 15
   OK — values match
 
 --- case: local_instance_argument -----------------------------------
 def doubled(widget):
     return widget.value() * 2
 
-call: doubled(<mypkg.mathutils.Widget object at 0x10b07c950>)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: 20
+call: doubled(<mypkg.mathutils.Widget object at 0x1017935c0>)
   actual  : 20
+  expected: 20
   OK — values match
 
 --- case: disk_roundtrip --------------------------------------------
@@ -508,13 +796,8 @@ def through_disk(rows):
     }
 
 call: through_disk([['alpha', 3], ['beta', 4], ['gamma', 5]])
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
   actual  : {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
+  expected: {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
   OK — values match
 
 --- case: external_library ------------------------------------------
@@ -525,13 +808,8 @@ def via_yaml(mapping):
     return {"roundtrip": yaml.safe_load(text), "text_lines": len(text.splitlines())}
 
 call: via_yaml({'b': [1, 2], 'a': 'x'})
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
   actual  : {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
+  expected: {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
   OK — values match
 
 --- case: large_argument --------------------------------------------
@@ -539,13 +817,8 @@ def checksum(data):
     return {"n": len(data), "total": sum(data), "first": data[0], "last": data[-1]}
 
 call: checksum([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,… (list, len=100000))
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
   actual  : {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
+  expected: {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
   OK — values match
 
 --- case: third_party_import ----------------------------------------
@@ -560,13 +833,8 @@ def stats(values):
     }
 
 call: stats([1.0, 2.0, 3.0, 4.0, 5.0])
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
   actual  : {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
+  expected: {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
   OK — values match
 
 --- case: returns_none ----------------------------------------------
@@ -575,13 +843,8 @@ def side_effect_only(x):
     return None
 
 call: side_effect_only(21)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: None
   actual  : None
+  expected: None
   OK — values match
 
 --- case: large_return ----------------------------------------------
@@ -589,13 +852,8 @@ def expand(n):
     return {"values": list(range(n)), "count": n}
 
 call: expand(50000)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
+  actual  : {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99… (dict, len=2)
   expected: {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, … (dict, len=2)
-  actual  : {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, … (dict, len=2)
   OK — values match
 
 --- case: keyword_arguments -----------------------------------------
@@ -603,13 +861,8 @@ def combine(a, b=10, *, c=100):
     return a + b + c
 
 call: combine(1, b=20, c=300)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: 321
   actual  : 321
+  expected: 321
   OK — values match
 
 --- case: nested_data -----------------------------------------------
@@ -620,13 +873,8 @@ def summarise(records):
     return {g: {"n": len(v), "sum": sum(v)} for g, v in sorted(by_group.items())}
 
 call: summarise([{'group': 'a', 'value': 1}, {'group': 'b', 'value': 2}, {'group': 'a', 'value': 3}, {'group': 'b', 'value': 4… (list, len=4))
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
-  expected: {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
   actual  : {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
+  expected: {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
   OK — values match
 
 --- case: raises ----------------------------------------------------
@@ -634,30 +882,150 @@ def explode(x):
     raise ValueError(f"deliberate failure with x={x}")
 
 call: explode(5)
-Detecting GPU capabilities on remote cluster...
-Setting up two-venv environment...
-Conda available on remote system, using it for both venvs
-Reusing existing conda environments (py311_7f8559e2681c)
-GPU detected (8 devices), setting up GPU-enabled VENV2...
   local raised : ValueError: deliberate failure with x=5
   remote raised: ValueError: deliberate failure with x=5
   OK — original type and message both preserved
 
-SSH+GPU · $CLUSTRIX_TEST_SSH_HOST: 18/18 cases returned the correct answer
+--- case: loop_divided ----------------------------------------------
+  plan: squares_up_to_each:
+  plan:   line 482: `for limit in limits` -- SPLIT
+  plan:       collected in order: ran_in, totals
+  plan:       read-only (checked at run time): os, socket
+  plan:       private to each iteration: limit
+  plan:   code before the loop runs in the caller
+  plan:   code after the loop runs in the caller
+def squares_up_to_each(limits):
+    import os
+    import socket
+
+    totals = []
+    ran_in = []
+    for limit in limits:
+        totals.append(sum(i * i for i in range(limit)))
+        ran_in.append((socket.gethostname(), os.getpid()))
+    return totals, ran_in
+
+call: squares_up_to_each([200000, 300000, 400000, 500000, 600000, 700000])
+  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('tensor01.dartmouth.edu', 1870744), ('tensor01.dartmouth.edu', 1870935), ('tensor01.dartmouth.edu', 1871127), ('tensor01.dartmouth.edu', 1871318), ('tensor01.dartmouth.edu', 1871509), ('tensor01.dartmouth.edu', 1871700)])
+  OK — same totals, from 6 processes: [('tensor01.dartmouth.edu', 1870744), ('tensor01.dartmouth.edu', 1870935), ('tensor01.dartmouth.edu', 1871127), ('tensor01.dartmouth.edu', 1871318), ('tensor01.dartmouth.edu', 1871509), ('tensor01.dartmouth.edu', 1871700)]
+
+--- case: input_file ------------------------------------------------
+def checksum(path):
+    import hashlib
+
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+call: checksum('/var/folders/tp/qtzc39jx5w556wl5w3dj21wr0000gn/T/clustrix-usecase-uf_obnv8/measurements.txt')
+  actual  : '054bc5ba1d801231b602f22809f5bf74a9dc5227f1f921c549aef790e97d653b'
+  expected: '054bc5ba1d801231b602f22809f5bf74a9dc5227f1f921c549aef790e97d653b'
+  OK — values match
+
+--- case: environment_variables -------------------------------------
+def read_variables(names):
+    import os
+
+    return [os.environ.get(name) for name in names]
+
+call: read_variables(['CLUSTRIX_USECASE_PLAIN', 'CLUSTRIX_USECASE_HIDDEN'])
+  actual  : ['201ace46af5027f9 with a space', '88116fcf5579ef69']
+  OK — both values arrived as they were set
+
+--- case: gpu_visible -----------------------------------------------
+def devices_seen(_):
+    import os
+    import subprocess
+
+    try:
+        listing = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        found, problem = listing.stdout.strip().splitlines(), listing.stderr[:300]
+    except OSError as error:
+        found, problem = [], str(error)
+    return {
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "nvidia-smi": found,
+        "problem": problem.strip(),
+    }
+
+call: devices_seen(0)
+  actual  : {'CUDA_VISIBLE_DEVICES': None, 'nvidia-smi': ['0, NVIDIA RTX A6000, 49140 MiB', '1, NVIDIA RTX A6000, 49140 MiB', '2, NVIDIA RTX A6000, 49140 MiB', '3, NVIDIA RTX A6000, 49140 MiB', '4, NVIDIA RTX A6000, 49140 MiB', '5, NVIDIA RTX A6000, 49140 MiB', '6, NVIDIA RTX A6000, 49140 MiB', '7, NVIDIA RTX A6000, 49140 MiB'], 'problem': ''}
+  OK — 8 device(s) listed
+
+--- case: gpu_computation -------------------------------------------
+def sum_of_squares_on_the_gpu(n):
+    try:
+        import torch
+    except ImportError as error:
+        return {"torch": None, "why": str(error)}
+    if not torch.cuda.is_available():
+        return {"torch": torch.__version__, "cuda": False}
+    values = torch.arange(n, dtype=torch.float64, device="cuda")
+    total = float((values * values).sum().item())
+    return {
+        "torch": torch.__version__,
+        "cuda": True,
+        "device": torch.cuda.get_device_name(0),
+        "total": total,
+        "bytes_on_device": int(torch.cuda.max_memory_allocated()),
+    }
+
+call: sum_of_squares_on_the_gpu(100000)
+  actual  : {'torch': '2.15.0+cu132', 'cuda': True, 'device': 'NVIDIA RTX A6000', 'total': 333328333350000.0, 'bytes_on_device': 1601024}
+  OK — computed on NVIDIA RTX A6000
+
+--- case: gpu_loop --------------------------------------------------
+  plan: device_for_each:
+  plan:   line 654: `for label in labels` -- SPLIT
+  plan:       collected in order: seen
+  plan:       read-only (checked at run time): os, socket
+  plan:       private to each iteration: label
+  plan:   code before the loop runs in the caller
+  plan:   code after the loop runs in the caller
+def device_for_each(labels):
+    import os
+    import socket
+
+    seen = []
+    for label in labels:
+        seen.append(
+            (
+                label,
+                socket.gethostname(),
+                os.getpid(),
+                os.environ.get("CUDA_VISIBLE_DEVICES"),
+            )
+        )
+    return seen
+
+call: device_for_each(['a', 'b', 'c', 'd'])
+  actual  : [('a', 'tensor01.dartmouth.edu', 1877936, '0'), ('b', 'tensor01.dartmouth.edu', 1878127, '1'), ('c', 'tensor01.dartmouth.edu', 1878318, '2'), ('d', 'tensor01.dartmouth.edu', 1878509, '3')]
+  OK — 4 piece(s), as (host, pid, device): [('tensor01.dartmouth.edu', 1877936, '0'), ('tensor01.dartmouth.edu', 1878127, '1'), ('tensor01.dartmouth.edu', 1878318, '2'), ('tensor01.dartmouth.edu', 1878509, '3')]
+
+SSH+GPU · $CLUSTRIX_TEST_SSH_HOST: 24/24 cases returned the correct answer
 
 ==============================================================================
-TARGET: SSH+GPU · $CLUSTRIX_TEST_SSH_HOST_2
+SUMMARY
 ==============================================================================
-SKIPPED: CLUSTRIX_TEST_SSH_HOST_2 is not set; export it to a reachable SSH+GPU host
+gpu-1            PASSED   24/24 correct
+caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
 
 ==============================================================================
-TARGET: HuggingFace Jobs · container
+TARGET: HuggingFace Jobs · cpu-basic
 ==============================================================================
 
 configuration used (secrets redacted):
 
   configure(
-      auto_gpu_parallel=False,
       auto_parallel=False,
       cluster_type='huggingface',
       hf_flavor='cpu-basic',
@@ -666,7 +1034,7 @@ configuration used (secrets redacted):
       hf_token='<redacted>',
   )
 
-submitting to huggingface-jobs (contextlab)
+submitting to huggingface-jobs (contextlab, cpu-basic)
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -684,15 +1052,223 @@ def whoami(_):
     }
 
 call: whoami(0)
-  FAIL  HfHubHTTPError: Client error '402 Payment Required' for url 'https://huggingface.co/api/jobs/contextlab' (Request ID: Root=1-6a8a4bc9-6178c4d952dd643f16306acf;a81c5786-5f32-442
+  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=58196 macOS-26.6.2-arm64-arm-64bit
+  worker: j-contextlab-6b0a1d0954072e8b716b4679-hucf9kag-14e89-79fhf pid=1 Linux-6.12.110-135.201.amzn2023.x86_64-x86_64-with-glibc2.41
+          python 3.12.16 at /usr/local/bin/python
+  OK — ran on a different machine
 
-ABANDONING this target: remoteness was not established.
+--- case: arithmetic ------------------------------------------------
+def total(n):
+    return sum(i * i for i in range(n))
+
+call: total(1000)
+  actual  : 332833500
+  expected: 332833500
+  OK — values match
+
+--- case: closure ---------------------------------------------------
+def scaled(values):
+    return [v * scale + offset for v in values]
+
+call: scaled([1, 2, 3, 4, 5])
+  actual  : [20, 23, 26, 29, 32]
+  expected: [20, 23, 26, 29, 32]
+  OK — values match
+
+--- case: module_global ---------------------------------------------
+def with_tax(amount):
+    return amount * TAX_RATE
+
+call: with_tax(11)
+  actual  : 77
+  expected: 77
+  OK — values match
+
+--- case: helper_call -----------------------------------------------
+def billed(amount):
+    return _apply_rate(amount) + 1
+
+call: billed(6)
+  actual  : 43
+  expected: 43
+  OK — values match
+
+--- case: custom_class ----------------------------------------------
+def translate(point, dx, dy):
+    return Point(point.x + dx, point.y + dy)
+
+call: translate(Point(x=2, y=3), 10, 20)
+  actual  : Point(x=12, y=23)
+  expected: Point(x=12, y=23)
+  OK — values match
+
+--- case: local_module_function -------------------------------------
+def scaled_up(value):
+    return triple(value) + SCALE
+
+call: scaled_up(4)
+  actual  : 17
+  expected: 17
+  OK — values match
+
+--- case: local_module_class ----------------------------------------
+def widget_value(n):
+    return Widget(n).value()
+
+call: widget_value(3)
+  actual  : 15
+  expected: 15
+  OK — values match
+
+--- case: local_instance_argument -----------------------------------
+def doubled(widget):
+    return widget.value() * 2
+
+call: doubled(<mypkg.mathutils.Widget object at 0x108352c30>)
+  actual  : 20
+  expected: 20
+  OK — values match
+
+--- case: disk_roundtrip --------------------------------------------
+def through_disk(rows):
+    import csv
+    import os
+    import tempfile
+
+    path = os.path.join(tempfile.mkdtemp(), "data.csv")
+    with open(path, "w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["name", "value"])
+        writer.writerows(rows)
+
+    with open(path) as handle:
+        parsed = list(csv.DictReader(handle))
+
+    return {
+        "rows": len(parsed),
+        "total": sum(int(r["value"]) for r in parsed),
+        "names": [r["name"] for r in parsed],
+        "bytes_on_disk": os.path.getsize(path),
+    }
+
+call: through_disk([['alpha', 3], ['beta', 4], ['gamma', 5]])
+  actual  : {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
+  expected: {'rows': 3, 'total': 12, 'names': ['alpha', 'beta', 'gamma'], 'bytes_on_disk': 38}
+  OK — values match
+
+--- case: external_library ------------------------------------------
+def via_yaml(mapping):
+    import yaml
+
+    text = yaml.safe_dump(mapping, sort_keys=True)
+    return {"roundtrip": yaml.safe_load(text), "text_lines": len(text.splitlines())}
+
+call: via_yaml({'b': [1, 2], 'a': 'x'})
+  actual  : {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
+  expected: {'roundtrip': {'a': 'x', 'b': [1, 2]}, 'text_lines': 4}
+  OK — values match
+
+--- case: large_argument --------------------------------------------
+def checksum(data):
+    return {"n": len(data), "total": sum(data), "first": data[0], "last": data[-1]}
+
+call: checksum([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,… (list, len=100000))
+  actual  : {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
+  expected: {'n': 100000, 'total': 4999950000, 'first': 0, 'last': 99999}
+  OK — values match
+
+--- case: third_party_import ----------------------------------------
+def stats(values):
+    import numpy as np
+
+    arr = np.array(values, dtype=float)
+    return {
+        "mean": round(float(arr.mean()), 6),
+        "std": round(float(arr.std()), 6),
+        "shape": list(arr.shape),
+    }
+
+call: stats([1.0, 2.0, 3.0, 4.0, 5.0])
+  actual  : {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
+  expected: {'mean': 3.0, 'std': 1.414214, 'shape': [5]}
+  OK — values match
+
+--- case: returns_none ----------------------------------------------
+def side_effect_only(x):
+    _ = x * 2
+    return None
+
+call: side_effect_only(21)
+  actual  : None
+  expected: None
+  OK — values match
+
+--- case: large_return ----------------------------------------------
+def expand(n):
+    return {"values": list(range(n)), "count": n}
+
+call: expand(50000)
+  actual  : {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99… (dict, len=2)
+  expected: {'values': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, … (dict, len=2)
+  OK — values match
+
+--- case: keyword_arguments -----------------------------------------
+def combine(a, b=10, *, c=100):
+    return a + b + c
+
+call: combine(1, b=20, c=300)
+  actual  : 321
+  expected: 321
+  OK — values match
+
+--- case: nested_data -----------------------------------------------
+def summarise(records):
+    by_group: Dict[str, List[int]] = {}
+    for record in records:
+        by_group.setdefault(record["group"], []).append(record["value"])
+    return {g: {"n": len(v), "sum": sum(v)} for g, v in sorted(by_group.items())}
+
+call: summarise([{'group': 'a', 'value': 1}, {'group': 'b', 'value': 2}, {'group': 'a', 'value': 3}, {'group': 'b', 'value': 4… (list, len=4))
+  actual  : {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
+  expected: {'a': {'n': 2, 'sum': 4}, 'b': {'n': 2, 'sum': 6}}
+  OK — values match
+
+--- case: raises ----------------------------------------------------
+def explode(x):
+    raise ValueError(f"deliberate failure with x={x}")
+
+call: explode(5)
+  local raised : ValueError: deliberate failure with x=5
+  remote raised: ValueError: deliberate failure with x=5
+  OK — original type and message both preserved
+
+--- case: loop_divided ----------------------------------------------
+  SKIPPED — this case is about ssh and slurm targets; this one is hf
+
+--- case: input_file ------------------------------------------------
+  SKIPPED — this case is about ssh and slurm targets; this one is hf
+
+--- case: environment_variables -------------------------------------
+  SKIPPED — this case is about ssh and slurm targets; this one is hf
+
+--- case: gpu_visible -----------------------------------------------
+  SKIPPED — this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+
+--- case: gpu_computation -------------------------------------------
+  SKIPPED — this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+
+--- case: gpu_loop --------------------------------------------------
+  SKIPPED — this case is about ssh and slurm targets; this one is hf
+
+HuggingFace Jobs · cpu-basic: 18/18 cases returned the correct answer; 6 not run or not established
 
 ==============================================================================
 SUMMARY
 ==============================================================================
-slurm-1          PASSED   18/18 correct
-slurm-2          SKIPPED  CLUSTRIX_TEST_SLURM_HOST_2 is not set; export it to a reachable SLURM host
-gpu-1            PASSED   18/18 correct
-gpu-2            SKIPPED  CLUSTRIX_TEST_SSH_HOST_2 is not set; export it to a reachable SSH+GPU host
-hf               FAILED   0/18 correct
+hf               PASSED   18/18 correct
+                 not run  loop_divided: this case is about ssh and slurm targets; this one is hf
+                 not run  input_file: this case is about ssh and slurm targets; this one is hf
+                 not run  environment_variables: this case is about ssh and slurm targets; this one is hf
+                 not run  gpu_visible: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+                 not run  gpu_computation: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
+                 not run  gpu_loop: this case is about ssh and slurm targets; this one is hf

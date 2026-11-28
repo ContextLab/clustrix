@@ -44,7 +44,6 @@ class TestClusterDecorator:
             # **kwargs and hits the unrecognised-option warning.
             "parallel": None,
             "auto_gpu_parallel": None,
-            "environment": None,
             "async_submit": None,
         }
         assert test_func._cluster_config == expected_config
@@ -59,7 +58,6 @@ class TestClusterDecorator:
             partition="gpu",
             parallel=True,
             auto_gpu_parallel=True,
-            environment="test_env",
         )
         def test_func():
             return "test"
@@ -71,7 +69,6 @@ class TestClusterDecorator:
         assert config["partition"] == "gpu"
         assert config["parallel"] is True
         assert config["auto_gpu_parallel"] is True
-        assert config["environment"] == "test_env"
 
     def test_with_no_cluster_the_function_runs_here_on_the_callers_own_objects(self):
         """No host configured means a plain call: same process, same objects.

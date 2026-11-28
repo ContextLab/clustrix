@@ -155,7 +155,7 @@ class TestTheForwardedKeySetIsDerived:
                 "environment_variables",
                 "pre_execution_commands",
                 "cluster_port",
-                "package_manager",
+                "hf_flavor",
             ),
         )
         assert unrecognised == []
@@ -165,7 +165,7 @@ class TestTheForwardedKeySetIsDerived:
             "environment_variables": defaults.environment_variables,
             "pre_execution_commands": defaults.pre_execution_commands,
             "cluster_port": defaults.cluster_port,
-            "package_manager": defaults.package_manager,
+            "hf_flavor": defaults.hf_flavor,
         }
         # Spelled out, because "equals the default" would still hold if every
         # default were None.
@@ -474,12 +474,11 @@ class TestASavedFlavorCanStillOpenTheWidget:
     """A list baked into the UI must not be able to veto a saved
     configuration.
 
-    ``ClusterConfig`` validates neither ``hf_flavor`` nor ``package_manager``
-    -- any string is accepted -- while the widget offers ten flavors
-    and four package managers in ``Dropdown``s. Assigning an unlisted value to
-    a ``Dropdown`` raises ``TraitError: Invalid selection``, and both
-    assignments happen in ``_load_config_to_widgets``, which the constructor
-    calls. So a user who configured a flavor this build has not heard of could
+    ``ClusterConfig`` does not validate ``hf_flavor`` -- any string is
+    accepted -- while the widget offers ten flavors in a ``Dropdown``.
+    Assigning an unlisted value to a ``Dropdown`` raises ``TraitError:
+    Invalid selection``, and the assignment happens in
+    ``_load_config_to_widgets``, which the constructor calls. So a user who configured a flavor this build has not heard of could
     not open the widget at all -- not a degraded panel, an exception.
 
     ``set_choice`` widens the options instead of discarding the value.
@@ -504,27 +503,12 @@ class TestASavedFlavorCanStillOpenTheWidget:
         assert "Applied." in told, told
         assert get_config().hf_flavor == "a10g-large"
 
-    def test_a_package_manager_the_dropdown_never_heard_of_opens(self, capsys):
-        configure(cluster_type="local", package_manager="mamba")
-
-        widget = ModernClustrixWidget()
-
-        assert widget.widgets["package_manager"].value == "mamba"
-        told = press(
-            lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
-            widget.widgets["output"],
-            capsys,
-        )
-        assert "Applied." in told, told
-        assert get_config().package_manager == "mamba"
-
     def test_the_listed_values_are_still_the_only_ones_offered(self):
         """Widening happens for the value actually saved, not for everything:
         a config that names nothing unusual must not grow the menu."""
         configure(cluster_type="huggingface", hf_namespace="contextlab")
         widget = ModernClustrixWidget()
         assert "a10g-large" not in widget.widgets["hf_flavor"].options
-        assert "mamba" not in widget.widgets["package_manager"].options
 
 
 class TestHowTheMenuIsWidened:
@@ -556,7 +540,7 @@ class TestHowTheMenuIsWidened:
         assert list(field.options)[-1] == "mamba"
 
     def test_a_blank_value_adds_no_blank_entry(self):
-        """R5. Guarding on ``is None`` alone leaves ``package_manager: ""``
+        """R5. Guarding on ``is None`` alone leaves ``hf_flavor: ""``
         -- which a widget that wrote an empty box produces -- putting an
         entry with nothing in it at the end of the menu and *selecting* it,
         so the user is looking at a chosen setting they cannot read."""
@@ -612,7 +596,7 @@ class TestHowTheMenuIsWidened:
 
     def test_a_non_string_becomes_a_label_rather_than_a_locked_widget(self):
         """A ``Dropdown``'s options are labels. A hand-edited
-        ``package_manager: 3`` is nonsense either way, but refusing it would
+        ``hf_flavor: 3`` is nonsense either way, but refusing it would
         be the widget failing to open -- which is the defect this function
         exists to fix -- and putting a bare ``int`` in the list makes the menu
         heterogeneous."""
@@ -825,9 +809,9 @@ class TestAProfileSettingWithNoControlIsCarried:
 
 
 class TestTheControlsAddedForSettingsThatHadNone:
-    """Partition, the HuggingFace time limit, an existing conda environment
-    and cleanup-on-success each got a control; each has to reach
-    ``configure()``, or it is a box that does nothing."""
+    """Partition, the HuggingFace time limit and cleanup-on-success each
+    got a control; each has to reach ``configure()``, or it is a box that
+    does nothing."""
 
     def test_they_reach_the_live_configuration(self, capsys):
         widget = ModernClustrixWidget()
@@ -836,7 +820,6 @@ class TestTheControlsAddedForSettingsThatHadNone:
         controls["host"].value = "hpc.example.edu"
         controls["username"].value = "researcher"
         controls["partition"].value = "gpu-long"
-        controls["conda_env"].value = "analysis"
         controls["cleanup"].value = False
 
         told = _apply(widget, capsys)
@@ -844,7 +827,6 @@ class TestTheControlsAddedForSettingsThatHadNone:
         assert "Applied." in told, told
         live = get_config()
         assert live.default_partition == "gpu-long"
-        assert live.conda_env_name == "analysis"
         assert live.cleanup_on_success is False
 
     def test_the_huggingface_time_limit_reaches_the_live_configuration(self, capsys):
@@ -879,21 +861,18 @@ class TestTheControlsAddedForSettingsThatHadNone:
         assert controls["partition"].value == "gpu-long"
 
     def test_clearing_them_clears_the_live_setting(self, capsys):
-        configure(default_partition="debug", conda_env_name="old")
+        configure(default_partition="debug")
         widget = _widget_showing(
             cluster_type="slurm",
             cluster_host="hpc.example.edu",
             username="researcher",
             default_partition="debug",
-            conda_env_name="old",
         )
 
-        widget.widgets["partition"].value = ""
-        widget.widgets["conda_env"].value = "   "
+        widget.widgets["partition"].value = "   "
         _apply(widget, capsys)
 
         assert get_config().default_partition is None
-        assert get_config().conda_env_name is None
 
 
 class TestWhatApplySaysAndShows:
@@ -931,7 +910,6 @@ class TestWhatApplySaysAndShows:
         controls["ssh_key_file"].value = " ~/.ssh/id_hpc "
         controls["ram"].value = " 32GB "
         controls["time"].value = " 02:00:00 "
-        controls["python_executable"].value = " python3 "
 
         told = _apply(widget, capsys)
 
@@ -942,7 +920,6 @@ class TestWhatApplySaysAndShows:
         assert live.key_file == "~/.ssh/id_hpc"
         assert live.default_memory == "32GB"
         assert live.default_time == "02:00:00"
-        assert live.python_executable == "python3"
 
     def test_a_password_is_not_stripped(self, capsys):
         """A password may begin or end with a space; it is not a "setting"."""
@@ -959,11 +936,11 @@ class TestWhatApplySaysAndShows:
 class TestHowAProfileWidensTheMenu:
     """``set_choice``'s properties, where a user meets them: profiles."""
 
-    def _widget_with_profiles(self, **package_managers):
+    def _widget_with_profiles(self, **flavors):
         widget = ModernClustrixWidget()
-        for name, manager in package_managers.items():
+        for name, flavor in flavors.items():
             widget.profile_manager.save_profile(
-                name, ClusterConfig(cluster_type="local", package_manager=manager)
+                name, ClusterConfig(cluster_type="local", hf_flavor=flavor)
             )
         widget._update_profile_dropdown()
         return widget
@@ -971,21 +948,21 @@ class TestHowAProfileWidensTheMenu:
     def test_showing_one_profile_three_times_adds_one_entry(self):
         """Selecting a profile reloads it every time, so this is the ordinary
         path. Without the guard the menu grew a fresh copy on every load."""
-        widget = self._widget_with_profiles(**{"Mamba Box": "mamba"})
-        menu = widget.widgets["package_manager"]
+        widget = self._widget_with_profiles(**{"Big Box": "a10g-large"})
+        menu = widget.widgets["hf_flavor"]
         baseline = list(menu.options)
 
         for _ in range(3):
-            widget.widgets["profile_dropdown"].value = "Mamba Box"
+            widget.widgets["profile_dropdown"].value = "Big Box"
             widget.widgets["profile_dropdown"].value = "Local single-core"
-        widget.widgets["profile_dropdown"].value = "Mamba Box"
+        widget.widgets["profile_dropdown"].value = "Big Box"
 
-        assert list(menu.options) == baseline + ["mamba"]
-        assert menu.value == "mamba"
+        assert list(menu.options) == baseline + ["a10g-large"]
+        assert menu.value == "a10g-large"
 
-    def test_a_profile_whose_package_manager_was_cleared_adds_no_blank_entry(self):
+    def test_a_profile_whose_flavor_was_cleared_adds_no_blank_entry(self):
         widget = self._widget_with_profiles(Cleared="")
-        menu = widget.widgets["package_manager"]
+        menu = widget.widgets["hf_flavor"]
         baseline = list(menu.options)
 
         widget.widgets["profile_dropdown"].value = "Cleared"
@@ -996,49 +973,54 @@ class TestHowAProfileWidensTheMenu:
     def test_widening_accumulates_across_profile_switches_on_purpose(self):
         """Recorded as a decision, not left to be rediscovered.
 
-        Three profiles with three unlisted package managers leave all three
-        in the menu for the rest of the session. The alternative --
-        rebuilding the menu from the hardcoded list on each load -- means
-        switching back to the first profile raises the very ``TraitError``
-        ``set_choice`` exists to prevent.
+        Three profiles with three unlisted flavors leave all three in the
+        menu for the rest of the session. The alternative -- rebuilding the
+        menu from the hardcoded list on each load -- means switching back to
+        the first profile raises the very ``TraitError`` ``set_choice``
+        exists to prevent.
         """
-        widget = self._widget_with_profiles(A="mamba", B="pixi", C="poetry")
-        menu = widget.widgets["package_manager"]
+        widget = self._widget_with_profiles(
+            A="a10g-large", B="a10g-largex2", C="l40sx4"
+        )
+        menu = widget.widgets["hf_flavor"]
         baseline = list(menu.options)
 
         for name in ("A", "B", "C"):
             widget.widgets["profile_dropdown"].value = name
 
-        assert list(menu.options) == baseline + ["mamba", "pixi", "poetry"]
+        assert list(menu.options) == baseline + [
+            "a10g-large",
+            "a10g-largex2",
+            "l40sx4",
+        ]
 
         # Going back is the point of keeping them.
         widget.widgets["profile_dropdown"].value = "A"
-        assert menu.value == "mamba"
-        assert widget._config_data_from_widgets()["package_manager"] == "mamba"
+        assert menu.value == "a10g-large"
+        assert widget._config_data_from_widgets()["hf_flavor"] == "a10g-large"
         # And leaving C did not rewrite it with what A or B left on screen.
-        assert widget.profile_manager.load_profile("C").package_manager == "poetry"
+        assert widget.profile_manager.load_profile("C").hf_flavor == "l40sx4"
 
     def test_the_widened_options_are_not_persisted(self, tmp_path):
         """The accumulation above is only acceptable because it dies with the
         widget. What is saved is the *value*; the widened list is not a
         setting and must not become one."""
-        widget = self._widget_with_profiles(**{"Mamba Box": "mamba"})
-        baseline = list(widget.widgets["package_manager"].options)
-        widget.widgets["profile_dropdown"].value = "Mamba Box"
-        assert "mamba" in widget.widgets["package_manager"].options
+        widget = self._widget_with_profiles(**{"Big Box": "a10g-large"})
+        baseline = list(widget.widgets["hf_flavor"].options)
+        widget.widgets["profile_dropdown"].value = "Big Box"
+        assert "a10g-large" in widget.widgets["hf_flavor"].options
 
         target = tmp_path / "bundle.yml"
         widget.widgets["config_filename"].value = str(target)
         widget._on_save_config(widget.widgets["save_btn"])
 
         written = target.read_text(encoding="utf-8")
-        assert "package_manager: mamba" in written
+        assert "hf_flavor: a10g-large" in written
         for offered in baseline:
-            if offered != "pip":  # pip is the default of every other profile
-                assert f"- {offered}" not in written, written
+            assert f"- {offered}" not in written, written
         # A widget opened on another store offers the hardcoded list again.
         elsewhere = ModernClustrixWidget(ProfileManager(str(tmp_path / "elsewhere")))
-        assert list(elsewhere.widgets["package_manager"].options) == baseline
+        assert list(elsewhere.widgets["hf_flavor"].options) == baseline
 
 
 class TestAProfileNamingARemovedBackend:
@@ -1046,9 +1028,8 @@ class TestAProfileNamingARemovedBackend:
     inverse of the one that applies to every other dropdown.
 
     ``set_choice`` widens a menu because the saved configuration is
-    authoritative: ``ClusterConfig`` accepts any string for ``hf_flavor`` or
-    ``package_manager``, so a list baked into the UI has no standing to veto
-    one. ``cluster_type`` is the single field with an *enforced domain* --
+    authoritative: ``ClusterConfig`` accepts any string for ``hf_flavor``,
+    so a list baked into the UI has no standing to veto one. ``cluster_type`` is the single field with an *enforced domain* --
     ``ClusterConfig(cluster_type="pbs")`` raises ``ValueError`` naming issue
     #140 -- so here the selector is authoritative and the saved value is the
     thing that can be wrong. Widening would offer a backend the executor

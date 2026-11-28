@@ -126,12 +126,6 @@ class TestRejectedValues:
         )
         assert _widget("slurm", cpus=4096)._validate_widget_values() == []
 
-    @pytest.mark.parametrize("cluster_type", ["local", "ssh", "slurm", "huggingface"])
-    def test_an_empty_python_executable_is_rejected(self, cluster_type):
-        widget = _widget(cluster_type, python_executable="   ")
-
-        assert "A Python executable is required" in _problems(widget)
-
     @pytest.mark.parametrize("timeout", ["soon", "2 hours", "h", "-1h"])
     def test_a_nonsense_huggingface_time_limit_is_rejected(self, timeout):
         widget = _widget("huggingface", hf_timeout=timeout)

@@ -92,9 +92,6 @@ WIDGET_MANAGED_FIELDS = frozenset(
         "hf_job_timeout",
         "hf_token",
         "hf_allow_gpu_flavors",
-        "package_manager",
-        "python_executable",
-        "conda_env_name",
         "replicate_local_environment",
         "cleanup_on_success",
         "plain_environment_variables",
@@ -189,9 +186,6 @@ FORM_CONTROLS = (
     "hf_timeout",
     "hf_token",
     "hf_allow_gpu",
-    "package_manager",
-    "python_executable",
-    "conda_env",
     "clone_env",
     "cleanup",
     "plain_env_vars",
@@ -600,16 +594,6 @@ class ModernClustrixWidget:
         )
 
         # Advanced
-        w["package_manager"] = widgets.Dropdown(
-            description="Package manager",
-            options=["auto", "pip", "uv", "conda"],
-            value="auto",
-        )
-        w["python_executable"] = self._text("Python executable", "python", mono=True)
-        w["python_executable"].value = "python"
-        w["conda_env"] = self._text(
-            "Existing conda environment", "blank: build one", mono=True
-        )
         w["clone_env"] = widgets.Checkbox(
             description="Install my local packages on the worker",
             value=True,
@@ -686,7 +670,6 @@ class ModernClustrixWidget:
             "password",
             "hf_flavor",
             "hf_token",
-            "package_manager",
             "plain_env_vars",
             "env_vars",
             "pre_exec_commands",
@@ -810,11 +793,6 @@ class ModernClustrixWidget:
         w["environment_row"].add_class("cx-pair")
         w["advanced_section"] = self._section(
             "Advanced",
-            self._row(
-                (w["package_manager"], "1 1 140px"),
-                (w["python_executable"], "1 1 160px"),
-                (w["conda_env"], "1 1 180px"),
-            ),
             self._row((w["clone_env"], "1 1 240px"), (w["cleanup"], "1 1 240px")),
             self._row((w["modules"], "1 1 240px")),
             w["environment_row"],
@@ -1991,9 +1969,6 @@ class ModernClustrixWidget:
                     )
                 )
 
-        if not str(w["python_executable"].value).strip():
-            problems.append(("python_executable", "A Python executable is required"))
-
         # What an edit *did* to the field (``_environment_notes``) was said
         # when it happened and is not repeated here: the field is consistent
         # again, and refusing Apply over it would leave no way to proceed.
@@ -2165,9 +2140,6 @@ class ModernClustrixWidget:
             "hf_token": self.secret("hf_token") or None,
             "hf_allow_gpu_flavors": bool(w["hf_allow_gpu"].value),
             # Advanced
-            "package_manager": w["package_manager"].value,
-            "python_executable": text("python_executable"),
-            "conda_env_name": text("conda_env") or None,
             "replicate_local_environment": bool(w["clone_env"].value),
             "cleanup_on_success": bool(w["cleanup"].value),
             "plain_environment_variables": self._plain_environment_variables(),
@@ -2226,9 +2198,9 @@ class ModernClustrixWidget:
         w["local_env_var"].value = data.get("password_env_var") or ""
         w["home_dir"].value = data.get("remote_work_dir") or ""
 
-        # HuggingFace. set_choice, not assignment: neither hf_flavor nor
-        # package_manager is validated, so a saved value newer than these
-        # menus must widen them rather than make the widget unopenable.
+        # HuggingFace. set_choice, not assignment: hf_flavor is not
+        # validated, so a saved value newer than this menu must widen it
+        # rather than make the widget unopenable.
         w["hf_namespace"].value = data.get("hf_namespace") or ""
         set_choice(w["hf_flavor"], data.get("hf_flavor") or HF_FLAVORS[0])
         w["hf_timeout"].value = data.get("hf_job_timeout") or ""
@@ -2236,9 +2208,6 @@ class ModernClustrixWidget:
         w["hf_allow_gpu"].value = bool(data.get("hf_allow_gpu_flavors"))
 
         # Advanced
-        set_choice(w["package_manager"], data.get("package_manager") or "auto")
-        w["python_executable"].value = data.get("python_executable") or "python"
-        w["conda_env"].value = data.get("conda_env_name") or ""
         w["clone_env"].value = bool(data.get("replicate_local_environment", True))
         w["cleanup"].value = bool(data.get("cleanup_on_success", True))
         w["plain_env_vars"].value = "\n".join(

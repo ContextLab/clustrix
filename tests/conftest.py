@@ -119,7 +119,7 @@ def reset_config():
     """Restore the global configuration singleton after every test.
 
     This used to reset eight hand-listed fields. Everything else a test set
-    -- remote_work_dir, package_manager, environment_variables,
+    -- remote_work_dir, module_loads, environment_variables,
     ssh_host_key_policy -- leaked into every test that ran afterwards, and
     ClusterConfig has over a hundred fields. The notebook widget reads the
     live config to populate itself, so it inherited whatever the previous
@@ -167,3 +167,64 @@ def reset_config():
     # set means a later test gets the executor an earlier one created,
     # including one built from a patched class.
     decorator_module._ASYNC_EXECUTOR = None
+
+
+@pytest.fixture(scope="session")
+def cluster_tools(tmp_path_factory):
+    """Give a remote work directory the tools an earlier job left on a host.
+
+    An ssh or slurm job runs in an environment clustrix builds under
+    ``remote_work_dir``: it downloads uv into ``<remote_work_dir>/tools``,
+    and uv downloads a CPython there. That bootstrap is the subject of
+    ``tests/unit/test_isolated_environment.py``, which runs it from an empty
+    directory. A test whose subject is something else -- a job's result, an
+    exception, a cancelled job -- would otherwise repeat two downloads for
+    every work directory it makes.
+
+    So the bootstrap really runs once per session, with the real build
+    script and a ``PATH`` of system directories only, and the returned
+    function links that ``tools`` directory into a work directory: the state
+    of a host that has run a clustrix job before. Each test still builds its
+    own environment with the real uv; only the downloads are shared.
+
+    Returns:
+        ``provision(work_dir) -> str``: create ``work_dir``, link the tools
+        into it, and return it as the string ``remote_work_dir`` takes.
+    """
+    import subprocess
+    import sys
+    from importlib import metadata
+
+    from clustrix.utils import environment_build_script
+
+    seed = tmp_path_factory.mktemp("cluster-tools")
+    job = seed / "work" / "job_seed"
+    job.mkdir(parents=True)
+    script = job / "clustrix_env_setup.sh"
+    script.write_text(
+        environment_build_script(
+            str(job),
+            f"{sys.version_info.major}.{sys.version_info.minor}",
+            {name: metadata.version(name) for name in ("dill", "cloudpickle")},
+        )
+    )
+    built = subprocess.run(
+        ["bash", str(script)],
+        env={"HOME": str(seed), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert built.returncode == 0, (
+        "the environment bootstrap failed, so no test that runs a job over "
+        f"SSH can run:\n{built.stdout}"
+    )
+    tools = seed / "work" / "tools"
+
+    def provision(work_dir) -> str:
+        work = pathlib.Path(work_dir)
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "tools").symlink_to(tools, target_is_directory=True)
+        return str(work)
+
+    return provision

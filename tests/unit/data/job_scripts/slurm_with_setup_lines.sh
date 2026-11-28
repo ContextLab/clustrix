@@ -13,14 +13,13 @@ export OMP_NUM_THREADS=4
 echo hello
 cd /remote/job
 export CLUSTRIX_RESULT_KEY=$(cat /remote/job/.clustrix_result_key 2>/dev/null || true)
-. /opt/conda/etc/profile.d/conda.sh
 # Two-venv approach for cross-version compatibility
 # VENV1: Serialization/deserialization with compatible Python
 # VENV2: Function execution with proper environment
 
 # Step 1: Use VENV1 to deserialize function data
-# Using conda environment clustrix_venv1_abc123
-conda run -n clustrix_venv1_abc123 python -c "
+. /remote/job/venv1_serialization/bin/activate || exit 1
+python -c "
 import os as _os
 _CLUSTRIX_KEY = _os.environ.pop('CLUSTRIX_RESULT_KEY', '')
 import pickle
@@ -90,9 +89,9 @@ except Exception as e:
 _clustrix_rc=$?; [ "$_clustrix_rc" -eq 0 ] || exit "$_clustrix_rc"
 
 # Step 2: Use VENV2 to execute the function
-# No deactivation needed for conda run
-# Using conda environment clustrix_venv2_abc123
-conda run -n clustrix_venv2_abc123 python -c "
+deactivate
+. /remote/job/venv2_execution/bin/activate || exit 1
+/remote/job/venv2_execution/bin/python -c "
 import os as _os
 _CLUSTRIX_KEY = _os.environ.pop('CLUSTRIX_RESULT_KEY', '')
 import pickle
@@ -178,9 +177,9 @@ except Exception as e:
 _clustrix_rc=$?; [ "$_clustrix_rc" -eq 0 ] || exit "$_clustrix_rc"
 
 # Step 3: Use VENV1 to serialize the result
-# No deactivation needed for conda run
-# Using conda environment clustrix_venv1_abc123
-conda run -n clustrix_venv1_abc123 python -c "
+deactivate
+. /remote/job/venv1_serialization/bin/activate || exit 1
+python -c "
 import os as _os
 _CLUSTRIX_KEY = _os.environ.pop('CLUSTRIX_RESULT_KEY', '')
 import pickle

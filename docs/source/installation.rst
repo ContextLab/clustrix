@@ -26,10 +26,10 @@ Requirements
 ------------
 
 - **Python 3.10 to 3.13** locally (``requires-python = ">=3.10"``).
-- **The same Python minor version on the remote side**, or conda there so
-  that Clustrix can create it. A serialized function does not load under a
-  different minor version, and a mismatch is refused when the job is
-  submitted.
+- **No Python on the remote side.** For ``ssh`` and ``slurm`` Clustrix
+  downloads a CPython of your minor version and builds the job's environment
+  under ``remote_work_dir``; nothing installed there is used. The machine
+  must be Linux or macOS on x86_64 or arm64, with ``bash`` and ``tar``.
 - For remote backends: SSH access to the target machine, and the scheduler's
   own client tools (``sbatch``/``squeue``) present *on that machine*. Nothing
   scheduler-specific is needed locally.

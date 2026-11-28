@@ -19,7 +19,7 @@ from clustrix.executor import ClusterExecutor
 from tests.ssh_server import LocalSSHServer
 
 TABLE = "data/table.csv"
-ELSEWHERE = "/etc/hostname"
+ELSEWHERE = "/etc/hosts"  # present on Linux and on macOS
 NOT_A_PATH = "accuracy/loss"  # has a slash, names nothing
 
 
@@ -1318,6 +1318,11 @@ class TestNamesClustrixWritesItself:
         from clustrix.utils import create_job_script, is_reserved_job_directory_name
 
         config = ClusterConfig(cluster_type="ssh", remote_work_dir="/w")
+        # What a submission records once the job's environment is built.
+        config.venv_info = {
+            "venv1_path": "/w/envs/k/venv1_serialization",
+            "venv2_path": "/w/envs/k/venv2_execution",
+        }
         named = set()
         for cluster_type in ("ssh", "slurm"):
             script = create_job_script(

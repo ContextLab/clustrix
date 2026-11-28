@@ -523,16 +523,33 @@ host the variable is read from the environment a job would start in.
 
 .. warning::
 
-   How far this has been run. The SLURM path was run against a real scheduler
-   configured with two resources of type ``gpu``: the request is accepted,
-   two pieces run at a time, and pieces that overlap are given different
-   devices (``tests/real_world/test_gpu_requests_real.py``). Those resources
-   were placeholders, not graphics cards. **No computation has been run on a
-   real GPU through any of these paths**, and the counting of GPUs on an
-   ``ssh`` host and on a local machine has not been run on a machine that has
-   one. What was run there is the refusal when there is none, and the rules
-   for ``CUDA_VISIBLE_DEVICES`` against the text ``nvidia-smi`` prints.
-   Check ``CUDA_VISIBLE_DEVICES`` in your first job.
+   How far this has been run. The output is in
+   ``docs/evidence/usecase-matrix.txt``.
+
+   On an ``ssh`` host with eight RTX A6000s, 24 of 24 cases returned the
+   correct answer. A function with ``gpus=1`` computed on ``NVIDIA RTX
+   A6000`` with PyTorch ``2.15.0+cu132``, and a divided loop with ``gpus=1``
+   ran as 4 pieces whose ``CUDA_VISIBLE_DEVICES`` were ``0``, ``1``, ``2``
+   and ``3``.
+
+   On a GPU partition of a university SLURM cluster, 24 of 24 cases returned
+   the correct answer. The computation ran on ``NVIDIA A100 80GB PCIe MIG
+   3g.40gb``. The 4 pieces of the divided loop were separate jobs; between
+   them they reported two different MIG device ids, three reporting the
+   same one.
+
+   The SLURM path was also run against a scheduler configured with two
+   placeholder resources of type ``gpu``, which are not graphics cards: the
+   request is accepted, two pieces run at a time, and pieces that overlap
+   are given different devices
+   (``tests/real_world/test_gpu_requests_real.py``).
+
+   **Not run:** the counting of GPUs on a local machine that has them
+   (``cluster_type="local"``), where what was run is the refusal when there
+   is none and the rules for ``CUDA_VISIBLE_DEVICES`` against the text
+   ``nvidia-smi`` prints; more than one GPU per job (``gpus=2`` or more);
+   and any HuggingFace GPU flavor. Check ``CUDA_VISIBLE_DEVICES`` in your
+   first job.
 
 Random state on a GPU is outside what the run-time checks can see; seed it
 per iteration, as with any generator.
@@ -565,8 +582,8 @@ Not available
 -------------
 
 * SLURM job arrays.
-* Dividing work across GPUs. ``auto_gpu_parallel`` is accepted, warns, and
-  does nothing, and no GPU path has been verified on real hardware.
+* ``auto_gpu_parallel``. It is accepted, warns, and does nothing. What
+  ``gpus=N`` has and has not been run on is in the warning above.
 * The keyword protocol of earlier releases (a function accepting
   ``_chunk_range_<var>`` or ``_parallel_<var>`` and returning a list of
   per-chunk results) and the module ``clustrix.loop_analysis``. Both were

@@ -181,6 +181,14 @@ class TestEnvironmentInfo:
             assert isinstance(version, str)
 
 
+#: What a submission records on the configuration once the job's
+#: environment is built; a job script is generated only after that.
+BUILT_ENVIRONMENT = {
+    "venv1_path": "/scratch/test/envs/k/venv1_serialization",
+    "venv2_path": "/scratch/test/envs/k/venv2_execution",
+}
+
+
 class TestScriptGeneration:
     """Test job script generation."""
 
@@ -188,11 +196,11 @@ class TestScriptGeneration:
         """Test SLURM script generation with detailed validation."""
         config = ClusterConfig(
             remote_work_dir="/scratch/test",
-            python_executable="python3",
             module_loads=["python/3.9", "cuda/11.2"],
             environment_variables={"TEST_VAR": "value"},
             pre_execution_commands=["export CUSTOM_PATH=/opt/custom"],
         )
+        config.venv_info = dict(BUILT_ENVIRONMENT)
 
         job_config = {
             "cores": 8,
@@ -229,17 +237,16 @@ class TestScriptGeneration:
         # Check working directory
         assert "cd /scratch/test/jobs/job_123" in script
 
-        # Check Python execution
-        assert "python3 -c" in script or "python -c" in script
+        # The function runs in the environment built for the job
+        assert '/scratch/test/envs/k/venv2_execution/bin/python -c "' in script
         assert "import pickle" in script
         assert "function_data.pkl" in script
         assert "result.pkl" in script
 
     def test_create_job_script_ssh(self):
         """Test SSH script generation."""
-        config = ClusterConfig(
-            remote_work_dir="/home/user", python_executable="python3"
-        )
+        config = ClusterConfig(remote_work_dir="/home/user")
+        config.venv_info = dict(BUILT_ENVIRONMENT)
 
         job_config = {"cores": 2, "memory": "4GB", "time": "00:30:00"}
 
@@ -248,8 +255,7 @@ class TestScriptGeneration:
         # Check SSH script structure
         assert "#!/bin/bash" in script
         assert "cd /home/user/job_789" in script
-        # The current implementation uses inline Python or two-venv approach
-        assert "python3 -c" in script
+        assert '/scratch/test/envs/k/venv2_execution/bin/python -c "' in script
         assert "function_data.pkl" in script
         assert "result.pkl" in script
         assert "error.pkl" in script

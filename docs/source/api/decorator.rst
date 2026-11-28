@@ -28,9 +28,6 @@ Parameters
      - ``False`` runs the function as one unit; ``True`` or unset divides a
        loop when one qualifies. Default: ``auto_parallel`` (on). See
        :doc:`../parallel_loops`.
-   * - ``environment``
-     - Name of a conda environment that already exists on the cluster; the
-       function runs in it. Default: ``conda_env_name``.
    * - ``async_submit``
      - ``True`` returns an ``AsyncJobResult`` at once; call ``.get_result()``
        on it. Loop division and automatic input staging do not apply to an

@@ -598,9 +598,9 @@ def case_gpu_computation(decorate):
 
     The sum of squares below 100000 is an integer a float64 holds exactly,
     so the answer is compared with ``==``. The worker needs PyTorch with
-    CUDA: installed here (the local environment is mirrored), or in the
-    environment the target's ``_ENV`` variable names. Without it this is
-    reported as not established, not as a pass.
+    CUDA, and gets the packages installed here at the versions installed
+    here (the local environment is mirrored). Without it this is reported
+    as not established, not as a pass.
     """
     _needs_gpus()
 
@@ -770,8 +770,6 @@ def _configure_remote(
     )
     if _setting(target, "PARTITION"):
         settings["default_partition"] = _setting(target, "PARTITION")
-    if _setting(target, "ENV"):
-        settings["conda_env_name"] = _setting(target, "ENV")
     configure(**settings)
     return host
 
@@ -807,7 +805,7 @@ def configure_gpu_secondary() -> str:
     return _configure_ssh("SSH_2")
 
 
-def _configure_hf(flavor: str) -> str:
+def _configure_hf(flavor: str, rents_gpu: bool = False) -> str:
     token = hf_token()
     if not token:
         raise RuntimeError("no HuggingFace token available (HF_TOKEN)")
@@ -817,6 +815,9 @@ def _configure_hf(flavor: str) -> str:
         hf_token=token,
         hf_namespace=namespace,
         hf_flavor=flavor,
+        # clustrix refuses a GPU flavor until told the cost is intended.
+        # Naming CLUSTRIX_TEST_HF_GPU_FLAVOR is that statement here.
+        hf_allow_gpu_flavors=rents_gpu,
         hf_job_timeout="20m",
         auto_parallel=False,
     )
@@ -836,7 +837,7 @@ def configure_hf_gpu() -> str:
             "CLUSTRIX_TEST_HF_GPU_FLAVOR is not set; this target rents GPU "
             "hardware and runs only when told which (e.g. t4-small)"
         )
-    where = _configure_hf(flavor)
+    where = _configure_hf(flavor, rents_gpu=True)
     TARGET.update(kind="hf", gpus=1)
     return where
 
@@ -859,7 +860,6 @@ TARGETS = {
 
 _LOOK = {
     "who and where": 'echo "$(whoami)@$(hostname)"',
-    "python3": "python3 --version 2>&1 || echo 'no python3 on PATH'",
     "GPUs": (
         "nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader "
         "2>/dev/null || echo 'nvidia-smi: not available here'"
@@ -907,9 +907,8 @@ def check_target(key: str) -> Dict[str, Any]:
                     print(textwrap.indent(out.strip() or "(nothing)", "      "))
             here = "%d.%d" % sys.version_info[:2]
             print(
-                f"  this machine runs Python {here}; the worker must have the "
-                "same minor version (clustrix looks for one, and module_loads "
-                f"via CLUSTRIX_TEST_*_MODULES can supply it)"
+                f"  clustrix will download Python {here} there, into "
+                "remote_work_dir, for the job to run in"
             )
     except Exception as e:  # noqa: BLE001
         print(f"  FAIL  {type(e).__name__}: {_said(e)}")

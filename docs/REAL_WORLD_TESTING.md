@@ -200,11 +200,10 @@ a real SLURM cluster, and HuggingFace Jobs. One script does it,
 pip install -e ".[dev]"
 ```
 
-The Python here and on each cluster must be the same minor version; step 3
-tells you what each cluster has. For the GPU arithmetic case the worker
-needs PyTorch with CUDA: install `torch` here (your environment is mirrored
-onto the worker), or name an existing environment on the cluster with the
-`_ENV` setting.
+clustrix builds the job's Python environment on each cluster itself, at the
+minor version you run here. For the GPU arithmetic case the worker needs
+PyTorch with CUDA: install `torch` here (your environment is mirrored onto
+the worker).
 
 **2. Say where the clusters are.**
 
@@ -224,8 +223,8 @@ so it is in `known_hosts`; host keys are verified.
 python scripts/verify_cluster_usecases.py --check
 ```
 
-This connects to each target and prints who you are there, the Python it
-has, the GPUs `nvidia-smi` lists, the SLURM partitions with their gres, and
+This connects to each target and prints who you are there, the Python
+clustrix will download there, the GPUs `nvidia-smi` lists, the SLURM partitions with their gres, and
 which account the HuggingFace token belongs to. It submits nothing and
 costs nothing. Fix what it shows -- a partition name, a module to load, a
 GPU count -- in `~/.clustrix-test.env` and run it again.

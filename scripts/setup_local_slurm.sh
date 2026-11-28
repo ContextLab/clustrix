@@ -173,6 +173,15 @@ done
 echo "NodeName=$NODE Name=gpu File=/etc/slurm/placeholder-gpus/gpu[0-1]" \
     > /etc/slurm/gres.conf
 
+# slurmd loads a cgroup plugin at startup even though nothing above uses one.
+# Left to autodetect on a cgroup-v2 host it picks cgroup/v2, which asks
+# systemd over D-Bus for a scope and writes under /sys/fs/cgroup; a container
+# has no D-Bus and mounts that tree read-only, so slurmd exits with "Unable to
+# initialize cgroup plugin". cgroup/v1 touches nothing until a cgroup-based
+# plugin asks it to, and none is configured. (CgroupPlugin=disabled would say
+# this directly, but Ubuntu 24.04's SLURM 23.11 does not have it.)
+echo "CgroupPlugin=cgroup/v1" > /etc/slurm/cgroup.conf
+
 runuser -u slurm -- /usr/sbin/slurmdbd
 for _ in $(seq 30); do
     sacctmgr -n show cluster >/dev/null 2>&1 && break

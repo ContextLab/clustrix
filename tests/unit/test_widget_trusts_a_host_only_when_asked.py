@@ -32,7 +32,7 @@ def server(tmp_path):
 
 
 @pytest.fixture
-def widget(server, tmp_path):
+def widget(server, tmp_path, cluster_tools):
     """A widget filled in for ``server``, starting from a default config."""
     (tmp_path / "remote").mkdir(exist_ok=True)
     configure(**asdict(ClusterConfig()))
@@ -42,10 +42,9 @@ def widget(server, tmp_path):
     w.widgets["port"].value = server.port
     w.widgets["username"].value = "tester"
     w.widgets["password"].value = "s3cret"
-    w.widgets["home_dir"].value = str(tmp_path / "remote" / "jobs")
-    # The job runs with this interpreter, so no environment is built.
+    w.widgets["home_dir"].value = cluster_tools(tmp_path / "remote" / "jobs")
+    # Only what the test job imports is installed in its environment.
     w.widgets["clone_env"].value = False
-    w.widgets["python_executable"].value = sys.executable
     yield w
     configure(**asdict(ClusterConfig()))
 

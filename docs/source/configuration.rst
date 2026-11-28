@@ -546,115 +546,11 @@ Paths and the remote environment
        subdirectory is the only thing ``DataPackage.delete`` clears out
        locally -- never the cache directory above it, and never the originals
        you packaged.
-   * - ``python_executable``
-     - ``"python"``
-     - The remote interpreter the job's environments are built from. The
-       default, ``"python"``, means "not chosen": many systems have no
-       ``python``, only ``python3``, so clustrix looks on the remote host for
-       an interpreter of this session's Python minor version. Any other
-       value -- a command such as ``python3.12`` or an absolute path -- is
-       used as given and nothing else is looked for: both virtualenvs of the
-       default (two-venv) path are created by it, as is the single venv with
-       ``use_two_venv=False``. It must run on the remote host and be the
-       same minor version as the Python you submit from; on the default
-       path a job is otherwise refused at submission, with a message that
-       names the setting or the two versions (the single-venv path takes
-       the value as given and does not check it). Two
-       cases where it does **not** choose the build interpreter: on a host
-       where clustrix finds conda, the environments are conda environments
-       created at your Python version; and when you name an existing
-       environment (``conda_env_name`` / ``@cluster(environment=...)``),
-       it is the interpreter invoked *inside* that environment. If a probe
-       cannot be run at all -- a dropped SSH transport, a closed session --
-       clustrix raises saying so, rather than reporting that the remote host
-       has no matching interpreter: that would be a claim about a machine
-       clustrix never managed to ask.
-   * - ``package_manager``
-     - ``"pip"``
-     - How the environment on the cluster is built: ``"pip"``, ``"uv"``,
-       ``"conda"``, or ``"auto"`` (uv if the *cluster* has it, else pip).
-       What is installed on the submitting machine plays no part. ``"uv"``
-       where the cluster has no uv is an error. ``"conda"`` needs
-       ``use_two_venv=True`` (the default).
-   * - ``conda_env_name``
-     - ``None``
-     - Names a conda environment that **already exists on the cluster**. The
-       job's function is then executed there, with ``conda run -n <name>``:
-       the name replaces the *execution* environment clustrix would otherwise
-       replicate from your local one, and takes precedence over that
-       replication. Clustrix's own serialization environment (VENV1 in
-       :ref:`two-venv`) is never replaced. ``@cluster(environment=...)`` is
-       the per-call spelling and wins over this field.
-
-       Because a batch job runs under a non-login shell, conda is not
-       initialised there, so the generated script makes ``conda`` usable
-       first. A conda that already works -- one your site puts on ``PATH``,
-       or one a ``module load`` in ``module_loads`` brings in -- is used as
-       it stands and nothing is sourced over it. Otherwise the script uses
-       the location measured over SSH when environment replication ran, and
-       failing that searches, in order, ``$CONDA_PREFIX``, ``conda info
-       --base``, ``~/miniconda3``, ``~/anaconda3``, ``~/miniforge3``,
-       ``/opt/conda``, ``/usr/local/miniconda3`` and
-       ``/usr/local/anaconda3``. A site that keeps conda somewhere else, or
-       behind a module, is not discoverable by that search: put its
-       initialisation in ``module_loads`` or ``pre_execution_commands``,
-       which run earlier in the same script. If none of it works the job
-       stops with a message naming the environment and the places searched,
-       rather than with ``conda: command not found``.
-
-       With ``use_two_venv=False`` -- the combination this field is really
-       for -- clustrix no longer replicates your local environment onto the
-       cluster before the job. The generated script never activates what that
-       replication builds, so building it only made every submission slower.
-       With ``use_two_venv=True`` the replication still runs, because
-       clustrix's serialization environment comes out of it; the job logs a
-       warning saying the execution half of it was built for nothing.
-
-       **What counts as a name.** conda's rules, not clustrix's: no ``/``, no
-       whitespace, no ``:`` and no ``#``. Non-ASCII names such as
-       ``análisis`` or ``环境`` are fine, as are ``env(1)``, ``my~env`` and
-       ``a&b``. Four more characters are refused than conda refuses --
-       ``'``, ``"``, ``$``, ``\`` and a backtick -- because the name is
-       written into the generated shell script. A leading ``-`` is refused
-       (it would parse as an option to ``conda run``), and so is anything
-       longer than 255 characters.
-
-       **The environment has to be on your Python minor version.** dill and
-       cloudpickle embed CPython bytecode, and that bytecode cannot be loaded
-       by a different minor version -- a function pickled under 3.12 and
-       opened under 3.11 fails inside the unpickler with an error that names
-       neither the environment nor the version. Clustrix pins the
-       environments it builds itself, but it cannot see inside one you named,
-       and it does not know where conda is on the compute node until the job
-       gets there. So the generated script asks: before anything else runs,
-       it compares the environment's ``sys.version_info[:2]`` with the
-       submitting interpreter's and stops the job with a message naming both
-       versions if they differ. Point ``conda_env_name`` at an environment
-       built on the same minor version you submit from, or submit from a
-       matching one.
-
-       **Prefix environments are not supported.** conda can address an
-       environment by path with ``conda run -p /path/to/env``; clustrix only
-       ever emits ``-n``, so a path here is refused when you set it rather
-       than accepted and then failed on the compute node with the job already
-       queued. Give the name ``conda env list`` shows.
-
-       This field was accepted and never used before clustrix honoured it
-       (`#164 <https://github.com/ContextLab/clustrix/issues/164>`_), so a
-       value left in an old ``clustrix.yml`` changes behaviour now. The first
-       job that uses it logs a warning saying so. Passing
-       ``@cluster(environment=...)`` explicitly is a decision made today and
-       is not announced, even when it names the same environment as the
-       field.
-   * - ``use_two_venv``
-     - ``True``
-     - Build the two-environment layout described in :ref:`two-venv`. Turning
-       it off gives you one venv containing **only** dill and cloudpickle --
-       your packages are not mirrored.
    * - ``venv_setup_timeout``
      - ``300``
      - Seconds allowed for building the remote environment. Exceeding it
-       raises ``TimeoutError``.
+       raises ``TimeoutError``. The first build on a host downloads uv and a
+       CPython as well as the packages; see :ref:`two-venv`.
    * - ``replicate_local_environment``
      - ``True``
      - ``True``: mirror every installed ``name==version`` into the remote
@@ -664,8 +560,10 @@ Paths and the remote environment
        plus ``cluster_packages``.
    * - ``excluded_packages``
      - ``[]``
-     - Names to leave out of that mirror. The documented escape hatch for a
-       platform-specific wheel that cannot install on the cluster.
+     - Names to leave out of that mirror. A package that cannot be
+       installed on the cluster is skipped and named in a warning without
+       this (see :ref:`two-venv`); listing it here leaves it out before the
+       install is tried.
    * - ``cluster_packages``
      - ``[]``
      - Extra installs for VENV2. Either a string (``"torch"``,
@@ -674,7 +572,8 @@ Paths and the remote environment
        and the ``package`` key).
    * - ``venv_post_install_commands``
      - ``[]``
-     - Commands run inside VENV2 after installs finish.
+     - Commands run with VENV2 activated after installs finish. One that
+       fails fails the build.
    * - ``module_loads``
      - ``[]``
      - ``module load <name>`` lines. Pasted unquoted, therefore validated.
@@ -695,8 +594,14 @@ Paths and the remote environment
      - ``[]``
      - Raw shell lines emitted before execution. Not validated, not quoted.
 
-All three of the last group also affect the *single-venv* setup path, which
-shares ``environment_setup_lines``.
+``conda_env_name``, ``python_executable``, ``package_manager`` and
+``use_two_venv`` are not fields. Each chose something on the cluster to run a
+job with, or a way to build there, and clustrix now always builds the
+environment itself (:ref:`two-venv`). ``configure(<name>=...)`` and a
+configuration file that sets one raise ``ValueError`` naming the setting, and
+``ClusterConfig(<name>=...)`` raises ``TypeError``. A file or profile saved by
+an earlier version, which holds all four at their old defaults (``None``,
+``"python"``, ``"pip"``, ``True``), loads; the four keys are dropped.
 
 .. code-block:: python
 
@@ -892,9 +797,8 @@ listed here so you do not tune something that cannot change anything.
 ============================  ===========================================
 Field                         Status
 ============================  ===========================================
-``gpu_detection_enabled``     Not read; warns when set. GPU detection runs
-                              unconditionally inside
-                              ``enhanced_setup_two_venv_environment``.
+``gpu_detection_enabled``     Not read; warns when set. Nothing probes the
+                              cluster for GPUs when an environment is built.
 ``auto_gpu_packages``         Not read; warns when set.
 ``cuda_version_preference``   Not read; warns when set.
 ``gpu_memory_fraction``       Not read; warns when set.

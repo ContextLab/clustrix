@@ -31,6 +31,13 @@ SUBMIT_METHODS = [
 
 JOB_CONFIG = {"cores": 4, "memory": "8GB", "time": "01:00:00"}
 
+#: What a submission records on the configuration once the environment is
+#: built; a job script is generated only after that.
+BUILT_ENVIRONMENT = {
+    "venv1_path": "/scratch/x/envs/k/venv1_serialization",
+    "venv2_path": "/scratch/x/envs/k/venv2_execution",
+}
+
 
 @pytest.mark.parametrize("method_name", SUBMIT_METHODS)
 def test_every_scheduler_sets_up_its_environment(method_name):
@@ -43,13 +50,14 @@ def test_every_scheduler_sets_up_its_environment(method_name):
 def test_no_scheduler_carries_its_own_copy_of_the_venv_setup(method_name):
     """The two-venv block lived in some submit methods and was missing from others."""
     source = inspect.getsource(getattr(SchedulerManager, method_name))
-    assert "enhanced_setup_two_venv_environment" not in source
-    assert "setup_remote_environment(" not in source
+    assert "setup_two_venv_environment(" not in source
+    assert "environment_build_script(" not in source
 
 
 @pytest.mark.parametrize("cluster_type", ["slurm", "ssh"])
 def test_generated_script_runs_the_shared_execution_block(cluster_type):
     config = ClusterConfig(cluster_type=cluster_type, remote_work_dir="/scratch/x")
+    config.venv_info = dict(BUILT_ENVIRONMENT)
     script = create_job_script(
         cluster_type=cluster_type,
         job_config=JOB_CONFIG,
@@ -57,8 +65,9 @@ def test_generated_script_runs_the_shared_execution_block(cluster_type):
         config=config,
     )
 
-    # The venv the (now shared) environment setup builds.
-    assert ". venv/bin/activate" in script
+    # The environments the (now shared) environment setup builds.
+    assert ". /scratch/x/envs/k/venv1_serialization/bin/activate || exit 1" in script
+    assert '/scratch/x/envs/k/venv2_execution/bin/python -c "' in script
     # The result signing the caller verifies before unpickling.
     assert "result.pkl.hmac" in script
     assert "CLUSTRIX_RESULT_KEY" in script
@@ -68,6 +77,7 @@ def test_generated_script_runs_the_shared_execution_block(cluster_type):
 
 def test_ssh_and_slurm_scripts_execute_identically():
     config = ClusterConfig(remote_work_dir="/scratch/x")
+    config.venv_info = dict(BUILT_ENVIRONMENT)
     scripts = {}
     for cluster_type in ("ssh", "slurm"):
         config.cluster_type = cluster_type

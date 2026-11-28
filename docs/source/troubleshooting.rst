@@ -198,8 +198,10 @@ Only the return value comes back. See :doc:`input_files`.
 
 **The first job on a host takes much longer than later ones**
 
-It builds the Python environment there. Later jobs with the same requirements
-reuse it. ``configure(replicate_local_environment=False)`` builds a smaller
+It downloads uv and a CPython into ``<remote_work_dir>/tools/`` and builds the
+Python environment there. Later jobs with the same requirements reuse it, and
+a different environment on the same host reuses the downloads.
+``configure(replicate_local_environment=False)`` builds a smaller
 environment from only the packages the job was found to need.
 
 When the answer looks wrong rather than missing

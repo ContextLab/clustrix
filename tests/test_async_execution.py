@@ -308,7 +308,7 @@ class TestAsyncOverSSH:
     """The same handle, with the job on the far side of a real connection."""
 
     @pytest.fixture
-    def ssh_cluster(self, tmp_path):
+    def ssh_cluster(self, tmp_path, cluster_tools):
         remote = tmp_path / "remote"
         remote.mkdir()
         with LocalSSHServer(root=str(remote), password="s3cret") as server:
@@ -319,9 +319,8 @@ class TestAsyncOverSSH:
                 username="tester",
                 password="s3cret",
                 ssh_host_key_policy="auto_add",
-                remote_work_dir=str(remote / "jobs"),
+                remote_work_dir=cluster_tools(remote / "jobs"),
                 replicate_local_environment=False,
-                python_executable=sys.executable,
             )
             yield server
 

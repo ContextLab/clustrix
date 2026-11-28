@@ -70,7 +70,6 @@ from clustrix.utils import (
     _distribution_import_names,
     _dumps_by_value,
     get_environment_info,
-    resolve_remote_python,
 )
 from tests.ssh_server import LocalSSHServer
 
@@ -179,7 +178,10 @@ def test_output_on_stderr_does_not_make_a_running_job_failed(connection):
     remote_dir, entry = _ssh_job(connection, "job-2", "echo warning >&2; sleep 30")
     manager = SchedulerStatusManager(connection.config, connection)
     try:
-        assert _wait_for(lambda: (remote_dir / "job.err").read_text() != "")
+        # The file appears when the backgrounded shell opens its
+        # redirection, which can be after the launch command has returned.
+        job_err = remote_dir / "job.err"
+        assert _wait_for(lambda: job_err.exists() and job_err.read_text() != "")
         assert manager.check_job_status("job-2", {"job-2": entry}) == "running"
     finally:
         connection.execute_remote_command(
@@ -593,35 +595,6 @@ def test_a_readable_distribution_is_read_without_a_word(tmp_path, caplog):
         assert _distribution_import_names(dist) == ["goodmeta"]
 
     assert caplog.records == []
-
-
-def test_a_transport_failure_is_not_reported_as_a_missing_interpreter(connection):
-    """The message told the user to go and install Python on the wrong machine.
-
-    ``resolve_remote_python`` probes for ``pythonX.Y`` with ``command -v``. When
-    that probe raised, it answered ``False`` -- indistinguishable from "the
-    interpreter is not installed" -- and fell through to a ``RuntimeError``
-    stating flatly that there is no matching interpreter on the remote host
-    and listing what is there instead. Every word of that is a claim about a
-    machine clustrix never managed to ask.
-
-    The trigger is a real closed transport on the real in-process SSH server:
-    ``exec_command`` on it really raises.
-    """
-    config = connection.config
-    client = connection.ssh_client
-    client.close()
-
-    with pytest.raises(RuntimeError) as raised:
-        resolve_remote_python(client, config)
-
-    message = str(raised.value)
-    assert "not evidence that" in message, message
-    assert "failure of the connection" in message, message
-    assert "No python" not in message, (
-        "a dead transport still produced the confident claim that the remote "
-        "host has no matching interpreter: " + message
-    )
 
 
 # ---------------------------------------------------------------------------

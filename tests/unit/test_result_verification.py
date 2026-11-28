@@ -140,7 +140,7 @@ class TestJobScriptEmitsTheSignature:
     def test_stage_three_writes_a_signature_file(self):
         from clustrix.utils import generate_two_venv_execution_commands
 
-        script = "\n".join(generate_two_venv_execution_commands("/j", "e1", "e2"))
+        script = "\n".join(generate_two_venv_execution_commands("/e/venv1", "/e/venv2"))
         assert "result.pkl.hmac" in script
         assert "CLUSTRIX_RESULT_KEY" in script
 
@@ -149,7 +149,7 @@ class TestJobScriptEmitsTheSignature:
         a tag that never matches what the caller downloads."""
         from clustrix.utils import generate_two_venv_execution_commands
 
-        script = "\n".join(generate_two_venv_execution_commands("/j", "e1", "e2"))
+        script = "\n".join(generate_two_venv_execution_commands("/e/venv1", "/e/venv2"))
         # Stage 3 used to rebuild the result and serialize it again, and this
         # asserted on that line. It now hands on the bytes stage 2 wrote
         # without loading them (the serialization environment has none of the
@@ -168,7 +168,7 @@ class TestJobScriptEmitsTheSignature:
         """A job that fails must not be a cheaper way in than one that works."""
         from clustrix.utils import generate_two_venv_execution_commands
 
-        script = "\n".join(generate_two_venv_execution_commands("/j", "e1", "e2"))
+        script = "\n".join(generate_two_venv_execution_commands("/e/venv1", "/e/venv2"))
         assert "error.pkl.hmac" in script
         assert "_hmac.new(_CLUSTRIX_KEY.encode(), _blob, _hashlib.sha256)" in script
 
@@ -176,7 +176,7 @@ class TestJobScriptEmitsTheSignature:
         """Anything running in the job could otherwise forge a result."""
         from clustrix.utils import generate_two_venv_execution_commands
 
-        script = "\n".join(generate_two_venv_execution_commands("/j", "e1", "e2"))
+        script = "\n".join(generate_two_venv_execution_commands("/e/venv1", "/e/venv2"))
         assert "_os.environ.pop('CLUSTRIX_RESULT_KEY', '')" in script
         assert "environ.get('CLUSTRIX_RESULT_KEY'" not in script
 

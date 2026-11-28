@@ -1,0 +1,527 @@
+"""An ssh or slurm job runs in an environment clustrix builds, from nothing.
+
+Every test here runs the real generated build script with a real ``bash``.
+The script really downloads the pinned uv from its GitHub release, uv really
+downloads a CPython, and the packages really come from PyPI, so these tests
+need the network and fail without it. The "host" is a temporary directory
+and a ``PATH`` holding the system directories only: no conda, no uv, and no
+Python of the version asked for is given to the script.
+
+One environment is built per module and shared by the assertions about it.
+"""
+
+import hashlib
+import os
+import pathlib
+import platform
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from importlib import metadata
+
+import pytest
+
+from clustrix.config import ClusterConfig
+from clustrix.executor_connections import ConnectionManager
+from clustrix.utils import (
+    UV_ARCHIVES,
+    UV_VERSION,
+    _ENV_READY_MARKER,
+    _environment_key,
+    _uv_archive_path,
+    environment_build_script,
+    fetch_uv_archive,
+    imported_distributions,
+    refuse_uninstallable_imports,
+    setup_two_venv_environment,
+)
+from tests.ssh_server import LocalSSHServer
+
+HERE = f"{sys.version_info.major}.{sys.version_info.minor}"
+
+#: A pin that cannot be installed on the machine running the tests: wheels
+#: for the other platform only, and no source distribution that builds here.
+UNINSTALLABLE_HERE = (
+    ("pyobjc-core", "11.0")
+    if platform.system() == "Linux"
+    else ("nvidia-cublas-cu12", "12.1.3.1")
+)
+UNINSTALLABLE_PIN = "==".join(UNINSTALLABLE_HERE)
+
+REQUIREMENTS = {
+    "dill": metadata.version("dill"),
+    "cloudpickle": metadata.version("cloudpickle"),
+    "six": "1.17.0",
+    UNINSTALLABLE_HERE[0]: UNINSTALLABLE_HERE[1],
+}
+
+#: What a bare account's PATH holds. Nothing clustrix installed, no conda.
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+#: Every program the build script names, apart from the two downloaders.
+SCRIPT_TOOLS = (
+    "bash",
+    "cat",
+    "cut",
+    "grep",
+    "gzip",
+    "mkdir",
+    "mv",
+    "rm",
+    "sed",
+    "sha256sum",
+    "shasum",
+    "tar",
+    "touch",
+    "uname",
+)
+
+
+class Host:
+    """A directory standing in for an account on a remote machine."""
+
+    def __init__(self, root, path=SYSTEM_PATH):
+        self.home = root / "home"
+        self.work = root / "home" / "clustrix-work"
+        self.job = self.work / "job_1"
+        self.job.mkdir(parents=True)
+        self.path = path
+
+    def build(self, requirements, config=None):
+        script = self.job / "clustrix_env_setup.sh"
+        script.write_text(
+            environment_build_script(str(self.job), HERE, requirements, config)
+        )
+        done = subprocess.run(
+            ["bash", str(script)],
+            env={"HOME": str(self.home), "PATH": self.path},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        print(f"build exited {done.returncode}:\n{done.stdout}")
+        return done
+
+    def env_root(self, requirements, config=None):
+        return self.work / "envs" / _environment_key(HERE, requirements, config)
+
+    def python(self, requirements, venv, program):
+        interpreter = self.env_root(requirements) / venv / "bin" / "python"
+        done = subprocess.run(
+            [str(interpreter), "-c", program],
+            env={"HOME": str(self.home), "PATH": self.path},
+            capture_output=True,
+            text=True,
+        )
+        print(f"{venv}: {program!r} -> {done.stdout!r} {done.stderr!r}")
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    """One environment, built once from an empty work directory."""
+    host = Host(tmp_path_factory.mktemp("host"))
+    host.first_build = host.build(REQUIREMENTS)
+    return host
+
+
+def test_the_build_succeeds_on_a_host_with_nothing_installed(built):
+    assert built.first_build.returncode == 0
+    assert (built.env_root(REQUIREMENTS) / _ENV_READY_MARKER).is_file()
+
+
+@pytest.mark.parametrize("venv", ["venv1_serialization", "venv2_execution"])
+def test_both_environments_run_this_interpreters_minor_version(built, venv):
+    version = built.python(
+        REQUIREMENTS, venv, "import sys; print('%d.%d' % sys.version_info[:2])"
+    )
+    assert version == HERE
+
+
+@pytest.mark.parametrize("venv", ["venv1_serialization", "venv2_execution"])
+def test_the_interpreter_is_one_clustrix_downloaded_into_the_work_directory(
+    built, venv
+):
+    base = built.python(REQUIREMENTS, venv, "import sys; print(sys.base_prefix)")
+    assert os.path.realpath(base).startswith(
+        os.path.realpath(built.work / "tools" / "python") + os.sep
+    )
+
+
+@pytest.mark.parametrize("venv", ["venv1_serialization", "venv2_execution"])
+def test_the_serializers_are_installed_at_this_machines_versions(built, venv):
+    found = built.python(
+        REQUIREMENTS,
+        venv,
+        "from importlib.metadata import version; "
+        "print(version('dill'), version('cloudpickle'))",
+    )
+    assert found == f"{REQUIREMENTS['dill']} {REQUIREMENTS['cloudpickle']}"
+
+
+def test_a_pinned_package_is_installed_at_the_pinned_version(built):
+    found = built.python(
+        REQUIREMENTS,
+        "venv2_execution",
+        "from importlib.metadata import version; print(version('six'))",
+    )
+    assert found == "1.17.0"
+
+
+def test_the_serialization_environment_holds_no_user_package(built):
+    found = built.python(
+        REQUIREMENTS,
+        "venv1_serialization",
+        "import importlib.util; print(importlib.util.find_spec('six'))",
+    )
+    assert found == "None"
+
+
+def test_a_package_that_cannot_be_installed_is_skipped_and_named(built):
+    lines = built.first_build.stdout.splitlines()
+    assert f"clustrix-skipped-package {UNINSTALLABLE_PIN}" in lines
+    assert "clustrix-skipped-package six==1.17.0" not in lines
+    recorded = (built.env_root(REQUIREMENTS) / ".clustrix_skipped").read_text()
+    assert recorded.splitlines() == [UNINSTALLABLE_PIN]
+
+
+def test_nothing_is_written_outside_the_work_directory(built):
+    """The account's home holds the work directory and nothing else: no
+    ``~/.cache/uv``, no ``~/.local/bin/python3.x``, no ``~/.local/share/uv``."""
+    assert os.listdir(built.home) == [built.work.name]
+    assert sorted(os.listdir(built.work)) == ["envs", "job_1", "tools"]
+    assert (built.work / "tools" / f"uv-{UV_VERSION}" / "uv").is_file()
+
+
+def test_a_second_build_reuses_the_environment_and_repeats_what_was_skipped(built):
+    marker = built.env_root(REQUIREMENTS) / _ENV_READY_MARKER
+    before = marker.stat().st_mtime_ns
+    again = built.build(REQUIREMENTS)
+    lines = again.stdout.splitlines()
+    assert again.returncode == 0
+    assert "clustrix-environment-reused" in lines
+    assert f"clustrix-skipped-package {UNINSTALLABLE_PIN}" in lines
+    assert marker.stat().st_mtime_ns == before
+
+
+def test_excluding_the_package_installs_the_rest_as_one_set(built):
+    """``excluded_packages`` takes the pin out, so nothing is left to skip."""
+    config = ClusterConfig(excluded_packages=[UNINSTALLABLE_HERE[0]])
+    done = built.build(REQUIREMENTS, config)
+    assert done.returncode == 0
+    assert "clustrix-skipped-package" not in done.stdout
+    assert built.env_root(REQUIREMENTS, config) != built.env_root(REQUIREMENTS)
+
+
+def test_a_post_install_command_that_fails_leaves_no_environment_to_reuse(built):
+    """An environment is marked ready after everything that builds it, so a
+    build that stopped part-way is rebuilt by the next job and not reused."""
+    config = ClusterConfig(
+        excluded_packages=[UNINSTALLABLE_HERE[0]],
+        venv_post_install_commands=["echo post-install-ran", "exit 7"],
+    )
+    for _ in range(2):
+        done = built.build(REQUIREMENTS, config)
+        assert done.returncode == 7
+        assert "post-install-ran" in done.stdout
+        assert "clustrix-environment-reused" not in done.stdout
+        assert not (built.env_root(REQUIREMENTS, config) / _ENV_READY_MARKER).exists()
+
+
+def test_post_install_commands_run_in_the_execution_environment(built):
+    config = ClusterConfig(
+        excluded_packages=[UNINSTALLABLE_HERE[0]],
+        venv_post_install_commands=['python -c "import sys; print(sys.prefix)"'],
+    )
+    done = built.build(REQUIREMENTS, config)
+    assert done.returncode == 0
+    assert str(built.env_root(REQUIREMENTS, config) / "venv2_execution") in done.stdout
+
+
+# --------------------------------------------------------------------------
+# A skipped package is refused only when the job's own code imports it
+# --------------------------------------------------------------------------
+
+
+def test_a_job_that_imports_a_skipped_package_is_refused_by_name():
+    with pytest.raises(RuntimeError) as refused:
+        refuse_uninstallable_imports(
+            ["pyobjc-core==11.0", "appnope==0.1.4"], ["numpy", "pyobjc-core"]
+        )
+    print(refused.value)
+    assert "pyobjc-core==11.0" in str(refused.value)
+    assert "appnope" not in str(refused.value)
+
+
+def test_a_job_that_does_not_import_a_skipped_package_is_let_through():
+    refuse_uninstallable_imports(["appnope==0.1.4"], ["numpy", "dill"])
+    refuse_uninstallable_imports([], ["numpy"])
+
+
+def test_the_comparison_is_by_canonical_distribution_name():
+    with pytest.raises(RuntimeError, match="Typing_Extensions==4.0"):
+        refuse_uninstallable_imports(["Typing_Extensions==4.0"], ["typing-extensions"])
+
+
+def test_imported_distributions_are_the_ones_named_not_what_they_depend_on():
+    found = imported_distributions({"pytest", "os", "no_such_module_anywhere"})
+    print(found)
+    assert found == ["pytest"]
+    assert "pluggy" not in found
+
+
+# --------------------------------------------------------------------------
+# The uv archive is verified wherever it came from
+# --------------------------------------------------------------------------
+
+
+def this_hosts_archive():
+    machine = platform.machine()
+    return UV_ARCHIVES[(platform.system(), machine)][0]
+
+
+def test_an_archive_with_the_wrong_digest_is_deleted_and_not_used(tmp_path):
+    host = Host(tmp_path)
+    planted = host.work / "tools" / f"uv-{UV_VERSION}" / this_hosts_archive()
+    assert str(planted) == _uv_archive_path(str(host.job), this_hosts_archive())
+    planted.parent.mkdir(parents=True)
+    planted.write_bytes(b"not the archive clustrix pins")
+
+    done = host.build({"dill": REQUIREMENTS["dill"]})
+
+    assert done.returncode == 1
+    assert hashlib.sha256(b"not the archive clustrix pins").hexdigest() in done.stdout
+    assert "deleted and not used" in done.stdout
+    assert not planted.exists()
+    assert not (planted.parent / "uv").exists()
+    assert not (host.work / "envs").exists() or not any(
+        path.name == _ENV_READY_MARKER for path in (host.work / "envs").rglob("*")
+    )
+
+
+def test_fetching_an_archive_clustrix_does_not_pin_is_refused():
+    with pytest.raises(RuntimeError, match="not a uv archive clustrix pins"):
+        fetch_uv_archive("uv-i686-pc-windows-msvc.zip")
+
+
+@pytest.fixture
+def path_without_a_downloader(tmp_path):
+    """A PATH holding what the build script needs, but neither curl nor wget."""
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    for tool in SCRIPT_TOOLS:
+        found = shutil.which(tool, path=SYSTEM_PATH)
+        if found:
+            (directory / tool).symlink_to(found)
+    assert shutil.which("curl", path=str(directory)) is None
+    assert shutil.which("wget", path=str(directory)) is None
+    return str(directory)
+
+
+def test_a_host_that_cannot_download_uv_says_which_archive_it_needs(
+    tmp_path, path_without_a_downloader
+):
+    host = Host(tmp_path, path=path_without_a_downloader)
+    done = host.build({"dill": REQUIREMENTS["dill"]})
+    assert done.returncode == 75
+    assert f"clustrix-uv-needed {this_hosts_archive()}" in done.stdout.splitlines()
+
+
+def test_the_submitting_machine_uploads_uv_to_a_host_that_cannot_download_it(
+    tmp_path, path_without_a_downloader
+):
+    """Over real SSH and SFTP: the host has no curl and no wget, so this
+    machine downloads the archive, checks it, uploads it, and the build is run
+    again and finishes."""
+    root = tmp_path / "account"
+    job = root / "work" / "job_1"
+    job.mkdir(parents=True)
+    requirements = {
+        "dill": REQUIREMENTS["dill"],
+        "cloudpickle": REQUIREMENTS["cloudpickle"],
+    }
+    with LocalSSHServer(
+        root=str(root), password="pw", env={"PATH": path_without_a_downloader}
+    ) as server:
+        config = ClusterConfig(
+            cluster_type="ssh",
+            cluster_host=server.host,
+            cluster_port=server.port,
+            username="tester",
+            password="pw",
+            # The server's key is made per run, so it can never be known.
+            ssh_host_key_policy="auto_add",
+            remote_work_dir=str(root / "work"),
+        )
+        connection = ConnectionManager(config)
+        connection.setup_ssh_connection()
+        try:
+            layout = setup_two_venv_environment(
+                connection.ssh_client, str(job), requirements, config
+            )
+        finally:
+            connection.disconnect()
+
+    print(layout)
+    assert layout["environment_reused"] is False
+    assert layout["skipped_packages"] == []
+    assert layout["remote_python_version"] == HERE
+    uploaded = root / "work" / "tools" / f"uv-{UV_VERSION}" / this_hosts_archive()
+    assert (
+        hashlib.sha256(uploaded.read_bytes()).hexdigest()
+        == UV_ARCHIVES[(platform.system(), platform.machine())][1]
+    )
+    version = subprocess.run(
+        [layout["venv2_python"], "-c", "import dill; print(dill.__version__)"],
+        capture_output=True,
+        text=True,
+    )
+    assert version.stdout.strip() == REQUIREMENTS["dill"], version.stderr
+    assert sorted(os.listdir(root)) == ["work"]
+
+
+# --------------------------------------------------------------------------
+# A build that does not finish: failed, cut off, or out of time
+# --------------------------------------------------------------------------
+
+SERIALIZERS = {name: REQUIREMENTS[name] for name in ("dill", "cloudpickle")}
+
+
+@pytest.fixture
+def account(tmp_path, cluster_tools):
+    """A real connection to a real SSH server, and a job directory on it.
+
+    The uv and CPython downloads are the session's (``cluster_tools``); each
+    test still runs its own real build.
+    """
+    work = pathlib.Path(cluster_tools(tmp_path / "account" / "work"))
+    job = work / "job_1"
+    job.mkdir()
+    with LocalSSHServer(
+        root=str(tmp_path / "account"), password="pw", env={"PATH": SYSTEM_PATH}
+    ) as server:
+        config = ClusterConfig(
+            cluster_type="ssh",
+            cluster_host=server.host,
+            cluster_port=server.port,
+            username="tester",
+            password="pw",
+            # The server's key is made per run, so it can never be known.
+            ssh_host_key_policy="auto_add",
+            remote_work_dir=str(work),
+        )
+        connection = ConnectionManager(config)
+        connection.setup_ssh_connection()
+        try:
+            yield connection, config, job
+        finally:
+            connection.disconnect()
+
+
+def _still_running(needle):
+    """Process ids on this machine whose command line contains ``needle``."""
+    found = subprocess.run(["pgrep", "-f", needle], capture_output=True, text=True)
+    return found.stdout.split()
+
+
+def _wait_until(predicate, seconds=60.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_a_build_that_fails_raises_with_the_end_of_what_it_printed(account):
+    """A serializer pinned at a version PyPI does not have: uv really fails,
+    and what it said is in the error."""
+    connection, config, job = account
+    requirements = dict(SERIALIZERS, dill="0.0.0.dev999")
+
+    with pytest.raises(RuntimeError) as failed:
+        setup_two_venv_environment(
+            connection.ssh_client, str(job), requirements, config
+        )
+
+    message = str(failed.value)
+    print(message)
+    assert message.startswith("Failed to setup two-venv environment.")
+    assert f"{job}/clustrix_env_setup.sh" in message
+    assert "dill==0.0.0.dev999" in message.split("ended with:\n", 1)[1]
+    env_root = job.parent / "envs" / _environment_key(HERE, requirements, config)
+    assert not (env_root / _ENV_READY_MARKER).exists()
+
+
+def test_a_connection_lost_during_the_build_is_not_reported_as_a_failed_build(
+    account, tmp_path
+):
+    """The transport is really closed while the build script is really
+    running. Nothing is known about how the build would have ended, and the
+    error says that rather than "Failed to setup"."""
+    connection, config, job = account
+    started = tmp_path / "post-install-started"
+    config.venv_post_install_commands = [f"touch {started}; sleep 30"]
+    raised = []
+
+    def build():
+        try:
+            setup_two_venv_environment(
+                connection.ssh_client, str(job), dict(SERIALIZERS), config
+            )
+        except BaseException as error:
+            raised.append(error)
+
+    worker = threading.Thread(target=build)
+    worker.start()
+    try:
+        assert _wait_until(started.exists), "the build never reached post-install"
+        connection.ssh_client.get_transport().close()
+    finally:
+        worker.join(timeout=30)
+
+    assert not worker.is_alive()
+    (error,) = raised
+    print(repr(error))
+    assert isinstance(error, ConnectionError)
+    assert "failure of the connection, not of the build" in str(error)
+    assert "Failed to setup" not in str(error)
+
+
+def test_a_build_that_outlasts_the_timeout_is_stopped_on_the_host(account, tmp_path):
+    """``venv_setup_timeout`` is three seconds and a post-install command
+    takes thirty. The submission raises naming the setting, and nothing of
+    the build is left running on the host, where it would hold the
+    environment's lock against the next job."""
+    connection, config, job = account
+    config.venv_setup_timeout = 3
+    config.venv_post_install_commands = [
+        f'python -c "import time; time.sleep(30)" {tmp_path}/post-install'
+    ]
+    began = time.monotonic()
+
+    with pytest.raises(TimeoutError) as timed_out:
+        setup_two_venv_environment(
+            connection.ssh_client, str(job), dict(SERIALIZERS), config
+        )
+
+    took = time.monotonic() - began
+    message = str(timed_out.value)
+    print(f"after {took:.1f}s: {message}")
+    assert took < 15
+    assert "venv_setup_timeout (3s)" in message
+    assert "the build was stopped" in message
+    assert "The build's last output:" in message
+    assert _wait_until(
+        lambda: not _still_running(str(tmp_path)), seconds=10
+    ), f"still running on the host: {_still_running(str(tmp_path))}"
+    # The lock is free: the same environment builds for the next job.
+    config.venv_setup_timeout = 300
+    config.venv_post_install_commands = []
+    layout = setup_two_venv_environment(
+        connection.ssh_client, str(job), dict(SERIALIZERS), config
+    )
+    assert layout["environment_reused"] is False

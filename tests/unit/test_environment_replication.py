@@ -13,13 +13,13 @@ import sys
 
 import pytest
 
+from clustrix.config import ClusterConfig
 from clustrix.utils import (
     _canonical_package_name,
-    _conda_env_ready_commands,
     _distribution_records,
-    _parse_conda_env_paths,
-    _select_remote_python,
+    _environment_key,
     _unreproducible_reason,
+    environment_build_script,
     get_environment_requirements,
     get_unreproducible_requirements,
     unreproducible_module_owners,
@@ -236,77 +236,128 @@ def test_egg_info_source_tree_is_reported_as_a_checkout(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# D8: remote Python minor-version skew must be refused
+# D8: the worker's Python is this one's minor version, and never the host's
 # --------------------------------------------------------------------------
 
-
-def test_matching_remote_python_is_selected():
-    probed = [("python3.11", "3.11"), ("python3", "3.11")]
-    assert _select_remote_python(probed, "3.11") == ("python3.11", "3.11")
+PINS = {"dill": "0.4.0", "cloudpickle": "3.1.1", "numpy": "2.1.0", "six": "1.17.0"}
 
 
-def test_matching_remote_python_is_preferred_over_an_earlier_candidate():
-    probed = [("python3.12", "3.12"), ("python3.9", "3.9")]
-    assert _select_remote_python(probed, "3.9") == ("python3.9", "3.9")
-
-
-def test_remote_python_minor_version_skew_is_refused():
-    """A 3.9 cluster cannot load a 3.12 payload; say so instead of trying."""
-    probed = [("python3.9", "3.9"), ("python3", "3.9")]
-    with pytest.raises(RuntimeError) as excinfo:
-        _select_remote_python(probed, "3.12")
-    message = str(excinfo.value)
-    assert "3.9" in message and "3.12" in message
-    assert "bytecode" in message
-
-
-def test_no_remote_python_at_all_is_refused():
-    with pytest.raises(RuntimeError) as excinfo:
-        _select_remote_python([], "3.11")
-    assert "No Python 3 interpreter" in str(excinfo.value)
-
-
-# --------------------------------------------------------------------------
-# D9: a half-built conda environment must not be cached as ready
-# --------------------------------------------------------------------------
-
-
-def test_conda_env_listing_is_parsed_into_prefixes():
-    listing = (
-        "# conda environments:\n"
-        "#\n"
-        "base                  *  /opt/conda\n"
-        "clustrix_venv1_py311_abc /opt/conda/envs/clustrix_venv1_py311_abc\n"
+def build_lines(python_version="3.11", requirements=None, config=None):
+    script = environment_build_script(
+        "/work/job_1", python_version, requirements or PINS, config
     )
-    assert _parse_conda_env_paths(listing) == {
-        "base": "/opt/conda",
-        "clustrix_venv1_py311_abc": "/opt/conda/envs/clustrix_venv1_py311_abc",
-    }
+    print(script)
+    return script.splitlines()
 
 
-def test_readiness_marker_is_stamped_per_environment():
-    commands = _conda_env_ready_commands(["env_one", "env_two"])
-    assert len(commands) == 2
-    for name, command in zip(["env_one", "env_two"], commands):
-        assert command.startswith(f"conda run -n {name} python -c ")
-        assert ".clustrix_ready" in command
-        assert "sys.prefix" in command
+@pytest.mark.parametrize("version", ["3.9", "3.11", "3.13"])
+def test_the_build_asks_for_exactly_the_submitting_minor_version(version):
+    """dill embeds CPython bytecode, which does not load across minor
+    versions, so both environments are created from the version asked for
+    and from no other."""
+    lines = build_lines(version)
+    created = [line for line in lines if '"$_cx_uv" venv ' in line]
+    assert len(created) == 2
+    assert all(f" --python {version} " in line for line in created)
+    assert f'"$_cx_uv" python install --quiet --no-bin {version}' in lines
+
+
+def test_the_build_uses_no_python_conda_or_uv_from_the_host():
+    lines = build_lines()
+    assert "export UV_PYTHON_PREFERENCE=only-managed" in lines
+    assert "export UV_NO_CONFIG=1" in lines
+    text = "\n".join(lines)
+    assert "conda" not in text
+    assert "command -v uv" not in text
+    assert "command -v python" not in text
+    assert " -m venv " not in text
+    # Every uv that runs is the one under the work directory.
+    for line in lines:
+        if " pip install " in line or " venv " in line or " python install " in line:
+            assert '"$_cx_uv"' in line, line
+    assert "_cx_uv_dir=/work/tools/uv-" in text
+
+
+def test_everything_uv_writes_is_kept_under_the_work_directory():
+    lines = build_lines()
+    assert "export UV_CACHE_DIR=/work/tools/uv-cache" in lines
+    assert "export UV_PYTHON_INSTALL_DIR=/work/tools/python" in lines
+
+
+def test_the_pins_are_installed_as_they_are():
+    """No package is swapped for a GPU build, and none is added: the
+    requirements file holds the caller's names at the caller's versions."""
+    lines = build_lines(requirements=dict(PINS, torch="2.5.1", tensorflow="2.18.0"))
+    start = lines.index(next(line for line in lines if "<<'CLUSTRIX_PINS'" in line))
+    end = lines.index("CLUSTRIX_PINS")
+    assert lines[start + 1 : end] == [
+        "numpy==2.1.0",
+        "six==1.17.0",
+        "tensorflow==2.18.0",
+        "torch==2.5.1",
+    ]
+    text = "\n".join(lines)
+    for added in ("cu118", "pytorch-cuda", "cudf", "cuml", "cugraph", "numba"):
+        assert added not in text
+
+
+# --------------------------------------------------------------------------
+# D9: a half-built environment must not be cached as ready
+# --------------------------------------------------------------------------
 
 
 def test_environment_setup_has_no_silent_install_failures():
-    """`pip install X || echo 'Failed to install X'` cached a broken environment."""
-    import inspect
+    """`pip install X || echo 'Failed to install X'` cached a broken
+    environment. Under ``set -e`` every install that is not the one
+    deliberate probe ends the build, and the marker is written after all
+    of them."""
+    config = ClusterConfig(
+        cluster_packages=["extra-one==1.0"],
+        venv_post_install_commands=["python -m extra_one.setup"],
+    )
+    lines = build_lines(config=config)
+    assert lines[0] == "set -e"
+    assert not any("Failed to install" in line for line in lines)
+    assert not any("Post-install command failed" in line for line in lines)
 
-    from clustrix import utils
+    marker = next(i for i, line in enumerate(lines) if line.startswith("touch "))
+    assert lines[marker].endswith("/.clustrix_ready")
+    work = [
+        i
+        for i, line in enumerate(lines)
+        if " pip install " in line or "extra_one.setup" in line
+    ]
+    assert work and max(work) < marker
+    # The only installs allowed to fail are the one-at-a-time probes, which
+    # record the pin they could not install, and the final resolve, which
+    # says so in a line the submitter reads.
+    tolerated = [line for line in lines if " pip install " in line and "||" in line]
+    assert len(tolerated) == 2
+    assert (
+        '--no-deps "$_cx_pin"' in tolerated[0] and ".clustrix_skipped" in tolerated[0]
+    )
+    assert tolerated[1].endswith("|| echo clustrix-dependencies-unresolved")
 
-    source = inspect.getsource(utils.setup_two_venv_environment)
-    assert "echo 'Failed to install" not in source, source
-    assert "echo 'Post-install command failed" not in source, source
-    # The readiness stamp must be the last thing appended, after every install.
-    stamp_at = source.index("_conda_env_ready_commands")
-    join_at = source.index('full_command = " && ".join(commands)')
-    assert stamp_at < join_at
-    assert "pip install" not in source[stamp_at:join_at]
+
+def test_what_the_environment_is_built_from_names_it():
+    """Same inputs, same environment; any input that changes what is
+    installed changes the name, so one is never reused for the other."""
+    base = _environment_key("3.11", PINS, ClusterConfig())
+    assert base == _environment_key("3.11", dict(PINS), ClusterConfig())
+    different = [
+        _environment_key("3.12", PINS, ClusterConfig()),
+        _environment_key("3.11", dict(PINS, six="1.16.0"), ClusterConfig()),
+        _environment_key("3.11", PINS, ClusterConfig(excluded_packages=["six"])),
+        _environment_key("3.11", PINS, ClusterConfig(cluster_packages=["x==1"])),
+        _environment_key(
+            "3.11", PINS, ClusterConfig(venv_post_install_commands=["true"])
+        ),
+        _environment_key(
+            "3.11", PINS, ClusterConfig(replicate_local_environment=False)
+        ),
+    ]
+    assert base not in different
+    assert len(set(different)) == len(different)
 
 
 # --------------------------------------------------------------------------

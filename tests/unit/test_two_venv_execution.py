@@ -36,11 +36,11 @@ def _stages(*args, **kwargs):
     return blocks
 
 
-CONDA = ("/remote/job", "clustrix_venv1_job", "clustrix_venv2_job")
-PLAIN = ("/remote/job", None, None)
+#: The two environments ``setup_two_venv_environment`` builds for a job.
+VENVS = ("/remote/envs/k/venv1_serialization", "/remote/envs/k/venv2_execution")
 
 
-@pytest.mark.parametrize("args", [CONDA, PLAIN], ids=["conda", "virtualenv"])
+@pytest.mark.parametrize("args", [VENVS], ids=["virtualenv"])
 class TestGeneratedStages:
     def test_there_are_exactly_three_stages(self, args):
         assert len(_stages(*args)) == 3
@@ -108,34 +108,40 @@ class TestGeneratedStages:
             assert f"error_{name}.pkl" in block
 
 
-class TestCondaVersusVirtualenv:
-    def test_conda_mode_runs_every_stage_through_conda_run(self):
-        lines = generate_two_venv_execution_commands(*CONDA)
+class TestWhichEnvironmentRunsWhichStage:
+    def test_no_stage_is_run_through_conda(self):
+        """Every stage runs in an environment clustrix built; none asks the
+        host for a conda."""
+        lines = generate_two_venv_execution_commands(*VENVS)
         invocations = [line for line in lines if line.endswith('python -c "')]
         assert len(invocations) == 3
-        assert all(line.startswith("conda run -n ") for line in invocations)
+        assert not any("conda" in line for line in lines)
 
-    def test_conda_mode_uses_venv1_for_stages_one_and_three(self):
+    def test_venv1_runs_stages_one_and_three_and_venv2_runs_the_function(self):
         """Serialization happens in VENV1; only execution happens in VENV2."""
-        lines = generate_two_venv_execution_commands(*CONDA)
+        lines = generate_two_venv_execution_commands(*VENVS)
+        activations = [line for line in lines if "bin/activate" in line]
+        assert activations == [
+            ". /remote/envs/k/venv1_serialization/bin/activate || exit 1",
+            ". /remote/envs/k/venv2_execution/bin/activate || exit 1",
+            ". /remote/envs/k/venv1_serialization/bin/activate || exit 1",
+        ]
         invocations = [line for line in lines if line.endswith('python -c "')]
-        assert "clustrix_venv1_job" in invocations[0]
-        assert "clustrix_venv2_job" in invocations[1]
-        assert "clustrix_venv1_job" in invocations[2]
+        assert invocations == [
+            'python -c "',
+            '/remote/envs/k/venv2_execution/bin/python -c "',
+            'python -c "',
+        ]
 
-    def test_virtualenv_mode_activates_the_right_environments(self):
-        lines = generate_two_venv_execution_commands(*PLAIN)
-        text = "\n".join(lines)
-        assert ". /remote/job/venv1_serialization/bin/activate" in text
-        assert "/remote/job/venv2_execution/bin/python -c " in text
-
-    def test_virtualenv_mode_deactivates_between_stages(self):
-        lines = generate_two_venv_execution_commands(*PLAIN)
+    def test_the_environments_are_deactivated_between_stages(self):
+        lines = generate_two_venv_execution_commands(*VENVS)
         assert lines.count("deactivate") == 2
 
-    def test_conda_mode_does_not_emit_deactivate(self):
-        """`conda run` does not leave an environment to deactivate."""
-        assert "deactivate" not in generate_two_venv_execution_commands(*CONDA)
+    def test_a_path_with_shell_syntax_in_it_is_quoted(self):
+        lines = generate_two_venv_execution_commands("/r/$(id)/v1", "/r/a b/v2")
+        text = "\n".join(lines)
+        assert ". '/r/$(id)/v1'/bin/activate" in text
+        assert "'/r/a b/v2'/bin/python -c " in text
 
 
 class TestEveryBackendRunsTheSameBody:
@@ -143,9 +149,9 @@ class TestEveryBackendRunsTheSameBody:
 
     PBS ended its script with ``python execute_function.py`` -- a file nothing
     in clustrix has ever created, so every PBS job died immediately. SGE
-    carried its own copy of the single-venv script, which meant it silently
-    missed the two-venv path, the conda sourcing and the result signing as
-    those were fixed on the SLURM one. Both backends have since been removed
+    carried its own copy of the script, which meant it silently missed the
+    two-venv path and the result signing as those were fixed on the SLURM
+    one. Both backends have since been removed
     (issues #140, #141) for never having been run against real hardware, so
     the invariant is asserted over the two remote backends that remain: only
     the directive header may differ between them.
@@ -153,17 +159,12 @@ class TestEveryBackendRunsTheSameBody:
 
     SCHEDULERS = ("slurm", "ssh")
 
-    def _script(self, scheduler, *, two_venv):
+    def _script(self, scheduler):
         from clustrix.config import ClusterConfig
         from clustrix.utils import create_job_script
 
         config = ClusterConfig(cluster_type=scheduler)
-        if two_venv:
-            config.venv_info = {
-                "conda_env1_name": "e1",
-                "conda_env2_name": "e2",
-                "conda_setup_prefix": ". /opt/conda/etc/profile.d/conda.sh",
-            }
+        config.venv_info = {"venv1_path": VENVS[0], "venv2_path": VENVS[1]}
         return create_job_script(
             scheduler,
             {"cores": 2, "memory": "8GB", "time": "01:00:00"},
@@ -173,27 +174,23 @@ class TestEveryBackendRunsTheSameBody:
 
     @pytest.mark.parametrize("scheduler", SCHEDULERS)
     def test_no_backend_runs_a_file_that_is_never_created(self, scheduler):
-        assert "execute_function.py" not in self._script(scheduler, two_venv=False)
+        assert "execute_function.py" not in self._script(scheduler)
 
     @pytest.mark.parametrize("scheduler", SCHEDULERS)
     def test_every_backend_reads_the_function_payload(self, scheduler):
-        assert "function_data.pkl" in self._script(scheduler, two_venv=False)
+        assert "function_data.pkl" in self._script(scheduler)
 
     @pytest.mark.parametrize("scheduler", SCHEDULERS)
-    def test_every_backend_uses_the_two_venv_path_when_available(self, scheduler):
-        script = self._script(scheduler, two_venv=True)
+    def test_every_backend_runs_through_the_two_environments(self, scheduler):
+        script = self._script(scheduler)
         assert "VENV1" in script
-        assert "conda run -n e1" in script
-        assert "conda run -n e2" in script
-
-    @pytest.mark.parametrize("scheduler", SCHEDULERS)
-    def test_every_backend_sources_conda(self, scheduler):
-        script = self._script(scheduler, two_venv=True)
-        assert ". /opt/conda/etc/profile.d/conda.sh" in script
+        assert f". {VENVS[0]}/bin/activate || exit 1" in script
+        assert f'{VENVS[1]}/bin/python -c "' in script
+        assert "conda" not in script
 
     @pytest.mark.parametrize("scheduler", SCHEDULERS)
     def test_every_backend_signs_its_result(self, scheduler):
-        script = self._script(scheduler, two_venv=True)
+        script = self._script(scheduler)
         assert "result.pkl.hmac" in script
         assert "CLUSTRIX_RESULT_KEY" in script
 
@@ -210,7 +207,7 @@ class TestEveryBackendRunsTheSameBody:
         """
         bodies = {}
         for scheduler in self.SCHEDULERS:
-            script = self._script(scheduler, two_venv=True)
+            script = self._script(scheduler)
             body = script[script.index("export CLUSTRIX_RESULT_KEY") :]
             bodies[scheduler] = body
         assert bodies["slurm"] == bodies["ssh"]

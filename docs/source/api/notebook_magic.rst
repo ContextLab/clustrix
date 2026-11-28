@@ -153,8 +153,7 @@ Controls
      - Appears when a connection is refused because the host is unknown; see
        below.
 
-**Advanced settings** adds: Package manager, Python executable, Existing
-conda environment (``conda_env_name``), "Install my local packages on the
+**Advanced settings** adds: "Install my local packages on the
 worker" (``replicate_local_environment``), "Delete job files on the host
 after success" (``cleanup_on_success``), Modules to load, the two
 environment-variable fields described below, Shell commands to run before

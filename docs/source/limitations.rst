@@ -35,8 +35,11 @@ Loop parallelisation
   locally in a worker process rather than in the caller.
 * There are no SLURM job arrays. Each piece of a divided loop is a separate
   ``sbatch`` submission, at most ``max_parallel_jobs`` at once.
-* No GPU path has been verified on real hardware in this release, and
-  ``auto_gpu_parallel`` does nothing.
+* ``@cluster(gpus=1)`` has been run on an ``ssh`` host with eight RTX A6000s
+  and on a GPU partition of a university SLURM cluster
+  (``docs/evidence/usecase-matrix.txt``). Not run: GPU counting with
+  ``cluster_type="local"`` on a machine that has GPUs, more than one GPU per
+  job, and any HuggingFace GPU flavor. ``auto_gpu_parallel`` does nothing.
 * Locally, a function with no loop that can be divided runs once in the
   calling process whatever ``cores`` says, and a warning says so.
 
@@ -159,40 +162,24 @@ really is in site-packages but the metadata is unreproducible, notably VCS
 installs.
 
 
-Python version skew is refused, not worked around
--------------------------------------------------
+The worker runs your Python minor version
+------------------------------------------
 
 Dill and cloudpickle embed CPython bytecode, which does not load across minor
-versions. When conda is unavailable and clustrix has to use a system
-interpreter, ``_select_remote_python`` requires an exact ``major.minor`` match:
+versions. For ``ssh`` and ``slurm`` clustrix does not look for a matching
+interpreter on the cluster: it downloads a CPython of the minor version you
+submit from into ``<remote_work_dir>/tools/`` and builds the job's
+environments from that (:ref:`two-venv`). What the cluster has installed is
+not used.
 
-.. code-block:: python
+That download needs one of the platforms uv is pinned for -- Linux or macOS,
+on x86_64 or arm64 -- and a first build needs the cluster to reach PyPI and
+the CPython builds uv downloads. uv itself is uploaded from the submitting
+machine when the cluster cannot download it.
 
-   from clustrix.utils import _select_remote_python
-
-   try:
-       _select_remote_python([("python3.9", "3.9")], "3.12")
-   except RuntimeError as exc:
-       print(exc)
-
-.. code-block:: text
-
-   The remote system has Python 3.9, but this session runs Python 3.12.
-   Serialized functions carry CPython bytecode, which cannot be loaded by a
-   different minor version, so the cluster needs a Python 3.12 interpreter -- or
-   conda, which clustrix will use to create one.
-
-With no Python 3 at all:
-
-.. code-block:: text
-
-   No Python 3 interpreter found on the remote system. Consider installing conda.
-
-**Workarounds:** install conda on the cluster (clustrix will create a matching
-environment itself), install a matching interpreter, or match the cluster's
-version locally. The same constraint applies to the HuggingFace backend, whose
-image defaults to ``python:<your minor version>-slim`` for exactly this reason;
-if you override ``hf_image``, keep the minor version identical.
+The HuggingFace backend meets the same constraint a different way: its image
+defaults to ``python:<your minor version>-slim``. If you override
+``hf_image``, keep the minor version identical.
 
 
 .. _limitation-unsendable:
@@ -400,15 +387,17 @@ exist there, rather than merely being untested.
 Smaller sharp edges
 -------------------
 
-* ``use_two_venv=False`` **does not install your packages.** The job gets
-  one venv containing only ``dill`` and ``cloudpickle``. A failed or
-  timed-out two-venv setup raises; it no longer falls back to this.
+* **A failed or timed-out environment build raises.** There is no other
+  environment to fall back to.
 * **Local jobs cannot be cancelled.** ``cluster_type="local"`` runs the
   function *during* ``submit_job``, so by the time you could cancel it, it has
   finished and its side effects have happened. ``cancel_job`` raises rather
   than pretending otherwise.
-* **A conda environment name proves nothing.** Reuse requires the
-  ``.clustrix_ready`` marker, written only after every install succeeded.
+* **An environment directory proves nothing.** Reuse requires the
+  ``.clustrix_ready`` marker, written only after the build finished.
+* **A package with no build for the cluster's platform is skipped**, with a
+  warning naming it. A job whose own code imports it is refused at
+  submission; see :ref:`two-venv`.
 * ``pre_execution_commands`` **is not validated or quoted.** It is a raw shell
   injection point by design. ``module_loads`` and ``environment_variables``
   keys *are* validated and will refuse metacharacters.

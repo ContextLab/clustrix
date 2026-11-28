@@ -85,7 +85,6 @@ def cluster(
     gpus: Optional[int] = None,
     parallel: Optional[bool] = None,
     auto_gpu_parallel: Optional[bool] = None,
-    environment: Optional[str] = None,
     async_submit: Optional[bool] = None,
     **kwargs,
 ):
@@ -109,32 +108,48 @@ def cluster(
             ``CUDA_VISIBLE_DEVICES`` and no more pieces run at once than
             there are devices for; a function that is not divided is left
             to use whatever it finds. For HuggingFace Jobs choose a GPU
-            ``hf_flavor`` instead. The SLURM request was run against a real
-            scheduler; no path has been run on a real GPU.
+            ``hf_flavor`` instead. ``gpus=1`` has been run on real GPUs over
+            ``ssh`` and through SLURM; more than one GPU per job and the
+            local route have not.
         parallel: Whether to parallelize loops automatically
         auto_gpu_parallel: NO EFFECT. The client-side GPU path it selected
             never called the decorated function -- it ran a fixed torch
             program per GPU and returned the traces of random matrices as
             the result -- so it was deleted. Passing this warns.
             Parallelize across GPUs inside your own function instead.
-        environment: Name of a conda environment that already exists on
-            the cluster. The function is executed in it -- it replaces
-            the *execution* environment clustrix would otherwise
-            replicate, and takes precedence over that replication;
-            clustrix's own serialization environment is unaffected.
-            Falls back to ``config.conda_env_name``.
+
         async_submit: Whether to submit jobs asynchronously (non-blocking)
         **kwargs: ``hf_flavor`` and ``hf_timeout`` override the HuggingFace
             hardware and time limit for this function. ``data=[...]`` adds
             paths to the input files staged on an ssh or slurm cluster for
             each call, and ``no_data=[...]`` keeps a path -- and everything
             under it -- from being staged (see ``clustrix.auto_stage``).
-            Any other keyword has no effect and is reported.
+            Any other keyword has no effect and is reported, except
+            ``environment``, which is refused: it named an existing conda
+            environment to run in, and that has been removed.
 
     Returns:
         Decorated function that executes on cluster
         If async_submit=True, returns AsyncJobResult for non-blocking execution
+
+    Raises:
+        ValueError: for ``environment=...``, and for a ``cores`` that is not
+            a usable count.
     """
+
+    # Refused rather than reported as having no effect. The caller asked for
+    # the job to run in one particular environment, and running it in another
+    # is not that with a warning attached -- and ``configure(conda_env_name=
+    # ...)``, the other spelling of the same request, is refused too.
+    if "environment" in kwargs:
+        raise ValueError(
+            f"@cluster(environment={kwargs['environment']!r}) named an "
+            "existing conda environment to run in, and has been removed. For "
+            "ssh and slurm jobs clustrix always builds the environment "
+            "itself, under remote_work_dir: your Python version and your "
+            "packages at your versions, using nothing installed on the "
+            "cluster. Remove the keyword."
+        )
 
     # A core count that is not a positive integer is a caller error, and it
     # used to be absorbed rather than reported: ``cores=0`` fell through
@@ -179,13 +194,6 @@ def cluster(
                 "time": time or config.default_time,
                 "partition": partition or config.default_partition,
                 "gpus": _validated_gpus(gpus),
-                # The per-call value only. `resolve_named_environment` falls
-                # back to `config.conda_env_name` itself, and folding the
-                # fallback in here erased the difference between "the caller
-                # asked for this environment" and "an old configuration file
-                # still names it" -- which is exactly the difference the
-                # migration notice for that field is about (#164).
-                "environment": environment,
             }
 
             # Per-job overrides the backends read off job_config. hf_jobs.py
@@ -414,7 +422,6 @@ def cluster(
             "gpus": gpus,
             "parallel": parallel,
             "auto_gpu_parallel": auto_gpu_parallel,
-            "environment": environment,
             "async_submit": async_submit,
         }
         cluster_config.update(kwargs)

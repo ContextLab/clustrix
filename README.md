@@ -142,8 +142,9 @@ notebook or the REPL work. Modules from your own project are sent with it.
 The packages the function imports are detected and installed in an
 environment on the remote host, which is cached and reused. By default the
 whole local environment is mirrored; `configure(replicate_local_environment=False)`
-installs only what was detected. The remote Python must be the same minor
-version as the local one; a mismatch is refused when the job is submitted.
+installs only what was detected. On `ssh` and `slurm` clustrix builds that
+environment itself, under `remote_work_dir`, from a Python of your minor
+version that it downloads; no Python or conda on the remote host is used.
 
 ## 4. A notebook widget
 
@@ -187,7 +188,11 @@ Loop division:
   iteration, in an unspecified order.
 - There are no SLURM job arrays yet: each piece of a divided loop is its own
   `sbatch` submission.
-- No GPU path has been verified on real hardware in this release.
+- `@cluster(gpus=1)` has been run on an `ssh` host with eight RTX A6000s and
+  on a GPU partition of a university SLURM cluster
+  ([docs/evidence/usecase-matrix.txt](docs/evidence/usecase-matrix.txt)).
+  Not run: GPU counting with `cluster_type="local"` on a machine that has
+  GPUs, more than one GPU per job, and any HuggingFace GPU flavor.
   `auto_gpu_parallel` is accepted and does nothing.
 
 Files:
@@ -243,8 +248,8 @@ The release on PyPI (`pip install clustrix`) was 0.1.1 when this was written
 and does not contain what this file describes. Check with
 `python -c "import clustrix; print(clustrix.__version__)"`.
 
-Python 3.10 to 3.13. The remote side needs Python of the same minor version
-and either `venv` or conda.
+Python 3.10 to 3.13. An `ssh` or `slurm` host needs no Python: it must be
+Linux or macOS on x86_64 or arm64, with `bash` and `tar`.
 
 ## Configure
 

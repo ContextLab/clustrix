@@ -337,7 +337,11 @@ def test_a_scheduler_s_allocation_wins_over_the_affinity_mask(monkeypatch):
     assert available_cpus() >= 1
 
     monkeypatch.delenv("SLURM_CPUS_PER_TASK")
-    assert available_cpus() == len(os.sched_getaffinity(0))
+    # macOS has no affinity mask to ask for; there it is the machine's count.
+    if hasattr(os, "sched_getaffinity"):
+        assert available_cpus() == len(os.sched_getaffinity(0))
+    else:
+        assert available_cpus() == os.cpu_count()
 
 
 def test_a_script_with_no_main_guard_is_not_re_run_inside_the_workers(tmp_path):

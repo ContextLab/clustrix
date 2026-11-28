@@ -26,11 +26,11 @@ PASSWORD = "s3cret"
 
 
 @pytest.fixture(scope="module")
-def server(tmp_path_factory):
+def server(tmp_path_factory, cluster_tools):
     """One server for the module, so the remote environment is built once."""
     root = tmp_path_factory.mktemp("remote")
     with LocalSSHServer(root=str(root), password=PASSWORD) as running:
-        running.jobs_dir = str(root / "jobs")
+        running.jobs_dir = cluster_tools(root / "jobs")
         yield running
 
 
@@ -48,7 +48,6 @@ def ssh(server):
         ssh_host_key_policy="auto_add",
         remote_work_dir=server.jobs_dir,
         replicate_local_environment=False,
-        python_executable=sys.executable,
         job_poll_interval=1,
     )
     return server

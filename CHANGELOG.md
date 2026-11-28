@@ -34,11 +34,18 @@ was not is marked.
   commands, ran none of them and returned the path of an interpreter it had
   not created; nothing called it. *Migration:* none needed; every remote
   job builds its own environment.
-- **`package_manager="conda"` with `use_two_venv=False` raises.** That path
-  created a conda environment the job never ran in, at a Python version
-  made by replacing "python" with "3.11" in `python_executable`.
-  *Migration:* leave `use_two_venv` at its default, or name an existing
-  environment with `conda_env_name`.
+- **BREAKING: `ssh` and `slurm` jobs always run in an environment clustrix
+  builds itself, and the settings that chose another are removed.**
+  `conda_env_name`, `python_executable`, `package_manager` and
+  `use_two_venv` are no longer `ClusterConfig` fields, and
+  `@cluster(environment=...)` is no longer a keyword. `configure(<name>=...)`
+  and a configuration file that sets one raise `ValueError`;
+  `ClusterConfig(<name>=...)` raises `TypeError`; `@cluster(environment=...)`
+  raises `ValueError` when the function is decorated. A file or profile
+  saved earlier, which holds the four at their old defaults (`None`,
+  `"python"`, `"pip"`, `True`), still loads, and the keys are dropped.
+  *Migration:* remove the setting. To have a package on the worker, install
+  it locally or list it in `cluster_packages`.
 
 - **A divided loop returns the function's own return value.** The old
   protocol is gone: `@cluster` no longer passes `_chunk_range_<var>`,
@@ -85,8 +92,10 @@ was not is marked.
   back silently to an environment containing only the serializers.
 - **`replicate_local_environment=False` installs the packages the job was
   detected to need.** It used to install nothing.
-- **Local and remote Python must be the same minor version**; a mismatch is
-  refused at submission instead of failing inside the job.
+- **The worker's Python on `ssh` and `slurm` is one clustrix downloads**, at
+  the submitting interpreter's minor version. No Python, conda or uv
+  installed on the cluster is looked for or used. *Migration:* none; a
+  cluster without a matching Python no longer refuses the job.
 - **`setup.py` is a shim.** The version lives in `pyproject.toml`,
   `clustrix/__init__.py` and `docs/source/conf.py`.
 - **`ClusterConfig.api_key` is removed.** Nothing read it. `configure(api_key=...)`
@@ -105,13 +114,6 @@ was not is marked.
   log:` followed by the entire log is gone from the message, and the log is
   the exception's `error_log`. *Migration:* read `error_log` instead of
   parsing the message.
-- **`python_executable`, when set to anything but `"python"`, is the
-  interpreter both remote virtualenvs are built from** on a host without
-  conda, and must exist there at this session's minor version. It used to be
-  ignored on the default path. On a host with conda it still does not choose
-  the build interpreter; that branch was not run. *Migration:* leave it at
-  the default unless you mean it.
-
 ### Added
 
 - `scripts/verify_cluster_usecases.py` tests your own hardware from one
@@ -123,9 +125,13 @@ was not is marked.
   sees exactly one. Targets are described by the variables in
   `scripts/cluster_test.env.example` (port, key, partition, GPUs, modules,
   environment); `hf-gpu` runs only when the hardware to rent is named. The
-  guide is "On your own clusters" in `docs/REAL_WORLD_TESTING.md`. The new
-  cases were run against the local sshd and SLURM, which have no real GPU;
-  **they have not yet been run on GPU hardware or on HuggingFace.**
+  guide is "On your own clusters" in `docs/REAL_WORLD_TESTING.md`. The
+  results are in `docs/evidence/usecase-matrix.txt`: an `ssh` host with
+  eight RTX A6000s, 24/24 cases correct; a university SLURM cluster, 21/21
+  on its `standard` partition (the 3 GPU cases not run) and 24/24 on a GPU
+  partition; HuggingFace Jobs `cpu-basic`, 18/18 (6 not run: 3 are for
+  `ssh` and `slurm` only, 3 need a GPU). **Not run: any HuggingFace GPU
+  flavor.**
 
 - **`plain_environment_variables`**: `NAME=value` lines for variables that
   are not secret (`["OMP_NUM_THREADS=4"]`). Saved in configuration files
@@ -163,7 +169,8 @@ was not is marked.
   random state, process-wide settings such as the `decimal` context, or an
   object whose pickle omits its state. The checks cost time proportional to
   the data the loop reads (about 2 s per million small objects). There are
-  no SLURM job arrays, and no GPU path was verified on real hardware. One job
+  no SLURM job arrays; what was run on GPUs is under `@cluster(gpus=N)`
+  below. One job
   per piece on HuggingFace Jobs follows from the same code path and was
   **not run**.
 - **`@cluster(gpus=N)`**: GPUs per job. `--gres=gpu:N` on SLURM; on `ssh`
@@ -176,11 +183,17 @@ was not is marked.
   session). The devices are the ones the caller may use: when
   `CUDA_VISIBLE_DEVICES` is set, that list is what is divided, with its ids
   as spelled (indices or UUIDs), and only entries `nvidia-smi` lists count.
-  The SLURM request was run against a real scheduler with placeholder `gpu`
-  resources; **no computation was run on a real GPU**, and GPU counting on
-  `ssh` and locally was not run on a machine that has one -- what was run
-  there is the refusal when there is none, and the id rules against the
-  text `nvidia-smi` prints.
+  Run (`docs/evidence/usecase-matrix.txt`): on an `ssh` host with eight RTX
+  A6000s, a `gpus=1` computation on `NVIDIA RTX A6000` with torch
+  `2.15.0+cu132`, and a divided loop with `gpus=1` as 4 pieces whose
+  `CUDA_VISIBLE_DEVICES` were `0`, `1`, `2` and `3`; on a GPU partition of a
+  university SLURM cluster, the computation on `NVIDIA A100 80GB PCIe MIG
+  3g.40gb`, and the 4 loop pieces as separate jobs that reported two
+  different MIG device ids between them (three reported the same id).
+  **Not run: GPU counting with `cluster_type="local"` on a machine that has
+  GPUs** -- what was run locally is the refusal when there is none, and the
+  id rules against the text `nvidia-smi` prints -- **more than one GPU per
+  job, and any HuggingFace GPU flavor.**
 - **`clustrix.explain(function)`** returns the decision and, for a loop that
   is not divided, the line and the reason.
 - **Local timing.** A function's first local call divides its loop and
@@ -234,8 +247,8 @@ was not is marked.
 - **Notebook widget**: edits are a draft until **Apply**; **Revert**; separate
   "applied" and "last result" indicators; **Test connection** and **Run test
   job** through the real executor; **Trust this host**; **Set up SSH key**;
-  **Export** / **Import** of profiles; fields for partition, an existing
-  conda environment and the HuggingFace time limit.
+  **Export** / **Import** of profiles; fields for partition and the
+  HuggingFace time limit.
 - **`clustrix.ssh_security.trust_offered_host_key(error)`** records exactly
   the key a refused connection was offered.
 - **`%clustrix status | config | config <profile> | load <file>`**, and
@@ -257,6 +270,37 @@ was not is marked.
 
 ### Changed
 
+- **How the remote environment is built on `ssh` and `slurm`.** The build
+  downloads uv 0.13.10 into `<remote_work_dir>/tools/`, verifying the
+  archive's SHA-256 against a digest in `clustrix.utils.UV_ARCHIVES` (Linux
+  and macOS, x86_64 and arm64); uv downloads a CPython of the caller's minor
+  version there; and the two virtualenvs are created under
+  `<remote_work_dir>/envs/<key>/`. `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`,
+  `UV_PYTHON_PREFERENCE=only-managed` and `UV_NO_CONFIG=1` are set, so
+  nothing is read from or written to the rest of the account. A host with no
+  `curl` or `wget`, or that cannot reach GitHub, is sent the archive over
+  SFTP by the submitting machine, which downloads and verifies it. Run on a
+  development Mac, directly and through the in-process SSH server the unit
+  tests use, and on Linux x86_64 on an `ssh` host and a university SLURM
+  cluster, where the jobs in `docs/evidence/usecase-matrix.txt` ran under
+  Python 3.12.16 at `<remote_work_dir>/envs/<key>/venv2_execution/bin/python`
+  (the caller was Python 3.12.14). That file does not record whether uv
+  reached those hosts by download or over SFTP.
+- **A pinned package that cannot be installed on the worker is skipped and
+  named in a warning.** The job is refused, with an error naming the
+  package, only when the code that runs remotely imports it. The pins are
+  installed as one set first; if that fails, each is installed on its own
+  without dependencies and the failures are recorded, then the ones that
+  installed are installed once more as a set so their dependencies are
+  present.
+- A remote environment build that outlasts `venv_setup_timeout` is stopped
+  on the cluster before `TimeoutError` is raised; it used to be left running.
+  A connection that ends during the build raises `ConnectionError`, not the
+  build-failure `RuntimeError`.
+- `venv_post_install_commands` is part of what names a cached environment,
+  and a command that fails fails the build.
+- The environment cache recipe version is `4`, so environments built by
+  earlier versions are not reused.
 - Notebook widget: environment variables are two fields. **Environment
   variables** (`plain_environment_variables`) is shown exactly as typed,
   saved with the profile on Apply, exported and imported with it, and
@@ -315,13 +359,8 @@ was not is marked.
   the new profile for the rest of the session. They are now left behind
   like the password and token, and the console says so.
 
-- With `use_two_venv=False`, a virtualenv that could not be created was
-  reported as a successful setup: the unpinned install meant as a retry ran
-  outside any virtualenv and its exit status was the answer.
-  `package_manager="auto"` on that path chose conda because the *submitting*
-  machine had it.
-- A `uv` named in `package_manager` and missing on the cluster is an error
-  on both paths, not a quiet pip.
+- `ssh_connect_timeout` is the timeout a job's SSH connection uses. The
+  executor's connection used a fixed 30 seconds whatever the setting said.
 - Idle local loop workers died with a traceback each on Ctrl-C and at
   notebook kernel shutdown. They now ignore the interrupt; a running task
   still receives it.
@@ -338,8 +377,6 @@ was not is marked.
   precedence from the code.
 - `%load_ext clustrix` failed when Clustrix was imported before a shell
   existed; `%clustrix config <profile>` raised `AttributeError`.
-- `package_manager="auto"` on the single-venv path passed `uv` a flag it
-  rejects.
 - A local worker pool could exceed its size, and a decorated function called
   from inside a divided loop divided again in every worker.
 - `key_file="~/.ssh/id_x"` failed with "No such file"; `cluster_ls("~/dir")`
@@ -353,6 +390,21 @@ was not is marked.
 
 ### Removed
 
+- **BREAKING:** `ClusterConfig.conda_env_name`, `python_executable`,
+  `package_manager` and `use_two_venv`; `@cluster(environment=...)`; the
+  widget's Package manager, Python executable and Existing conda environment
+  fields; `CLUSTRIX_TEST_SSH_ENV` and `CLUSTRIX_TEST_SLURM_ENV` in
+  `scripts/verify_cluster_usecases.py`. See "Breaking changes".
+- Every use of conda on the cluster, the search for a matching remote
+  `python3.x`, and the single-environment job script.
+- The GPU branch of the environment build (`setup_gpu_enabled_venv2`), which
+  replaced the caller's pinned PyTorch, TensorFlow and RAPIDS packages with
+  CUDA builds it chose, and `detect_gpu_capabilities` /
+  `gpu_detection_summary`, which only it used.
+- `clustrix.utils.setup_remote_environment`,
+  `setup_python_compatible_environment`,
+  `enhanced_setup_two_venv_environment`, `validate_environment_name` and
+  `config.validate_conda_env_name`.
 - See "Breaking changes". Also removed: `setuptools-scm` from the build
   requirements (the sdist had contained `notes/`, `.claude/` and all of
   `tests/`), `[tool.flake8]` from `pyproject.toml` (flake8 never read it),
@@ -493,8 +545,8 @@ Landed last on the merge train, after this draft was first written:
   parsing, so a driver that added a column or emitted a warning line produced
   "GPU available" with an empty device list — observed as real harm when a
   job was routed to a host whose driver output the parser could not read.
-  Availability now follows parsed devices, and the `/proc` fallback fixture
-  holds what the driver really writes.
+  The function was later removed with the GPU branch of the environment
+  build; see "Removed".
 - **Docs-only pull requests could not merge** (#169): branch protection
   requires the `CI Status` check, but `fast_ci.yml` is path-filtered and never
   runs for docs-only changes. The status-check job now reports success
@@ -741,9 +793,11 @@ backend, and it stays.
 
 ### Known limitations
 
-- **No computation has been run on a real GPU.** `@cluster(gpus=N)` was run
-  against a SLURM whose two `gpu` resources are placeholders; device
-  counting on an ssh host or locally was not run on a machine that has one.
+- **GPU paths not run:** device counting with `cluster_type="local"` on a
+  machine that has GPUs, more than one GPU per job (`gpus=2` or more), and
+  any HuggingFace GPU flavor. `@cluster(gpus=1)` was run on an `ssh` host
+  with eight RTX A6000s and on a GPU partition of a university SLURM
+  cluster (`docs/evidence/usecase-matrix.txt`).
 - Only a `for` loop at the top level of the decorated function is divided,
   and only when it can be read from source. The run-time checks behind the
   analysis do not see state outside the values the loop was handed; see

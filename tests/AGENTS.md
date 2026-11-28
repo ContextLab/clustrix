@@ -29,6 +29,8 @@ tests/
 - `pyproject.toml [tool.pytest.ini_options]` is the ONLY pytest config — never add pytest.ini/tox.ini/setup.cfg (#130). Enforced by `tests/unit/test_pytest_config.py`.
 - Coverage floor `fail_under = 66` (measured 68%); raise it only as coverage actually rises (#115).
 - `tests/conftest.py` provides shared fixtures; `tests/ssh_server.py` is an in-process SSH server for tests that need a real protocol exchange.
+- A test that runs a job over `tests/ssh_server.py` builds the job's environment for real (uv, a managed CPython, PyPI), so those tests need the network and fail without it. The session fixture `cluster_tools` (`tests/conftest.py`) runs the uv and CPython downloads once and links that `tools/` directory into each test's `remote_work_dir`; pass the work directory through it. `tests/unit/test_isolated_environment.py` is the module that runs the bootstrap from an empty directory.
+- A job script is generated only for a config whose `venv_info` is set; a test that calls `create_job_script` directly sets `venv1_path` / `venv2_path` there.
 - Root `test_x.py` + `test_x_real.py` pairs are historical: neither uses mocks any more. Add a new case to whichever already covers the behaviour; do not start a third file.
 
 ## ANTI-PATTERNS

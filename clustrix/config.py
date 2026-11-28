@@ -194,12 +194,6 @@ class ClusterConfig:
     remote_work_dir: str = "~/.clustrix/jobs"
     local_work_dir: Optional[str] = None  # If None, uses current working directory
     local_cache_dir: str = "~/.clustrix/cache"
-    # An existing conda environment on the cluster to run jobs in. It wins
-    # over environment replication -- see job_execution_lines() -- and is
-    # the standing-configuration spelling of @cluster(environment=...).
-    conda_env_name: Optional[str] = None
-    python_executable: str = "python"
-    package_manager: str = "pip"  # pip, uv, or auto
 
     # Execution preferences
     auto_parallel: bool = True
@@ -238,7 +232,7 @@ class ClusterConfig:
     prefer_local_parallel: bool = False
     local_parallel_threshold: int = 1000  # Use local if iterations < threshold
     async_submit: bool = False  # Use asynchronous job submission
-    use_two_venv: bool = True  # Use two-venv setup for cross-version compatibility
+
     # Seconds paramiko waits to establish an SSH connection. The OS default
     # is minutes, which turns an unreachable host into a hang rather than an
     # error.
@@ -273,9 +267,9 @@ class ClusterConfig:
     pre_execution_commands: Optional[list] = None
 
     # Cluster-specific package and setup configuration
-    # The execution environment mirrors the local one by default: whatever the
-    # local package manager reports (pip freeze, or the uv/conda equivalent) is
-    # installed on the worker. A function that runs locally then runs remotely
+    # The execution environment mirrors the local one by default: every
+    # distribution installed here is installed on the worker at the same
+    # version. A function that runs locally then runs remotely
     # without anyone listing its dependencies by hand.
     replicate_local_environment: bool = True
     # Names to leave out of that mirror -- platform-specific wheels that cannot
@@ -287,9 +281,9 @@ class ClusterConfig:
     )
 
     # GPU Detection and Support Configuration
-    gpu_detection_enabled: bool = True  # Enable GPU detection in VENV1
+    gpu_detection_enabled: bool = True  # Read by nothing; warns when set
     auto_gpu_packages: bool = (
-        True  # Automatically install GPU-enabled packages in VENV2
+        True  # Read by nothing; warns when set (no GPU packages are added)
     )
     cuda_version_preference: Optional[str] = (
         None  # Preferred CUDA version (e.g., "11.8", "12.1")
@@ -506,7 +500,7 @@ class ClusterConfig:
         # Work on a copy: the mapping belongs to the caller, and removing the
         # bookkeeping key from the caller's dict would make a second load of
         # the same content validate differently than the first.
-        content = dict(mapping)
+        content = without_removed_environment_settings(mapping, where)
         recorded = content.pop(CONFIG_SOURCES_KEY, None)
         effective = config_source_for_saved_entry(source, recorded)
         _validate_config_mapping(content, where)
@@ -587,27 +581,50 @@ def _removed_setting_reason(name: str) -> Optional[str]:
     return None
 
 
-def validate_conda_env_name(
-    value: Optional[str], source: str = "conda_env_name"
-) -> None:
-    """Refuse a ``conda_env_name`` that is not an environment name.
+#: Settings that chose where an ssh or slurm job's Python came from, mapped
+#: to (what each did, the value it had when nobody set it). They are gone
+#: because the choice is: clustrix builds the environment itself, every time.
+#: Every configuration file and profile saved before the removal carries all
+#: four at their defaults, so a default is not a claim and is dropped
+#: silently; any other value is somebody's instruction and is refused.
+REMOVED_ENVIRONMENT_SETTINGS: Dict[str, Tuple[str, Any]] = {
+    "conda_env_name": ("named an existing conda environment to run jobs in", None),
+    "python_executable": ("named the interpreter on the cluster", "python"),
+    "package_manager": (
+        "chose the program that built the cluster environment",
+        "pip",
+    ),
+    "use_two_venv": ("switched the two-environment layout off", True),
+}
 
-    Run here, and from ``configure()``, so the claim that a path is "refused
-    at configuration time" is true. It was not: ``configure(conda_env_name=
-    "/scratch/envs/prod")`` was accepted and the refusal came from
-    ``resolve_named_environment`` at submission -- after the job directory had
-    been created on the cluster, the signing key written and the pickle
-    uploaded. The rules themselves are ``utils.validate_environment_name``'s,
-    imported late because ``utils`` imports this module.
 
-    An unset or empty value is not a name and not an error: it means "no
-    environment was named", which is the default.
+def without_removed_environment_settings(
+    mapping: Mapping[str, Any], origin: str = ""
+) -> Dict[str, Any]:
+    """``mapping`` less the removed environment settings, or a refusal.
+
+    Applied to everything that arrives as named settings -- a configuration
+    file, a saved profile, ``configure(...)`` -- before the names are checked
+    against the fields, so the answer is this one and not "unknown setting".
+
+    Raises:
+        ValueError: when one is set to anything but its old default.
     """
-    if value is None or not str(value).strip():
-        return
-    from .utils import validate_environment_name
-
-    validate_environment_name(source, str(value).strip())
+    kept = dict(mapping)
+    for name, (what, old_default) in REMOVED_ENVIRONMENT_SETTINGS.items():
+        if name not in kept:
+            continue
+        value = kept.pop(name)
+        if value == old_default or (old_default is None and value == ""):
+            continue
+        raise ValueError(
+            f"{origin + ' sets ' if origin else ''}{name}={value!r}, which "
+            f"{what} and has been removed. For ssh and slurm jobs clustrix "
+            "always builds the environment itself, under remote_work_dir: "
+            "your Python version and your packages at your versions, using "
+            "nothing installed on the cluster. Remove the setting."
+        )
+    return kept
 
 
 def _validate_config_mapping(mapping: Mapping[str, Any], origin: str) -> None:
@@ -807,11 +824,6 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
     for line in values.get("plain_environment_variables") or ():
         split_plain_environment_variable(
             line, source=label("plain_environment_variables")
-        )
-
-    if "conda_env_name" in values:
-        validate_conda_env_name(
-            values["conda_env_name"], source=label("conda_env_name")
         )
 
     # A ``cluster_host`` that is truthy but not a usable hostname is rejected
@@ -1968,6 +1980,7 @@ def configure(**kwargs) -> None:
         # DECLARED_FIELD_NAMES is the existing derivation of "what a field is" --
         # a fourth spelling of ``{f.name for f in fields(ClusterConfig)}`` is how
         # these drift apart.
+        kwargs = without_removed_environment_settings(kwargs, "configure()")
         for key in kwargs:
             if key in ACCEPTED_SETTING_NAMES:
                 continue
@@ -2015,8 +2028,7 @@ def configure(**kwargs) -> None:
         # construction does to a value has to be done to these too, by the
         # same two pieces of code: the None-means-empty table and the one
         # value validator. Without them ``configure(cluster_type="pbs")``
-        # reached the executor and failed after an SSH round trip,
-        # ``conda_env_name="/a/path"`` was refused only at submission, and
+        # reached the executor and failed after an SSH round trip, and
         # ``ssh_host_key_policy="yolo"`` could be saved to a file no later
         # process was able to load.
         for name, empty in _EMPTY_WHEN_NONE.items():
@@ -2191,9 +2203,10 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     return value is what the file gets after its own record has been allowed
     to downgrade it. Callers must hold ``_DEFAULT_CONFIG_LOCK``.
 
-    Unknown settings, a removed backend name and an unusable
-    ``conda_env_name`` are refused by :meth:`ClusterConfig.from_file_content`
-    (and by ``__post_init__`` under it), naming this file either way.
+    Unknown settings, a removed backend name and a removed setting that
+    was set to something are refused by
+    :meth:`ClusterConfig.from_file_content` (and by ``__post_init__`` under
+    it), naming this file either way.
     """
     global _config, _default_config_loaded
 

@@ -201,8 +201,10 @@ def test_import_survives_a_config_directory_it_cannot_read(home, workdir):
 
     assert result["during_import"] == []
     assert result["error"] is None, result["error"]
-    # Fell through to the defaults, having said so in the log.
-    assert result["values"]["cluster_type"] == "slurm"
+    # Fell through to the defaults, having said so in the log. The default
+    # backend is "local"; this asserted "slurm", which it was before the
+    # default changed.
+    assert result["values"]["cluster_type"] == "local"
 
 
 def test_import_survives_a_malformed_config_file(home, workdir):
@@ -362,7 +364,8 @@ def test_an_unreadable_candidate_is_skipped_and_reported(unloaded_config, caplog
     finally:
         os.chmod(unloaded_config, 0o755)
 
-    assert config.cluster_type == "slurm"
+    # The default; this asserted "slurm", which it was before it changed.
+    assert config.cluster_type == "local"
     messages = [record.getMessage() for record in caplog.records]
     assert any("NOT in effect" in message for message in messages), messages
     # chdir'ing into the directory before revoking access also makes getcwd()

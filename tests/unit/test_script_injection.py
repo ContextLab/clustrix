@@ -31,6 +31,16 @@ from clustrix.utils import (
 )
 
 
+def _with_an_environment(config: ClusterConfig) -> ClusterConfig:
+    """``config`` as a submission leaves it once the job's environment is
+    built; a job script is generated only after that."""
+    config.venv_info = {
+        "venv1_path": "/scratch/envs/k/venv1_serialization",
+        "venv2_path": "/scratch/envs/k/venv2_execution",
+    }
+    return config
+
+
 def _bash(script: str, cwd: Path) -> subprocess.CompletedProcess:
     """Run a generated fragment through a real shell."""
     return subprocess.run(
@@ -126,11 +136,11 @@ class TestQuotedSites:
     def test_ssh_script_cd_line_does_not_run_a_substitution(self, tmp_path):
         marker = tmp_path / "pwn_cd"
         job_dir = f"/scratch/$(touch {marker})/job_1"
-        config = ClusterConfig(cluster_type="ssh")
+        config = _with_an_environment(ClusterConfig(cluster_type="ssh"))
 
         script = create_job_script("ssh", dict(BASE_JOB_CONFIG), job_dir, config)
-        # Only the directory-handling prologue is executed; the body needs a
-        # venv that does not exist here.
+        # Only the directory-handling prologue is executed; the body needs
+        # environments that do not exist here.
         prologue = "\n".join(script.splitlines()[:3])
         _bash(prologue, tmp_path)
 
@@ -156,39 +166,52 @@ class TestQuotedSites:
 
         assert result.stdout == "a b c"
 
-    def test_requirement_strings_reach_pip_as_single_words(self, tmp_path):
+    def test_requirement_strings_reach_the_installer_as_single_words(self, tmp_path):
         """A requirement string is a shell word, so it is quoted.
 
-        This drives the real `setup_remote_environment` and executes the
-        command it builds in a real bash. Only the interpreter and pip are
-        stubbed -- the transport, the shell and the generated command are the
-        real ones.
+        This executes the real environment build script in a real bash. Only
+        ``uv`` is a stand-in: a script, already at the place the build keeps
+        its own uv, that records each argument it is given -- the question
+        here is what the shell hands the installer, not what the installer
+        does with it.
         """
-        from clustrix.utils import setup_remote_environment
+        import sys
+
+        from clustrix.utils import UV_VERSION, environment_build_script
 
         marker = tmp_path / "pwn_req"
-        spec_version = f"0.3.8; touch {marker}"
-
-        stub = tmp_path / "bin"
-        stub.mkdir()
-        (stub / "python3").write_text(
-            "#!/bin/sh\nmkdir -p venv/bin\n: > venv/bin/activate\n"
+        work = tmp_path / "work"
+        job = work / "job_1"
+        job.mkdir(parents=True)
+        tools = work / "tools" / f"uv-{UV_VERSION}"
+        tools.mkdir(parents=True)
+        recorded = tmp_path / "uv_args.txt"
+        (tools / "uv").write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$@" >> {recorded}\n'
+            f'if [ "$1 $2" = "python find" ]; then echo {sys.executable}; fi\n'
         )
-        (stub / "pip").write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> pip_args.txt\n')
-        for name in ("python3", "pip"):
-            (stub / name).chmod(0o755)
+        (tools / "uv").chmod(0o755)
 
-        shell = LocalShell(stub, tmp_path)
-        setup_remote_environment(
-            shell,
-            str(tmp_path),
-            {"dill": spec_version},
-            ClusterConfig(python_executable="python3"),
+        serializer = f"0.3.8; touch {marker}"
+        pinned = f"1.17.0; touch {marker}"
+        extra = f"extra==1; touch {marker}"
+        script = environment_build_script(
+            str(job),
+            "3.12",
+            {"dill": serializer, "six": pinned},
+            ClusterConfig(cluster_packages=[extra]),
         )
+        result = _bash(script, tmp_path)
 
-        assert not marker.exists(), f"injection ran:\n{shell.commands}"
-        recorded = (tmp_path / "pip_args.txt").read_text().splitlines()
-        assert f"dill=={spec_version}" in recorded
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not marker.exists(), f"injection ran:\n{script}"
+        arguments = recorded.read_text().splitlines()
+        assert f"dill=={serializer}" in arguments
+        assert extra in arguments
+        # A pin is never a shell word at all: it is a line of a file.
+        requirements = next((work / "envs").glob("*/requirements.txt"))
+        assert requirements.read_text() == f"six=={pinned}\n"
 
 
 # --------------------------------------------------------------------------
@@ -269,7 +292,10 @@ class TestValidatedSites:
         false negative: it raises nothing because it has nothing to validate.
         """
         script = create_job_script(
-            "ssh", dict(BASE_JOB_CONFIG), hostile_dir, ClusterConfig()
+            "ssh",
+            dict(BASE_JOB_CONFIG),
+            hostile_dir,
+            _with_an_environment(ClusterConfig()),
         )
 
         # No unquoted occurrence of the payload anywhere in the script.
@@ -377,7 +403,7 @@ class TestSecretsLeaveTheEnvironment:
         assert "os.environ['CLUSTRIX_HF_TOKEN']" not in source
 
     def test_generated_job_scripts_pop_the_result_key(self):
-        config = ClusterConfig()
+        config = _with_an_environment(ClusterConfig())
         script = create_job_script(
             "slurm", dict(BASE_JOB_CONFIG), "/scratch/jobs/job_1", config
         )

@@ -7,7 +7,9 @@ import os
 import posixpath
 import re
 import shlex
+import socket
 import threading
+import time
 import sys
 import pickle
 import pickletools
@@ -33,6 +35,7 @@ from typing import (
     Union,
 )
 import dill  # type: ignore
+import paramiko
 import cloudpickle  # type: ignore
 
 from .config import ClusterConfig
@@ -157,147 +160,6 @@ _SHELL_SAFE_FRAGMENT = re.compile(r"[A-Za-z0-9._:/=+,@%-]+")
 #: name itself can only be validated.
 _ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-#: Longest environment name clustrix will put in a job script. A conda
-#: environment is a directory, so the name is bounded by the filesystem's
-#: 255-byte component limit long before anything else bounds it; a
-#: five-thousand-character "name" is a typo or an attack, never an
-#: environment, and refusing it early beats pasting it into a command line.
-_MAX_ENV_NAME_LENGTH = 255
-
-#: Shell helpers every conda search emits before it searches.
-#:
-#: Two things the search needs, written once because the SSH probe and the
-#: generated job script both need them and a second copy is how one path gets
-#: fixed while the other keeps failing.
-#:
-#: ``_clustrix_conda_base`` asks conda where it lives. It is bounded in time
-#: (a ``conda info --base`` against a wedged NFS home hangs, and it hung the
-#: whole job because nothing had a timeout) and reduced to the first line
-#: that is an absolute path, because conda prefixes that output with an
-#: upgrade warning often enough that taking the whole thing silently defeated
-#: the entry. The line is then stripped of a trailing CR and of surrounding
-#: whitespace: ``conda`` invoked through a wrapper that came off a Windows
-#: checkout prints ``/opt/conda\r``, and ``[ -f "/opt/conda\r/etc/..." ]`` is
-#: false, so the entry lost to whatever came after it.
-#:
-#: ``_clustrix_conda_works`` is the difference between "conda is a name on
-#: PATH" and "conda can run this job". At sites where conda is a wrapper that
-#: refuses to act until conda.sh has been sourced, the first is true and the
-#: second is false, so ``command -v`` alone is not the question to ask.
-#:
-#: No single quote appears in either: the SSH probe wraps them in
-#: ``bash -lc '...'``.
-_CONDA_SHELL_HELPERS = (
-    # A sourced conda.sh defines conda as a shell FUNCTION; wrapping the
-    # check in `timeout 10 conda --version` silently bypassed it -- timeout
-    # execs files, so it ran whichever conda FILE was first on PATH -- or
-    # nothing at all. Found on GitHub's ubuntu runners (a broken
-    # /usr/bin/conda behind the fixture's sourced function); live on real
-    # clusters too, wherever profile.d initialisation is used. So: ask the
-    # shell directly when conda is a function, and only wrap in timeout --
-    # whose whole job is to bound a foreign executable -- when it is one.
-    "_clustrix_conda_works() { "
-    "command -v conda >/dev/null 2>&1 || return 1; "
-    'if [ "$(type -t conda 2>/dev/null)" = "function" ]; then '
-    "conda --version >/dev/null 2>&1; "
-    "elif command -v timeout >/dev/null 2>&1; then "
-    "timeout 10 conda --version >/dev/null 2>&1; "
-    "else conda --version >/dev/null 2>&1; fi; }",
-    "_clustrix_conda_base() { "
-    "command -v conda >/dev/null 2>&1 || return 0; "
-    '_clustrix_base_out=$( if [ "$(type -t conda 2>/dev/null)" = "function" ]; then '
-    "conda info --base 2>/dev/null; "
-    "elif command -v timeout >/dev/null 2>&1; then "
-    "timeout 10 conda info --base 2>/dev/null; "
-    "else conda info --base 2>/dev/null; fi "
-    '| tr -d "\\r" | grep -E "^[[:space:]]*/" | head -1 ); '
-    # Word splitting on the default IFS is the trim: it drops leading and
-    # trailing spaces and tabs, and "$*" puts a path containing a space back
-    # together rather than truncating it at the space.
-    "set -- $_clustrix_base_out; " '[ $# -ge 1 ] && printf "%s\n" "$*"; return 0; }',
-)
-
-#: Where clustrix looks for a conda installation, in the order it looks, as
-#: ``(shell word, what to call it in a diagnostic)``.
-#:
-#: Used in exactly two places, and deliberately defined once. The SSH probe in
-#: ``setup_two_venv_environment`` runs this search when it *prepares* a job,
-#: and ``conda_activation_lines`` writes the same search into the job script
-#: for the case where no probe ever ran -- a named environment with no
-#: environment replication. Two copies of this list is how one path gets
-#: fixed while the other keeps failing with "conda: command not found".
-#:
-#: The order is semantic, not cosmetic: whatever conda is already active in
-#: this shell, then whatever conda says its own base is, then the three
-#: per-user install locations miniconda/anaconda/miniforge use by default,
-#: then the three system-wide ones. A system-wide ``/opt/conda`` must not
-#: outrank the environment the user is standing in, so this order is pinned
-#: by a test.
-#:
-#: Every parameter expansion is written ``${VAR:-}``. A job whose
-#: ``pre_execution_commands`` contain ``set -u`` -- or whose site profile
-#: exports ``SHELLOPTS=nounset``, which is inherited -- died on the bare
-#: ``"$CONDA_PREFIX"`` with "unbound variable" before it looked anywhere,
-#: even on a node that had conda.
-_CONDA_SEARCH_LOCATIONS = (
-    ('"${CONDA_PREFIX:-}"', "$CONDA_PREFIX"),
-    ('"$(_clustrix_conda_base)"', "$(conda info --base)"),
-    ('"${HOME:-}/miniconda3"', "$HOME/miniconda3"),
-    ('"${HOME:-}/anaconda3"', "$HOME/anaconda3"),
-    ('"${HOME:-}/miniforge3"', "$HOME/miniforge3"),
-    ("/opt/conda", "/opt/conda"),
-    ("/usr/local/miniconda3", "/usr/local/miniconda3"),
-    ("/usr/local/anaconda3", "/usr/local/anaconda3"),
-)
-
-#: The search list as one shell word list, for a ``for`` loop.
-_CONDA_SEARCH_WORDS = " ".join(word for word, _ in _CONDA_SEARCH_LOCATIONS)
-
-#: The same list as prose, for the message a job prints when none of them
-#: works. Written with single quotes around it in the script, so the ``$``
-#: below is printed rather than expanded.
-_CONDA_SEARCH_LOCATIONS_HUMAN = ", ".join(human for _, human in _CONDA_SEARCH_LOCATIONS)
-
-
-def _conda_search_lines(found_var: str = "_clustrix_conda_sh") -> list:
-    """Shell that sets ``found_var`` to a ``conda.sh``, or leaves it empty.
-
-    The one implementation of the search, used by both callers. The SSH probe
-    in ``setup_two_venv_environment`` runs it while *preparing* a job, and
-    ``_conda_discovery_lines`` writes it into the job script for the case
-    where no probe ever ran. They had a copy each, and the copies diverged in
-    both of the ways that matters:
-
-    * **Order.** A conda that already works is left alone: the search runs
-      only inside ``if ! _clustrix_conda_works``. Searching first means a site
-      conda on ``PATH`` -- whose base holds no ``etc/profile.d/conda.sh`` --
-      loses to the user's ``~/miniconda3``, and ``conda run -n <name>`` then
-      resolves in the wrong installation entirely. The script was fixed for
-      this; the probe was not, and the probe's answer is used unconditionally
-      afterwards.
-    * **Syntax.** The probe pasted the helper definitions together with a
-      space (``... } _clustrix_conda_works() { ...``), which is a bash syntax
-      error, so *the whole probe died before it looked anywhere* -- on every
-      cluster, conda or not. ``conda_setup_prefix`` was therefore always the
-      empty string, and every ``conda create`` in the two-venv setup ran in a
-      shell where conda had never been initialised. Emitting the program as
-      separate lines from one place is what stops that from being possible.
-
-    Requires ``_CONDA_SHELL_HELPERS`` to have been emitted first.
-    """
-    return [
-        f'{found_var}=""',
-        "if ! _clustrix_conda_works; then",
-        f"  for _clustrix_base in {_CONDA_SEARCH_WORDS}; do",
-        '    if [ -n "$_clustrix_base" ] && '
-        '[ -f "$_clustrix_base/etc/profile.d/conda.sh" ]; then',
-        f'      {found_var}="$_clustrix_base/etc/profile.d/conda.sh"',
-        "      break",
-        "    fi",
-        "  done",
-        "fi",
-    ]
-
 
 def validate_shell_fragment(config_key: str, value: Any) -> str:
     """Refuse a config value that cannot be safely pasted in unquoted.
@@ -330,126 +192,6 @@ def validate_shell_fragment(config_key: str, value: Any) -> str:
             "unquoted (a scheduler directive or a module-load line), so a "
             "shell metacharacter there would run as a command. Allowed "
             "characters are letters, digits and . _ : / = + , @ % -"
-        )
-    return text
-
-
-#: Characters conda itself refuses in an environment name (a name is a
-#: directory component, and ``:`` and ``#`` have meaning in conda's own
-#: parsing), plus the four that would change what the generated script *does*
-#: rather than what it names.
-#:
-#: ``'`` closes the single-quoted diagnostic the name is printed inside.
-#: ``"``, ``$``, ``\`` and a backtick are the characters that make a shell
-#: word expand, and the name is also written into a bare ``# Using conda
-#: environment <name>`` comment; a comment does not expand today, but a name
-#: that would run a command if any emitter ever quoted it differently is not
-#: worth accepting to support environments nobody has.
-#:
-#: Everything else is allowed, including non-ASCII: ``análisis`` and ``环境``
-#: are environments conda creates happily, and clustrix refusing them was an
-#: accident of reusing the scheduler-directive allowlist, which exists for a
-#: different problem.
-_ENV_NAME_FORBIDDEN = "/:#'\"$\\`"
-
-
-def validate_environment_name(config_key: str, value: Any) -> str:
-    """Refuse a cluster environment name that is not a name.
-
-    The rules are conda's own, plus what this program does with the value.
-    Conda bars ``/``, whitespace, ``:`` and ``#`` in an environment name; so
-    does this. It does *not* bar non-ASCII, and neither does this: the
-    previous implementation reused ``validate_shell_fragment``'s allowlist,
-    which exists to keep shell syntax out of an unquoted scheduler directive,
-    and as a side effect refused ``análisis``, ``环境``, ``env(1)``,
-    ``my~env`` and ``a&b`` -- all of them environments conda will create.
-
-    Four more characters are refused than conda refuses, and each has a
-    reason in this program: see ``_ENV_NAME_FORBIDDEN``.
-
-    A leading ``-`` is refused because the value lands in ``conda run -n
-    <name>``, an *argument* position: ``environment="--no-capture-output"``
-    otherwise parses as an option and the job runs, quietly, somewhere other
-    than where the user asked. Same for ``-n`` and ``-p``. An environment name
-    is never an option flag, so a leading ``-`` goes rather than enumerating
-    flags one by one.
-
-    A path is refused rather than accepted and then failed on. Conda addresses
-    an environment by *prefix* with ``conda run -p /path``; clustrix only ever
-    emits ``-n``, so a path used to pass validation and then fail inside conda
-    on the compute node, with the job already queued and the error attributed
-    to the cluster. Prefix environments are a feature clustrix does not have,
-    and the honest place to say so is here.
-
-    The length bound is the filesystem's, since a conda environment is a
-    directory (see ``_MAX_ENV_NAME_LENGTH``).
-
-    Args:
-        config_key: The setting being checked, named in the error.
-        value: The name itself.
-
-    Returns:
-        The name as a string, when it is safe.
-
-    Raises:
-        ValueError: naming ``config_key`` and the offending value.
-    """
-    text = str(value)
-    # Not folded into the checks below: an empty name is not an unsafe name,
-    # it is the absence of one, and every caller that can produce it is
-    # supposed to have stopped before here. Reaching this with "" means a
-    # caller lost the "no environment was named" case, and `conda run -n ''`
-    # is not what to do about that.
-    if not text:
-        raise ValueError(
-            f"clustrix config {config_key} is empty. An empty string is not "
-            "the name of an environment; leave the setting unset (or null) "
-            "to run in the environment clustrix replicates from your local "
-            "one."
-        )
-    if "/" in text:
-        raise ValueError(
-            f"clustrix config {config_key}={text!r} looks like a path. "
-            "clustrix runs a job in a *named* conda environment (`conda run "
-            "-n <name>`) and has no support for addressing one by prefix "
-            "(`conda run -p <path>`), so a path here would be accepted now "
-            "and fail on the compute node with the job already queued. Give "
-            "the environment's name, as `conda env list` shows it."
-        )
-    if text in (".", ".."):
-        raise ValueError(
-            f"clustrix config {config_key}={text!r} is a directory reference, "
-            "not an environment name. conda refuses it too."
-        )
-    for character in text:
-        if character.isspace() or not character.isprintable():
-            raise ValueError(
-                f"clustrix config {config_key}={text!r} cannot be used: a "
-                "conda environment name contains no whitespace and no "
-                "control characters. conda refuses such a name as well."
-            )
-        if character in _ENV_NAME_FORBIDDEN:
-            raise ValueError(
-                f"clustrix config {config_key}={text!r} cannot be used: it "
-                f"contains {character!r}, which is either refused by conda "
-                "itself or would change what the generated job script runs "
-                "rather than which environment it runs in. Allowed is any "
-                "other printable character, including non-ASCII."
-            )
-    if text.startswith("-"):
-        raise ValueError(
-            f"clustrix config {config_key}={text!r} cannot be used: it is "
-            "passed to `conda run -n <name>`, where a leading '-' is read as "
-            "an option rather than as an environment name, so the job would "
-            "run somewhere other than where you asked. Environment names do "
-            "not begin with '-'."
-        )
-    if len(text) > _MAX_ENV_NAME_LENGTH:
-        raise ValueError(
-            f"clustrix config {config_key} is {len(text)} characters long; "
-            f"the limit is {_MAX_ENV_NAME_LENGTH}. A conda environment is a "
-            "directory, and no filesystem clustrix runs on accepts a name "
-            "that long, so this cannot name an environment that exists."
         )
     return text
 
@@ -1259,6 +1001,9 @@ RESERVED_JOB_DIRECTORY_NAMES = frozenset(
         "result.pkl.hmac",
         "error.pkl",
         "error.pkl.hmac",
+        "error_venv1_deserialize.pkl",
+        "error_venv2_execute.pkl",
+        "error_venv1_serialize.pkl",
         "clustrix_env_setup.sh",
         "clustrix_requirements.txt",
         "venv1_serialization",
@@ -1408,6 +1153,7 @@ def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, A
         "local_modules": local_modules_bytes,
         "requirements": requirements,
         "required_packages": required_distributions(imports),
+        "imported_distributions": imported_distributions(imports),
         "func_info": func_info,
         "python_version": sys.version,
         "working_directory": os.getcwd(),
@@ -1815,7 +1561,7 @@ def unreproducible_module_owners() -> Dict[str, str]:
 def get_environment_info() -> str:
     """Get current Python environment information as string (for compatibility)."""
     try:
-        # Use pip list --format=freeze to capture all packages including conda-installed ones
+        # pip list --format=freeze, which also lists what conda installed
         result = subprocess.run(
             [sys.executable, "-m", "pip", "list", "--format=freeze"],
             capture_output=True,
@@ -1849,14 +1595,13 @@ def get_environment_info() -> str:
 # stopped installing nine hardcoded packages and started mirroring the local
 # environment) leaves every existing environment matching its old key, so the
 # cache serves a stale environment and the new packages are never installed.
-ENVIRONMENT_RECIPE_VERSION = "3"
+ENVIRONMENT_RECIPE_VERSION = "4"
 
 
 def _environment_key(
     python_version: str,
     requirements: Dict[str, str],
     config: Optional[ClusterConfig] = None,
-    interpreter: Optional[str] = None,
 ) -> str:
     """A short, stable name for an environment with these exact contents.
 
@@ -1864,20 +1609,17 @@ def _environment_key(
     same install policy get the same key, so the environment is built once and
     reused. Any difference produces a different key, so environments are never
     silently shared between jobs that need different packages.
-
-    ``interpreter`` is the ``python_executable`` the user named, when the
-    environment is built from it: two interpreters of one minor version are
-    still two installations, and naming a second one must build from it
-    rather than find the environment the first one made.
     """
-    import hashlib
-
     excluded = sorted(
         str(name).lower() for name in (getattr(config, "excluded_packages", None) or [])
     )
     extra = sorted(
         str(spec) for spec in (getattr(config, "cluster_packages", None) or [])
     )
+    # In the order given: these are commands, and they run in that order.
+    post_install = [
+        str(cmd) for cmd in (getattr(config, "venv_post_install_commands", None) or [])
+    ]
     material = "|".join(
         [
             ENVIRONMENT_RECIPE_VERSION,
@@ -1888,222 +1630,110 @@ def _environment_key(
             f"replicate={bool(getattr(config, 'replicate_local_environment', True))}",
             "excluded=" + ",".join(excluded),
             "extra=" + ",".join(extra),
+            "post=" + "\n".join(post_install),
         ]
-        + ([f"interpreter={interpreter}"] if interpreter else [])
     )
     digest = hashlib.sha256(material.encode()).hexdigest()[:12]
     return f"py{python_version.replace('.', '')}_{digest}"
 
 
-#: Dropped into a conda environment only after every setup command in it
-#: succeeded. Presence of the environment NAME proves nothing: a run whose
-#: package installs failed left a named but half-built environment behind, and
-#: every later job with the same requirements "reused" it and skipped setup.
+#: Written into an environment's directory only after every step of its
+#: build succeeded. Presence of the directory proves nothing: a build that
+#: failed half way leaves one behind, and every later job with the same
+#: requirements would otherwise "reuse" it.
 _ENV_READY_MARKER = ".clustrix_ready"
 
-#: Printed by the virtualenv build script when it found a finished environment
-#: and built nothing.
+#: Beside the marker: the pins that could not be installed on this host, one
+#: ``name==version`` per line. Kept on disk so a job that reuses the
+#: environment is told the same thing as the job that built it.
+_ENV_SKIPPED_FILE = ".clustrix_skipped"
+
+#: Lines the build script prints for the submitting side to read. Its own
+#: words, never uv's: what uv prints is not parsed.
 _ENV_REUSED_SENTINEL = "clustrix-environment-reused"
+_ENV_SKIPPED_SENTINEL = "clustrix-skipped-package"
+_ENV_UNRESOLVED_SENTINEL = "clustrix-dependencies-unresolved"
+_UV_NEEDED_SENTINEL = "clustrix-uv-needed"
+
+#: The build script's exit status when the host could not download uv. Any
+#: other failure is a failed build; this one has a remedy on this side.
+_UV_NEEDED_EXIT_STATUS = 75
+
+#: The one uv release clustrix installs under ``<remote_work_dir>/tools`` and
+#: builds every ssh and slurm environment with. A uv already on the host is
+#: never looked for.
+UV_VERSION = "0.13.10"
+
+_UV_RELEASE_URL = f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}"
+
+#: ``uname -s`` and ``uname -m`` of a host -> the release archive for it and
+#: that archive's SHA-256, as published beside it in the release. An archive
+#: is used only after its digest has been compared with this one, wherever
+#: it was downloaded.
+UV_ARCHIVES: Dict[Tuple[str, str], Tuple[str, str]] = {
+    ("Linux", "x86_64"): (
+        "uv-x86_64-unknown-linux-musl.tar.gz",
+        "5597970380083a340b7983af05a84824b4db1c62b7059c796935b7fd6dc95fd2",
+    ),
+    ("Linux", "aarch64"): (
+        "uv-aarch64-unknown-linux-musl.tar.gz",
+        "68174084fe40b6300361c5b2038066120dc62c92920c22a0f31f6fc74b066b57",
+    ),
+    ("Darwin", "arm64"): (
+        "uv-aarch64-apple-darwin.tar.gz",
+        "e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d",
+    ),
+    ("Darwin", "x86_64"): (
+        "uv-x86_64-apple-darwin.tar.gz",
+        "153e03197588204c04fc4c81cc4bafbfa4280222a385e4ee36a87aeec0ae63b4",
+    ),
+}
 
 
-def _parse_conda_env_paths(listing: str) -> Dict[str, str]:
-    """Map environment name -> prefix path from ``conda env list`` output."""
-    paths: Dict[str, str] = {}
-    for line in listing.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split()
-        if len(fields) < 2:
-            continue
-        prefix = fields[-1]
-        if not prefix.startswith("/"):
-            continue
-        paths[fields[0]] = prefix
-    return paths
+def _write_remote_file(
+    ssh_client, remote_path: str, content: Union[str, bytes]
+) -> None:
+    """Write ``content`` to ``remote_path`` over SFTP.
 
-
-def _conda_env_marker_path(prefix: str) -> str:
-    """Where the readiness marker lives inside a conda environment prefix."""
-    return f"{prefix.rstrip('/')}/{_ENV_READY_MARKER}"
-
-
-def _conda_env_ready_commands(env_names: List[str]) -> List[str]:
-    """Commands that stamp each environment as fully built.
-
-    Appended last, so the ``&&`` chain only reaches them when every create and
-    every install before them succeeded.
+    Used for anything multi-line or binary. Shell heredocs cannot be composed
+    into a ``cmd && cmd`` chain, and quoting a long payload into ``echo``
+    invites the exact escaping bugs that are hardest to notice: the command
+    succeeds and the file holds something subtly wrong.
     """
-    stamp = (
-        "import os, sys; "
-        f"open(os.path.join(sys.prefix, {_ENV_READY_MARKER!r}), 'w').close()"
-    )
-    return [f'conda run -n {name} python -c "{stamp}"' for name in env_names]
-
-
-def _conda_envs_exist(ssh_client, conda_setup_prefix: str, *env_names: str) -> bool:
-    """True when every named conda environment exists AND finished building."""
-    prefix = f"{conda_setup_prefix} && " if conda_setup_prefix else ""
-    try:
-        stdin, stdout, stderr = ssh_client.exec_command(
-            f"bash -c '{prefix}conda env list' 2>/dev/null"
-        )
-        listing = stdout.read().decode()
-    except Exception as e:  # pragma: no cover - defensive
-        logger.debug(f"Could not list conda environments: {e}")
-        return False
-    existing = _parse_conda_env_paths(listing)
-    for name in env_names:
-        env_prefix = existing.get(name)
-        if not env_prefix:
-            return False
-        marker = _conda_env_marker_path(env_prefix)
-        try:
-            stdin, stdout, stderr = ssh_client.exec_command(
-                f"test -f {shlex.quote(marker)}"
-            )
-            if stdout.channel.recv_exit_status() != 0:
-                logger.debug(
-                    "Conda environment %s exists but was never finished; rebuilding.",
-                    name,
-                )
-                return False
-        except Exception as e:  # pragma: no cover - defensive
-            logger.debug(f"Could not check readiness of {name}: {e}")
-            return False
-    return True
-
-
-def _select_remote_python(
-    probed: List[Tuple[str, str]], local_version: str
-) -> Tuple[str, str]:
-    """Choose a remote interpreter whose minor version matches this one.
-
-    dill and cloudpickle embed CPython bytecode in the payload, and that
-    bytecode does not load across minor versions -- a 3.9 worker handed a 3.12
-    payload dies on "unknown opcode", which names nothing the user can act on.
-    The old code took the first remote interpreter that was merely >= 3.6 and
-    never compared it to the local one.
-
-    Args:
-        probed: ``(command, "major.minor")`` pairs actually found remotely, in
-            preference order.
-        local_version: ``"major.minor"`` of the submitting interpreter.
-
-    Returns:
-        The matching ``(command, version)``.
-
-    Raises:
-        RuntimeError: when no remote interpreter matches.
-    """
-    for command, version in probed:
-        if version == local_version:
-            return command, version
-    if probed:
-        found = ", ".join(sorted({version for _, version in probed}))
-        raise RuntimeError(
-            f"The remote system has Python {found}, but this session runs "
-            f"Python {local_version}. Serialized functions carry CPython "
-            "bytecode, which cannot be loaded by a different minor version, so "
-            f"the cluster needs a Python {local_version} interpreter -- or "
-            "conda, which clustrix will use to create one."
-        )
-    raise RuntimeError(
-        "No Python 3 interpreter found on the remote system. Consider installing conda."
-    )
-
-
-def _write_remote_text(ssh_client, remote_path: str, content: str) -> None:
-    """Write `content` to `remote_path` over SFTP.
-
-    Used for anything multi-line. Shell heredocs cannot be composed into a
-    `cmd && cmd` chain, and quoting a long payload into `echo` invites the
-    exact escaping bugs that are hardest to notice: the command succeeds and
-    the file holds something subtly wrong.
-    """
+    data = content.encode() if isinstance(content, str) else content
     sftp = ssh_client.open_sftp()
     try:
-        with sftp.open(remote_path, "w") as handle:
-            handle.write(content)
+        with sftp.open(remote_path, "wb") as handle:
+            handle.write(data)
     finally:
         sftp.close()
 
 
 def _module_load_prefix(config: Optional[ClusterConfig]) -> str:
-    """``module load`` commands to run ahead of anything that needs Python.
+    """``module load`` commands to run ahead of the environment build.
 
-    On a cluster without conda the interpreter usually comes from a module, so
-    a probe or an environment build that ignores ``module_loads`` looks for
-    Python in a shell that does not have it yet -- and the job script, which
-    does load the modules, then runs against an environment built without
-    them. Only the module loads are replayed here: ``pre_execution_commands``
-    are the user's own per-job commands and are not safe to run twice.
+    Python does not come from a module -- clustrix installs its own -- but a
+    package that is built from source on the host may need the compiler or
+    library a module provides, and the job script, which does load the
+    modules, then runs against an environment built without them. Only the
+    module loads are replayed here: ``pre_execution_commands`` are the user's
+    own per-job commands and are not safe to run twice.
     """
     return "".join(f"{line}; " for line in module_load_lines(config))
 
 
-def _probe_remote_pythons(
-    ssh_client, candidates: List[str], config: Optional[ClusterConfig]
-) -> List[Tuple[str, str]]:
-    """``(command, "major.minor")`` for each candidate that runs remotely.
+def _work_root(job_dir: str) -> str:
+    """``remote_work_dir`` as resolved on the host, from one of its job directories."""
+    return posixpath.dirname(job_dir.rstrip("/"))
 
-    One round trip for the whole list rather than one per candidate, in the
-    same module environment the job will have.
+
+def _tools_root(job_dir: str) -> str:
+    """Where uv, its cache and the Python it downloads live.
+
+    Under ``remote_work_dir``, beside the job directories: nothing clustrix
+    builds an environment with is written anywhere else on the host.
     """
-    program = _module_load_prefix(config) + (
-        "for _p in "
-        + " ".join(shlex.quote(c) for c in candidates)
-        + '; do _v=$("$_p" -c "import sys; '
-        "print('%d.%d' % sys.version_info[:2])\" 2>/dev/null) "
-        '&& echo "$_p $_v"; done; true'
-    )
-    stdin, stdout, stderr = ssh_client.exec_command(program)
-    listing = stdout.read().decode()
-    if stdout.channel.recv_exit_status() != 0:
-        # Only a failed module load ends this program early. Carrying on
-        # would report "no Python on the remote system", which is a claim
-        # about a machine whose Python was never looked for.
-        raise RuntimeError(
-            "Could not look for Python on the remote host: "
-            + (stderr.read().decode().strip() or "the probe exited early")
-        )
-    probed: List[Tuple[str, str]] = []
-    for line in listing.splitlines():
-        fields = line.split()
-        if len(fields) == 2 and re.fullmatch(r"3\.\d+", fields[1]):
-            probed.append((fields[0], fields[1]))
-    return probed
-
-
-def _remote_has_uv(ssh_client, config: Optional[ClusterConfig]) -> bool:
-    """Whether ``uv`` is a command on the remote host.
-
-    ``package_manager`` describes how the *remote* environment is built, so
-    this asks the remote host. Asking the submitting machine answered a
-    different question.
-    """
-    stdin, stdout, stderr = ssh_client.exec_command(
-        _module_load_prefix(config) + "command -v uv"
-    )
-    return bool(stdout.read().decode().strip())
-
-
-def _builds_with_uv(ssh_client, config: ClusterConfig) -> bool:
-    """Whether a virtualenv on the remote host is to be built with ``uv``.
-
-    ``uv`` when it was asked for, or when ``auto`` finds it there; asking
-    for it where it is not installed is an error rather than a quiet pip.
-    """
-    manager = getattr(config, "package_manager", "pip") or "pip"
-    if manager not in ("uv", "auto"):
-        return False
-    present = _remote_has_uv(ssh_client, config)
-    if manager == "uv" and not present:
-        raise RuntimeError(
-            "package_manager is 'uv', but uv is not installed on the remote "
-            "host. Install it there, or set package_manager to 'pip' or 'auto'."
-        )
-    return present
+    return f"{_work_root(job_dir)}/tools"
 
 
 def _virtualenv_cache_root(work_dir: str, env_key: str) -> str:
@@ -2114,134 +1744,12 @@ def _virtualenv_cache_root(work_dir: str, env_key: str) -> str:
     whole environment into them before any user code ran, and
     ``cleanup_on_success`` then deleted them.
     """
-    return f"{posixpath.dirname(work_dir.rstrip('/'))}/envs/{env_key}"
+    return f"{_work_root(work_dir)}/envs/{env_key}"
 
 
-def _build_virtualenv_pair(
-    ssh_client,
-    work_dir: str,
-    python_cmd: str,
-    env_root: str,
-    requirements: Dict[str, str],
-    config: ClusterConfig,
-) -> bool:
-    """Build -- or reuse -- the two virtualenvs under ``env_root``.
-
-    The build runs as one script under an exclusive lock, so five jobs
-    submitted together build the environment once and the other four wait for
-    it instead of each writing into the same directory. The lock is taken by
-    the remote Python itself (``flock`` on an inherited descriptor), which
-    needs nothing installed beyond the interpreter the environment is being
-    built from, and is released by the kernel if the build dies.
-
-    A marker file is written last. Its presence, not the directory's, is what
-    says the environment is usable: a build that failed half way leaves no
-    marker and is rebuilt from scratch by the next job.
-
-    Returns:
-        True when an existing environment was reused, False when it was built.
-    """
-    manager = getattr(config, "package_manager", "pip") or "pip"
-    if manager == "conda":
-        raise RuntimeError(
-            "package_manager is 'conda', but no conda installation was found "
-            "on the remote host. Put what makes conda available in "
-            "module_loads, or set package_manager to 'pip', 'uv' or 'auto'."
-        )
-    use_uv = _builds_with_uv(ssh_client, config)
-
-    venv1 = f"{env_root}/venv1_serialization"
-    venv2 = f"{env_root}/venv2_execution"
-    python = shlex.quote(python_cmd)
-
-    def create(venv: str) -> str:
-        if use_uv:
-            # --seed: post-install commands and the user's own function may
-            # reasonably expect `pip` to exist inside an activated venv.
-            return f"uv venv --seed --python {python} {shlex.quote(venv)}"
-        return f"{python} -m venv {shlex.quote(venv)}"
-
-    def install(venv: str, what: str, timeout: Any = 300) -> str:
-        interpreter = f"{shlex.quote(venv)}/bin/python"
-        if use_uv:
-            return f"uv pip install --python {interpreter} {what}"
-        return f"{interpreter} -m pip install --timeout={timeout} {what}"
-
-    def pinned(package: str) -> str:
-        version = requirements.get(package)
-        return shlex.quote(f"{package}=={version}" if version else package)
-
-    serializers = " ".join(pinned(pkg) for pkg in _ESSENTIAL_PACKAGES)
-    lines = [
-        "set -e",
-        _module_load_prefix(config).strip(),
-        f"mkdir -p {shlex.quote(env_root)}",
-        f"exec 9>{shlex.quote(env_root + '/.lock')}",
-        f"{python} -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'",
-        f"if [ -f {shlex.quote(env_root + '/' + _ENV_READY_MARKER)} ]; then",
-        f"  echo {_ENV_REUSED_SENTINEL}",
-        "  exit 0",
-        "fi",
-        f"rm -rf {shlex.quote(venv1)} {shlex.quote(venv2)}",
-        create(venv1),
-        create(venv2),
-    ]
-    if not use_uv:
-        # pip's own version is not part of the replicated environment, so
-        # failing to upgrade it is genuinely non-fatal.
-        for venv in (venv1, venv2):
-            lines.append(
-                install(venv, "--upgrade pip", timeout=30)
-                + " || echo 'pip upgrade failed, continuing'"
-            )
-    # Both environments exchange dill bytes with the submitting process, so
-    # both get the versions that process is running where they are known.
-    lines.append(install(venv1, serializers))
-    lines.append(install(venv2, serializers))
-
-    # Rebuild the local environment on the worker, from one requirements file:
-    # a single resolve is far faster than one install per package, and a
-    # conflict is reported once. No `|| echo`: a package that cannot install
-    # means the remote environment does not match the local one, and the
-    # function would fail later with a less obvious error.
-    # `excluded_packages` is the documented way to drop one deliberately.
-    mirrored = _mirrored_requirements(requirements, config)
-    if mirrored:
-        requirements_path = f"{work_dir}/clustrix_requirements.txt"
-        _write_remote_text(
-            ssh_client,
-            requirements_path,
-            "\n".join(f"{k}=={v}" for k, v in sorted(mirrored.items())) + "\n",
-        )
-        lines.append(f"echo 'Replicating local environment ({len(mirrored)} packages)'")
-        lines.append(install(venv2, f"-r {shlex.quote(requirements_path)}"))
-
-    for package_spec in getattr(config, "cluster_packages", None) or []:
-        if isinstance(package_spec, str):
-            lines.append(install(venv2, shlex.quote(package_spec)))
-        elif isinstance(package_spec, dict) and package_spec.get("package"):
-            what = shlex.quote(package_spec["package"])
-            if package_spec.get("pip_args"):
-                what += f" {package_spec['pip_args']}"
-            lines.append(install(venv2, what, package_spec.get("timeout", 300)))
-
-    for cmd in getattr(config, "venv_post_install_commands", None) or []:
-        lines.append(f"( . {shlex.quote(venv2)}/bin/activate && {cmd} )")
-
-    lines.append(f"touch {shlex.quote(env_root + '/' + _ENV_READY_MARKER)}")
-
-    script_path = f"{work_dir}/clustrix_env_setup.sh"
-    _write_remote_text(ssh_client, script_path, "\n".join(lines) + "\n")
-    stdin, stdout, stderr = ssh_client.exec_command(
-        f"bash {shlex.quote(script_path)} 2>&1"
-    )
-    output = stdout.read().decode()
-    if stdout.channel.recv_exit_status() != 0:
-        raise RuntimeError(
-            "Failed to setup two-venv environment. The build script "
-            f"({script_path}) ended with:\n" + "\n".join(output.splitlines()[-25:])
-        )
-    return _ENV_REUSED_SENTINEL in output.splitlines()
+def _uv_archive_path(job_dir: str, archive: str) -> str:
+    """Where the build script looks for a uv archive before downloading one."""
+    return f"{_tools_root(job_dir)}/uv-{UV_VERSION}/{archive}"
 
 
 def _mirrored_requirements(
@@ -2264,624 +1772,510 @@ def _mirrored_requirements(
     }
 
 
+def _uv_bootstrap_lines(tools_root: str) -> List[str]:
+    """Shell that leaves ``$_cx_uv`` naming a verified uv under ``tools_root``.
+
+    Nothing on the host is asked for a uv or a Python. The archive is
+    downloaded with ``curl`` or ``wget``; where neither can reach the
+    release, the script prints :data:`_UV_NEEDED_SENTINEL` with the archive's
+    name and stops with :data:`_UV_NEEDED_EXIT_STATUS`, and the submitting
+    side uploads the archive to the path this looks at first. Either way the
+    archive's SHA-256 is compared with :data:`UV_ARCHIVES` before it is
+    unpacked, and one that differs is deleted and not used.
+
+    The binary appears under its final name by a rename, so a second job
+    never sees it half written.
+    """
+    uv_dir = f"{tools_root}/uv-{UV_VERSION}"
+    cases = []
+    for (system, machine), (archive, digest) in UV_ARCHIVES.items():
+        cases.append(
+            f'  "{system} {machine}") _cx_archive={archive}; _cx_sha={digest} ;;'
+        )
+    return [
+        # Everything uv writes -- its cache, the Python it downloads -- stays
+        # under the work directory, and no configuration file on the host
+        # can redirect it or name another Python.
+        f"export UV_CACHE_DIR={shlex.quote(tools_root + '/uv-cache')}",
+        f"export UV_PYTHON_INSTALL_DIR={shlex.quote(tools_root + '/python')}",
+        "export UV_PYTHON_PREFERENCE=only-managed",
+        "export UV_NO_CONFIG=1",
+        f"_cx_uv_dir={shlex.quote(uv_dir)}",
+        '_cx_uv="$_cx_uv_dir/uv"',
+        'if [ ! -x "$_cx_uv" ]; then',
+        '  _cx_host="$(uname -s) $(uname -m)"',
+        '  case "$_cx_host" in',
+        *cases,
+        "  *)",
+        '    echo "clustrix: no uv build is pinned for this host ($_cx_host), '
+        'so no environment can be built on it." >&2',
+        "    exit 1 ;;",
+        "  esac",
+        '  mkdir -p "$_cx_uv_dir"',
+        # An archive already at this path was uploaded by the submitting
+        # side. One this script downloads is kept under a name of its own,
+        # so that two jobs bootstrapping at once never read each other's.
+        '  _cx_file="$_cx_uv_dir/$_cx_archive"',
+        '  if [ ! -f "$_cx_file" ]; then',
+        '    _cx_file="$_cx_file.part.$$"',
+        f'    _cx_url="{_UV_RELEASE_URL}/$_cx_archive"',
+        "    if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 20 "
+        '-o "$_cx_file" "$_cx_url"; then',
+        "      :",
+        "    elif command -v wget >/dev/null 2>&1 && wget -q -T 20 "
+        '-O "$_cx_file" "$_cx_url"; then',
+        "      :",
+        "    else",
+        '      rm -f "$_cx_file"',
+        f'      echo "{_UV_NEEDED_SENTINEL} $_cx_archive"',
+        f"      exit {_UV_NEEDED_EXIT_STATUS}",
+        "    fi",
+        "  fi",
+        "  if command -v sha256sum >/dev/null 2>&1; then",
+        '    _cx_got=$(sha256sum "$_cx_file" | cut -d" " -f1)',
+        "  elif command -v shasum >/dev/null 2>&1; then",
+        '    _cx_got=$(shasum -a 256 "$_cx_file" | cut -d" " -f1)',
+        "  else",
+        '    echo "clustrix: this host has neither sha256sum nor shasum, so the '
+        'uv archive cannot be verified and was not used." >&2',
+        "    exit 1",
+        "  fi",
+        '  if [ "$_cx_got" != "$_cx_sha" ]; then',
+        '    rm -f "$_cx_file"',
+        '    echo "clustrix: $_cx_archive has SHA-256 $_cx_got, not the '
+        '$_cx_sha clustrix expects. It was deleted and not used." >&2',
+        "    exit 1",
+        "  fi",
+        '  mkdir -p "$_cx_uv_dir/unpack.$$"',
+        '  tar -xzf "$_cx_file" -C "$_cx_uv_dir/unpack.$$"',
+        '  mv -f "$_cx_uv_dir/unpack.$$"/*/uv "$_cx_uv"',
+        '  rm -rf "$_cx_uv_dir/unpack.$$" "$_cx_uv_dir/$_cx_archive.part.$$"',
+        "fi",
+    ]
+
+
+def environment_build_script(
+    job_dir: str,
+    python_version: str,
+    requirements: Dict[str, str],
+    config: Optional[ClusterConfig] = None,
+) -> str:
+    """The bash program that builds -- or reuses -- a job's two environments.
+
+    It needs ``bash``, ``tar``, a SHA-256 tool and, unless the archive is
+    uploaded, ``curl`` or ``wget``. It does not need a Python, a conda or a uv
+    on the host and does not look for one: it installs the pinned uv under
+    ``<remote_work_dir>/tools`` (:func:`_uv_bootstrap_lines`), has uv
+    download a CPython of exactly ``python_version``, and builds
+    ``venv1_serialization`` and ``venv2_execution`` from it under
+    ``<remote_work_dir>/envs/<key>``.
+
+    The build runs under an exclusive lock, so five jobs submitted together
+    build the environment once and the other four wait for it instead of each
+    writing into the same directory. The lock is taken by the downloaded
+    Python (``flock`` on an inherited descriptor) and is released by the
+    kernel if the build dies. A marker file is written last; its presence,
+    not the directory's, is what says the environment is usable.
+
+    The pinned packages are installed as one set. When that fails -- a pin
+    with no build for this platform, such as a macOS-only package on a Linux
+    host, makes the whole set unsatisfiable -- each pin is installed on its
+    own without its dependencies, the ones that fail are recorded in
+    :data:`_ENV_SKIPPED_FILE` and printed after
+    :data:`_ENV_SKIPPED_SENTINEL`, and the rest are installed once more as a
+    set so that dependencies this platform needs and the submitting one does
+    not are added. Whether a skipped package matters to a job is decided by
+    the submitter: :func:`refuse_uninstallable_imports`.
+
+    Args:
+        job_dir: A job directory under ``remote_work_dir``, as resolved on
+            the host.
+        python_version: ``"major.minor"`` of the submitting interpreter.
+        requirements: Distribution name -> version to install.
+        config: Cluster configuration.
+    """
+    env_root = _virtualenv_cache_root(
+        job_dir, _environment_key(python_version, requirements, config)
+    )
+    venv1 = shlex.quote(f"{env_root}/venv1_serialization")
+    venv2 = shlex.quote(f"{env_root}/venv2_execution")
+    ready = shlex.quote(f"{env_root}/{_ENV_READY_MARKER}")
+    skipped = shlex.quote(f"{env_root}/{_ENV_SKIPPED_FILE}")
+    pins = shlex.quote(f"{env_root}/requirements.txt")
+    version = shlex.quote(python_version)
+    report_skipped = (
+        f"if [ -s {skipped} ]; then sed 's/^/{_ENV_SKIPPED_SENTINEL} /' {skipped}; fi"
+    )
+
+    def install(venv: str, what: str) -> str:
+        return f'"$_cx_uv" pip install --quiet --python {venv}/bin/python {what}'
+
+    def pinned(package: str) -> str:
+        found = requirements.get(package)
+        return shlex.quote(f"{package}=={found}" if found else package)
+
+    serializers = " ".join(pinned(pkg) for pkg in _ESSENTIAL_PACKAGES)
+    lines = [
+        "set -e",
+        _module_load_prefix(config).strip(),
+        f"mkdir -p {shlex.quote(env_root)}",
+        *_uv_bootstrap_lines(_tools_root(job_dir)),
+        # --no-bin: by default `uv python install` also links the
+        # interpreter into ~/.local/bin, which is outside the work directory.
+        f'"$_cx_uv" python install --quiet --no-bin {version}',
+        f'_cx_python=$("$_cx_uv" python find {version})',
+        f"exec 9>{shlex.quote(env_root + '/.lock')}",
+        "\"$_cx_python\" -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'",
+        f"if [ -f {ready} ]; then",
+        f"  {report_skipped}",
+        f"  echo {_ENV_REUSED_SENTINEL}",
+        "  exit 0",
+        "fi",
+        f"rm -rf {venv1} {venv2} {skipped}",
+        f'"$_cx_uv" venv --quiet --python {version} {venv1}',
+        # --seed: post-install commands and the user's own function may
+        # reasonably expect `pip` to exist inside an activated venv.
+        f'"$_cx_uv" venv --quiet --seed --python {version} {venv2}',
+        # Both environments exchange dill bytes with the submitting process,
+        # so both get the versions that process is running where they are
+        # known.
+        install(venv1, serializers),
+        install(venv2, serializers),
+    ]
+
+    mirrored = _mirrored_requirements(requirements, config)
+    if mirrored:
+        lines += [
+            f"cat > {pins} <<'CLUSTRIX_PINS'",
+            *(f"{name}=={found}" for name, found in sorted(mirrored.items())),
+            "CLUSTRIX_PINS",
+            f"echo 'Replicating local environment ({len(mirrored)} packages)'",
+            f"if ! {install(venv2, f'-r {pins}')}; then",
+            "  echo 'clustrix: the pinned packages did not install as one set; "
+            "installing each on its own.'",
+            f"  : > {skipped}",
+            "  while IFS= read -r _cx_pin; do",
+            f"    {install(venv2, '--no-deps')} \"$_cx_pin\" "
+            f'>/dev/null 2>&1 </dev/null || echo "$_cx_pin" >> {skipped}',
+            f"  done < {pins}",
+            f"  grep -vxFf {skipped} {pins} > {pins}.kept || true",
+            f"  {install(venv2, f'-r {pins}.kept')} || echo {_ENV_UNRESOLVED_SENTINEL}",
+            "fi",
+        ]
+
+    for package_spec in getattr(config, "cluster_packages", None) or []:
+        if isinstance(package_spec, str):
+            lines.append(install(venv2, shlex.quote(package_spec)))
+        elif isinstance(package_spec, dict) and package_spec.get("package"):
+            what = shlex.quote(package_spec["package"])
+            if package_spec.get("pip_args"):
+                what += f" {package_spec['pip_args']}"
+            lines.append(install(venv2, what))
+
+    for cmd in getattr(config, "venv_post_install_commands", None) or []:
+        lines.append(f"( . {venv2}/bin/activate && {cmd} )")
+
+    lines += [f"touch {ready}", report_skipped]
+    return "\n".join(line for line in lines if line) + "\n"
+
+
+def fetch_uv_archive(archive: str) -> bytes:
+    """Download one pinned uv archive on this machine and verify it.
+
+    For a host that cannot reach the release itself. The bytes are returned
+    only when their SHA-256 is the one in :data:`UV_ARCHIVES`.
+
+    Raises:
+        RuntimeError: when ``archive`` is not one clustrix pins, when it
+            cannot be downloaded here either, or when its digest differs.
+    """
+    import urllib.error
+    import urllib.request
+
+    expected = {name: digest for name, digest in UV_ARCHIVES.values()}.get(archive)
+    if expected is None:
+        raise RuntimeError(
+            f"The host asked for {archive!r}, which is not a uv archive "
+            f"clustrix pins ({', '.join(name for name, _ in UV_ARCHIVES.values())})."
+        )
+    url = f"{_UV_RELEASE_URL}/{archive}"
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response:
+            data = response.read()
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(
+            f"The cluster could not download uv {UV_VERSION}, and neither "
+            f"could this machine ({url}: {exc}). clustrix builds every ssh "
+            "and slurm environment with it, so the job was not submitted."
+        ) from exc
+    found = hashlib.sha256(data).hexdigest()
+    if found != expected:
+        raise RuntimeError(
+            f"{url} has SHA-256 {found}, not the {expected} clustrix expects. "
+            "It was not uploaded."
+        )
+    return data
+
+
+def process_tree_kill_command(pid: int) -> str:
+    """Shell command that ends the process ``pid`` and everything under it.
+
+    The whole tree, listed before anything is signalled: ``pid`` is a
+    shell, and killing only that leaves what it started alive. Killing the
+    leaves first is no better -- the shell would move on to its next command
+    before its own turn came.
+    """
+    return (
+        '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
+        '_clustrix_tree "$_c"; done; }; '
+        f"kill -TERM $(_clustrix_tree {int(pid)}) 2>/dev/null; true"
+    )
+
+
+def _run_environment_build(
+    ssh_client, script_path: str, deadline: float, timeout: float
+) -> Tuple[int, str]:
+    """Run the build script on the host; its exit status and combined output.
+
+    Args:
+        ssh_client: The connection to the host.
+        script_path: The build script, already on the host.
+        deadline: ``time.monotonic()`` value the build must finish by.
+        timeout: The ``venv_setup_timeout`` that deadline came from.
+
+    Raises:
+        ConnectionError: when the connection ends before the script reports
+            an exit status. That is not a failed build, and is not reported
+            as one.
+        TimeoutError: at the deadline. The build is stopped on the host
+            first, so it does not go on holding the environment's lock.
+    """
+    lost = (
+        "The connection to the cluster ended while the job's Python "
+        f"environment was being built ({script_path}), so it is not known "
+        "whether the build would have succeeded. This is a failure of the "
+        "connection, not of the build. Submit again; a build that finished "
+        "is reused."
+    )
+    try:
+        # The shell prints its pid and then becomes the build, so the pid is
+        # the build's and the build can be stopped by it.
+        stdin, stdout, stderr = ssh_client.exec_command(
+            f"echo $$; exec bash {shlex.quote(script_path)} 2>&1"
+        )
+    except (paramiko.SSHException, EOFError, OSError) as exc:
+        raise ConnectionError(lost) from exc
+    channel = stdout.channel
+    received = b""
+
+    def build_output() -> str:
+        """What the build printed, without the pid line in front of it."""
+        return received.decode(errors="replace").partition("\n")[2]
+
+    while True:
+        remaining = deadline - time.monotonic()
+        data = None
+        if remaining > 0:
+            channel.settimeout(remaining)
+            try:
+                data = channel.recv(65536)
+            except socket.timeout:
+                pass
+        if data is None:
+            pid = received.partition(b"\n")[0].strip()
+            if pid.isdigit():
+                try:
+                    stopping = ssh_client.exec_command(
+                        process_tree_kill_command(int(pid)), timeout=30
+                    )[1]
+                    stopping.channel.recv_exit_status()
+                except (paramiko.SSHException, EOFError, OSError) as exc:
+                    logger.warning(
+                        "The environment build on the cluster (process %s) "
+                        "could not be stopped: %s",
+                        pid.decode(),
+                        exc,
+                    )
+            channel.close()
+            last = "\n".join(build_output().splitlines()[-5:]) or "(nothing yet)"
+            raise TimeoutError(
+                "Building the job's Python environment on the cluster took "
+                f"longer than venv_setup_timeout ({timeout}s), so the build "
+                "was stopped and the job was not submitted. A first build "
+                "downloads a Python and every package; when the packages do "
+                "not install as one set they are installed one at a time, "
+                "which is slower still. Raise venv_setup_timeout, or build a "
+                "smaller environment with replicate_local_environment=False. "
+                f"The build's last output:\n{last}"
+            )
+        if not data:
+            break
+        received += data
+    status = channel.recv_exit_status()
+    if status == -1:
+        raise ConnectionError(lost + f" The build's output so far:\n{build_output()}")
+    return status, build_output()
+
+
+def _sentinel_values(output: str, sentinel: str) -> List[str]:
+    """What follows ``sentinel`` on each line of ``output`` that starts with it."""
+    return [
+        line[len(sentinel) :].strip()
+        for line in output.splitlines()
+        if line.startswith(sentinel + " ")
+    ]
+
+
 def setup_two_venv_environment(
     ssh_client,
     work_dir: str,
     requirements: Dict[str, str],
     config: Optional[ClusterConfig] = None,
 ) -> Dict[str, Any]:
-    """Setup a two-venv environment on remote cluster for cross-version compatibility.
+    """Build the two environments a job runs through, on the remote host.
 
-    This function creates two separate virtual environments:
-    1. VENV1: Compatible Python version for serialization/deserialization
-    2. VENV2: Job execution environment that replicates the local environment
+    1. VENV1 holds clustrix's own serializers and moves the job's bytes.
+    2. VENV2 holds the caller's packages and runs the function.
+
+    Both are built by :func:`environment_build_script` from a CPython of this
+    interpreter's minor version that clustrix downloads, so what the host has
+    installed -- a Python, a conda, a uv -- is neither needed nor used.
+
+    When the host cannot download uv, this machine downloads the archive the
+    host named, verifies it and uploads it, and the build is run again.
 
     Args:
         ssh_client: SSH client connection
-        work_dir: Remote working directory
+        work_dir: The job directory on the host
         requirements: Package requirements
         config: Cluster configuration
 
     Returns:
-        Dict containing paths to both Python executables
+        The layout the job script is generated from, and
+        ``skipped_packages``: the pins (``name==version``) that could not be
+        installed on the host.
     """
     if config is None:
         from .config import get_config
 
         config = get_config()
 
-    import sys
-
-    local_python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    named_python = configured_python(config)
-
-    # Check if conda is available first - on many clusters, only conda Python
-    # works. Two things make this harder than `conda --version`:
-    #
-    #  * paramiko's exec_command starts a non-interactive, non-login shell,
-    #    which never sources the profile scripts that put conda on PATH.
-    #  * On many HPC installs `conda` is a wrapper that refuses to do anything
-    #    until conda.sh has been sourced ("The 'conda' system must be
-    #    initialized as shell functions"), so PATH alone is not enough.
-    #
-    # So locate conda.sh and source it ahead of every conda command. Without
-    # this, clustrix built two virtualenvs with pip over NFS instead, which
-    # took longer than venv_setup_timeout and failed.
-    conda_available = False
-    conda_setup_prefix = ""
-    # One program, one line per statement. Pasted together with spaces this
-    # was `... } _clustrix_conda_works() { ...`, a bash syntax error, and the
-    # probe died before it looked anywhere -- see _conda_search_lines. No
-    # fragment contains a single quote, which is what makes the bash -lc
-    # wrapper below safe.
-    probe_program = (
-        list(_CONDA_SHELL_HELPERS)
-        + _conda_search_lines()
-        + [
-            'if [ -n "$_clustrix_conda_sh" ]; then',
-            '  echo "$_clustrix_conda_sh"',
-            "  exit 0",
-            "fi",
-            # Nothing to source: either conda already runs here, or it does
-            # not and the last resort below is all that is left. An
-            # uninitialised conda wrapper names conda.sh in the very error it
-            # prints, which at some sites is the only pointer available.
-            "_clustrix_conda_works && exit 0",
-            'conda --version 2>&1 | grep -oE "/[^ ]*/etc/profile.d/conda.sh" | head -1',
-        ]
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    env_root = _virtualenv_cache_root(
+        work_dir, _environment_key(python_version, requirements, config)
     )
-    conda_probe = "bash -lc '" + "\n".join(probe_program) + "'"
-    stdin, stdout, stderr = ssh_client.exec_command(conda_probe)
-    conda_sh = ""
-    for line in stdout.read().decode().splitlines():
-        line = line.strip()
-        if line.endswith("/etc/profile.d/conda.sh"):
-            conda_sh = line
-            break
+    script_path = f"{work_dir}/clustrix_env_setup.sh"
+    _write_remote_file(
+        ssh_client,
+        script_path,
+        environment_build_script(work_dir, python_version, requirements, config),
+    )
 
-    if conda_sh:
-        conda_available = True
-        conda_setup_prefix = f". {conda_sh}"
-        logger.info(
-            "Conda available on remote system (%s), using it for both venvs", conda_sh
-        )
-    else:
-        stdin, stdout, stderr = ssh_client.exec_command(
-            "bash -lc 'conda --version' 2>/dev/null"
-        )
-        if "conda" in stdout.read().decode():
-            conda_available = True
-            logger.info("Conda available on remote system, using it for both venvs")
-
-    if conda_available:
-        # Use conda for both VENV1 and VENV2 to ensure compatibility.
-        #
-        # Both environments are pinned to the *local* Python version. dill and
-        # cloudpickle embed CPython bytecode in the payload, and that bytecode
-        # is not portable across minor versions -- a function pickled under
-        # 3.12 and loaded under 3.9 raises "unknown opcode". Since the function
-        # object is handed from the caller to VENV1 and on to VENV2, every hop
-        # has to agree on the interpreter version.
-        compatible_python = "conda"  # Special marker to use conda
-        remote_python_version = local_python_version
-        if named_python:
+    timeout = config.venv_setup_timeout
+    deadline = time.monotonic() + timeout
+    status, output = _run_environment_build(ssh_client, script_path, deadline, timeout)
+    if status == _UV_NEEDED_EXIT_STATUS:
+        wanted = _sentinel_values(output, _UV_NEEDED_SENTINEL)
+        if wanted:
+            archive = wanted[-1]
             logger.info(
-                "python_executable=%r does not choose the interpreter of the "
-                "conda environments clustrix builds on this host: conda "
-                "creates them at Python %s itself.",
-                named_python,
-                local_python_version,
+                "The cluster could not download uv; downloading %s here and "
+                "uploading it.",
+                archive,
             )
-    elif named_python:
-        # The user said which interpreter; build both virtualenvs from it
-        # and look for no other. This setting used to be read only by the
-        # single-venv path, so on the default path naming
-        # ``/opt/python/3.12/bin/python3`` changed nothing and the
-        # environments were built from whichever ``python3.x`` was first on
-        # PATH. It still has to be this session's minor version -- the
-        # bytecode rule below does not bend for an explicit choice.
-        probed = _probe_remote_pythons(ssh_client, [named_python], config)
-        if not probed:
-            raise RuntimeError(
-                f"python_executable={named_python!r} did not run on the "
-                "remote host, so no environment can be built from it. Name "
-                "an interpreter that exists there (an absolute path, or a "
-                "command on the PATH of a non-interactive shell), or leave "
-                "python_executable at its default to let clustrix look for "
-                f"a Python {local_python_version}."
+            target = _uv_archive_path(work_dir, archive)
+            # Under another name until it is whole: the build script takes
+            # a file at `target` to be the complete archive.
+            _write_remote_file(
+                ssh_client, target + ".upload", fetch_uv_archive(archive)
             )
-    else:
-        # Fall back to system Python search
-        # Try to find system Python (many clusters don't have this accessible)
-        venv1_candidates = [
-            f"python{local_python_version}",
-            "python3.12",
-            "python3.11",
-            "python3.10",
-            "python3.9",
-            "python3.8",
-            "python3.7",
-            "python3.6",
-            "python3",
-            "python",
-        ]
-
-        probed = _probe_remote_pythons(ssh_client, venv1_candidates, config)
-
-    if not conda_available:
-
-        # Not "any Python 3 will do": the payload's bytecode is version-locked.
-        compatible_python, remote_python_version = _select_remote_python(
-            probed, local_python_version
+            stdin, stdout, stderr = ssh_client.exec_command(
+                f"mv -f {shlex.quote(target + '.upload')} {shlex.quote(target)}"
+            )
+            stdout.channel.recv_exit_status()
+            status, output = _run_environment_build(
+                ssh_client, script_path, deadline, timeout
+            )
+    if status != 0:
+        raise RuntimeError(
+            "Failed to setup two-venv environment. The build script "
+            f"({script_path}) ended with:\n" + "\n".join(output.splitlines()[-25:])
         )
 
-    # Environment names.
-    #
-    # Conda environments are named after what is IN them -- the Python version
-    # and the requirement set -- not after the job directory. Naming them per
-    # job meant every single @cluster call built two fresh conda environments
-    # and left them behind: on a shared filesystem that is roughly ten minutes
-    # each, twenty minutes before any user code runs, repeated for every job,
-    # accumulating environments nothing ever removes.
-    #
-    # Keying on content means the second job with the same requirements reuses
-    # the first job's environments, and a job whose requirements differ gets
-    # its own rather than silently inheriting the wrong ones. `conda create`
-    # is skipped when the environment already exists.
-    env_key = _environment_key(
-        remote_python_version,
-        requirements,
-        config,
-        interpreter=None if conda_available else named_python,
+    reused = _ENV_REUSED_SENTINEL in output.splitlines()
+    skipped = _sentinel_values(output, _ENV_SKIPPED_SENTINEL)
+    for pin in skipped:
+        logger.warning(
+            "%s is installed here but could not be installed on the cluster; "
+            "the job's environment is built without it.",
+            pin,
+        )
+    if _ENV_UNRESOLVED_SENTINEL in output.splitlines():
+        logger.warning(
+            "The cluster could not resolve the dependencies of your pinned "
+            "packages as one set, so each package was installed at your "
+            "version without the dependencies only its platform needs."
+        )
+    logger.info(
+        "%s environments at %s", "Reusing existing" if reused else "Built", env_root
     )
-
-    if compatible_python != "conda":
-        # Plain virtualenvs, keyed on content exactly like the conda
-        # environments below and for the same reason.
-        env_root = _virtualenv_cache_root(work_dir, env_key)
-        reused = _build_virtualenv_pair(
-            ssh_client, work_dir, compatible_python, env_root, requirements, config
-        )
-        logger.info(
-            "%s virtualenvs at %s",
-            "Reusing existing" if reused else "Built",
-            env_root,
-        )
-        return {
-            "compatible_python": compatible_python,
-            "remote_python_version": remote_python_version,
-            "venv1_python": f"{env_root}/venv1_serialization/bin/python",
-            "venv1_path": f"{env_root}/venv1_serialization",
-            "venv2_python": f"{env_root}/venv2_execution/bin/python",
-            "venv2_path": f"{env_root}/venv2_execution",
-            "conda_env1_name": None,
-            "conda_env2_name": None,
-            "uses_conda": False,
-            "environment_reused": reused,
-        }
-
-    conda_env1_name = f"clustrix_venv1_{env_key}"
-    conda_env2_name = f"clustrix_venv2_{env_key}"
-    conda_info: Dict[str, Any] = {
-        "compatible_python": compatible_python,
-        "remote_python_version": remote_python_version,
-        "venv1_python": f"conda run -n {conda_env1_name} python",
-        "venv1_path": f"conda:{conda_env1_name}",
-        "venv2_python": f"conda run -n {conda_env2_name} python",
-        "venv2_path": f"conda:{conda_env2_name}",
-        "conda_env1_name": conda_env1_name,
-        "conda_env2_name": conda_env2_name,
-        # For backward compatibility with job script generation
-        "conda_env_name": conda_env2_name,
-        "conda_setup_prefix": conda_setup_prefix,
-        "uses_conda": True,
+    return {
+        "remote_python_version": python_version,
+        "venv1_python": f"{env_root}/venv1_serialization/bin/python",
+        "venv1_path": f"{env_root}/venv1_serialization",
+        "venv2_python": f"{env_root}/venv2_execution/bin/python",
+        "venv2_path": f"{env_root}/venv2_execution",
+        "environment_reused": reused,
+        "skipped_packages": skipped,
     }
 
-    commands = [f"cd {shlex.quote(work_dir)}"]
-    if conda_setup_prefix:
-        # Every `conda ...` below runs in a fresh non-login shell, so conda.sh
-        # has to be sourced first. The generated job script does the same.
-        commands.insert(0, conda_setup_prefix)
 
-    if _conda_envs_exist(
-        ssh_client, conda_setup_prefix, conda_env1_name, conda_env2_name
-    ):
-        # Already built by an earlier job with the same requirements. Building
-        # them again would cost ten minutes per environment for no change.
-        logger.info("Reusing existing conda environments (%s)", env_key)
-        return dict(conda_info, environment_reused=True)
+def imported_distributions(import_names: Set[str]) -> List[str]:
+    """Canonical names of the installed distributions ``import_names`` come from.
 
-    commands.extend(
-        [
-            # Create VENV1 using conda, matching the local Python version
-            # so dill payloads round-trip (see remote_python_version above)
-            f"conda create -n {shlex.quote(conda_env1_name)} "
-            f"python={shlex.quote(remote_python_version)} -y",
-            f"conda run -n {conda_env1_name} pip install --upgrade pip --timeout=30 || echo 'pip upgrade failed for conda venv1'",
-            f"conda run -n {conda_env1_name} pip install dill cloudpickle --timeout=30",
-            # Create VENV2 using conda, same version as VENV1 for execution
-            f"conda create -n {shlex.quote(conda_env2_name)} "
-            f"python={shlex.quote(remote_python_version)} -y",
-            f"conda run -n {conda_env2_name} pip install --upgrade pip --timeout=30 || echo 'pip upgrade failed for conda venv2'",
-        ]
+    Only the distributions the job's own code imports, not what they depend
+    on: :func:`required_distributions` is the closure. Names with no
+    distribution are the standard library or the user's own code.
+    """
+    providers = importlib_metadata.packages_distributions()
+    return sorted(
+        {
+            _canonical_package_name(dist)
+            for name in import_names
+            for dist in providers.get(name.split(".")[0], [])
+        }
     )
 
-    # Install essential packages in VENV2
-    for pkg in _ESSENTIAL_PACKAGES:
-        spec = f"{pkg}=={requirements[pkg]}" if pkg in requirements else pkg
-        commands.append(
-            f"conda run -n {conda_env2_name} pip install "
-            f"{shlex.quote(spec)} --timeout=30"
-        )
 
-    # Rebuild the local environment on the worker.
-    #
-    # This used to install a hardcoded list of nine "core scientific" packages
-    # and drop everything else, so a function importing anything outside that
-    # list -- torch, networkx, polars, the user's own dependency -- failed
-    # remotely with ModuleNotFoundError while running fine locally. The
-    # environment is now mirrored from whatever the local package manager
-    # reports, which is what this function's docstring has always promised.
-    #
-    # The specs go into a requirements file rather than one `pip install` per
-    # package: a single resolve is far faster over a few hundred packages, and
-    # pip reports a conflict once instead of leaving a half-built environment.
-    mirrored = _mirrored_requirements(requirements, config)
-    if mirrored:
-        spec_lines = "\n".join(f"{k}=={v}" for k, v in sorted(mirrored.items()))
-        requirements_path = f"{work_dir}/clustrix_requirements.txt"
-        # Written over SFTP rather than emitted as a shell heredoc: these
-        # commands are joined with " && ", which would put the heredoc
-        # terminator on a line with `&& ...` after it. Bash would not
-        # recognise it as a terminator, and `cat` would swallow the rest of
-        # the setup script into the requirements file -- so pip never ran
-        # and the environment silently stayed empty.
-        _write_remote_text(ssh_client, requirements_path, spec_lines + "\n")
-        commands.append(
-            f"echo 'Replicating local environment ({len(mirrored)} packages)...'"
-        )
-        # No `|| echo`: a package that cannot install here means the remote
-        # environment does not match the local one, and the function will
-        # fail later with a less obvious error. Name it now. `excluded_packages`
-        # is the documented way to drop one deliberately.
-        commands.append(
-            f"conda run -n {conda_env2_name} pip install "
-            f"-r {shlex.quote(requirements_path)} --timeout=300"
-        )
+def refuse_uninstallable_imports(
+    skipped: Sequence[str], imported: Sequence[str]
+) -> None:
+    """Refuse a job whose own code imports a package the cluster could not install.
 
-    # Add cluster-specific package installations from config
-    for package_spec in getattr(config, "cluster_packages", None) or []:
-        if isinstance(package_spec, str):
-            # Simple package name or package==version
-            commands.append(
-                f"conda run -n {conda_env2_name} pip install "
-                f"{shlex.quote(package_spec)} --timeout=300"
-            )
-        elif isinstance(package_spec, dict) and package_spec.get("package"):
-            # Complex package specification with options
-            install_cmd = (
-                f"conda run -n {conda_env2_name} pip install "
-                f"{shlex.quote(package_spec['package'])}"
-            )
-            if package_spec.get("pip_args"):
-                install_cmd += f" {package_spec['pip_args']}"
-            install_cmd += f" --timeout={package_spec.get('timeout', 300)}"
-            commands.append(install_cmd)
-
-    # Add cluster-specific post-installation commands from config
-    for cmd in getattr(config, "venv_post_install_commands", None) or []:
-        commands.append(f"conda run -n {conda_env2_name} {cmd}")
-
-    # Mark the environments complete. This is the LAST link in the `&&` chain,
-    # so it is only reached when every create and every install succeeded --
-    # which is what makes the reuse check above safe. Without it, a run whose
-    # installs failed left correctly-named but half-empty environments that
-    # every later job with the same requirements silently reused.
-    commands.extend(_conda_env_ready_commands([conda_env1_name, conda_env2_name]))
-
-    # Execute setup commands
-    full_command = " && ".join(commands)
-    stdin, stdout, stderr = ssh_client.exec_command(full_command)
-
-    # Wait for completion with extended timeout
-    exit_status = stdout.channel.recv_exit_status()
-    if exit_status != 0:
-        error_output = stderr.read().decode()
-        raise RuntimeError(f"Failed to setup two-venv environment: {error_output}")
-    return dict(conda_info, environment_reused=False)
-
-
-def setup_python_compatible_environment(
-    ssh_client,
-    work_dir: str,
-    requirements: Dict[str, str],
-    config: Optional[ClusterConfig] = None,
-) -> str:
-    """Setup a Python-compatible environment on remote cluster.
-
-    This function creates a separate venv with a compatible Python version
-    to ensure cross-version compatibility for function serialization.
+    A pin that cannot be installed on the worker's platform is left out of
+    the environment, which is right for a package only this machine's
+    platform needs and wrong for one the function imports: that job would
+    fail on the worker with ``ModuleNotFoundError``.
 
     Args:
-        ssh_client: SSH client connection
-        work_dir: Remote working directory
-        requirements: Package requirements
-        config: Cluster configuration
+        skipped: ``name==version`` pins the build left out.
+        imported: Canonical distribution names the job's code imports, from
+            :func:`imported_distributions`.
 
-    Returns:
-        Path to the compatible Python executable
+    Raises:
+        RuntimeError: naming every skipped package the job imports.
     """
-    if config is None:
-        from .config import get_config
-
-        config = get_config()
-
-    # Try to detect available Python versions on the remote system
-    detect_cmd = "python3 --version 2>/dev/null || python --version 2>/dev/null || echo 'no python'"
-    stdin, stdout, stderr = ssh_client.exec_command(detect_cmd)
-    _ = stdout.read().decode().strip()  # Version detection output
-
-    # Check if we can create a compatible venv
-    compatible_python = None
-
-    # Try different Python versions in order of preference
-    python_candidates = [
-        "python3.9",
-        "python3.8",
-        "python3.7",
-        "python3.6",
-        "python3",
-        "python",
-    ]
-
-    for python_cmd in python_candidates:
-        test_cmd = (
-            f"{python_cmd} -c 'import sys; print(sys.version_info[:2])' 2>/dev/null"
-        )
-        stdin, stdout, stderr = ssh_client.exec_command(test_cmd)
-        version_output = stdout.read().decode().strip()
-
-        if version_output and "(" in version_output:
-            try:
-                # Extract version tuple
-                version_str = version_output.split("(")[1].split(")")[0]
-                major, minor = map(int, version_str.split(", ")[:2])
-            except (IndexError, ValueError) as exc:
-                # Narrowed, and reported. Same reasoning as the probe in
-                # setup_two_venv_environment: an unparseable banner means an
-                # unusable candidate, and the caller reports it if none are.
-                logger.debug(
-                    "Ignoring remote interpreter %s: could not parse %r (%s).",
-                    python_cmd,
-                    version_output,
-                    exc,
-                )
-                continue
-
-            # Check if version is compatible (3.6+)
-            if major == 3 and minor >= 6:
-                compatible_python = python_cmd
-                break
-
-    if compatible_python:
-        # Create a separate venv with the compatible Python version
-        compat_venv_path = f"{work_dir}/compat_venv"
-
-        commands = [
-            f"cd {shlex.quote(work_dir)}",
-            f"{compatible_python} -m venv {shlex.quote(compat_venv_path)}",
-            f". {shlex.quote(compat_venv_path)}/bin/activate",
-        ]
-
-        # Install only essential packages for function execution
-        # Skip complex requirements to avoid timeout issues
-        commands.extend(
-            [
-                # pip's own version is not part of the replicated environment,
-                # so failing to upgrade it is genuinely non-fatal.
-                "pip install --upgrade pip --timeout=30 || echo 'pip upgrade failed, continuing...'",
-                # dill and cloudpickle are not optional: the generated worker
-                # refuses to fall back to stdlib pickle, because pickle
-                # serializes a function by qualified name and cannot resolve it
-                # in a fresh interpreter. Swallowing this failure only moved the
-                # error to a later, far more confusing point.
-                "pip install dill cloudpickle --timeout=30",
-            ]
-        )
-
-        # Execute setup commands
-        full_command = " && ".join(commands)
-        stdin, stdout, stderr = ssh_client.exec_command(full_command)
-
-        # Wait for completion
-        exit_status = stdout.channel.recv_exit_status()
-        if exit_status == 0:
-            return f"{compat_venv_path}/bin/python"
-        else:
-            # Fall back to original approach
-            return setup_remote_environment(ssh_client, work_dir, requirements, config)
-    else:
-        # Fall back to original approach
-        return setup_remote_environment(ssh_client, work_dir, requirements, config)
-
-
-def configured_python(config: Optional[ClusterConfig]) -> Optional[str]:
-    """The interpreter the user named in ``python_executable``, if they did.
-
-    The field's default, ``"python"``, is not a statement about any host --
-    Python 3 installs ship ``python3`` -- so it reads as "not set" and the
-    remote host is probed instead.
-    """
-    configured = str(getattr(config, "python_executable", None) or "").strip()
-    if not configured or configured == "python":
-        return None
-    return configured
-
-
-def resolve_remote_python(ssh_client, config: ClusterConfig) -> str:
-    """Find a remote interpreter that can actually run this job.
-
-    An explicitly configured `python_executable` is respected as given -- if
-    the user named it, they mean it.
-
-    Otherwise the version must MATCH the caller's. dill embeds CPython
-    bytecode, so a function pickled under 3.12 and unpickled under 3.9 fails
-    with things like "code() takes at most 15 arguments (20 given)" -- an
-    error that names neither Python nor the version gap. The two-venv path
-    solves this by creating a conda environment at the right version; the
-    single-venv path can only use what is already installed, so if nothing
-    matches it has to say so rather than proceed to that traceback.
-
-    The default "python" is also not assumed to exist: Python 3 installs ship
-    `python3`, and `python` is only present where somebody added a
-    compatibility symlink.
-    """
-    configured = configured_python(config)
-    if configured:
-        return configured
-
-    import sys as _sys
-
-    wanted = f"python{_sys.version_info.major}.{_sys.version_info.minor}"
-
-    def exists(candidate: str) -> bool:
-        """True if ``candidate`` is on the remote PATH; raises if unmeasured.
-
-        There is no honest ``False`` to return when the probe itself fails.
-        Returning one used to send the caller into the ``RuntimeError`` at
-        the bottom of this function, which states flatly that there is no
-        matching interpreter on the remote host and tells the user to go and
-        install one -- a confident claim about a machine clustrix never
-        managed to ask. A dead transport is a failure of this end, so it is
-        raised as one, with the exception that caused it chained on.
-        """
-        try:
-            stdin, stdout, stderr = ssh_client.exec_command(f"command -v {candidate}")
-            return bool(stdout.read().decode().strip())
-        except Exception as exc:
-            host = getattr(config, "cluster_host", None) or "the remote host"
-            raise RuntimeError(
-                f"Could not ask {host} whether {candidate} is installed: "
-                f"{exc}. This is a failure of the connection, not evidence "
-                f"that {candidate} is absent."
-            ) from exc
-
-    if exists(wanted):
-        logger.debug("Using remote interpreter %s", wanted)
-        return wanted
-
-    # Report what IS there, so the message is actionable.
-    available = []
-    for candidate in ("python3", "python"):
-        if exists(candidate):
-            try:
-                stdin, stdout, stderr = ssh_client.exec_command(
-                    f"{candidate} -c 'import sys; print(sys.version.split()[0])'"
-                )
-                version = stdout.read().decode().strip()
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.debug(
-                    "Could not read the version of remote %s: %s", candidate, exc
-                )
-                version = "?"
-            available.append(f"{candidate} ({version})")
-
-    raise RuntimeError(
-        f"No {wanted} on the remote host, and dill payloads cannot cross "
-        f"Python minor versions. Found: {', '.join(available) or 'no Python at all'}. "
-        f"Either install {wanted} there, set python_executable to a matching "
-        "interpreter, or leave use_two_venv enabled so clustrix can build a "
-        "conda environment at the right version."
+    wanted = set(imported)
+    missing = sorted(
+        pin for pin in skipped if _canonical_package_name(pin.split("==")[0]) in wanted
     )
-
-
-def setup_remote_environment(
-    ssh_client,
-    work_dir: str,
-    requirements: Dict[str, str],
-    config: Optional[ClusterConfig] = None,
-) -> str:
-    """Build one virtualenv in the job directory, for ``use_two_venv=False``.
-
-    The job script activates ``<work_dir>/venv``, so that is what is built.
-    """
-
-    # Get appropriate package manager
-    if config is None:
-        from .config import get_config
-
-        config = get_config()
-
-    if config.package_manager == "conda":
-        # This path builds one virtualenv in the job directory, and the job
-        # script activates exactly that. A conda environment created here
-        # was never the one the job ran in.
+    if missing:
         raise RuntimeError(
-            "package_manager='conda' needs use_two_venv=True (the default), "
-            "which builds conda environments the job runs in. With "
-            "use_two_venv=False, set package_manager to 'pip', 'uv' or 'auto', "
-            "or name an existing environment with conda_env_name."
+            f"This job imports {', '.join(missing)}, which could not be "
+            "installed on the cluster. The job was not submitted. Use a "
+            "version that can be installed there, or remove the import from "
+            "the code that runs remotely."
         )
-    commands = [f"cd {shlex.quote(work_dir)}"]
-
-    # Module loads, environment variables and pre-execution commands, with
-    # the same quote-or-validate treatment the job scripts get.
-    commands.extend(environment_setup_lines(config))
-
-    # Now create the virtual environment. `python_executable` defaults to
-    # "python", which does not exist on most modern systems -- Python 3
-    # installs ship `python3`, and `python` is only present where someone
-    # added a compatibility symlink. Plenty of real hosts are
-    # where it is absent, so `python -m venv venv` failed, the venv was
-    # never created, and the job script then died on
-    # `source venv/bin/activate` with "python: command not found".
-    python_cmd = resolve_remote_python(ssh_client, config)
-    commands.extend(
-        [
-            f"{shlex.quote(python_cmd)} -m venv venv",
-            ". venv/bin/activate",
-        ]
-    )
-
-    # dill and cloudpickle are not optional: the job script deserializes
-    # the function with them, and without them it gets `func = None` and
-    # dies twenty lines into a remote traceback with
-    # "'NoneType' object is not callable" -- which names neither the
-    # missing package nor the failed install. So this must not be swallowed
-    # by `|| echo ... continuing`, as it was.
-    #
-    # Versions are pinned to the caller's when known, because dill embeds
-    # CPython bytecode and a mismatched pair is its own class of failure;
-    # an unpinned install is the fallback, not the default.
-    pinned = [
-        shlex.quote(f"{pkg}=={version}")
-        for pkg, version in (requirements or {}).items()
-        if pkg.lower() in ("dill", "cloudpickle")
-    ]
-    wanted = " ".join(pinned) if pinned else "dill cloudpickle"
-    # Which installer runs is a fact about the remote host. "auto" used
-    # to be decided by whether uv was installed on the *submitting*
-    # machine, and uv was then handed pip's --timeout flag, which it
-    # rejects -- so "auto" failed on any laptop that had uv.
-    use_uv = _builds_with_uv(ssh_client, config)
-    installer = "uv pip install" if use_uv else "pip install --timeout=120"
-    # Braces: `a && b || c` runs c when *a* fails. Unbraced, a virtualenv
-    # that was never created ended in an unpinned install with whatever pip
-    # was on PATH, outside any virtualenv, and its exit status was reported
-    # as a successful setup.
-    commands.append(f"{{ {installer} {wanted} || {installer} dill cloudpickle; }}")
-
-    # Execute setup commands
-    full_command = " && ".join(commands)
-    stdin, stdout, stderr = ssh_client.exec_command(full_command)
-
-    # Wait for completion
-    exit_status = stdout.channel.recv_exit_status()
-    if exit_status != 0:
-        error = stderr.read().decode()
-        raise RuntimeError(f"Environment setup failed: {error}")
-
-    return "Environment setup completed successfully"
 
 
 def result_key_export_line(remote_job_dir: str) -> str:
@@ -2968,8 +2362,8 @@ def job_environment_variables(config) -> Dict[str, str]:
 def environment_setup_lines(config) -> list:
     """The module-load / export / pre-execution lines every generator emits.
 
-    Four script generators and ``setup_remote_environment`` each carried their
-    own copy, so a fix to one missed the rest. This is also the single place
+    Four script generators each carried their own copy, so a fix to one
+    missed the rest. This is also the single place
     where the quote-or-validate decision for these three settings lives:
 
     * ``module_loads`` entries stay unquoted: ``module`` is a shell function
@@ -2993,184 +2387,7 @@ def environment_setup_lines(config) -> list:
     return lines
 
 
-def conda_activation_lines(config, named_env: Optional[str] = None) -> list:
-    """Lines a generated job script needs before it can run `conda`.
-
-    A batch script runs under a non-login shell, on a compute node, so conda
-    is uninitialised there even when the submitting host found it. Every
-    script generator calls this; keeping it in one place is what stops one
-    backend from being fixed while another silently keeps emitting bare
-    `conda run` and failing with "conda: command not found".
-
-    There are two ways to know where conda is, and they are not equally good:
-
-    1. ``config.venv_info["conda_setup_prefix"]``. This is the *measured*
-       answer -- ``setup_two_venv_environment`` found that ``conda.sh`` over
-       SSH on this very cluster before the job was written. When it exists it
-       is used, and nothing else is attempted.
-    2. Nothing was measured, because environment replication never ran. That
-       is exactly the case a *named* environment creates: the user pointed at
-       an environment that already exists, so clustrix built nothing and
-       probed nothing, and it genuinely does not know where conda lives.
-
-    For (2) the search has to happen inside the job, on the node that will run
-    it, so it is emitted as shell. It looks in ``_CONDA_SEARCH_LOCATIONS`` --
-    the same list, in the same order, that the SSH probe uses -- and if conda
-    is already a working command (a site that puts it on PATH, or a
-    ``module load`` the user configured, which runs earlier in the script) it
-    leaves it alone. If none of that finds conda the job stops there with a
-    message naming the environment, the places searched and the two settings
-    that fix it, because "conda: command not found" three lines later names
-    none of those things.
-
-    What this cannot do: know a site-specific installation. A cluster that
-    keeps conda under ``/sw/apps/anaconda/2024.06`` behind ``module load
-    anaconda`` is unreachable by any search clustrix can write blind -- that
-    is what ``module_loads`` and ``pre_execution_commands`` are for, and both
-    are emitted by ``environment_setup_lines`` ahead of these lines. The
-    honest answer to "where is conda" on an arbitrary cluster is "ask the
-    cluster", so the failure is made loud and diagnosable instead of guessed.
-
-    Args:
-        config: Cluster configuration.
-        named_env: The existing environment this job was told to run in, if
-            any. Its only use here is the diagnostic; passing it is what
-            switches on the in-script search, since a job that never runs
-            ``conda run`` needs none of this.
-    """
-    venv_info = getattr(config, "venv_info", None) or {}
-    prefix = venv_info.get("conda_setup_prefix", "")
-    if prefix:
-        return [prefix]
-    if not named_env:
-        return []
-    return _conda_discovery_lines(named_env)
-
-
-def _conda_discovery_lines(named_env: str) -> list:
-    """Shell that finds conda on the execution node, or fails saying so.
-
-    Emitted only when clustrix has no measured conda location and the job
-    nonetheless has to run ``conda run`` -- see ``conda_activation_lines``.
-    ``named_env`` has been through ``validate_environment_name``, so it
-    contains no quote and no whitespace and is safe inside the single-quoted
-    diagnostics below; the search list is single-quoted for the same reason,
-    so the ``$CONDA_PREFIX`` named in the message is printed, not expanded.
-
-    Three orderings matter here, and each was wrong once:
-
-    * A conda that already works is left alone -- see ``_conda_search_lines``,
-      which is where that ordering now lives for this caller and for the SSH
-      probe alike.
-    * Sourcing is checked by its *effect*, not its exit status. A ``conda.sh``
-      that is unreadable or truncated leaves ``conda`` still missing, and the
-      old shape took the "sourced it, all good" branch and skipped the
-      diagnostic, so the job died at ``conda: command not found`` (rc 127)
-      with none of the message below.
-    * The diagnostic is the last word either way, so failure names the
-      environment, the places searched and the two settings that fix it.
-    """
-    return (
-        [
-            "# clustrix: a batch shell does not initialise conda, and this job was",
-            "# not preceded by environment replication, so no conda installation",
-            "# was measured for this cluster. Find one now, or stop with a reason.",
-        ]
-        + list(_CONDA_SHELL_HELPERS)
-        + _conda_search_lines()
-        + [
-            'if [ -n "$_clustrix_conda_sh" ]; then',
-            # `|| true` so that a conda.sh which fails part way through does
-            # not take the job down before the message below can explain it,
-            # and so that `set -e` from pre_execution_commands cannot either.
-            '  . "$_clustrix_conda_sh" || true',
-            "fi",
-            "if ! _clustrix_conda_works; then",
-            f"  echo 'clustrix: cannot run this job in conda environment "
-            f"{named_env}: no conda installation was found on this node.' >&2",
-            "  echo 'clustrix: looked for etc/profile.d/conda.sh under "
-            f"{_CONDA_SEARCH_LOCATIONS_HUMAN}.' >&2",
-            "  echo 'clustrix: if this cluster initialises conda some other way, "
-            'put that in module_loads (e.g. module_loads=["anaconda"]) or '
-            "pre_execution_commands; both run before this point.' >&2",
-            "  exit 1",
-            "fi",
-        ]
-    )
-
-
-def named_environment_version_guard(named_env: str, python_cmd: str) -> list:
-    """Stop a named environment whose Python minor version is not ours.
-
-    dill and cloudpickle embed CPython bytecode, and that bytecode does not
-    load across minor versions: a function pickled under 3.12 and opened under
-    3.11 raises ``ValueError: unknown opcode`` somewhere inside the unpickler,
-    naming neither the environment nor the version. Every *other* path already
-    refuses this before the job runs -- ``_select_remote_python`` refuses at
-    submit time, and ``setup_two_venv_environment`` pins both conda
-    environments to the local version. The named path had a check only by
-    accident, through the environment replication it now skips, so pointing
-    ``environment=`` at an environment built on another minor version became
-    an unexplained remote failure.
-
-    **Why this is emitted into the script rather than checked at submit time.**
-    Checking at submission means asking the *login* node, over the SSH session,
-    what ``conda run -n <name> python`` reports. Three things are wrong with
-    that, and all three are the reason ``_conda_discovery_lines`` exists:
-
-    1. On this path clustrix has not found conda at all -- that is the whole
-       point of the discovery block -- so the login node may have no ``conda``
-       to ask, and a job that would have run fine would be refused.
-    2. The login node and the compute node are frequently not the same image,
-       and it is the compute node that has to load the bytecode.
-    3. It costs an extra SSH round trip on every submission, to answer a
-       question the job is about to answer for free on the machine where the
-       answer counts.
-
-    So the check runs on the node that will execute, inside the environment
-    that will execute, and fails loudly with both versions and the two
-    settings that fix it. ``named_env`` has been through
-    ``validate_environment_name``, so it carries no quote, no ``$``, no
-    backtick and no whitespace, and is safe both in the double-quoted shell
-    string and in the single-quoted Python literal below.
-    """
-    want = (sys.version_info.major, sys.version_info.minor)
-    return [
-        "# clustrix: dill embeds CPython bytecode, which cannot be loaded by a",
-        "# different minor version. clustrix cannot see inside an environment it",
-        "# did not build, so the versions are compared here, on the node that",
-        "# will run the job, before any of it runs.",
-        f'conda run -n {shlex.quote(named_env)} {python_cmd} -c "',
-        "import sys",
-        f"_want = {want!r}",
-        "_got = sys.version_info[:2]",
-        "if _got != _want:",
-        "    sys.stderr.write(",
-        "        'clustrix: this job was submitted from Python %d.%d, but conda '",
-        f"        'environment {named_env} runs Python %d.%d. The function, its '",
-        "        'arguments and its result travel as dill bytes, which embed '",
-        "        'CPython bytecode and cannot be loaded by a different minor '",
-        "        'version, so this job would fail part way through with an '",
-        "        'unrecognisable error from inside the unpickler. Point '",
-        "        'environment= (or conda_env_name=) at an environment on Python '",
-        "        '%d.%d, or submit from Python %d.%d.'",
-        "        % (_want + _got + _want + _got))",
-        "    sys.exit(1)",
-        # `|| exit 1` rather than relying on `set -e`, which a generated
-        # script cannot assume: nothing here turns it on and
-        # `pre_execution_commands` may well have turned it off.
-        '" || exit 1',
-    ]
-
-
-def generate_two_venv_execution_commands(
-    remote_job_dir: str,
-    conda_env1_name: Optional[str] = None,
-    conda_env2_name: Optional[str] = None,
-    venv2_python: str = "python",
-    venv1_path: Optional[str] = None,
-    venv2_path: Optional[str] = None,
-) -> list:
+def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> list:
     """
     Generate the standardized two-venv execution commands.
 
@@ -3185,21 +2402,8 @@ def generate_two_venv_execution_commands(
     venvs get dill and cloudpickle installed by ``setup_two_venv_environment``.
 
     Args:
-        remote_job_dir: Remote working directory path
-        conda_env1_name: Conda environment for serialization (VENV1), if any
-        conda_env2_name: Conda environment for execution (VENV2), if any
-        venv2_python: The interpreter to invoke inside VENV2's conda
-            environment. Defaults to ``python``, which is the only right
-            answer for an environment clustrix built itself. The caller
-            passes ``config.python_executable`` instead when the user named
-            the execution environment, since then it is the user's
-            environment and the user's statement about its interpreter.
-            VENV1 is never affected: it is clustrix's serialization
-            machinery and has to stay on the version dill was pinned to.
-        venv1_path: The serialization virtualenv, when conda is not in use.
-            Defaults to the job directory's own, which is where it lived
-            before virtualenvs were shared between jobs.
-        venv2_path: The execution virtualenv, likewise.
+        venv1_path: The serialization virtualenv (VENV1).
+        venv2_path: The execution virtualenv (VENV2).
 
     Returns:
         List of command strings for two-venv execution
@@ -3210,10 +2414,8 @@ def generate_two_venv_execution_commands(
     # stops being a command. Two of these sites also *open* a double-quoted
     # `python -c "` string, where an unquoted `"` broke straight out into the
     # shell.
-    quoted_venv1 = shlex.quote(venv1_path or f"{remote_job_dir}/venv1_serialization")
-    quoted_venv2 = shlex.quote(venv2_path or f"{remote_job_dir}/venv2_execution")
-    env1 = shlex.quote(conda_env1_name) if conda_env1_name else None
-    env2 = shlex.quote(conda_env2_name) if conda_env2_name else None
+    quoted_venv1 = shlex.quote(venv1_path)
+    quoted_venv2 = shlex.quote(venv2_path)
 
     # After each stage. A later stage cannot do anything useful once an
     # earlier one has failed, and letting it run replaced the real ending
@@ -3299,12 +2501,8 @@ def generate_two_venv_execution_commands(
             "# VENV2: Function execution with proper environment",
             "",
             "# Step 1: Use VENV1 to deserialize function data",
-            (
-                f"# Using conda environment {conda_env1_name}"
-                if conda_env1_name
-                else f". {quoted_venv1}/bin/activate || exit 1"
-            ),
-            (f'conda run -n {env1} python -c "' if conda_env1_name else 'python -c "'),
+            f". {quoted_venv1}/bin/activate || exit 1",
+            'python -c "',
         ]
         + _serializer_preamble()
         + [
@@ -3344,21 +2542,9 @@ def generate_two_venv_execution_commands(
             stop_on_failure,
             "",
             "# Step 2: Use VENV2 to execute the function",
-            (
-                "# No deactivation needed for conda run"
-                if conda_env1_name
-                else "deactivate"
-            ),
-            (
-                f"# Using conda environment {conda_env2_name}"
-                if conda_env2_name
-                else f". {quoted_venv2}/bin/activate || exit 1"
-            ),
-            (
-                f'conda run -n {env2} {venv2_python} -c "'
-                if conda_env2_name
-                else f'{quoted_venv2}/bin/python -c "'
-            ),
+            "deactivate",
+            f". {quoted_venv2}/bin/activate || exit 1",
+            f'{quoted_venv2}/bin/python -c "',
         ]
         + _serializer_preamble()
         + [
@@ -3412,17 +2598,9 @@ def generate_two_venv_execution_commands(
             stop_on_failure,
             "",
             "# Step 3: Use VENV1 to serialize the result",
-            (
-                "# No deactivation needed for conda run"
-                if conda_env2_name
-                else "deactivate"
-            ),
-            (
-                f"# Using conda environment {conda_env1_name}"
-                if conda_env1_name
-                else f". {quoted_venv1}/bin/activate || exit 1"
-            ),
-            (f'conda run -n {env1} python -c "' if conda_env1_name else 'python -c "'),
+            "deactivate",
+            f". {quoted_venv1}/bin/activate || exit 1",
+            'python -c "',
         ]
         + _serializer_preamble()
         + [
@@ -3559,7 +2737,7 @@ def create_job_script(
         raise ValueError(f"Unsupported cluster type: {cluster_type}")
 
 
-def local_module_registration_lines(source: str, serializer: str = "_ser") -> list:
+def local_module_registration_lines(source: str) -> list:
     """Worker lines that make lazily imported project modules importable.
 
     ``serialize_function`` sends, as a payload of its own, the project-local
@@ -3570,13 +2748,13 @@ def local_module_registration_lines(source: str, serializer: str = "_ser") -> li
 
     Args:
         source: Python expression yielding the payload bytes, or ``None``.
-        serializer: Name in scope on the worker of the module that loads it.
+            ``_ser``, the worker's serializer module, must be in scope.
     """
     return [
         f"    _local_modules = {source}",
         "    if _local_modules:",
         "        import sys as _sys",
-        f"        for _name, _module in {serializer}.loads(_local_modules).items():",
+        "        for _name, _module in _ser.loads(_local_modules).items():",
         "            _sys.modules.setdefault(_name, _module)",
     ]
 
@@ -3622,111 +2800,7 @@ def payload_signing_lines(payload_var: str, target: str, indent: str = "    ") -
     ]
 
 
-def result_signing_lines(indent: str = "    ", serializer: str = "pickle") -> list:
-    """Python lines that write result.pkl together with its HMAC.
-
-    Both execution branches must emit this. The single-venv branch did not,
-    while the submitter recorded a signing key regardless -- so every job that
-    fell back to it (use_two_venv=False, or any two-venv setup failure or
-    timeout) produced a result the caller then refused as unsigned. A degraded
-    but working path became a hard failure.
-
-    Args:
-        indent: Leading whitespace for the emitted lines.
-        serializer: Name of the module-or-alias in scope on the worker that
-            writes the bytes. The caller loads ``result.pkl`` with dill, so a
-            worker that has dill should write it with dill: the cloud script
-            passes its ``_ser`` alias here, where it previously used stdlib
-            ``pickle.dump`` under a comment claiming otherwise.
-    """
-    return [
-        f"{indent}_payload_bytes = {serializer}.dumps(result, protocol=4)",
-        f"{indent}with open('result.pkl', 'wb') as f:",
-        f"{indent}    f.write(_payload_bytes)",
-    ] + payload_signing_lines("_payload_bytes", "result.pkl", indent)
-
-
-#: Environment names this process has already announced the change for. A
-#: migration notice repeated once per submitted job is noise, and noise is
-#: how a notice stops being read.
-_CONDA_ENV_NAME_MIGRATION_ANNOUNCED: Set[str] = set()
-
-
-def _warn_conda_env_name_is_now_honoured(name: str) -> None:
-    """Say once that a setting which never did anything now does (#164).
-
-    ``conda_env_name`` was inert for its entire life: it was accepted, stored,
-    documented, and read by nothing on the execution path. So a
-    ``~/.clustrix/clustrix.yml`` written long ago can still carry a value
-    nobody has thought about since -- and now every job that config submits
-    is rerouted through ``conda run -n <name>`` into an environment that may
-    not exist any more. Making that change without saying so is the same
-    silence the change was meant to fix, one level up, so it is announced.
-    """
-    if name in _CONDA_ENV_NAME_MIGRATION_ANNOUNCED:
-        return
-    _CONDA_ENV_NAME_MIGRATION_ANNOUNCED.add(name)
-    logger.warning(
-        "clustrix config conda_env_name=%r is now honoured: your jobs will "
-        "run in the existing cluster environment %r via `conda run`, instead "
-        "of in the environment clustrix replicates from your local one. This "
-        "setting was previously accepted and never used, so a value left in "
-        "an old configuration file changes behaviour today. If you did not "
-        "mean to select an existing environment, remove conda_env_name from "
-        "your clustrix configuration or set it to null.",
-        name,
-        name,
-    )
-
-
-def resolve_named_environment(
-    job_config: Dict[str, Any], config: ClusterConfig
-) -> Optional[str]:
-    """The *existing* cluster environment the user asked their job to run in.
-
-    Two spellings reach this, and both used to be discarded (#164):
-    ``@cluster(environment="myenv")``, which ``decorator.py`` already resolves
-    against ``config.conda_env_name`` and drops into
-    ``job_config["environment"]``, and ``configure(conda_env_name="myenv")``
-    on its own. Reading both here is what makes a job script generated
-    directly -- without going through the decorator -- honour the config
-    field too.
-
-    Deliberately reads the *user's* value. The synthetic
-    ``clustrix_venv2_<key>`` name that ``setup_two_venv_environment`` invents
-    lives in ``config.venv_info``, never in ``config.conda_env_name``, so it
-    cannot be picked up here by accident.
-    """
-    from_config = str(getattr(config, "conda_env_name", None) or "").strip()
-    per_call = str(job_config.get("environment") or "").strip()
-    name = per_call or from_config
-    if not name:
-        return None
-    stripped = str(name).strip()
-    if not stripped:
-        return None
-    # The name is quoted where it is *executed* (``conda run -n <name>``), but
-    # the two-venv generator also writes it into a bare ``# Using conda
-    # environment <name>`` comment, which a newline would escape. Until #164
-    # that comment only ever held a synthetic ``clustrix_venv2_<key>``; it now
-    # holds user input, so the value is validated like every other setting
-    # that lands unquoted -- and, because ``conda run -n`` is an argument
-    # position, against being an option flag as well.
-    validated = validate_environment_name("conda_env_name", stripped)
-    # Announced only when the standing configuration is what chose the
-    # environment. `@cluster(environment="prod")` on a config that also says
-    # `conda_env_name="prod"` is a decision made today that happens to agree
-    # with the file, not a value left in a file nobody has read since -- and
-    # telling that user their configuration "is now honoured" points them at
-    # a setting that had no part in the choice.
-    if not per_call and from_config:
-        _warn_conda_env_name_is_now_honoured(validated)
-    return validated
-
-
-def job_execution_lines(
-    remote_job_dir: str, config: ClusterConfig, named_env: Optional[str] = None
-) -> list:
+def job_execution_lines(remote_job_dir: str, config: ClusterConfig) -> list:
     """The lines that actually run the user's function in a job script.
 
     Shared by every scheduler, rather than living inside one generator: the
@@ -3734,190 +2808,33 @@ def job_execution_lines(
     both therefore missed the two-venv path, the result signing and every
     fix made to the SLURM one.
 
+    The function runs through the two environments clustrix built for it,
+    which ``config.venv_info`` names (:func:`setup_two_venv_environment`).
+    There is no other way to run one: a script written without them would
+    run the function under whatever ``python`` the host's PATH resolves to.
+
     Args:
         remote_job_dir: Remote working directory for this job.
         config: Cluster configuration.
-        named_env: An existing conda environment on the cluster, from
-            ``resolve_named_environment()``. When given it is the environment
-            the user's function executes in -- it replaces the *execution*
-            environment (VENV2), never the serialization one (VENV1), because
-            VENV1 is clustrix's own machinery and needs dill at the local
-            Python version whatever the user's environment contains.
 
-    Precedence: a named environment beats environment replication. Replication
-    is the default -- every user gets it whether or not they asked -- while
-    naming an environment is an explicit instruction about a specific
-    environment that already exists on the cluster. Silently preferring the
-    default over the instruction is the defect this parameter had for its
-    whole life, so the instruction wins, and when both are in play the
-    generator says so rather than choosing quietly.
+    Raises:
+        RuntimeError: when ``config.venv_info`` is not set.
     """
-    script_lines: list = []
-    # Add execution commands
-    # `python_executable` is a single command word (config default "python"),
-    # so quoting is the right treatment -- it survives a path with a space and
-    # neutralises anything else.
-    python_cmd = shlex.quote(config.python_executable or "python")
-    # `cd` takes an ordinary shell word, so the job directory is quoted here.
-    quoted_dir = shlex.quote(remote_job_dir)
-
-    # Check if we have two-venv setup
-    if hasattr(config, "venv_info") and config.venv_info:
-        # Use the centralized two-venv approach for cross-version compatibility
-        script_lines.append(f"cd {quoted_dir}")
-        conda_env1_name = config.venv_info.get("conda_env1_name", None)
-        conda_env2_name = config.venv_info.get("conda_env2_name", None)
-        if named_env:
-            replicated = conda_env2_name or config.venv_info.get(
-                "venv2_path", "the replicated execution environment"
-            )
-            logger.warning(
-                "Both an existing environment and environment replication are "
-                "in play for this job: you named %r, and clustrix replicated "
-                "your local environment into %s. The named environment wins -- "
-                "your function runs in %r -- and the replicated execution "
-                "environment is not used, so building it was wasted work. "
-                "Set use_two_venv=False if you do not want it built.",
-                named_env,
-                replicated,
-                named_env,
-            )
-            conda_env2_name = named_env
-        script_lines.append(result_key_export_line(remote_job_dir))
-        script_lines.extend(conda_activation_lines(config, named_env))
-        if named_env:
-            # VENV2 is now an environment clustrix did not build, so nothing
-            # has pinned its Python version to this one. See
-            # named_environment_version_guard.
-            script_lines.extend(named_environment_version_guard(named_env, python_cmd))
-        script_lines.extend(
-            generate_two_venv_execution_commands(
-                remote_job_dir,
-                conda_env1_name,
-                conda_env2_name,
-                venv1_path=config.venv_info.get("venv1_path"),
-                venv2_path=config.venv_info.get("venv2_path"),
-                # `python_executable` is the user's statement about which
-                # interpreter runs their code, so it applies to the execution
-                # environment when the user named that environment -- and only
-                # then. On the replication path VENV2 is an environment
-                # clustrix built at a pinned version, where `python` is the
-                # only correct answer and an override would break the
-                # bytecode-compatibility the two-venv split exists to keep.
-                venv2_python=python_cmd if named_env else "python",
-            )
+    venv_info = getattr(config, "venv_info", None)
+    if not venv_info:
+        raise RuntimeError(
+            "No environment has been built for this job, so there is nothing "
+            "to run it in: clustrix runs an ssh or slurm job only through the "
+            "environments setup_two_venv_environment() builds on the cluster."
         )
-    else:
-        # Use the original single-venv approach. A named existing environment
-        # replaces the venv clustrix would otherwise have built and activated,
-        # and `conda_activation_lines` makes `conda` itself usable first: a
-        # batch script gets a non-login shell, where conda is uninitialised.
-        if named_env:
-            entry_lines = (
-                [f"cd {quoted_dir}"]
-                # Without this the next line is a bare `conda run` in a
-                # non-login batch shell, which is "conda: command not found"
-                # on every SLURM cluster there is. This was the flagship path
-                # of #164 and it could not have worked as first written.
-                + conda_activation_lines(config, named_env)
-                # Same reason as the two-venv branch: this environment was
-                # not built by clustrix, so its Python version is unknown
-                # until the job asks it.
-                + named_environment_version_guard(named_env, python_cmd)
-                + [f'conda run -n {shlex.quote(named_env)} {python_cmd} -c "']
-            )
-        else:
-            entry_lines = [
-                f"cd {quoted_dir}",
-                # Without the guard a venv that was never built is a line of
-                # noise on stderr, and the function then runs under whatever
-                # `python` the bare PATH resolves to.
-                ". venv/bin/activate || exit 1",
-                f'{python_cmd} -c "',
-            ]
-        script_lines.append(result_key_export_line(remote_job_dir))
-        script_lines.extend(
-            entry_lines
-            + key_capture_lines()
-            + [
-                "import pickle",
-                "import sys",
-                "import traceback",
-                "",
-                "try:",
-                "    import dill",
-                "except ImportError:",
-                "    dill = None",
-                "try:",
-                "    import cloudpickle",
-                "except ImportError:",
-                "    cloudpickle = None",
-                "",
-                "try:",
-                "    with open('function_data.pkl', 'rb') as f:",
-                "        data = pickle.load(f)",
-                "    ",
-                # dill (or at least cloudpickle) is a hard requirement of this
-                # environment, not a nicety. The submitting side writes the
-                # function, args and kwargs with _dumps_by_value(), which is
-                # dill first; stdlib pickle cannot read dill's bytes, so the
-                # old `dill or cloudpickle or pickle` fallback did not degrade
-                # gracefully -- it produced an unrelated error deep in the
-                # unpickler, or a silent `func = None` followed by
-                # "'NoneType' object is not callable". Say so instead.
-                "    if dill is None and cloudpickle is None:",
-                "        raise RuntimeError(",
-                "            'clustrix needs dill (or at least cloudpickle) in the job '",
-                "            'environment: this function and its arguments were '",
-                "            'serialized with dill, and stdlib pickle cannot read those '",
-                "            'bytes. Install it on the cluster (pip install dill) and '",
-                "            're-submit.')",
-                "    ",
-                "    # dill, not stdlib pickle: args may carry classes defined",
-                "    # in the caller's __main__, which pickle stores only by name.",
-                "    _argser = dill or cloudpickle",
-            ]
-            + local_module_registration_lines(
-                "data.get('local_modules')", serializer="_argser"
-            )
-            + [
-                "    try:",
-                "        func = _argser.loads(data['function'])",
-                "    except Exception:",
-                "        func = cloudpickle.loads(data['function']) if cloudpickle else None",
-                "    ",
-                "    args = _argser.loads(data['args'])",
-                "    kwargs = _argser.loads(data['kwargs'])",
-                "    ",
-                "    result = func(*args, **kwargs)",
-                "    ",
-            ]
-            + result_signing_lines()
-            + [
-                "    ",
-                "except Exception as e:",
-                "    _payload = {'error': str(e), 'traceback': traceback.format_exc()}",
-                # Preserve the exception object so the caller catches the real
-                # type, not a RuntimeError rebuilt from the message alone.
-                "    _errser = dill or cloudpickle or pickle",
-                "    try:",
-                "        _blob = _errser.dumps(dict(_payload, exception=e), protocol=4)",
-                "    except Exception:",
-                "        _blob = pickle.dumps(_payload, protocol=4)",
-                "    with open('error.pkl', 'wb') as f:",
-                "        f.write(_blob)",
-            ]
-            # error.pkl is deserialized by the caller with dill, exactly like
-            # result.pkl, so it gets the same tag. Without it a job only had
-            # to fail to get its bytes unpickled unchecked.
-            + payload_signing_lines("_blob", "error.pkl")
-            + [
-                "    raise",
-                '"',
-            ]
-        )
-
-    return script_lines
+    return [
+        # `cd` takes an ordinary shell word, so the job directory is quoted.
+        f"cd {shlex.quote(remote_job_dir)}",
+        result_key_export_line(remote_job_dir),
+        *generate_two_venv_execution_commands(
+            venv_info["venv1_path"], venv_info["venv2_path"]
+        ),
+    ]
 
 
 def _create_slurm_script(
@@ -3958,11 +2875,7 @@ def _create_slurm_script(
     # Add environment setup
     script_lines.extend(environment_setup_lines(config))
 
-    script_lines.extend(
-        job_execution_lines(
-            remote_job_dir, config, resolve_named_environment(job_config, config)
-        )
-    )
+    script_lines.extend(job_execution_lines(remote_job_dir, config))
 
     return "\n".join(script_lines)
 
@@ -3996,12 +2909,7 @@ def _create_ssh_script(
         script_lines.extend(setup_lines)
         script_lines.append("")
 
-    # Check if we have two-venv setup
-    script_lines.extend(
-        job_execution_lines(
-            remote_job_dir, config, resolve_named_environment(job_config, config)
-        )
-    )
+    script_lines.extend(job_execution_lines(remote_job_dir, config))
 
     return "\n".join(script_lines)
 
@@ -4128,568 +3036,3 @@ def remote_gpu_devices(connection) -> List[str]:
     """
     output, _ = connection.execute_remote_command(GPU_PROBE_COMMAND)
     return usable_gpu_devices(*read_gpu_probe(output))
-
-
-def detect_gpu_capabilities(
-    ssh_client, config: Optional[ClusterConfig] = None
-) -> Dict[str, Any]:
-    """
-    Detect GPU capabilities on remote cluster for job distribution.
-
-    This function is designed to run in VENV1 and provides information
-    needed for distributing GPU-enabled jobs across the cluster.
-
-    Args:
-        ssh_client: SSH client connection
-        config: Cluster configuration
-
-    Returns:
-        Dictionary with GPU information including:
-        - gpu_available: bool -- a GPU was positively identified
-        - gpu_detection_inconclusive: bool -- a GPU tool answered in a format
-          this code could not read, so neither presence nor absence is known
-        - gpu_count: Optional[int] -- how many GPUs, or ``None`` when a method
-          established that NVIDIA hardware is present but cannot count it
-        - gpu_devices: List[Dict] with device info; empty unless nvidia-smi
-          was readable, because no other method yields per-device detail
-        - nvidia_driver_present: bool -- the NVIDIA kernel driver was observed
-          bound to at least one GPU, which is a stronger claim than
-          ``gpu_available`` and the one that licenses installing CUDA builds
-        - cuda_available: bool
-        - cuda_version: str
-        - pytorch_gpu_support: bool
-        - tensorflow_gpu_support: bool
-
-    What happens when nvidia-smi answers something unreadable:
-
-    ``nvidia-smi --format=csv`` is not a stable contract. A driver can add a
-    column, change a unit, or print a warning line before the rows, and a GPU
-    name is free to contain a comma. This function asks for exactly five
-    fields per device and treats any line that does not yield all five as
-    output it did not understand -- *not* as a device to skip.
-
-    An unreadable answer is reported as neither yes nor no. ``gpu_available``
-    stays ``False`` because nothing was identified, ``gpu_count`` stays ``0``,
-    the offending lines go into ``detection_errors``, and
-    ``gpu_detection_inconclusive`` is set so a caller can tell "no GPU here"
-    apart from "could not tell". The remaining detection methods still run;
-    if one of them establishes that NVIDIA hardware is present then
-    availability *is* known, ``gpu_available`` becomes ``True`` on that
-    method's own evidence and ``gpu_detection_inconclusive`` is left
-    ``False``.
-
-    What the fallback methods do and do not license:
-
-    Each method is trusted only for what it can actually observe.
-    ``/proc/driver/nvidia/gpus/`` holds one directory per GPU, so it yields a
-    real count but no device detail. ``lspci`` yields neither: it reads the
-    PCI bus, so it can say that a graphics device made by NVIDIA is attached
-    and nothing further. A positive ``lspci`` therefore sets
-    ``gpu_available`` and leaves ``gpu_count`` at ``None`` -- an unknown
-    count is reported as unknown, never as the number of lines that happened
-    to match. Neither fallback ever fills ``gpu_devices``; a caller is not
-    handed a device list that was not read off a device.
-
-    The same distinction decides ``nvidia_driver_present``, which is what
-    ``setup_gpu_enabled_venv2`` gates a CUDA install on. nvidia-smi talks to
-    the driver and ``/proc/driver/nvidia/gpus/`` is created by it, so either
-    answering proves the driver is loaded and bound to a GPU. ``lspci`` proves
-    only that a card is in a slot: it may have no driver, be claimed by
-    ``nouveau``, be too old for any current CUDA build, or be assigned to a
-    guest VM. Installing multi-gigabyte CUDA wheels on that evidence is a
-    guess, so on ``lspci``-only evidence ``gpu_available`` is ``True`` and
-    ``nvidia_driver_present`` is ``False``.
-
-    It does not raise. Unlike ``_select_remote_python``, where no compatible
-    interpreter means no job can run at all, a caller here can proceed
-    perfectly well without a device list -- it just must not be told there is
-    a GPU on the strength of output nobody could read, which is what this
-    function used to do: ``gpu_available`` was set before the parse loop, and
-    a response that parsed into zero devices still reported success.
-    """
-    gpu_info: Dict[str, Any] = {
-        "gpu_available": False,
-        "gpu_detection_inconclusive": False,
-        "gpu_count": 0,
-        "gpu_devices": [],
-        "nvidia_driver_present": False,
-        "cuda_available": False,
-        "cuda_version": None,
-        "pytorch_gpu_support": False,
-        "tensorflow_gpu_support": False,
-        "detection_method": "unknown",
-        "detection_errors": [],
-    }
-
-    # Method 1: Try nvidia-smi (most reliable)
-    #
-    # `gpu_available` is claimed here only after the whole response has been
-    # read, never before: the claim is the parse result, not the exit status.
-    smi_unreadable = False
-    try:
-        stdin, stdout, stderr = ssh_client.exec_command(
-            "nvidia-smi --query-gpu=index,name,memory.total,memory.free,compute_cap --format=csv,noheader,nounits 2>/dev/null"
-        )
-        exit_status = stdout.channel.recv_exit_status()
-
-        if exit_status == 0:
-            smi_output = stdout.read().decode().strip()
-            if smi_output:
-                # Parse nvidia-smi output. Exactly five fields were asked
-                # for; anything else means the columns are not where this
-                # code thinks they are, so the row is unreadable rather than
-                # merely uninteresting.
-                devices = []
-                unreadable_lines = []
-                for line in smi_output.split("\n"):
-                    if not line.strip():
-                        continue
-                    parts = [p.strip() for p in line.split(",")]
-                    try:
-                        if len(parts) != 5:
-                            raise ValueError(
-                                f"expected 5 comma-separated fields, got {len(parts)}"
-                            )
-                        device = {
-                            "index": int(parts[0]),
-                            "name": parts[1],
-                            "memory_total_mb": int(parts[2]),
-                            "memory_free_mb": int(parts[3]),
-                            "compute_capability": parts[4],
-                        }
-                    except ValueError as parse_error:
-                        unreadable_lines.append(f"{line.strip()!r} ({parse_error})")
-                        continue
-                    devices.append(device)
-
-                if unreadable_lines:
-                    # Discarding these and reporting the rest would be the
-                    # same defect one size smaller: a machine with four GPUs
-                    # would be described as having however many rows happened
-                    # to parse.
-                    smi_unreadable = True
-                    gpu_info["detection_errors"].append(
-                        "nvidia-smi output could not be parsed, so it is not "
-                        "used as evidence either way: " + "; ".join(unreadable_lines)
-                    )
-                elif devices:
-                    gpu_info["gpu_available"] = True
-                    # nvidia-smi answers by asking the driver, so a readable
-                    # answer is direct evidence the driver is loaded.
-                    gpu_info["nvidia_driver_present"] = True
-                    gpu_info["detection_method"] = "nvidia-smi"
-                    gpu_info["gpu_count"] = len(devices)
-                    gpu_info["gpu_devices"] = devices
-    except Exception as e:
-        gpu_info["detection_errors"].append(f"nvidia-smi failed: {str(e)}")
-
-    # Method 2: Check CUDA installation
-    try:
-        stdin, stdout, stderr = ssh_client.exec_command(
-            "nvcc --version 2>/dev/null | grep 'release' | sed 's/.*release \\([0-9.]*\\).*/\\1/'"
-        )
-        exit_status = stdout.channel.recv_exit_status()
-
-        if exit_status == 0:
-            cuda_version = stdout.read().decode().strip()
-            if cuda_version:
-                gpu_info["cuda_available"] = True
-                gpu_info["cuda_version"] = cuda_version
-    except Exception as e:
-        gpu_info["detection_errors"].append(f"CUDA detection failed: {str(e)}")
-
-    # Method 3: Check /proc/driver/nvidia if nvidia-smi fails
-    #
-    # The NVIDIA kernel driver creates exactly one directory per GPU under
-    # /proc/driver/nvidia/gpus/, named after the device's PCI address, so
-    # one entry there is one GPU and counting the entries is a real answer.
-    #
-    # It is `find`, not `ls`, because `ls` cannot be asked for that count.
-    # Every `ls` formulation inherits some of its output shape from the
-    # environment, and a site `ls` -- a shell function or wrapper, which is
-    # how forced `--color` is usually arranged and which a non-interactive
-    # ssh command really does pick up -- prepends flags that the shipped
-    # flags cannot cancel. Two earlier attempts here failed that way: `ls
-    # -la` minus 2 forgot the `total` line and reported one GPU as two, and
-    # `ls -1` (which fixed a wrapper forcing `-C` from packing four GPUs
-    # onto one line) is still overcounted by a wrapper forcing `-a`, which
-    # adds `.` and `..`. That last one fails *open*: on an **empty**
-    # /proc/driver/nvidia/gpus/ the count is 2, so a host with no GPU at all
-    # reports `gpu_available` and, worse, `nvidia_driver_present` -- and
-    # that is the flag `setup_gpu_enabled_venv2` buys a multi-gigabyte CUDA
-    # wheel with. A forced `-R` recurses and reports 12.
-    #
-    # `find <dir> -mindepth 1 -maxdepth 1` states the whole result set
-    # instead of inheriting it: one path per line by construction, never `.`
-    # or `..` (that is what -mindepth 1 means), and never a level deeper
-    # (-maxdepth 1), whatever global options a wrapper puts in front of the
-    # path. The three failure modes stay fail-closed and unchanged: an
-    # absent directory, an unreadable one, and a host with no `find` at all
-    # each print nothing to stdout -- the diagnostics go to stderr, which is
-    # discarded -- so the count is 0, no GPU is claimed, and detection falls
-    # through to lspci. All four behaviours are exercised against the real
-    # `find` of whatever platform runs the tests, in
-    # tests/unit/test_gpu_detection_honesty.py. `-mindepth`/`-maxdepth` are
-    # not POSIX, but GNU findutils, BSD find and busybox all implement them,
-    # which covers the hosts the ssh and slurm backends reach.
-    if not gpu_info["gpu_available"]:
-        try:
-            stdin, stdout, stderr = ssh_client.exec_command(
-                "find /proc/driver/nvidia/gpus/ -mindepth 1 -maxdepth 1 "
-                "2>/dev/null | wc -l"
-            )
-            exit_status = stdout.channel.recv_exit_status()
-
-            if exit_status == 0:
-                gpu_count_str = stdout.read().decode().strip()
-                try:
-                    gpu_count = int(gpu_count_str)
-                    if gpu_count > 0:
-                        gpu_info["gpu_available"] = True
-                        # Only the NVIDIA kernel driver creates this tree, and
-                        # it creates one entry per GPU it has bound.
-                        gpu_info["nvidia_driver_present"] = True
-                        gpu_info["gpu_count"] = gpu_count
-                        gpu_info["detection_method"] = "/proc/driver/nvidia"
-                except ValueError:
-                    pass
-        except Exception as e:
-            gpu_info["detection_errors"].append(
-                f"/proc/driver/nvidia detection failed: {str(e)}"
-            )
-
-    # Method 4: Check for a display-class NVIDIA device via lspci (fallback)
-    #
-    # This asks lspci for the device *class*, not for the vendor's name.
-    # `lspci | grep -i nvidia` matched the vendor string, and NVIDIA has
-    # shipped a great deal of silicon that is not a GPU: every consumer card
-    # carries an "Audio device" function for HDMI sound, and the nForce
-    # chipsets put NVIDIA-branded SMBus, Ethernet, IDE and LPC bridges on the
-    # bus of machines with no NVIDIA graphics in them at all. Either of those
-    # matched, so `gpu_available` went true -- and, because the CUDA install
-    # downstream was gated on `gpu_available` alone, an HD Audio function was
-    # enough to make clustrix install a cu118 PyTorch build on a machine with
-    # no GPU. Verified against the real server with real lspci listings.
-    #
-    # `-nn` prints numeric ids alongside the names, so both halves of the
-    # match are stable: `[03xx]` is the PCI base class for display
-    # controllers (0300 VGA, 0302 3D -- what datacenter parts enumerate as --
-    # 0380 other), and `[10de:` is NVIDIA's vendor id, which is printed even
-    # on a host whose pci.ids is too old to know the device's name.
-    #
-    # The count is still not knowable from here, so it stays `None`: SR-IOV
-    # virtual functions and vGPU instances each enumerate as their own
-    # display-class function of one physical GPU, and MIG partitions do not
-    # enumerate at all. `gpu_devices` stays empty because lspci yields no
-    # per-device memory or compute capability.
-    #
-    # Two details here are deliberately not pinned by a test, because both
-    # fail closed: `-i` on the grep is belt-and-braces for a host that prints
-    # `[10DE:` (pciutils prints lowercase), and dropping `-nn` would remove
-    # the numeric ids the pattern matches on, so such a host would report no
-    # GPU rather than a wrong one.
-    if not gpu_info["gpu_available"]:
-        try:
-            stdin, stdout, stderr = ssh_client.exec_command(
-                r"lspci -nn 2>/dev/null | grep -Ei '\[03[0-9a-f]{2}\]:.*\[10de:' | wc -l"
-            )
-            exit_status = stdout.channel.recv_exit_status()
-
-            if exit_status == 0:
-                display_count_str = stdout.read().decode().strip()
-                try:
-                    display_functions = int(display_count_str)
-                except ValueError:
-                    display_functions = 0
-                if display_functions > 0:
-                    gpu_info["gpu_available"] = True
-                    gpu_info["gpu_count"] = None
-                    gpu_info["detection_method"] = "lspci"
-        except Exception as e:
-            gpu_info["detection_errors"].append(f"lspci detection failed: {str(e)}")
-
-    # "Could not tell" only survives if nothing else could tell either. A
-    # positive count from /proc/driver/nvidia or lspci is a real answer about
-    # availability, even though it says nothing about the devices.
-    gpu_info["gpu_detection_inconclusive"] = (
-        smi_unreadable and not gpu_info["gpu_available"]
-    )
-
-    return gpu_info
-
-
-def gpu_detection_summary(gpu_info: Dict[str, Any]) -> str:
-    """Say what GPU detection established -- including "nothing".
-
-    "Could not determine" is not a wordier way of saying "no GPUs detected":
-    one means the cluster answered and the answer was no, the other means
-    clustrix could not read the answer, and a user deciding whether to
-    install a GPU build themselves needs to know which one they have.
-
-    "Yes" is not one sentence either, because the methods do not all
-    establish the same thing. Only nvidia-smi produces a device list;
-    ``/proc/driver/nvidia`` produces a count and nothing else; ``lspci``
-    produces neither, and the sentence for it must not contain a number,
-    since the only number available there is a count of PCI functions.
-
-    It must also not promise the GPU-enabled VENV2, because ``lspci``
-    evidence no longer triggers one: it says a graphics card is fitted, not
-    that anything on this host can drive it. The sentence has to say which
-    VENV2 is actually being built, or the user reads "detected" and never
-    learns why their CUDA build is missing.
-    """
-    if gpu_info.get("gpu_available", False):
-        count = gpu_info.get("gpu_count")
-        method = gpu_info.get("detection_method", "unknown")
-        if not gpu_info.get("nvidia_driver_present", False):
-            return (
-                f"NVIDIA graphics hardware detected by {method}, which reads "
-                "the PCI bus and not the driver: the number of GPUs is "
-                "unknown, and so is whether any CUDA build can run here. "
-                "Using standard VENV2 setup; install GPU builds yourself if "
-                "the driver is in fact loaded."
-            )
-        if not gpu_info.get("gpu_devices"):
-            return (
-                f"GPU detected ({count} devices) by {method}, which reports "
-                "no per-device details. Setting up GPU-enabled VENV2..."
-            )
-        return f"GPU detected ({count} devices), setting up GPU-enabled VENV2..."
-    if gpu_info.get("gpu_detection_inconclusive", False):
-        return (
-            "Could not determine whether this cluster has GPUs: "
-            + "; ".join(gpu_info.get("detection_errors", []))
-            + ". Using standard VENV2 setup; install GPU builds yourself if "
-            "the cluster does have GPUs."
-        )
-    return "No GPUs detected, using standard VENV2 setup..."
-
-
-def setup_gpu_enabled_venv2(
-    ssh_client,
-    work_dir: str,
-    requirements: Dict[str, str],
-    gpu_info: Dict[str, Any],
-    config: Optional[ClusterConfig] = None,
-    venv_info: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """
-    Setup VENV2 with GPU support based on remote cluster capabilities.
-
-    This function ensures that VENV2 has appropriate GPU-enabled packages
-    even if the local environment doesn't have GPU support.
-
-    It installs nothing unless ``gpu_info["nvidia_driver_present"]`` is set,
-    i.e. unless a detection method that talks to the NVIDIA driver answered.
-    See the comment on that check for why ``gpu_available`` is not enough.
-
-    Args:
-        ssh_client: SSH client connection
-        work_dir: Remote working directory
-        requirements: Package requirements from local environment
-        gpu_info: GPU capabilities from detect_gpu_capabilities()
-        config: Cluster configuration
-        venv_info: The layout ``setup_two_venv_environment`` returned. The
-            execution environment is named after its contents and shared
-            between jobs, so its name cannot be derived from ``work_dir``;
-            without this the packages went to an environment that the job
-            script never activates.
-
-    Returns:
-        Dict with VENV2 setup information
-    """
-    if config is None:
-        from .config import get_config
-
-        config = get_config()
-
-    venv2_info: Dict[str, Any] = {
-        "gpu_packages_installed": False,
-        "cuda_support_added": False,
-        "pytorch_gpu_installed": False,
-        "tensorflow_gpu_installed": False,
-        "installation_errors": [],
-    }
-
-    # Only proceed where a CUDA build can actually run.
-    #
-    # USER-VISIBLE CHANGE: this used to read `gpu_available`, which is set by
-    # any detection method including lspci -- and lspci reads the PCI bus, so
-    # it answers "a graphics card is fitted", not "CUDA works here". A host
-    # whose card has no driver loaded, or has nouveau bound, or has the card
-    # passed through to a guest, was handed a multi-gigabyte cu118 PyTorch
-    # wheel it cannot use in place of the CPU build it asked for. The gate is
-    # now `nvidia_driver_present`, which only nvidia-smi and
-    # /proc/driver/nvidia set, because only they observe the driver. On
-    # lspci-only evidence clustrix says so and builds the standard VENV2; see
-    # `gpu_detection_summary`.
-    if not gpu_info.get("nvidia_driver_present", False):
-        return venv2_info
-
-    # Determine if we're using conda or venv
-    layout = venv_info or {}
-    if layout.get("environment_reused"):
-        # A reused environment had this done when it was built.
-        return venv2_info
-    conda_env2_name = (
-        layout.get("conda_env2_name") or f"clustrix_venv2_{work_dir.split('/')[-1]}"
-    )
-    venv2_path = layout.get("venv2_path") or f"{work_dir}/venv2_execution"
-
-    # Check if conda is available
-    conda_available = False
-    stdin, stdout, stderr = ssh_client.exec_command("conda --version 2>/dev/null")
-    if "conda" in stdout.read().decode():
-        conda_available = True
-
-    commands = []
-
-    # Install GPU-enabled packages based on what's in local requirements
-    gpu_package_mapping = {
-        "torch": {
-            "conda": "pytorch torchvision torchaudio pytorch-cuda -c pytorch -c nvidia",
-            "pip": "torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118",
-        },
-        "tensorflow": {"conda": "tensorflow-gpu", "pip": "tensorflow[and-cuda]"},
-        "cupy": {
-            "conda": "cupy",
-            "pip": "cupy-cuda11x",  # Adjust based on CUDA version
-        },
-        "jax": {"conda": "jax", "pip": "jax[cuda]"},
-    }
-
-    # Check which GPU packages are in local requirements
-    packages_to_install = []
-    for local_pkg in requirements.keys():
-        local_pkg_lower = local_pkg.lower()
-        for gpu_pkg, install_info in gpu_package_mapping.items():
-            if gpu_pkg in local_pkg_lower or local_pkg_lower.startswith(gpu_pkg):
-                packages_to_install.append((gpu_pkg, install_info))
-                break
-
-    # Install GPU-enabled versions
-    for gpu_pkg, install_info in packages_to_install:
-        try:
-            if conda_available:
-                install_cmd = f"conda run -n {conda_env2_name} conda install {install_info['conda']} -y"
-                commands.append(
-                    f"{install_cmd} || echo 'Failed to install {gpu_pkg} via conda'"
-                )
-            else:
-                commands.append(f". {shlex.quote(venv2_path)}/bin/activate")
-                install_cmd = f"pip install {install_info['pip']} --timeout=600"
-                commands.append(
-                    f"{install_cmd} || echo 'Failed to install {gpu_pkg} via pip'"
-                )
-                commands.append("deactivate")
-
-            venv2_info["gpu_packages_installed"] = True
-
-            if gpu_pkg == "torch":
-                venv2_info["pytorch_gpu_installed"] = True
-            elif gpu_pkg == "tensorflow":
-                venv2_info["tensorflow_gpu_installed"] = True
-
-        except Exception as e:
-            venv2_info["installation_errors"].append(
-                f"Failed to install {gpu_pkg}: {str(e)}"
-            )
-
-    # Install additional CUDA support packages if needed
-    cuda_support_packages = ["numba", "cudf", "cuml", "cugraph"]  # Rapids ecosystem
-
-    # Only install CUDA support packages if user had scientific computing packages
-    has_scientific_packages = any(
-        pkg in requirements for pkg in ["numpy", "scipy", "pandas", "scikit-learn"]
-    )
-
-    if has_scientific_packages and gpu_info.get("cuda_available", False):
-        for cuda_pkg in cuda_support_packages:
-            try:
-                if conda_available:
-                    # Use conda-forge for rapids packages
-                    install_cmd = f"conda run -n {conda_env2_name} conda install {cuda_pkg} -c conda-forge -c rapidsai -y"
-                    commands.append(
-                        f"{install_cmd} || echo 'Failed to install {cuda_pkg} via conda'"
-                    )
-                else:
-                    commands.append(f". {shlex.quote(venv2_path)}/bin/activate")
-                    install_cmd = f"pip install {cuda_pkg} --timeout=300"
-                    commands.append(
-                        f"{install_cmd} || echo 'Failed to install {cuda_pkg} via pip'"
-                    )
-                    commands.append("deactivate")
-
-                venv2_info["cuda_support_added"] = True
-
-            except Exception as e:
-                venv2_info["installation_errors"].append(
-                    f"Failed to install CUDA support package {cuda_pkg}: {str(e)}"
-                )
-
-    # Execute all GPU package installations
-    if commands:
-        full_command = " && ".join(commands)
-        stdin, stdout, stderr = ssh_client.exec_command(full_command)
-        exit_status = stdout.channel.recv_exit_status()
-
-        if exit_status != 0:
-            error_output = stderr.read().decode()
-            venv2_info["installation_errors"].append(
-                f"GPU package installation failed: {error_output}"
-            )
-
-    return venv2_info
-
-
-def enhanced_setup_two_venv_environment(
-    ssh_client,
-    work_dir: str,
-    requirements: Dict[str, str],
-    config: Optional[ClusterConfig] = None,
-) -> Dict[str, Any]:
-    """
-    Enhanced two-venv setup with automatic GPU detection and support.
-
-    This function combines the original two-venv setup with GPU detection
-    and GPU-enabled package installation as per user requirements.
-
-    Args:
-        ssh_client: SSH client connection
-        work_dir: Remote working directory
-        requirements: Package requirements from local environment
-        config: Cluster configuration
-
-    Returns:
-        Dict containing both venv paths and GPU capabilities
-    """
-    if config is None:
-        from .config import get_config
-
-        config = get_config()
-
-    # Step 1: Detect GPU capabilities (for VENV1 job distribution)
-    logger.info("Detecting GPU capabilities on remote cluster...")
-    gpu_info = detect_gpu_capabilities(ssh_client, config)
-
-    # Step 2: Setup basic two-venv environment
-    logger.info("Setting up two-venv environment...")
-    venv_info = setup_two_venv_environment(ssh_client, work_dir, requirements, config)
-
-    # Step 3: Enhanced VENV2 with GPU support where a CUDA build can run.
-    #
-    # The decision is `setup_gpu_enabled_venv2`'s own, and is made in exactly
-    # one place: a second copy of the condition here is a second thing to
-    # forget to update, which is how a `gpu_available` gate outlived the
-    # evidence that justified it.
-    logger.info(gpu_detection_summary(gpu_info))
-    venv_info.update(
-        setup_gpu_enabled_venv2(
-            ssh_client, work_dir, requirements, gpu_info, config, venv_info
-        )
-    )
-
-    # Step 4: Add GPU detection results to venv_info
-    venv_info["gpu_info"] = gpu_info
-
-    return venv_info

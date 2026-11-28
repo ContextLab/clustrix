@@ -217,12 +217,9 @@ EVERYTHING_SET = dict(
     hf_flavor="t4-small",
     hf_token="typed-token",
     hf_allow_gpu_flavors=True,
-    package_manager="uv",
-    python_executable="python3.11",
     replicate_local_environment=False,
     default_partition="gpu-long",
     hf_job_timeout="45m",
-    conda_env_name="analysis",
     cleanup_on_success=False,
     plain_environment_variables=["MKL_NUM_THREADS=2", "MODE=fast run"],
     environment_variables={"OMP_NUM_THREADS": "4", "URL": "a=b=c"},
@@ -279,7 +276,6 @@ class TestFormAndConfigurationAgree:
         assert (used.hf_namespace == "contextlab") is (backend == "huggingface")
         assert (used.hf_job_timeout == "45m") is (backend == "huggingface")
         assert (used.default_partition == "gpu-long") is (backend == "slurm")
-        assert used.conda_env_name == "analysis"
         assert used.cleanup_on_success is False
         # Settings every backend uses are never dropped.
         assert used.default_cores == 12
@@ -311,7 +307,6 @@ class TestFormAndConfigurationAgree:
             "env_vars",
             "modules",
             "partition",
-            "conda_env",
             "hf_timeout",
         ):
             assert widget.widgets[key].value == "", key
@@ -1004,9 +999,6 @@ class TestTheTwoIndicators:
         [
             ("cluster_type", "huggingface"),
             ("time", "09:00:00"),
-            ("package_manager", "conda"),
-            ("python_executable", "python3.12"),
-            ("conda_env", "analysis"),
             ("clone_env", False),
             ("cleanup", False),
             ("plain_env_vars", "A=1"),

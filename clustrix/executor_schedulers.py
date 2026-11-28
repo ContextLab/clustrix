@@ -16,7 +16,6 @@ import tempfile
 import pickle
 import json
 import logging
-import threading
 from typing import Dict, Any, Optional
 
 from .utils import (
@@ -28,8 +27,9 @@ from .utils import (
     JOB_STDERR_NAME,
     JOB_STDOUT_NAME,
     create_job_script,
-    resolve_named_environment,
-    setup_remote_environment,
+    process_tree_kill_command,
+    refuse_uninstallable_imports,
+    setup_two_venv_environment,
 )
 from .auto_stage import link_into_job_directory
 from .executor_scheduler_status import SchedulerStatusManager
@@ -37,33 +37,17 @@ from .executor_scheduler_status import SchedulerStatusManager
 logger = logging.getLogger(__name__)
 
 
-def config_for_job_script(config, venv_info: Optional[Dict[str, Any]]):
+def config_for_job_script(config, venv_info: Dict[str, Any]):
     """Record the environment layout the job script is generated from.
 
-    The one place a completed (or absent) venv setup is written back onto the
-    config, and deliberately the *only* field it writes.
-
-    What it must not write is ``config.python_executable``. That used to be
-    overwritten here with ``venv_info["venv1_python"]`` -- clustrix's own
-    *serialization* interpreter, an internal detail of the two-venv layout
-    that ``venv_info`` already carries. Nothing ever read it back for VENV1,
-    and #164 then made ``python_executable`` reach VENV2, which turned the
-    overwrite into a defect on the default path: on a conda cluster the job
-    script became ``conda run -n prod 'conda run -n clustrix_venv1_x python'
-    -c "``, one quoted word in the executable position and unrunnable, and on
-    a cluster without conda it became ``conda run -n prod
-    /job/venv1_serialization/bin/python -c "``, which runs the user's
-    function under the serialization venv instead of the environment they
-    named -- silently, which is the exact defect #164 exists to fix.
-
-    ``config`` is the process-wide singleton, so the overwrite also outlived
-    the submission: the next job's ``resolve_remote_python`` read the
-    leftover value as if the user had configured it.
+    The one place a completed environment build is written back onto the
+    config, and deliberately the *only* field it writes: ``config`` is the
+    process-wide singleton, so anything else written here would outlive the
+    submission and be read by the next job as if the user had configured it.
 
     Args:
         config: The cluster configuration, mutated in place and returned.
-        venv_info: The two-venv layout, or ``None`` when only the single venv
-            was built.
+        venv_info: The layout ``setup_two_venv_environment`` returned.
 
     Returns:
         ``config``, for the caller to generate the job script from.
@@ -127,9 +111,8 @@ class SchedulerManager:
         self.status_manager = SchedulerStatusManager(config, connection_manager)
         # The environment each set of requirements resolved to, for the life
         # of this manager. A loop divided into N jobs submits N payloads with
-        # the same requirements; without this each submission re-ran GPU
-        # detection and re-verified the same environment over SSH, which
-        # took longer than the jobs.
+        # the same requirements; without this each submission re-verified
+        # the same environment over SSH, which took longer than the jobs.
         self._environments: Dict[str, Dict[str, Any]] = {}
 
     def _stage_job_directory(self, func_data: Dict[str, Any]) -> tuple:
@@ -172,116 +155,50 @@ class SchedulerManager:
             return func_data["requirements"]
         return func_data.get("required_packages") or {}
 
-    def _setup_job_environment(
-        self,
-        remote_job_dir: str,
-        func_data: Dict[str, Any],
-        named_env: Optional[str] = None,
-    ):
+    def _setup_job_environment(self, remote_job_dir: str, func_data: Dict[str, Any]):
         """Build the Python environment the generated job script will activate.
 
         Shared by SLURM and SSH, which each used to carry their own copy of
         it (#120).
 
+        The environment is always clustrix's own: a Python of this
+        interpreter's minor version and this job's packages, built under
+        ``remote_work_dir`` (``setup_two_venv_environment``). Nothing
+        installed on the cluster is used in its place.
+
         Args:
             remote_job_dir: The job directory already staged on the cluster.
             func_data: The serialized function and its requirements.
-            named_env: The existing cluster environment this job was told to
-                run in, from ``resolve_named_environment``. When there is one,
-                the single-venv build below is not merely redundant -- the
-                generated script never activates it -- so it is skipped, which
-                takes a pip install of the whole local environment off the
-                front of every such submission.
 
-        Returns the config to generate the job script from: `venv_info` set for
-        the two-venv layout, or cleared when only the single venv was built.
+        Returns the config to generate the job script from, with `venv_info`
+        set.
+
+        Raises:
+            RuntimeError: when the environment could not be built, or when
+                the job's own code imports a package the cluster could not
+                install.
+            TimeoutError: when the build outlasts ``venv_setup_timeout``;
+                the build is stopped on the cluster first.
+            ConnectionError: when the connection ends during the build.
         """
-
-        if getattr(self.config, "use_two_venv", True):
-            from .utils import enhanced_setup_two_venv_environment
-
-            requirements = self._job_requirements(func_data)
-            environment_key = json.dumps(sorted(requirements.items()))
-            known = self._environments.get(environment_key)
-            if known is not None:
-                return config_for_job_script(self.config, known)
-
-            logger.info("Setting up enhanced two-venv environment with GPU detection")
-
-            # Use threading to implement timeout for venv setup
-            venv_info = None
-            exception_occurred = None
-
-            def setup_venv():
-                nonlocal venv_info, exception_occurred
-                try:
-                    venv_info = enhanced_setup_two_venv_environment(
-                        self.connection_manager.ssh_client,
-                        remote_job_dir,
-                        requirements,
-                        self.config,
-                    )
-                except Exception as e:
-                    exception_occurred = e
-
-            timeout = getattr(self.config, "venv_setup_timeout", 300)
-            setup_thread = threading.Thread(target=setup_venv)
-            setup_thread.daemon = True
-            setup_thread.start()
-            setup_thread.join(timeout=timeout)
-
-            # A failure here used to be logged and followed by the
-            # single-venv build below. That environment holds the serializers
-            # and nothing else, so the job then ran without the packages the
-            # caller has -- or, when that build failed too, outside any
-            # environment at all -- and whatever happened next was reported
-            # instead of the real cause. `use_two_venv=False` is how to ask
-            # for the bare environment on purpose.
-            if setup_thread.is_alive():
-                raise TimeoutError(
-                    f"Building the remote Python environment took longer than "
-                    f"{timeout}s (config.venv_setup_timeout). It may still be "
-                    f"running on the cluster; the build is locked, so a second "
-                    f"submission will wait for it rather than start again. "
-                    f"Raise venv_setup_timeout for a large environment."
-                )
-            if exception_occurred:
-                raise exception_occurred
-            if not venv_info:
-                raise RuntimeError("Two-venv setup returned no result")
-            logger.info(
-                f"Two-venv setup successful, using: {venv_info['venv1_python']}"
-            )
-            self._environments[environment_key] = venv_info
-            return config_for_job_script(self.config, venv_info)
-
-        logger.info("Two-venv setup disabled, using basic environment setup")
-
-        # The single-venv layout -- which means actually building that venv.
-        # Setting venv_info = None without this leaves the generated script
-        # activating a virtualenv nobody created.
-        #
-        # Unless the user named an environment. Then the generated script runs
-        # `conda run -n <name>` and never sources `venv/bin/activate`, so
-        # building the venv is a pip install of the entire local environment
-        # whose only effect is to make every submission slower. This is the
-        # `use_two_venv=False` case, which is what naming an environment is
-        # for in the first place.
-        if named_env:
-            logger.info(
-                "Skipping environment replication: this job runs in the "
-                "existing cluster environment %r, so the environment "
-                "clustrix would otherwise build would never be activated.",
-                named_env,
-            )
-        else:
-            setup_remote_environment(
+        requirements = self._job_requirements(func_data)
+        environment_key = json.dumps(sorted(requirements.items()))
+        venv_info = self._environments.get(environment_key)
+        if venv_info is None:
+            logger.info("Setting up the job's Python environment on the cluster")
+            venv_info = setup_two_venv_environment(
                 self.connection_manager.ssh_client,
                 remote_job_dir,
-                self._job_requirements(func_data),
+                requirements,
                 self.config,
             )
-        return config_for_job_script(self.config, None)
+            self._environments[environment_key] = venv_info
+        # Per job, not per environment: two jobs that share an environment
+        # do not import the same things.
+        refuse_uninstallable_imports(
+            venv_info["skipped_packages"], func_data.get("imported_distributions", ())
+        )
+        return config_for_job_script(self.config, venv_info)
 
     def submit_slurm_job(
         self, func_data: Dict[str, Any], job_config: Dict[str, Any]
@@ -293,11 +210,7 @@ class SchedulerManager:
         link_into_job_directory(
             self.connection_manager, remote_job_dir, job_config.get("data_links", ())
         )
-        updated_config = self._setup_job_environment(
-            remote_job_dir,
-            func_data,
-            resolve_named_environment(job_config, self.config),
-        )
+        updated_config = self._setup_job_environment(remote_job_dir, func_data)
 
         # Create job script
         script_content = create_job_script(
@@ -348,11 +261,7 @@ class SchedulerManager:
         link_into_job_directory(
             self.connection_manager, remote_job_dir, job_config.get("data_links", ())
         )
-        updated_config = self._setup_job_environment(
-            remote_job_dir,
-            func_data,
-            resolve_named_environment(job_config, self.config),
-        )
+        updated_config = self._setup_job_environment(remote_job_dir, func_data)
 
         # Create execution script
         script_content = create_job_script(
@@ -436,15 +345,10 @@ class SchedulerManager:
                     f"Cannot cancel {job_id}: this executor did not start it, "
                     "so it does not know which remote process it is."
                 )
-            # The whole tree, listed before anything is signalled: the
-            # recorded pid is the wrapper shell, and killing only that leaves
-            # job.sh and the Python running the function alive. Killing the
-            # leaves first is no better -- job.sh would move on to its next
-            # command before its own turn came.
+            # The recorded pid is the wrapper shell; job.sh and the Python
+            # running the function are under it.
             self.connection_manager.execute_remote_command(
-                '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
-                '_clustrix_tree "$_c"; done; }; '
-                f"kill -TERM $(_clustrix_tree {int(pid)}) 2>/dev/null; true"
+                process_tree_kill_command(pid)
             )
 
         if job_id in self.active_jobs:

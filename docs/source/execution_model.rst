@@ -106,7 +106,6 @@ Decorator arg    Config fallback
 ``memory``       ``default_memory`` (``"8GB"``)
 ``time``         ``default_time`` (``"01:00:00"``)
 ``partition``    ``default_partition`` (None)
-``environment``  ``conda_env_name`` (None)
 ===============  =============================
 
 The fallback is written as ``cores or config.default_cores``. ``cores`` is
@@ -312,15 +311,18 @@ The content-addressed environment cache
 Remote environments are named after *what is in them*, not after the job.
 ``_environment_key`` hashes:
 
-* ``ENVIRONMENT_RECIPE_VERSION`` (currently ``"3"``),
-* the remote Python version,
+* ``ENVIRONMENT_RECIPE_VERSION`` (currently ``"4"``),
+* the Python version,
 * every ``name==version`` in the requirement map,
 * ``replicate_local_environment``,
 * ``excluded_packages``,
 * ``cluster_packages``,
+* ``venv_post_install_commands``,
 
-and renders the first 12 hex digits as ``py<version><digest>``, producing
-conda environments named ``clustrix_venv1_<key>`` and ``clustrix_venv2_<key>``.
+and renders the first 12 hex digits as ``py<version>_<digest>``. The two
+environments are the directories
+``<remote_work_dir>/envs/<key>/venv1_serialization`` and
+``<remote_work_dir>/envs/<key>/venv2_execution``.
 
 .. code-block:: python
 
@@ -345,9 +347,12 @@ Two consequences:
   existing environment matching its old key, so the cache serves a stale
   environment forever.
 
-A conda environment is only reused if it contains ``.clustrix_ready``, which is
-written as the last link in the ``&&`` chain. The name alone proves nothing: a
-run whose installs failed left a named but half-built environment behind.
+An environment is only reused if ``<remote_work_dir>/envs/<key>/`` contains
+``.clustrix_ready``, which the build script writes after its last install and
+its last post-install command. The directory alone proves nothing: a build
+that stopped part-way leaves one behind, and the next job rebuilds it. A build
+holds a lock on ``<remote_work_dir>/envs/<key>/.lock``, so two jobs that need
+the same environment at the same moment build it once.
 
 .. _two-venv:
 
@@ -367,21 +372,45 @@ being precise.
   ``excluded_packages``), plus ``cluster_packages``, plus any
   ``venv_post_install_commands``. Your function runs here.
 
-Both are pinned to your **local** Python minor version. Conda is preferred and
-is located by probing for ``etc/profile.d/conda.sh``, because paramiko's
-``exec_command`` starts a non-interactive, non-login shell that never sources
-the profile scripts that put ``conda`` on ``PATH``. If conda is absent,
-clustrix builds two virtualenvs from a system interpreter: the one
-``python_executable`` names if you set it (and no other), otherwise whichever
-``python3.x`` it finds by probing. Either way ``_select_remote_python``
-requires an exact minor-version match:
+Both run your **local** Python minor version, and neither uses anything
+installed on the cluster. The build script
+(``clustrix.utils.environment_build_script``) does this, in order:
 
-.. code-block:: text
+1. Downloads `uv <https://docs.astral.sh/uv/>`_ |uv_version| from its GitHub
+   release into ``<remote_work_dir>/tools/`` and checks the archive's SHA-256
+   against the digest recorded in ``clustrix.utils.UV_ARCHIVES`` (Linux and
+   macOS, x86_64 and arm64). A host that has neither ``curl`` nor ``wget``, or
+   that cannot reach GitHub, is sent the archive instead: the submitting
+   machine downloads it, checks the same digest, and uploads it over SFTP.
+2. Has uv download a CPython of your minor version into
+   ``<remote_work_dir>/tools/python``. ``UV_PYTHON_PREFERENCE=only-managed``
+   is set, so an interpreter the host already has is not used.
+3. Creates the two virtualenvs from that interpreter and installs into them.
 
-   RuntimeError: The remote system has Python 3.9, but this session runs Python
-   3.12. Serialized functions carry CPython bytecode, which cannot be loaded by
-   a different minor version, so the cluster needs a Python 3.12 interpreter --
-   or conda, which clustrix will use to create one.
+uv's cache is ``<remote_work_dir>/tools/uv-cache`` and ``UV_NO_CONFIG=1`` is
+set, so the build reads and writes nothing outside ``remote_work_dir``. A
+conda, a ``python3.x`` or a uv that the host has is not looked for.
+``module_loads`` and ``pre_execution_commands`` still run in the job script,
+before the function does.
+
+.. |uv_version| replace:: 0.13.10
+
+A package that cannot be installed on the cluster
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The mirrored pins are installed as one set. If that fails -- a package
+installed locally has no build for the cluster's platform, for example -- each
+pin is installed on its own, without its dependencies, and the ones that fail
+are recorded and logged by name in a warning. The pins that did install are
+then installed once more as a set so that their own dependencies are present.
+
+What happens next depends on the job:
+
+* If the code that runs remotely imports one of the skipped packages, the
+  submission raises ``RuntimeError`` naming it, and no job is submitted.
+* Otherwise the job is submitted and runs without that package.
+
+``excluded_packages`` removes a package from the set before any of this.
 
 Why two environments
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -415,8 +444,9 @@ You can print the real commands without a cluster:
 
    from clustrix.utils import generate_two_venv_execution_commands
 
+   env = "/scratch/me/jobs/envs/py311_abc"
    lines = generate_two_venv_execution_commands(
-       "/scratch/me/jobs/job_1", "clustrix_venv1_py311_abc", "clustrix_venv2_py311_abc"
+       env + "/venv1_serialization", env + "/venv2_execution"
    )
    print("\n".join(lines[:8]))
 
@@ -429,8 +459,8 @@ which prints:
    # VENV2: Function execution with proper environment
 
    # Step 1: Use VENV1 to deserialize function data
-   # Using conda environment clustrix_venv1_py311_abc
-   conda run -n clustrix_venv1_py311_abc python -c "
+   . /scratch/me/jobs/envs/py311_abc/venv1_serialization/bin/activate || exit 1
+   python -c "
    import os as _os
 
 Never stdlib pickle
@@ -468,13 +498,12 @@ anything defined in your ``__main__``, so a returned instance failed
 A failed environment build is an error
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-If the two-venv setup raises, the submission raises that error. If it exceeds
-``venv_setup_timeout`` (300 s) the submission raises ``TimeoutError``; the
-build may still be running on the cluster and is locked, so a second
-submission waits for it. There is no silent fallback to a bare environment.
-``use_two_venv=False`` asks for one venv containing only ``dill`` and
-``cloudpickle`` on purpose; a job run that way fails on the first import of
-anything else.
+If the environment build fails, the submission raises that error with the
+build's output. If it exceeds ``venv_setup_timeout`` (300 s) the submission
+raises ``TimeoutError``, after stopping the build on the cluster. If the
+connection ends while the build is running the submission raises
+``ConnectionError``, which says nothing about the build. There is no fallback to another
+environment, and no setting that runs a job outside the two clustrix builds.
 
 What is installed
 ~~~~~~~~~~~~~~~~~
@@ -486,9 +515,10 @@ serialized function, its arguments and the project code shipped with it
 import, closed over their dependencies. In both cases the environment is
 keyed by its contents under ``<remote_work_dir>/envs/`` and reused.
 
-Local and remote Python must be the same minor version. With no matching
-interpreter on the remote host and no conda to build one, the submission is
-refused with a ``RuntimeError`` naming the versions it found.
+The worker's Python is always your minor version, because clustrix downloads
+it. The cluster needs to be one of the platforms uv is pinned for (Linux or
+macOS, x86_64 or arm64) and needs ``bash``, ``tar`` and either ``sha256sum``
+or ``shasum``.
 
 
 Step 7b: the job directory and the signing key
@@ -534,13 +564,20 @@ and ``_create_ssh_script``. Anything else raises
        module_loads=["python/3.9"],
        environment_variables={"OMP_NUM_THREADS": "4"},
    )
+   # A submission records the environments it built before it writes the
+   # script; without them create_job_script raises.
+   env = "/home/me/.clustrix/jobs/envs/py312_0123456789ab"
+   cfg.venv_info = {
+       "venv1_path": env + "/venv1_serialization",
+       "venv2_path": env + "/venv2_execution",
+   }
    script = create_job_script(
        "slurm",
        {"cores": 8, "memory": "16GB", "time": "02:00:00"},
        "/home/me/.clustrix/jobs/job_1",
        cfg,
    )
-   print("\n".join(script.splitlines()[:11]))
+   print("\n".join(script.splitlines()[:7]))
 
 Real output:
 
@@ -553,10 +590,11 @@ Real output:
    #SBATCH --cpus-per-task=8
    #SBATCH --mem=16G
    #SBATCH --time=02:00:00
-   module load python/3.9
-   export OMP_NUM_THREADS=4
-   export CLUSTRIX_RESULT_KEY=$(cat /home/me/.clustrix/jobs/job_1/.clustrix_result_key 2>/dev/null || true)
-   cd /home/me/.clustrix/jobs/job_1
+
+After the directives come, in order: the ``module load`` lines (each stops
+the job if it fails), the ``export`` lines, ``cd`` to the job directory, the
+line that reads the result-signing key, and the three programs of
+:ref:`two-venv`.
 
 ``--job-name`` is ``clustrix`` here only because ``create_job_script`` was
 called directly, with no function. A job submitted through ``@cluster`` is
@@ -765,10 +803,12 @@ SSH connection             ``ValueError: cluster_host must be specified for
                            key is rejected unless
                            ``ssh_host_key_policy="auto_add"``.
 Job directory              ``mkdir -m 700`` failing is fatal and is not retried.
-Environment build          ``RuntimeError: Failed to setup two-venv environment:
-                           <stderr>``, a version-skew ``RuntimeError``, or a
-                           ``TimeoutError`` after ``venv_setup_timeout``. All
-                           three are raised to the caller.
+Environment build          ``RuntimeError: Failed to setup two-venv environment.
+                           The build script (...) ended with: <output>``, a
+                           ``RuntimeError`` naming a package the job imports
+                           that could not be installed, or a ``TimeoutError``
+                           after ``venv_setup_timeout``. All three are raised
+                           to the caller.
 Job submission             Scheduler stderr; a job id that does not parse.
 Execution                  The remote exception, re-raised locally with its
                            original type.
