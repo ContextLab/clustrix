@@ -1838,13 +1838,22 @@ def config_built_from_file(source: str) -> Iterator[None]:
 #: its older spelling), and the repo staged data is uploaded to. A file
 #: nobody chose that sets them sends the user's jobs and data to whoever wrote
 #: the file, so a config read from an untrusted source loses them -- see
-#: :func:`set_config_source`. ``hf_image`` is the same class and is refused
-#: where it is used, by ``HFJobsManager._image``.
+#: :func:`set_config_source`. So do the settings that choose *billed*
+#: hardware: the flavor (``hf_hardware`` is its older spelling) and the
+#: ``hf_allow_gpu_flavors`` opt-in, which only the person paying may give.
+#: The flavor goes too, not only the opt-in, because CPU upgrade flavors bill
+#: as well. ``@cluster(hf_flavor=...)`` is per call and so still chooses.
+#: Each is reset to its field default. ``hf_image`` and ``cluster_packages``
+#: are the same class and are refused where they are used, by
+#: ``HFJobsManager._image`` and ``HFJobsManager._extra_packages``.
 HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
     "hf_token",
     "hf_username",
     "hf_namespace",
     "hf_data_repo",
+    "hf_flavor",
+    "hf_hardware",
+    "hf_allow_gpu_flavors",
 )
 
 
@@ -1915,19 +1924,21 @@ def _drop_hf_settings_an_untrusted_source_named(
     """
     if source not in UNTRUSTED_CONFIG_SOURCES:
         return
+    defaults = {f.name: f.default for f in fields(ClusterConfig)}
     named = [
         name
         for name in HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET
-        if getattr(config, name, None)
+        if getattr(config, name, defaults[name]) != defaults[name]
     ]
     if not named:
         return
     for name in named:
-        setattr(config, name, None)
+        setattr(config, name, defaults[name])
     warnings.warn(
         f"Ignoring {', '.join(named)} from the {source} configuration: these "
         f"choose whose HuggingFace account and repository your jobs and data "
-        f"go to, and only a configuration you chose may set them. Set them "
+        f"go to and what hardware you are billed for, and only a "
+        f"configuration you chose may set them. Set them "
         f"with clustrix.configure(...), in {get_config_dir() / 'config.yml'}, "
         f"or in a file you load with clustrix.load_config(path).",
         UserWarning,

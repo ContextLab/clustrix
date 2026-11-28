@@ -352,9 +352,25 @@ class HFJobsManager:
                 if name.lower() not in excluded:
                     packages.append(f"{name}=={version}")
 
-        declared = job_config.get("cluster_packages") or getattr(
-            self.config, "cluster_packages", None
-        )
+        declared = job_config.get("cluster_packages")
+        if not declared:
+            declared = getattr(self.config, "cluster_packages", None)
+            # A package spec is code that runs in the container holding
+            # CLUSTRIX_HF_TOKEN (``git+https://...`` builds whatever it
+            # names), so it gets ``_image``'s rule: only from a configuration
+            # the user chose. ``@cluster(cluster_packages=...)`` is Python.
+            if declared and not config_source_is_trusted(self.config):
+                logger.warning(
+                    "Ignoring cluster_packages=%r: they are installed in the "
+                    "container that receives CLUSTRIX_HF_TOKEN, and this "
+                    "configuration did not come from anywhere you chose (its "
+                    "provenance is %r). Move the setting into your clustrix "
+                    "configuration directory, pass it to configure(), or "
+                    "name the file with load_config(path).",
+                    declared,
+                    get_config_source(self.config),
+                )
+                declared = None
         for spec in declared or []:
             if isinstance(spec, str) and spec.strip():
                 packages.append(spec.strip())
