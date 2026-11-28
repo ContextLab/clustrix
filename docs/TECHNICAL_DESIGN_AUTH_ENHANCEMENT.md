@@ -1,21 +1,32 @@
 # Technical Design: Enhanced Authentication Methods for Cluster Access (Issue #66)
 
-> **Status: historical design document, partially implemented. Verified
-> 2026-08-19.** This proposal was only partly built. Implemented:
-> `ClusterConfig.use_env_password`, `.password_env_var`, `.cache_credentials`,
-> `.credential_cache_ttl` and `.get_env_password()` (`clustrix/config.py`);
-> the environment-aware password fallback chain in
-> `clustrix/auth_fallbacks.py` (`get_cluster_password`,
-> `setup_auth_with_fallback`, etc.), reached via
-> `clustrix.setup_ssh_keys_with_fallback`. **Not implemented** and not present
-> anywhere in the codebase: the `create_cluster_widget` function in
-> `clustrix/notebook_magic.py` (§"Enhanced Widget with Dynamic Fields" below)
-> -- the notebook widget that does exist,
-> `EnhancedClusterConfigWidget` in `clustrix/notebook_magic_widget.py`, took a
-> different, class-based shape; `validate_kerberos_auth` (§"Component Design"
-> item 4); and the `--password-env-var` CLI flag (§"CLI Interface
-> Enhancement"). Treat everything below as the original proposal, not as a
-> description of current behavior.
+> **Status: historical design notes, partially implemented. Checked against
+> the code 2026-11-28.** Treat everything below as the original proposal, not
+> as a description of current behaviour.
+>
+> - **Built:** `ClusterConfig.use_env_password` and `.password_env_var`
+>   (`clustrix/config.py`); `AuthenticationManager` (`clustrix/auth_manager.py`)
+>   with the methods in `clustrix/auth_methods.py`; the environment-aware
+>   password chain in `clustrix/auth_fallbacks.py` (`get_cluster_password`,
+>   `setup_auth_with_fallback`), reached via
+>   `clustrix.setup_ssh_keys_with_fallback`.
+> - **Different from the proposal:** a stored or environment password is
+>   never read directly. `ClusterConfig.get_env_password()` was removed; every
+>   secret is released by `clustrix/credential_release.py::release_credential`,
+>   which checks the host and where it was named. Host keys are verified by
+>   `clustrix/ssh_security.py::configure_host_key_policy`, never by setting
+>   paramiko's `AutoAddPolicy` directly. `cache_credentials` and
+>   `credential_cache_ttl` are accepted but do nothing
+>   (`config.DEAD_BUT_ACCEPTED_FIELDS`): there is no credential cache. The
+>   notebook widget is `clustrix/modern_notebook_widget.py`.
+> - **Not built:** `create_cluster_widget`, `clustrix/validation.py`
+>   (`validate_cluster_auth`, `validate_ssh_key_auth`,
+>   `validate_kerberos_auth`), Kerberos/GSSAPI authentication, the
+>   `--use-env-password` / `--password-env-var` / `--no-interactive` CLI flags,
+>   and `scripts/validate_auth_continuous.py`.
+> - Only `slurm`, `ssh`, `huggingface` and `local` are cluster types; `pbs`,
+>   `sge` and `kubernetes` raise `ValueError` (#140-#142). The
+>   `@pytest.mark.integration` marker below is not registered.
 
 ## Overview
 
@@ -113,6 +124,8 @@ class ClusterConfig:
     cache_credentials: bool = True
     credential_cache_ttl: int = 300  # 5 minutes
     
+    # Removed: the password now comes from
+    # credential_release.release_credential, which checks the host first.
     def get_env_password(self) -> Optional[str]:
         """Get password from specified environment variable"""
         if self.use_env_password and self.password_env_var:
@@ -130,7 +143,7 @@ def create_cluster_widget(config: ClusterConfig = None) -> widgets.VBox:
     
     # Basic cluster configuration fields
     cluster_type = widgets.Dropdown(
-        options=['slurm', 'pbs', 'sge', 'kubernetes', 'ssh', 'local'],
+        options=['slurm', 'ssh', 'huggingface', 'local'],
         value=config.cluster_type if config else 'ssh',
         description='Cluster Type:'
     )
@@ -390,7 +403,7 @@ class AuthenticationManager:
 
 #### 4. Real Cluster Validation Framework
 
-Create `clustrix/validation.py`:
+Create `clustrix/validation.py` (not built; no such module exists):
 
 ```python
 """Real cluster validation utilities"""
@@ -400,7 +413,7 @@ def validate_cluster_auth(config: ClusterConfig, password: str = None) -> bool:
     try:
         # Try to establish SSH connection
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_host_key_policy(client, config)  # clustrix/ssh_security.py
         
         # Try password auth if provided
         if password:
@@ -426,7 +439,7 @@ def validate_ssh_key_auth(config: ClusterConfig) -> bool:
     """Validate SSH key authentication works"""
     try:
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_host_key_policy(client, config)  # clustrix/ssh_security.py
         
         # Try SSH key auth
         client.connect(
@@ -468,7 +481,7 @@ def validate_kerberos_auth(config: ClusterConfig) -> bool:
         
         # Try GSSAPI connection
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_host_key_policy(client, config)  # clustrix/ssh_security.py
         
         client.connect(
             hostname=config.cluster_host,
@@ -593,7 +606,8 @@ def add_auth_arguments(parser):
 
 ```python
 #!/usr/bin/env python3
-# scripts/validate_auth_continuous.py
+# scripts/validate_auth_continuous.py -- proposed, never created; it imports
+# clustrix.validation, which does not exist.
 
 """Continuous validation for authentication implementation"""
 

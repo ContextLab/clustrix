@@ -18,7 +18,7 @@ server in `tests/ssh_server.py`. The standalone script that once exercised it
 against the original author's clusters was removed: it was not a pytest
 module and nothing in the repository could run it.
 
-**📖 Try the interactive [SSH Key Automation Tutorial](ssh_key_automation_tutorial.ipynb)** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ContextLab/clustrix/blob/master/docs/ssh_key_automation_tutorial.ipynb)
+The user-facing guide is [`docs/source/ssh_setup.rst`](source/ssh_setup.rst).
 
 ## Summary
 
@@ -118,16 +118,14 @@ def deploy_ssh_key(
     """Deploy public key to remote authorized_keys using password auth."""
 ```
 
-#### 5. Widget Integration (`clustrix/notebook_magic_widget.py`, `clustrix/modern_notebook_widget.py`)
+#### 5. Widget Integration (`clustrix/modern_notebook_widget.py`)
 - Password input field (secure, masked)
-- "Setup SSH Keys" button
-- Progress indicator during setup
+- "Set up SSH key" button
 - Success/failure feedback
 - Automatic config update with key_file path
-- **Key Rotation Options**:
-  - Checkbox: "Force refresh SSH keys"
-  - Number input: "Auto-refresh keys older than [30] days"
-  - Display: Current key age (if exists)
+- Checkbox "Replace a key that already works" (`force_refresh`). The proposed
+  auto-refresh-days input and key-age display were not built in the widget;
+  `auto_refresh_days` is a `setup_ssh_keys` argument only.
 
 #### 6. CLI Integration (`clustrix/cli.py`)
 ```bash
@@ -164,10 +162,10 @@ clustrix ssh-setup --host cluster.example.edu --user user \
 
    `clustrix.ssh_security.configure_host_key_policy` is the single
    implementation every call site uses, and its default policy is to reject an
-   unknown host key. `client.set_missing_host_key_policy(paramiko.AutoAddPolicy())`
-   trusts whatever key is offered on first contact and must not appear
-   anywhere in the codebase; the opt-out, for someone who has decided they
-   want it, is `ClusterConfig(ssh_host_key_policy="auto_add")`.
+   unknown host key. Setting paramiko's `AutoAddPolicy` directly trusts
+   whatever key is offered on first contact and must not appear anywhere in
+   the codebase; the opt-out is `ssh_host_key_policy="auto_add"`, honoured only
+   from a trusted configuration source.
 
 2. **Remote Setup Commands**:
    ```bash
@@ -269,9 +267,9 @@ This piece was proposed and not built — there is no
 - Error handling for various failure modes
 
 ### Integration Tests
-- Deployment against the real SSH server container in
-  `tests/infrastructure/docker-compose.yml`
-- Paramiko connection testing against that container
+- Deployment against the in-process SSH server in `tests/ssh_server.py`
+  (`LocalSSHServer`), used by `tests/test_ssh_automation.py`
+- Paramiko connection testing against that server
 - The full workflow, end to end, with no step stubbed out
 
 ### Manual Testing Checklist
@@ -317,7 +315,7 @@ Everything in "Technical Architecture" above, apart from
 | `generate_ssh_key_pair`, `generate_ssh_key` | `clustrix/ssh_utils.py` |
 | `deploy_ssh_key`, `deploy_public_key`, `update_ssh_config` | `clustrix/ssh_utils.py` |
 | `setup_ssh_keys_with_fallback` | `clustrix/ssh_utils.py` |
-| "Setup SSH Keys" button | `clustrix/notebook_magic_widget.py`, `clustrix/modern_notebook_widget.py` |
+| "Set up SSH key" button | `clustrix/modern_notebook_widget.py` |
 | `clustrix ssh-setup` | `clustrix/cli.py` |
 
 The public helpers each take an optional `config: ClusterConfig`, which is how
@@ -330,7 +328,7 @@ can hold distinct keys for distinct accounts on the same cluster.
 
 **Key rotation.** `force_refresh=True` discards the existing key and deploys a
 new one; `auto_refresh_days` sets an age past which the key is replaced
-without being asked. The widget exposes both.
+without being asked. The widget exposes `force_refresh` only.
 
 **Backup and recovery.** Deliberately absent. A lost key is replaced by
 forcing a refresh, which is cheaper than any backup scheme worth maintaining.

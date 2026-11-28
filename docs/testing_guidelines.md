@@ -13,11 +13,18 @@
 
 ### The Mocking Policy
 
-Clustrix does **not** follow a strict "no mocks ever" rule -- 19 of the
-project's 152 `test_*.py` modules import `unittest.mock`, and pretending
-otherwise would just make this document wrong. Getting that number to zero is
-issue [#117](https://github.com/ContextLab/clustrix/issues/117). The policy in
-the meantime:
+No test module uses `unittest.mock`; the last ones were replaced with tests
+against real files, real subprocesses and real SSH (issue
+[#117](https://github.com/ContextLab/clustrix/issues/117)). The one
+`test_*.py` module that matches `unittest\.mock|Mock\(|MagicMock\(|@patch` is
+`tests/unit/test_no_mocks_in_shipped_code.py`, which spells the names because
+it scans shipped code for them. Recount before quoting a figure:
+
+```bash
+grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l
+```
+
+The policy:
 
 1. **Real first, always.** A capability may not be marked working until it
    has been exercised against the real thing -- a real cluster, a real API,
@@ -33,7 +40,7 @@ the meantime:
    turns a broken feature into a green test.
 4. **Production code must never know it is being tested.** No
    `isinstance(x, Mock)`, no test-only branches, no importable module of
-   fake widgets.
+   fake widgets (issue #116).
 5. **Never weaken a test to make it pass.** If a test fails, fix the code.
    If the test itself asserts wrong behaviour, say so explicitly and
    rewrite the assertion -- do not quietly relax it.
@@ -94,12 +101,19 @@ def test_huggingface_integration():
 ### 3. Edge Case Tests
 Tests that validate behavior in unusual or boundary conditions.
 
-An edge-case test has to assert what the code actually does. `@cluster` does
-not validate `cores`, so `cores=0` decorates and runs without complaint; a
-test asserting `pytest.raises(ValueError)` there fails. What *is* validated is
-`cluster_type`:
+An edge-case test has to assert what the code actually does. `@cluster`
+refuses a `cores` that is not a positive integer or `-1` (`cores=0`,
+`cores=True`) and a negative or non-integer `gpus`, with `ValueError` at
+decoration time; `configure` refuses an unsupported `cluster_type`, naming its
+tracking issue:
 
 ```python
+def test_zero_cores_rejected():
+    """cores=0 is a caller error, not a silent fall-back to the default."""
+    with pytest.raises(ValueError, match="not a usable worker count"):
+        cluster(cores=0)
+
+
 def test_unsupported_backend_rejected():
     """An unimplemented backend is rejected by name, with its issue number."""
     with pytest.raises(ValueError, match="#140"):
@@ -135,10 +149,11 @@ Tests that validate error handling and recovery mechanisms.
 
 There is no retry setting on `@cluster` and no `connection_retry_*` field on
 `ClusterConfig`. `@cluster` accepts `cores`, `memory`, `time`, `partition`,
-`queue`, `parallel`, `auto_gpu_parallel`, `environment` and `async_submit`,
-plus the pass-through extras `hf_token`, `hf_username`, `hf_flavor`,
-`hf_timeout`, `hf_namespace` and `key_file`; anything else is logged as
-unrecognised and dropped. So a recovery test drives the failure itself:
+`gpus`, `parallel`, `auto_gpu_parallel` (accepted, warns, does nothing) and
+`async_submit`, plus the extras `hf_flavor`, `hf_timeout`, `data` and
+`no_data`. `environment=...` raises; anything else (including
+`cluster_type`) is reported as having no effect. So a recovery test drives the
+failure itself:
 
 ```python
 def test_unreachable_host_raises():
@@ -171,7 +186,6 @@ without mocks.
 
 import pytest
 from clustrix import cluster, configure
-from clustrix.config import ClusterConfig
 
 
 class TestComponentReal:
@@ -179,11 +193,8 @@ class TestComponentReal:
     
     @pytest.fixture
     def test_config(self):
-        """Create test configuration."""
-        config = ClusterConfig()
-        config.cluster_type = "local"
-        # Configure as needed
-        return config
+        """Settings for configure(); add what the test needs."""
+        return {"cluster_type": "local"}
     
     def test_user_workflow(self, test_config):
         """
@@ -196,7 +207,7 @@ class TestComponentReal:
         """
         # Step 1: Configuration. configure() takes keyword arguments only --
         # passing a ClusterConfig positionally is a TypeError.
-        configure(**vars(test_config))
+        configure(**test_config)
         
         # Step 2: Define function (realistic user code)
         @cluster(cores=2, memory="4GB")
@@ -291,7 +302,7 @@ pytest tests/comprehensive/
 pytest -m real_world
 
 # Run specific test file
-pytest tests/test_executor_real.py -v
+pytest tests/test_executor.py -v
 
 # Run with coverage
 pytest --cov=clustrix --cov-report=html
@@ -315,8 +326,9 @@ The cluster is shared by everything on the machine that uses it. Cancel the
 job ids and stop the processes you started; never clean up wholesale
 (`scancel -u clx`).
 
-`tests/infrastructure/` is a separate Docker SSH container, used only by
-`tests/comprehensive/`.
+`tests/infrastructure/` holds a separate Docker SSH container
+(`docker-compose.yml`, `setup_test_infrastructure.py`); no test refers to it.
+`tests/comprehensive/` runs on the `local` backend.
 
 ### Running the real-world test runner
 
@@ -410,15 +422,12 @@ assert len(result["data"]) == 100
 ```python
 @pytest.fixture
 def cluster_config():
-    """Shared cluster configuration."""
-    config = ClusterConfig()
-    config.cluster_type = "slurm"
-    config.cluster_host = "login.hpc.example.edu"
-    yield config
+    """Shared cluster configuration: a host always comes with its backend."""
+    yield {"cluster_type": "slurm", "cluster_host": "login.hpc.example.edu"}
     # Cleanup if needed
 
 def test_with_config(cluster_config):
-    configure(**vars(cluster_config))
+    configure(**cluster_config)
     # Run test
 ```
 
@@ -525,10 +534,9 @@ for attempt in range(3):
 ### Getting Help
 
 1. Check test output for detailed error messages
-2. Review logs in `tests/infrastructure/*.log`
-3. Run with verbose output: `pytest -vvs`
-4. Check GitHub Actions logs for CI failures
-5. Open an issue with:
+2. Run with verbose output: `pytest -vvs`
+3. Check GitHub Actions logs for CI failures
+4. Open an issue with:
    - Test name and error message
    - Environment details
    - Steps to reproduce

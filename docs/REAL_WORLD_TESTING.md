@@ -42,6 +42,7 @@ tests/
 │   ├── credential_manager.py        # credential lookup
 │   ├── test_local_sshd_slurm.py     # @cluster against a real sshd and SLURM
 │   ├── test_*_real.py               # the same cluster: staging, GPUs, signals, paths, ...
+│   ├── test_local_gpu_assignment_real.py  # local divided loop over this machine's GPUs
 │   └── test_filesystem_real.py      # the filesystem helpers on this machine
 ├── unit/
 └── test_*.py
@@ -325,5 +326,5 @@ For more output:
 ```bash
 pytest -v -s
 pytest --log-cli-level=DEBUG
-pytest tests/real_world/test_filesystem_real.py::TestRealFilesystemOperations::test_create_and_read_file_real -v -s
+pytest tests/real_world/test_filesystem_real.py::TestRealFilesystemOperations::test_cluster_filesystem_local_real -v -s
 ```

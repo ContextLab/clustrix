@@ -9,7 +9,47 @@
 Clustrix runs an ordinary Python function somewhere else. Put `@cluster` on
 the function and call it as usual: the function, its arguments and the
 project code it uses are sent to the machine you configured, it runs there,
-and the call returns the function's return value.
+and the call returns the function's return value. It is beta software.
+
+## Install
+
+```bash
+pip install "git+https://github.com/ContextLab/clustrix.git@master"
+pip install "clustrix[widget] @ git+https://github.com/ContextLab/clustrix.git@master"   # plus the Jupyter widget
+```
+
+The release on PyPI (`pip install clustrix`) was 0.1.1 when this was written
+and does not contain what this file describes. Check with
+`python -c "import clustrix; print(clustrix.__version__)"`.
+
+Python 3.10 to 3.13. An `ssh` or `slurm` host needs no Python: it must be
+Linux or macOS on x86_64 or arm64, with `bash` and `tar`.
+
+## Quickstart
+
+With nothing configured, `@cluster` runs on this machine, and a loop whose
+iterations are independent is divided among worker processes:
+
+```python
+from clustrix import cluster
+
+@cluster(cores=2)
+def squares(values):
+    out = []
+    for v in values:
+        out.append(v * v)
+    return out
+
+if __name__ == "__main__":
+    print(squares(range(6)))
+```
+
+```text
+[0, 1, 4, 9, 16, 25]
+```
+
+To run a function elsewhere, name the backend and host with `configure()`
+(the backend is never a `@cluster` argument):
 
 ```python
 # cluster-required: needs a SLURM login node you can reach over SSH
@@ -30,12 +70,15 @@ def where_am_i():
 print(where_am_i())   # runs as a SLURM job; prints e.g. researcher@node017
 ```
 
-The four things below are what the library does beyond that. Every output
+The first connection to a new host needs its key in `known_hosts`; see
+[First connection to a host](#first-connection-to-a-host).
+
+The four sections below are what the library does beyond that. Every output
 shown in this file was produced by running the example: the local ones on a
-4-CPU Linux machine, the remote ones against a real `sshd` and a single-node
-SLURM installation, with the host name, user and paths replaced by
-placeholders afterwards. The first job on a new host builds a Python
-environment there (27 s in our run); later jobs reuse it (3 s).
+4-CPU Linux machine (the quickstart on a Mac), the remote ones against a real
+`sshd` and a single-node SLURM installation, with the host name, user and
+paths replaced by placeholders afterwards. The first job on a new host builds
+a Python environment there (27 s in our run); later jobs reuse it (3 s).
 
 ## 1. A loop is divided automatically
 
@@ -91,9 +134,9 @@ Where the pieces run depends on the backend:
   process. When `nvidia-smi` lists GPUs and `gpus` is not given, each worker
   is started with one of them in `CUDA_VISIBLE_DEVICES`, in turn. The first
   call of a function divides its loop and measures what an iteration costs;
-  a later call whose loop is too short to be worth dividing runs in the
-  calling process. `async_submit=True` returns at once and runs the same
-  divided loop.
+  a later call whose loop is too short to be worth dividing (under about
+  0.2 s of work) runs in the calling process. `async_submit=True` returns at
+  once and runs the same divided loop.
 - **On `ssh` and `slurm`**, each piece is one job with the resources the
   decorator names, at most `max_parallel_jobs` of them. The same function as
   eight iterations on SLURM with `max_parallel_jobs=4`, returning the job ID
@@ -183,27 +226,30 @@ Loop division:
   helper the function calls, or nested under `if`/`with`/`try`, is not divided.
 - A loop is not divided when an iteration uses a value from the previous one,
   contains `break` or `return`, assigns a variable that is used after the
-  loop, writes a global, or draws from the unseeded global `random`/NumPy
-  generator. The function then runs as one unit, with a message saying why.
+  loop, changes anything the function did not create, or uses the global
+  `random`/NumPy generator at all (seeding included). The function then runs
+  as one unit, with a message saying why.
 - The analysis reads source code and cannot see what a called function does.
   Run-time checks catch a shared object being modified and the global random
   state moving, and fall back to the sequential loop. **Nothing detects state
   outside the values the loop was given**: a module-level cache, a file, a
   database, or a GPU's random state. Such side effects still happen once per
-  iteration, in an unspecified order.
+  iteration, in an unspecified order. This is not a proof of safety.
 - There are no SLURM job arrays yet: each piece of a divided loop is its own
   `sbatch` submission.
-- `@cluster(gpus=1)` has been run on an `ssh` host with eight RTX A6000s and
-  on a GPU partition of a university SLURM cluster, and HuggingFace Jobs
-  with `hf_flavor="t4-small"` computed on a `Tesla T4` with torch
-  `2.15.0+cu132`, 20/20 applicable cases correct
+
+GPUs (`@cluster(gpus=N)`, per job):
+
+- Run: `gpus=1` on an `ssh` host with eight RTX A6000s and on a GPU
+  partition of a university SLURM cluster; HuggingFace Jobs with
+  `hf_flavor="t4-small"` computed on a `Tesla T4` with torch `2.15.0+cu132`
   ([docs/evidence/usecase-matrix.txt](docs/evidence/usecase-matrix.txt)).
-  Locally, with no `gpus`, a divided loop on a machine with eight RTX
-  A6000s ran as 64 workers given `CUDA_VISIBLE_DEVICES` `0` to `7` in turn,
-  each seeing one device. Not run: `gpus=N` counting locally on a machine
-  that has GPUs, more than one GPU per job, and any other HuggingFace GPU
-  flavor.
-  `auto_gpu_parallel` is accepted and does nothing.
+  Locally, with no `gpus`, a divided loop on a machine with eight RTX A6000s
+  ran as 64 workers given `CUDA_VISIBLE_DEVICES` `0` to `7` in turn, each
+  seeing one device.
+- Not run: `gpus=N` counting locally on a machine that has GPUs, more than
+  one GPU per job, and any other HuggingFace GPU flavor.
+- `auto_gpu_parallel` is accepted and does nothing.
 
 Files:
 
@@ -216,16 +262,16 @@ Files:
 - **Files a job writes are not brought back.** Only the return value is.
 - Staged data is never deleted automatically.
 
-Backends: the list below is complete.
-
 ## Supported backends
+
+This list is complete (`clustrix.config.SUPPORTED_CLUSTER_TYPES`):
 
 | `cluster_type` | Status |
 |-|-|
 | `slurm` | Verified end to end against a real scheduler |
 | `ssh` | Verified end to end against a real GPU host |
 | `huggingface` | Verified end to end against real HF Jobs containers |
-| `local` | Runs on the calling machine |
+| `local` | The default. Runs on the calling machine |
 
 Evidence for the verified rows is regenerated by
 `scripts/verify_cluster_usecases.py` and committed under
@@ -246,20 +292,6 @@ that names the tracking issue:
 
 Cost monitoring, the cloud pricing API and a HuggingFace **Spaces** provider
 are absent as well. `cluster_type="huggingface"` means HuggingFace **Jobs**.
-
-## Install
-
-```bash
-pip install "git+https://github.com/ContextLab/clustrix.git@master"
-pip install "clustrix[widget] @ git+https://github.com/ContextLab/clustrix.git@master"   # plus the Jupyter widget
-```
-
-The release on PyPI (`pip install clustrix`) was 0.1.1 when this was written
-and does not contain what this file describes. Check with
-`python -c "import clustrix; print(clustrix.__version__)"`.
-
-Python 3.10 to 3.13. An `ssh` or `slurm` host needs no Python: it must be
-Linux or macOS on x86_64 or arm64, with `bash` and `tar`.
 
 ## Configure
 
@@ -288,8 +320,10 @@ Cluster Status:
 
 `clustrix status` exits with status 1 when the connection fails.
 `configure()` checks names, types and ranges and changes nothing if any
-value is refused. There is no `CLUSTRIX_<FIELD>` environment-variable
-overlay; `CLUSTRIX_CONFIG_DIR` only moves the configuration directory.
+value is refused. A `cluster_host` needs a `cluster_type` of `ssh` or
+`slurm`: a host with no backend, or with `local`, raises. There is no
+`CLUSTRIX_<FIELD>` environment-variable overlay; `CLUSTRIX_CONFIG_DIR` only
+moves the configuration directory.
 
 ### First connection to a host
 

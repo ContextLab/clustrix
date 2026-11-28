@@ -32,3 +32,34 @@ Root ANTI-PATTERNS apply in full — the two most likely to bite here: host-key 
 - No test-awareness in production code (checking whether an object is a test double, env sniffing for pytest).
 - No UI side effects at import time — widget display is opt-in (`%%remote`, `display_modern_widget()`, or `CLUSTRIX_AUTO_WIDGET=1`).
 - No second loop analyser and no second widget.
+
+## MECHANISM NOTES
+
+Moved here from `CLAUDE.md`, which keeps the rules and points at this section. Each detail below exists because a silently wrong answer happened without it.
+
+### Loop division (`parallelize.py`, `loop_workers.py`)
+
+- `plan(func)` classifies every name the loop body touches as private to an iteration, read-only, or a write-only *collector* (`acc.append(x)`, `acc[k] = v`, `acc += v`, `acc = acc + v`, any discarded-result method call). The body never writes a collector: it logs each write, and `post` replays the log in iteration order — no associativity assumption, bit-identical float sums.
+- **Refused, with line and reason:** a value carried between iterations, `break`, `return` in the loop, a value used after the loop, a change to anything the function did not create, **any** direct use of the global RNG (seeding included), a function defined before the loop that reads a variable assigned later.
+- **Not analysed at all** (only means what it does in one piece): a `global`/`nonlocal` statement; a function wrapped by another decorator (`plan` never calls `inspect.unwrap` — the wrapper's code would be skipped); code that is not what its source compiles to alone (`_compiles_to`: file edited after import, `super()`, class-private names).
+- **Run-time checks** stand behind the static analysis (which can prove a loop unsafe, never safe): anything the body reads (values, items, a generator before it is listed) reaching an object a collector can reach; a read-only value or loop item changed by a chunk; the global `random`/NumPy state moved; a collected value that cannot be copied; a closure made in the loop and kept. A failed check runs `rest` once, in order, on the environment `pre` produced (never `pre` twice).
+- Items are listed before dividing only for containers and iterators that merely walk containers (the generated `__cx_lazy` helper; generated helpers are prefixed by `parallelize._P`). A generator, `map`, a file or any other iterator runs in order, unlisted, because listing it would run the producer before the first iteration.
+- A collector write inside `try`/`with` is postponed only if it cannot raise in practice (`_may_be_deferred`: adding methods, `acc[k] = v`); otherwise the loop is refused.
+- Module-level data the body names is fingerprinted and keeps its identity. The log never copies an object that existed before the loop: `__cx_dump` writes it as a path (variable or item, then list/tuple index, dict-value position, attribute) and `__cx_load` in `post` puts the original back.
+- A `map_chunks` backend that cannot pickle raises `parallelize.CannotShip`.
+- Locally, `cores` is the worker count (`-1`: every CPU this process may use; `SLURM_CPUS_PER_TASK` before the affinity mask). `ClusterConfig.default_cores` defaults to `config._CoresNotGiven(4)`, an `int` subclass that `config.default_cores_were_given` tells apart from a 4 somebody wrote; `config_document`/`strip_secret_fields` leave the unset one out of saved files. Each worker gets `CPUs // workers` BLAS/OpenMP threads (`loop_workers._threads_per_worker`, GPU pools included; a variable the user set is left alone). `cluster_type="local"` with a `cluster_host` raises.
+- GPUs locally: `loop_workers.gpu_pool`; on ssh: `job_config["cuda_visible_devices"]`. Device ids come from `nvidia-smi` narrowed by the caller's `CUDA_VISIBLE_DEVICES` (`utils.usable_gpu_devices`), so `gpu_device_groups` takes ids, not a count. With no `gpus`, `utils.one_gpu_per_worker` assigns devices in turn (shared when workers outnumber GPUs), logged at INFO; no `nvidia-smi` or `CUDA_VISIBLE_DEVICES=""` sets nothing; the listing is asked once per process (`utils._GPU_LISTING`). An undivided function, and `gpus=0`, are left alone.
+- On `ssh`/`slurm`, the code around the loop runs as its own job unless it only unpacks arguments or returns what was collected (`ParallelPlan.pre_is_cheap`/`post_is_cheap`).
+
+### Environment build (`utils.py`)
+
+- `utils.environment_build_script` emits one bash script: it downloads uv (`UV_VERSION`, SHA-256 checked against `UV_ARCHIVES`) into `<remote_work_dir>/tools/`, has uv download a managed CPython of the caller's minor version (`UV_PYTHON_PREFERENCE=only-managed`, `UV_NO_CONFIG=1`, cache and Pythons under `tools/`), and builds `venv1_serialization` and `venv2_execution` under `<remote_work_dir>/envs/<key>/`, behind `.lock`, marked `.clustrix_ready` last.
+- If the host cannot download uv, the script prints `clustrix-uv-needed <archive>` and exits 75; `setup_two_venv_environment` then downloads, verifies and uploads it over SFTP (`fetch_uv_archive`).
+- A pin that cannot be installed is skipped and logged by name (whole set first, then one at a time with `--no-deps`; uv's error text is never parsed). `refuse_uninstallable_imports` refuses the job only when its own code imports the package (`imported_distributions` in the payload).
+
+### Input staging (`auto_stage.py`)
+
+- Finds the paths a call names: path-like values among the arguments at any depth; string constants in the function, in the project functions it calls, and in the globals they read. Keeps those that exist locally.
+- A path already on the cluster at the same absolute path with the same data (names, sizes and SHA-256 on both sides; above `_HASH_LIMIT_BYTES`, 256 MB, names, sizes and the SHA-256 of up to 64 sampled 1 MB blocks — both ends of each file plus random offsets, `_choose_samples` — which finds a different version but not a small edit) is used in place. A difference raises `StagingError` unless `auto_stage_on_mismatch="use_cluster"`, which runs on the cluster's copy with a warning.
+- Otherwise the input is uploaded once over SSH into a content-addressed store under `<remote_work_dir>/data/` and linked into each job directory at the relative path the code uses; an absolute path passed as an argument is rewritten.
+- **Limits:** a path found in *code* must be inside the project (git top level, else cwd; the home directory, its ancestors and `/` are never a project) after resolving symlinks; a path passed as an *argument* may be anywhere; credentials are refused; nothing the cluster reports can widen that; above `auto_stage_max_bytes` (1 GB) the call stops and lists sizes. A path computed at run time (`os.path.join(root, f"{x}.csv")`, a glob, a path read from a config file) is not seen — pass it as an argument, list it in `@cluster(data=[...])`, or declare it with `staging.data_package`.

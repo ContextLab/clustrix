@@ -18,29 +18,27 @@ through boto3.
 
 ## Local development
 
-### 1. Environment variables
+The cluster tests (`test_local_sshd_slurm.py` and the other `test_*_real.py`
+files that submit jobs) read only `CLUSTRIX_TEST_SSH_HOST`,
+`CLUSTRIX_TEST_SSH_PORT`, `CLUSTRIX_TEST_SSH_USER` and `CLUSTRIX_TEST_SSH_KEY`;
+see [Real-World Testing](REAL_WORLD_TESTING.md). The rest of this section is
+about the test suite's credential manager,
+`tests/real_world/credential_manager.py`, which looks in two places, in order.
 
-The test suite's credential manager (`tests/real_world/credential_manager.py`)
-reads `TEST_*` variables. Put them in a `.env` file in the project root, which
-must be listed in `.gitignore` (the repository ignores `.env.local` and
-`.env.validation`, so add a plain `.env` yourself if you use that name):
+### 1. `~/.clustrix/.env`
+
+Read through `clustrix.credential_manager` (the file lives in the config
+directory, `$CLUSTRIX_CONFIG_DIR` if set), together with the process
+environment:
 
 ```bash
-# .env file for local development - DO NOT COMMIT TO GIT
+# ~/.clustrix/.env - DO NOT COMMIT TO GIT
+SSH_HOST=ssh.example.edu
+SSH_USERNAME=user
+SSH_PASSWORD=your-password
+SSH_PRIVATE_KEY_PATH=/path/to/private-key
+SSH_PORT=22
 
-# SSH cluster
-TEST_SSH_HOST=ssh.example.edu
-TEST_SSH_USERNAME=user
-TEST_SSH_PASSWORD=your-password
-TEST_SSH_PRIVATE_KEY_PATH=/path/to/private-key
-TEST_SSH_PORT=22
-
-# SLURM cluster
-TEST_SLURM_HOST=slurm.example.edu
-TEST_SLURM_USERNAME=user
-TEST_SLURM_PASSWORD=your-password
-
-# HuggingFace Jobs
 HF_TOKEN=your-hf-token
 HF_USERNAME=your-hf-username
 ```
@@ -48,15 +46,10 @@ HF_USERNAME=your-hf-username
 `HUGGINGFACE_TOKEN` and `HUGGINGFACE_USERNAME` are accepted as alternative
 spellings of the last two.
 
-Clustrix's own `credential_manager` reads a different, unprefixed set —
-`SSH_HOST`, `SSH_USERNAME`, `SSH_PASSWORD`, `SSH_PRIVATE_KEY_PATH`, `SSH_PORT`,
-`HF_TOKEN` and `HF_USERNAME` — from `~/.clustrix/.env` or from the process
-environment. The two sets are separate: the `TEST_*` names configure the test
-suite, the unprefixed names configure the library.
+### 2. Exported `TEST_*` variables
 
-### 2. Exporting directly
-
-If you would rather not keep a `.env` file:
+For a target that is not in that file. Nothing loads these from a `.env` in
+the project root; export them:
 
 ```bash
 export TEST_SSH_HOST="ssh.example.edu"
@@ -130,8 +123,8 @@ by hand:
 
 ## Security practices
 
-- Keep `.env` files out of version control. `.gitignore` lists `.env.local`
-  and `.env.validation`; add whatever name you actually use.
+- Keep `.env` files out of version control. `.gitignore` lists `.env` and
+  `.env.*`.
 - Use scoped, short-lived credentials for testing rather than your everyday
   ones.
 - Rotate anything that has been exported into a shell history or a CI log.
@@ -142,8 +135,7 @@ by hand:
   the workflow file, and keep secret access scoped to the workflows that need
   it.
 
-A reasonable rotation cadence is 90 days for SSH keys, 30 days for API tokens.
-To rotate: create the new credential, update your `.env` and the repository
+To rotate a credential: create the new credential, update your `.env` and the repository
 secrets, run `--check-creds`, then revoke the old one.
 
 ## Troubleshooting
@@ -154,12 +146,12 @@ secrets, run `--check-creds`, then revoke the old one.
 # Is it set in this shell?
 echo "$TEST_SSH_HOST"
 
-# Is the .env file being loaded?
-python -c "from dotenv import load_dotenv; load_dotenv(); import os; print(os.environ.get('TEST_SSH_HOST', 'Not set'))"
+# What can the suite find?
+python scripts/run_real_world_tests.py --check-creds
 ```
 
-A `.env` file is read from the current working directory, so run the tests
-from the project root.
+The only `.env` file read is `~/.clustrix/.env` (or `$CLUSTRIX_CONFIG_DIR/.env`);
+a `.env` in the working directory is not loaded.
 
 ### SSH permission failures
 
@@ -182,5 +174,6 @@ failed usually means the secret it gates on is missing from the repository.
 
 `scripts/aws/cleanup_resources.py` and `scripts/aws/destroy_cluster.py` tear
 down leftover AWS resources. They talk to boto3 directly and are unrelated to
-any clustrix backend. They read `AWS_ACCESS_KEY_ID` and
-`AWS_SECRET_ACCESS_KEY` from the environment or from `~/.clustrix/.env`.
+any clustrix backend. They use boto3's own credential chain (the `AWS_*`
+environment variables, `~/.aws/credentials`, or an instance profile), not
+`~/.clustrix/.env`.

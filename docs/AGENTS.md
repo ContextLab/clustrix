@@ -8,7 +8,7 @@ docs/
 ├── evidence/        # COMMITTED proof: execution-evidence.txt, local-sshd-slurm-evidence.txt, usecase-matrix.txt — regenerated, then checked in
 ├── aws/             # IAM/permissions guides for scripts/aws/ operator tooling (NOT an execution backend)
 ├── build/           # GENERATED html/doctrees — never edit, never grep as source
-└── *.md, *.ipynb    # design docs, tutorials (ssh_key_automation_tutorial.ipynb)
+└── *.md             # design docs; the tutorials are the notebooks in source/tutorials/
 ```
 
 ## CONVENTIONS

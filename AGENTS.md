@@ -1,12 +1,12 @@
 # PROJECT KNOWLEDGE BASE
 
-**Updated:** 2026-11-27 (branch `ccr-d2f64557-m5wit9`)
+**Updated:** 2026-11-28 (branch `dev`)
 
 ## OVERVIEW
 
 Clustrix is a Python distributed computing framework: `@cluster` on a function serializes it (dill/cloudpickle, by value) and runs it on a configured backend — `local`, `ssh`, `slurm`, `huggingface` (HF Jobs). Those four are the whole list (`clustrix.config.SUPPORTED_CLUSTER_TYPES`); pbs/sge/kubernetes/AWS/GCP/Azure/Lambda raise `ValueError` (issues #140–#146). Python >=3.10 (tested to 3.13), beta. A top-level loop in a decorated function is divided automatically (`parallelize.py`); local input files are staged automatically on ssh/slurm (`auto_stage.py`).
 
-**CLAUDE.md is the deep curated knowledge base** (architecture, security invariants, mocking policy, two-venv execution). This file is the map; read CLAUDE.md before non-trivial work.
+**CLAUDE.md holds the rules** (what is verified, what must not be documented, security invariants, mocking policy, two-venv execution); `clustrix/AGENTS.md` holds the longer mechanism notes. This file is the map; read CLAUDE.md before non-trivial work.
 
 ## STRUCTURE
 
@@ -18,7 +18,7 @@ clustrix/
 ├── docs/                # source/ (Sphinx) + evidence/ (committed proof) + build/ (generated)
 ├── .claude/             # pm command system (commands/pm, scripts/pm, rules, agents)
 ├── .github/workflows/   # tests.yml, fast_ci.yml, real-world-tests.yml
-├── build/               # STALE setuptools output — see NOTES
+├── build/               # untracked, STALE setuptools output — see NOTES
 ├── htmlcov/, performance_test_results/, docs/build/   # generated; ignore
 └── pyproject.toml       # the ONLY package metadata and pytest/coverage config; black/mypy too (flake8 reads .flake8; setup.py is a shim)
 ```
@@ -29,7 +29,7 @@ clustrix/
 |-|-|-|
 | Add a backend | `config.SUPPORTED_CLUSTER_TYPES` + `executor_core.py` dispatch + `executor_schedulers.py` | Gate: real job on real hardware, evidence committed |
 | Change execution flow | `executor_core.py` (ClusterExecutor), split across `executor_connections/_schedulers/_scheduler_status` | `executor.py` is a shim. Result polling starts at 1 s and backs off to `job_poll_interval` |
-| Loop division | `parallelize.py` (`plan`, `explain`, `run`), `loop_workers.py` (local worker subprocesses), `decorator._run_split_locally/_run_split_remotely` | The only analyser. Static rule + three run-time checks; cannot see state outside the loop's values. No SLURM arrays. Locally: every CPU unless `cores`/`default_cores` was given (`config.default_cores_were_given`), one GPU per worker in turn when `gpus` is not given (`utils.one_gpu_per_worker`), one route (local + `cluster_host` raises; async divides too). `gpus=1` run on an ssh GPU host and a SLURM GPU partition, HF Jobs `t4-small` computed on a `Tesla T4` (`docs/evidence/usecase-matrix.txt`), and local auto-assignment gave 64 workers one of eight GPUs each; not run: local `gpus=N` counting, `gpus=2` or more, other HF GPU flavors |
+| Loop division | `parallelize.py` (`plan`, `explain`, `run`), `loop_workers.py` (local worker subprocesses), `decorator._run_split_locally/_run_split_remotely` | The only analyser. Static rules plus run-time checks (`clustrix/AGENTS.md`); cannot see state outside the loop's values. No SLURM arrays. GPU run/not-run list: CLAUDE.md |
 | Input staging | `auto_stage.py` (`prepare`), `@cluster(data=, no_data=)`, `ClusterConfig.auto_stage`, `auto_stage_max_bytes` | ssh/slurm only; not async, not HF; outputs are not brought back; nothing auto-deleted |
 | Touch serialization | `utils.py` `serialize_function`/`deserialize_function`, `generate_two_venv_execution_commands` | Keep each serialize/deserialize pair symmetric; never stdlib `pickle` |
 | Config change | `config.py` (ClusterConfig, configure, load_config) | No env-var overlay exists; only `CLUSTRIX_CONFIG_DIR` + `password_env_var`. `configure()` validates types and ranges. `ssh_port` is only a deprecated alias for `cluster_port`. `clustrix config`/`clustrix load` persist to `<config dir>/config.yml` |
@@ -45,7 +45,7 @@ clustrix/
 
 | Symbol | Type | Location | Role |
 |-|-|-|-|
-| `cluster` | decorator | `clustrix/decorator.py` | `@cluster`; extras limited to `hf_*`, `key_file`, `data`, `no_data` — `cluster_type=` is NOT accepted |
+| `cluster` | decorator | `clustrix/decorator.py` | `@cluster`; extras limited to `hf_flavor`, `hf_timeout`, `data`, `no_data` — `cluster_type=` is NOT accepted |
 | `explain` | function | `clustrix/parallelize.py` | Says whether a function's loop would be divided, and why not |
 | `configure` | function | `clustrix/config.py` | Singleton config entry point; validates all keys and values before applying any |
 | `ClusterConfig` | dataclass | `clustrix/config.py` | Plain-`str` `cluster_type`; no ClusterType enum |
