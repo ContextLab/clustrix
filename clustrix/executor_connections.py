@@ -171,10 +171,8 @@ def work_root_check_script(work_dir: str) -> str:
     return "\n".join(lines)
 
 
-#: How much of a result one pipelined SFTP read may hold at once, and the
-#: size of each request in it (paramiko's own request size).
-_READ_WINDOW_BYTES = 8 * 1024 * 1024
-_SFTP_REQUEST_BYTES = 32768
+#: The most one read of a result asks for.
+_READ_BYTES = 1024 * 1024
 
 
 class ConnectionManager:
@@ -559,26 +557,13 @@ class ConnectionManager:
             chunks = []
             received = 0
             with sftp.open(remote_path, "rb") as handle:
-                # Up to the reported size (already checked) in pipelined
-                # windows: readv buffers only the window it was asked for,
-                # where prefetch() of the whole file would hold everything
-                # that has arrived and not yet been read.
-                offset = 0
-                while size and offset < size:
-                    span = min(_READ_WINDOW_BYTES, size - offset)
-                    ranges = [
-                        (offset + start, min(_SFTP_REQUEST_BYTES, span - start))
-                        for start in range(0, span, _SFTP_REQUEST_BYTES)
-                    ]
-                    for chunk in handle.readv(ranges):
-                        received += len(chunk)
-                        chunks.append(chunk)
-                    offset += span
-                # Past the reported size: a file that grew, or a size that
-                # was not true (a device reports 0). Read on, counting.
-                handle.seek(offset)
+                # Plain reads of at most _READ_BYTES, counted as they
+                # arrive: nothing is requested ahead of what is read, so
+                # what is held is what has been counted. A file that grew
+                # after the stat, or reports no size (a device says 0), is
+                # stopped one byte past the limit.
                 while True:
-                    chunk = handle.read(min(1 << 20, max_bytes + 1 - received))
+                    chunk = handle.read(min(_READ_BYTES, max_bytes + 1 - received))
                     if not chunk:
                         break
                     received += len(chunk)

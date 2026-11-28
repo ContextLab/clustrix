@@ -24,7 +24,13 @@ import pytest
 
 from clustrix.config import ClusterConfig, configure
 from clustrix.executor_connections import ConnectionManager
-from clustrix.hf_jobs import RESULT_BEGIN, RESULT_END, HFJobsManager
+from clustrix.hf_jobs import (
+    ERROR_BEGIN,
+    ERROR_END,
+    RESULT_BEGIN,
+    RESULT_END,
+    HFJobsManager,
+)
 from clustrix.utils import ResultTooLargeError
 
 from tests.ssh_server import LocalSSHServer
@@ -178,3 +184,46 @@ def test_an_oversized_decoy_block_does_not_hide_the_verified_one():
         manager._decode_between(lines, RESULT_BEGIN, RESULT_END, key)
         == "the real result"
     )
+
+
+def _as_error_block(lines):
+    swap = {RESULT_BEGIN: ERROR_BEGIN, RESULT_END: ERROR_END}
+    return [swap.get(line, line) for line in lines]
+
+
+def test_an_oversized_decoy_result_does_not_hide_the_genuine_error():
+    """A function that printed a huge RESULT block and then raised: the
+    caller is told what it raised, not that a result was too large."""
+    key = "k" * 64
+    raised = ValueError("the function's own error")
+    report = dill.dumps({"exception": raised, "error": "ValueError", "traceback": ""})
+    manager = HFJobsManager(ClusterConfig(max_result_bytes=len(report) + 10))
+    decoy = [RESULT_BEGIN, "0" * 64, "A" * 8000, RESULT_END]
+
+    _, exception, failure = manager._read_blocks(
+        "job-4", decoy + _as_error_block(_block(report, key)), key
+    )
+
+    assert failure is None
+    assert isinstance(exception, ValueError)
+    assert str(exception) == "the function's own error"
+
+
+def test_an_oversized_result_alone_is_reported_as_too_large():
+    manager = HFJobsManager(ClusterConfig(max_result_bytes=1_000))
+    decoy = [RESULT_BEGIN, "0" * 64, "A" * 8000, RESULT_END]
+
+    _, exception, failure = manager._read_blocks("job-5", decoy, "k" * 64)
+
+    assert exception is None
+    assert isinstance(failure, ResultTooLargeError)
+
+
+def test_one_enormous_log_line_is_refused_and_printed_lines_are_cut():
+    manager = HFJobsManager(ClusterConfig(max_result_bytes=3_000))
+
+    kept, tail = manager._bounded_logs(["y" * 5_000], "job-6")
+    assert kept == [] and tail == ["y" * 2_000]
+
+    with pytest.raises(ResultTooLargeError, match="A line of HuggingFace Job job-6"):
+        manager._bounded_logs(["z" * 100_000], "job-6")
