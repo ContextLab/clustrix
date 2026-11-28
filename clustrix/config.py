@@ -261,6 +261,12 @@ class ClusterConfig:
     # asked. Above it the call stops and lists the sizes: the right answer
     # for a large dataset is to find it on the cluster, not to copy it.
     auto_stage_max_bytes: int = 1_000_000_000
+    # The largest result (result.pkl, error.pkl, or the result block in a
+    # HuggingFace Job's log) this side will read. A result is read whole
+    # into memory to be verified and unpickled, so without a bound a job
+    # that returned too much -- or a hostile host -- exhausted this
+    # machine's memory. Raise it for a function that really returns more.
+    max_result_bytes: int = 1_000_000_000
     # What to do when an input exists on the cluster at the same path and
     # is not the same data. "error" (default) stops the call and says what
     # differs. "use_cluster" warns, says what differs, and runs the job on
@@ -921,7 +927,12 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
 
     # Waits and limits measured in seconds or bytes: zero or less is never
     # what anyone means, and a negative poll interval is a busy loop.
-    for name in ("job_poll_interval", "venv_setup_timeout", "auto_stage_max_bytes"):
+    for name in (
+        "job_poll_interval",
+        "venv_setup_timeout",
+        "auto_stage_max_bytes",
+        "max_result_bytes",
+    ):
         if name in values and values[name] is not None and values[name] <= 0:
             raise ValueError(
                 f"{label(name)}={values[name]!r} is not valid: it must be "

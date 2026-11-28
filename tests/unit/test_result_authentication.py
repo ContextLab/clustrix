@@ -66,6 +66,10 @@ class LocalTransport:
     def download_file(self, remote, local):
         shutil.copy(remote, local)
 
+    def read_remote_file(self, remote, max_bytes, what):
+        """The size bound is tested over real SFTP in test_result_size_is_bounded."""
+        return Path(remote).read_bytes()
+
     def execute_remote_command(self, command, check=False):
         self.commands.append(command)
         # Mirrors `cat <file> 2>/dev/null`: the shell prints nothing and

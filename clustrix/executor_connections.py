@@ -377,6 +377,48 @@ class ConnectionManager:
         finally:
             sftp.close()
 
+    def read_remote_file(self, remote_path: str, max_bytes: int, what: str) -> bytes:
+        """The bytes of ``remote_path``, refused above ``max_bytes`` (#126).
+
+        Checked twice: against the size SFTP reports before anything is
+        transferred, and against what has arrived while it is read, because
+        a file can grow between the two (or a server can misreport it).
+        Nothing is written to local disk.
+
+        Raises:
+            ResultTooLargeError: naming ``what``, the size and the limit.
+        """
+        from .utils import ResultTooLargeError
+
+        if self.ssh_client is None:
+            raise RuntimeError(
+                "SSH client not connected. Call setup_ssh_connection() first."
+            )
+        sftp = self._open_sftp()
+        try:
+            size = sftp.stat(remote_path).st_size
+            if size is not None and size > max_bytes:
+                raise ResultTooLargeError(what, size, max_bytes)
+            chunks = []
+            received = 0
+            with sftp.open(remote_path, "rb") as handle:
+                if size:
+                    # Pipelined reads up to the reported size, already
+                    # checked against the limit: a plain read() is one
+                    # round trip per 32 KB.
+                    handle.prefetch(size)
+                while True:
+                    chunk = handle.read(min(1 << 20, max_bytes + 1 - received))
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise ResultTooLargeError(what, None, max_bytes)
+                    chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            sftp.close()
+
     def create_remote_file(
         self, remote_path: str, content: str, mode: Optional[int] = None
     ):

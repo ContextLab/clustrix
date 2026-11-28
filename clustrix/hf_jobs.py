@@ -46,7 +46,11 @@ from typing import Any, Dict, List, Optional
 
 from .config import config_source_is_trusted, get_config_source
 from .credential_release import HUGGINGFACE_ENDPOINT, huggingface_client_kwargs
-from .utils import local_module_registration_lines, serializer_requirements
+from .utils import (
+    ResultTooLargeError,
+    local_module_registration_lines,
+    serializer_requirements,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -719,12 +723,19 @@ class HFJobsManager:
 
         decode_error: Optional[Exception] = None
         verified: Optional[bytes] = None
+        limit = self.config.max_result_bytes
         for block in blocks:
             if len(block) < 2:
                 continue
             tag, chunks = block[0], block[1:]
+            encoded = "".join(chunks)
+            # Refused before decoding: base64 is 4 characters for 3 bytes.
+            if len(encoded) // 4 * 3 > limit:
+                raise ResultTooLargeError(
+                    "The HuggingFace Job's result", len(encoded) // 4 * 3, limit
+                )
             try:
-                raw = base64.b64decode("".join(chunks), validate=True)
+                raw = base64.b64decode(encoded, validate=True)
             except (ValueError, binascii.Error) as e:
                 decode_error = e
                 continue
@@ -750,6 +761,32 @@ class HFJobsManager:
             "the log carries an HMAC matching the per-job key. Refusing to "
             "deserialize it."
         )
+
+    def _bounded_logs(self, lines, job_id: str) -> List[str]:
+        """The job's log lines, refused once they outgrow any result (#126).
+
+        The result arrives base64-encoded in the log, so the log is the
+        result plus whatever the function printed. It is collected whole to
+        be searched for the result block; without a bound a job that printed
+        or returned too much exhausted this machine's memory. The bound is
+        the encoded size of a ``max_result_bytes`` result, twice over: room
+        for that much printed output besides. The API gives no size before
+        the lines arrive, so this is checked while they are read.
+        """
+        limit = self.config.max_result_bytes
+        bound = 2 * (limit // 3 + 1) * 4
+        kept: List[str] = []
+        received = 0
+        for line in lines:
+            received += len(line)
+            if received > bound:
+                raise ResultTooLargeError(
+                    f"HuggingFace Job {job_id}'s log (its result and output)",
+                    None,
+                    limit,
+                )
+            kept.append(line)
+        return kept
 
     def wait_for_result(self, job_id: str) -> Any:
         """Block until the job finishes, then return its result.
@@ -786,8 +823,9 @@ class HFJobsManager:
         for attempt in range(LOG_FETCH_ATTEMPTS):
             if attempt:
                 time.sleep(LOG_FETCH_DELAY_SECONDS)
-            logs = list(
-                self.api.fetch_job_logs(job_id=job_id, namespace=self._namespace())
+            logs = self._bounded_logs(
+                self.api.fetch_job_logs(job_id=job_id, namespace=self._namespace()),
+                job_id,
             )
             # Raised outside the try below: the container ships the real
             # exception object, and re-raising a remote RuntimeError inside

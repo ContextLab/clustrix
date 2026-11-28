@@ -57,6 +57,27 @@ class PayloadAuthenticationError(RuntimeError):
     """
 
 
+class ResultTooLargeError(RuntimeError):
+    """A job's result is larger than ``max_result_bytes`` allows (#126).
+
+    A result is read whole into memory to be verified and unpickled, so the
+    bound is checked before the bytes are fetched where the size is known,
+    and while they are read everywhere.
+    """
+
+    def __init__(self, what: str, size: Optional[int], limit: int):
+        self.size = size
+        self.limit = limit
+        amount = "more than" if size is None else f"{size:,} bytes, more than"
+        super().__init__(
+            f"{what} is {amount} max_result_bytes={limit:,} allows, so it was "
+            "not read: a result is held whole in memory to be verified and "
+            "unpickled. Return less (write large output to a file on the "
+            "cluster and return its path), or raise the limit with "
+            "configure(max_result_bytes=...)."
+        )
+
+
 def _resolve_local_class(dill_create_type: Callable) -> Callable:
     """Wrap dill's class constructor so it prefers a class this process has.
 
