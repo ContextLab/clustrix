@@ -38,9 +38,11 @@ _NAME_CHAR = r"A-Za-z0-9-"
 
 
 def _isolated(text: str) -> Pattern[str]:
-    """``text``, any case, not glued to a longer hostname on either side."""
+    """``text``, any case and with any domain after it, as a whole hostname."""
     return re.compile(
-        rf"(?<![{_NAME_CHAR}]){re.escape(text)}(?![{_NAME_CHAR}])", re.IGNORECASE
+        rf"(?<![{_NAME_CHAR}.]){re.escape(text)}(?:\.[A-Za-z0-9-]+)*"
+        rf"(?![{_NAME_CHAR}])",
+        re.IGNORECASE,
     )
 
 
@@ -49,6 +51,14 @@ def _word(text: str) -> Pattern[str]:
     return re.compile(
         rf"(?<![A-Za-z0-9]){re.escape(text)}(?![A-Za-z0-9])", re.IGNORECASE
     )
+
+
+#: Where a scheduler's message names the node a job ran on.
+#: Case-sensitive, lowercase, and with a digit or a dot in the name, so that
+#: "RUN ON THE LOGIN NODE" or "on node failure" does not make a word a node.
+_SCHEDULER_NODE = re.compile(
+    r"(?:\bON|\bon node)\s+([a-z0-9-]*[0-9.][a-z0-9.-]*[a-z0-9])"
+)
 
 
 def _is_address(host: str) -> bool:
@@ -80,6 +90,10 @@ class Redactor:
         self._domains: List[Tuple[Pattern[str], str]] = []
         self._nodes: Dict[str, str] = {}
         self._words: Dict[str, str] = {}
+        self._bare_domains: set = set()
+        #: The label of the target being configured, for nodes named in
+        #: scheduler messages.
+        self._current = "target"
         #: Every raw value learned, for :meth:`leaks`.
         self.raw: set = set()
         for name in {socket.gethostname(), platform.node()}:
@@ -97,9 +111,16 @@ class Redactor:
         self._names.setdefault(key, label)
         self.raw.add(key)
         if "." in host and not _is_address(host):
-            short = key.split(".", 1)[0]
+            short, domain = key.split(".", 1)
             self._names.setdefault(short, label)
             self.raw.add(short)
+            self.domain(domain)
+
+    def domain(self, domain: str) -> None:
+        """A domain printed on its own (``example.edu``) becomes ``<domain>``."""
+        if "." in domain:
+            self._bare_domains.add(domain.lower())
+            self.raw.add(domain.lower())
 
     def node(self, host: str, label: str) -> None:
         """A machine a target's job reported running on, printed as a node."""
@@ -123,6 +144,7 @@ class Redactor:
         remote_work_dir: Optional[str] = None,
     ) -> None:
         """Learn what one target is called and what it must not be called."""
+        self._current = label
         if host:
             self.name(host, label)
             for address in addresses_of(host):
@@ -149,12 +171,23 @@ class Redactor:
         return self._names[found.lower()]
 
     def __call__(self, text: str) -> str:
+        # "CANCELLED AT ... ON n042", "on node gpu-a": a scheduler's stderr
+        # names the node before any result has.
+        for found in _SCHEDULER_NODE.finditer(text):
+            self.node(found.group(1).rstrip("."), self._current)
         for path, replacement in sorted(self._work_dirs, key=lambda p: -len(p[0])):
             text = re.sub(re.escape(path), replacement, text, flags=re.IGNORECASE)
         for name in sorted(self._names, key=len, reverse=True):
             text = _isolated(name).sub(self._names[name], text)
         for pattern, label in self._domains:
             text = pattern.sub(lambda m, label=label: self._domain_node(m, label), text)
+        for domain in sorted(self._bare_domains, key=len, reverse=True):
+            text = re.sub(
+                rf"(?<![{_NAME_CHAR}.]){re.escape(domain)}(?![{_NAME_CHAR}])",
+                "<domain>",
+                text,
+                flags=re.IGNORECASE,
+            )
         for word, replacement in self._words.items():
             if replacement == "<user>":
                 home = rf"(?<![\w~/])/(?:[\w.-]+/)*{re.escape(word)}(?![\w.-])"
@@ -195,24 +228,27 @@ def install(redact: Redactor) -> None:
     sys.stderr = _RedactingStream(sys.stderr, redact, WRITTEN)
 
 
-def fail_on_leaks(redact: Redactor, output: Optional[str] = None) -> int:
-    """Check what was printed, and ``output`` if named, for any raw name.
+def write_if_clean(redact: Redactor, output: Optional[str] = None) -> int:
+    """Check everything printed for raw names; write ``output`` only if clean.
 
-    Returns 3 -- after saying loudly which names leaked, without printing
-    them -- when one did, else 0. Call it last: it is the backstop for a
-    name some code path printed before it was learned.
+    Returns 3 -- after saying loudly that names leaked, without printing
+    them, and without writing ``output`` -- when one did, else 0. Call it
+    in a ``finally``: it is the backstop for a name some code path printed
+    before it was learned.
     """
-    texts = ["".join(WRITTEN)]
+    sys.stdout.flush()
+    text = "".join(WRITTEN)
+    leaked = redact.leaks(text)
+    if leaked:
+        sys.__stderr__.write(
+            f"\nREDACTION FAILED: {len(leaked)} raw host or account name(s) "
+            "appear in the output, so it was not written. Do not commit any "
+            "copy of it. (The names are not printed here.)\n"
+        )
+        return 3
     if output:
-        texts.append(Path(output).read_text(encoding="utf-8"))
-    leaked = sorted({raw for text in texts for raw in redact.leaks(text)})
-    if not leaked:
-        return 0
-    sys.__stderr__.write(
-        f"\nREDACTION FAILED: {len(leaked)} raw host or account name(s) appear "
-        "in the output. Do not commit it. (The names are not printed here.)\n"
-    )
-    return 3
+        Path(output).write_text(text, encoding="utf-8")
+    return 0
 
 
 def learn_hf_account(redact: Redactor, token: str) -> None:

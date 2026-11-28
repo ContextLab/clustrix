@@ -47,11 +47,10 @@ from dataclasses import asdict  # noqa: E402
 from clustrix import cluster, configure  # noqa: E402
 from clustrix.config import ClusterConfig  # noqa: E402
 from evidence_redaction import (  # noqa: E402
-    WRITTEN,
     Redactor,
-    fail_on_leaks,
     install,
     learn_hf_account,
+    write_if_clean,
 )
 
 CRED_DIR = Path.home() / ".clustrix-dev-credentials"
@@ -287,8 +286,17 @@ def main() -> int:
         help="also write the (redacted) output to this file, and check it",
     )
     args = parser.parse_args()
-    chosen = args.targets or list(TARGETS)
     install(REDACT)
+    try:
+        return _run(args)
+    finally:
+        # On every exit: the output is written only if it names nothing.
+        if write_if_clean(REDACT, args.output):
+            sys.exit(3)
+
+
+def _run(args: argparse.Namespace) -> int:
+    chosen = args.targets or list(TARGETS)
 
     print(
         f"caller: {platform.node()} ({platform.machine()}, "
@@ -310,12 +318,6 @@ def main() -> int:
         print(line)
 
     failed = [e for e in results if e["status"] == "failed"]
-    sys.stdout.flush()
-    if args.output:
-        Path(args.output).write_text("".join(WRITTEN), encoding="utf-8")
-    leaked = fail_on_leaks(REDACT, args.output)
-    if leaked:
-        return leaked
     return 1 if failed else 0
 
 

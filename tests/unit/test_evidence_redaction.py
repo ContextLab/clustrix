@@ -132,16 +132,16 @@ def test_the_nodelist_is_not_reported():
         assert "SLURM_JOB_NODELIST" not in text, script
 
 
-def test_the_backstop_finds_a_name_printed_before_it_was_learned(
-    redaction, tmp_path, capsys
-):
+def test_the_backstop_writes_a_clean_output(redaction, tmp_path, monkeypatch):
     redact = redaction.Redactor()
-    evidence = tmp_path / "evidence.txt"
-    evidence.write_text("submitting to Secret-Host.example.edu\n", encoding="utf-8")
     redact.target("SLURM cluster", host="secret-host.example.edu")
-    assert redaction.fail_on_leaks(redact, str(evidence)) == 3
-    evidence.write_text(redact(evidence.read_text()), encoding="utf-8")
-    assert redaction.fail_on_leaks(redact, str(evidence)) == 0
+    evidence = tmp_path / "evidence.txt"
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    redaction.install(redact)
+    print("submitting to Secret-Host.example.edu")
+    assert redaction.write_if_clean(redact, str(evidence)) == 0
+    assert evidence.read_text() == "submitting to SLURM cluster\n"
 
 
 @pytest.fixture
@@ -199,3 +199,45 @@ def test_an_error_is_redacted_before_it_is_cut(usecases):
     said = module._said(error)
     assert "login" not in said and "hpc" not in said
     assert module._abbrev(["y" * 100, "login.hpc.example.edu"]).count("login") == 0
+
+
+def test_a_short_name_is_redacted_with_any_domain_after_it(redaction):
+    redact = redaction.Redactor()
+    redact.target("ssh GPU host", host="gpuhost07.lab.example.edu")
+    out = redact("gpuhost07.other.example.org, gpuhost07.lab and lab.example.edu")
+    print(out)
+    assert out == "ssh GPU host, ssh GPU host and <domain>"
+    assert "lab.example.edu" in redact.raw
+
+
+def test_a_nodes_domain_is_redacted_and_checked(redaction):
+    redact = redaction.Redactor()
+    redact.target("SLURM cluster", host="headnode")
+    redact.node("n7.compute.example.net", "SLURM cluster")
+    assert redact("see compute.example.net") == "see <domain>"
+    assert "compute.example.net" in redact.leaks("see compute.example.net")
+
+
+def test_a_node_named_by_the_scheduler_is_learned_before_it_prints(redaction):
+    redact = _slurm(redaction)
+    out = redact(
+        "slurmstepd: error: *** JOB 42 ON n042 CANCELLED AT 2026-11-28 ***\n"
+        "srun: error: task 0 launch failed on node gpu07: refused\n"
+        "THE JOB RAN ON THE HEAD NODE\n"
+    )
+    print(out)
+    assert "n042" not in out and "gpu07" not in out
+    assert "ON SLURM cluster node 1" in out and "on node SLURM cluster node 2" in out
+    assert "THE JOB RAN ON THE HEAD NODE" in out
+
+
+def test_a_leaking_output_is_never_written(redaction, tmp_path, monkeypatch):
+    redact = redaction.Redactor()
+    evidence = tmp_path / "evidence.txt"
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    redaction.install(redact)
+    print("submitting to Leaky-Host.example.edu")
+    redact.target("SLURM cluster", host="leaky-host.example.edu")
+    assert redaction.write_if_clean(redact, str(evidence)) == 3
+    assert not evidence.exists()

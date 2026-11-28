@@ -72,11 +72,10 @@ from clustrix.config import (  # noqa: E402
     get_config,
 )
 from evidence_redaction import (  # noqa: E402
-    WRITTEN,
     Redactor,
-    fail_on_leaks,
     install,
     learn_hf_account,
+    write_if_clean,
 )
 from mypkg.mathutils import SCALE, Widget, triple  # noqa: E402
 
@@ -1375,14 +1374,6 @@ def run_target(key: str, case_names: List[str]) -> Dict[str, Any]:
     }
 
 
-def _finish(output: Optional[str]) -> int:
-    """Write ``--output`` and check it, and everything printed, for raw names."""
-    sys.stdout.flush()
-    if output:
-        Path(output).write_text("".join(WRITTEN), encoding="utf-8")
-    return fail_on_leaks(REDACT, output)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="*", choices=list(TARGETS), default=None)
@@ -1405,7 +1396,15 @@ def main() -> int:
     )
     args = parser.parse_args()
     install(REDACT)
+    try:
+        return _run(parser, args)
+    finally:
+        # On every exit: the output is written only if it names nothing.
+        if write_if_clean(REDACT, args.output):
+            sys.exit(3)
 
+
+def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     # `local` is run by name, on the machine it is about.
     targets = args.targets or [t for t in TARGETS if t != "local"]
     cases = args.cases or list(CASES)
@@ -1442,9 +1441,6 @@ def main() -> int:
 
     failed = [s for s in summaries if s["status"] == "failed"]
     skipped = [s for s in summaries if s["status"] == "skipped"]
-    leaked = _finish(args.output)
-    if leaked:
-        return leaked
     if failed:
         return 1
     if skipped and not args.allow_skip:
