@@ -438,18 +438,7 @@ def test_importing_the_same_url_twice_reuses_the_profile(served, manager):
     assert third == "local (1)"
 
 
-@pytest.fixture
-def widget_home(tmp_path, monkeypatch):
-    """The widget builds its own ProfileManager; keep it in tmp_path."""
-    original = ProfileManager.__init__
-
-    def patched(self, config_dir=None):
-        original(self, config_dir=config_dir or str(tmp_path / "widget-profiles"))
-
-    monkeypatch.setattr(ProfileManager, "__init__", patched)
-
-
-def test_the_widget_shows_a_url_profile_and_applies_it(served, widget_home, capsys):
+def test_the_widget_shows_a_url_profile_and_applies_it(served, capsys):
     pytest.importorskip("ipywidgets")
     from clustrix.modern_notebook_widget import ModernClustrixWidget
     from tests.widget_console import applied, pill
@@ -504,7 +493,7 @@ def test_the_widget_shows_a_url_profile_and_applies_it(served, widget_home, caps
     assert w["profile_dropdown"].options.count("04_slurm") == 1
 
 
-def test_apply_from_code_raises_when_the_form_is_invalid(widget_home, capsys):
+def test_apply_from_code_raises_when_the_form_is_invalid(capsys):
     pytest.importorskip("ipywidgets")
     from clustrix.modern_notebook_widget import ModernClustrixWidget
 
@@ -627,9 +616,7 @@ def test_an_import_never_replaces_settings_the_document_does_not_make(served, ma
     assert manager.profiles["mem"].default_memory == "2GB"
 
 
-def test_a_url_is_shown_without_credentials_query_or_fragment(
-    served, widget_home, capsys
-):
+def test_a_url_is_shown_without_credentials_query_or_fragment(served, capsys):
     pytest.importorskip("ipywidgets")
     from clustrix.modern_notebook_widget import ModernClustrixWidget
     from clustrix.config import display_url
@@ -745,7 +732,7 @@ def _flavor_widget():
     return ModernClustrixWidget()
 
 
-def test_the_widget_shows_and_saves_an_older_hf_hardware_as_the_flavor(widget_home):
+def test_the_widget_shows_and_saves_an_older_hf_hardware_as_the_flavor():
     form = _flavor_widget()
     form._load_config_to_widgets(
         ClusterConfig(cluster_type="huggingface", hf_hardware="cpu-upgrade")
@@ -756,7 +743,7 @@ def test_the_widget_shows_and_saves_an_older_hf_hardware_as_the_flavor(widget_ho
     assert saved.hf_hardware is None
 
 
-def test_a_flavor_chosen_in_the_menu_is_saved_even_if_it_is_the_first(widget_home):
+def test_a_flavor_chosen_in_the_menu_is_saved_even_if_it_is_the_first():
     form = _flavor_widget()
     form._load_config_to_widgets(ClusterConfig(cluster_type="huggingface"))
     assert form.widgets["hf_flavor"].value == "cpu-basic"
