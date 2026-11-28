@@ -109,8 +109,9 @@ def cluster(
             there are devices for; a function that is not divided is left
             to use whatever it finds. For HuggingFace Jobs choose a GPU
             ``hf_flavor`` instead. ``gpus=1`` has been run on real GPUs over
-            ``ssh`` and through SLURM; more than one GPU per job and the
-            local route have not.
+            ``ssh`` and through SLURM, and ``hf_flavor="t4-small"`` on a
+            Tesla T4; more than one GPU per job and the local route have
+            not.
         parallel: Whether to parallelize loops automatically
         auto_gpu_parallel: NO EFFECT. The client-side GPU path it selected
             never called the decorated function -- it ran a fixed torch
@@ -763,10 +764,9 @@ def _run_split_remotely(
     # pieces than there are devices for.
     device_groups: Optional[List[str]] = None
     if gpu_devices is not None and executor.config.cluster_type == "ssh":
-        device_groups = gpu_device_groups(
-            gpu_devices, job_config["gpus"], max(1, max_jobs)
-        )
-        max_jobs = len(device_groups)
+        groups = gpu_device_groups(gpu_devices, job_config["gpus"], max(1, max_jobs))
+        device_groups = groups
+        max_jobs = len(groups)
 
     def invoke(function: Callable, *arguments: Any) -> Any:
         return _execute_single(executor, function, arguments, {}, job_config)

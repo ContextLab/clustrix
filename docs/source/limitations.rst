@@ -36,10 +36,11 @@ Loop parallelisation
 * There are no SLURM job arrays. Each piece of a divided loop is a separate
   ``sbatch`` submission, at most ``max_parallel_jobs`` at once.
 * ``@cluster(gpus=1)`` has been run on an ``ssh`` host with eight RTX A6000s
-  and on a GPU partition of a university SLURM cluster
-  (``docs/evidence/usecase-matrix.txt``). Not run: GPU counting with
-  ``cluster_type="local"`` on a machine that has GPUs, more than one GPU per
-  job, and any HuggingFace GPU flavor. ``auto_gpu_parallel`` does nothing.
+  and on a GPU partition of a university SLURM cluster, and HuggingFace Jobs
+  with ``hf_flavor="t4-small"`` computed on a ``Tesla T4`` with torch
+  ``2.15.0+cu132`` (``docs/evidence/usecase-matrix.txt``). Not run: GPU
+  counting with ``cluster_type="local"`` on a machine that has GPUs, more
+  than one GPU per job, and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does nothing.
 * Locally, a function with no loop that can be divided runs once in the
   calling process whatever ``cores`` says, and a warning says so.
 

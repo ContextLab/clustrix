@@ -16,7 +16,6 @@ prune .claude
 prune .github
 prune docs
 prune examples
-prune notes
 prune scripts
 exclude .flake8 .gitignore .pre-commit-config.yaml .readthedocs.yaml
 exclude AGENTS.md CLAUDE.md CONTRIBUTING.md CONTRIBUTORS.md

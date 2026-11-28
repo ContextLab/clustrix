@@ -548,8 +548,10 @@ host the variable is read from the environment a job would start in.
    (``cluster_type="local"``), where what was run is the refusal when there
    is none and the rules for ``CUDA_VISIBLE_DEVICES`` against the text
    ``nvidia-smi`` prints; more than one GPU per job (``gpus=2`` or more);
-   and any HuggingFace GPU flavor. Check ``CUDA_VISIBLE_DEVICES`` in your
-   first job.
+   and any HuggingFace GPU flavor other than ``t4-small``, on which a
+   computation ran on a ``Tesla T4`` with torch ``2.15.0+cu132`` (there the
+   flavor is the hardware and ``gpus`` has no effect). Check
+   ``CUDA_VISIBLE_DEVICES`` in your first job.
 
 Random state on a GPU is outside what the run-time checks can see; seed it
 per iteration, as with any generator.

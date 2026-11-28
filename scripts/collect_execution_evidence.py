@@ -15,8 +15,9 @@ Usage::
     python scripts/collect_execution_evidence.py            # all reachable targets
     python scripts/collect_execution_evidence.py slurm gpu  # a subset
 
-Credentials come from ~/.clustrix-dev-credentials (see notes/), or from the
-environment: CLUSTRIX_SLURM_PASSWORD, CLUSTRIX_GPU_PASSWORD, HF_TOKEN.
+Credentials come from ~/.clustrix-dev-credentials (``op_<name>.json``
+exports of 1Password notes, read by ``_op_note``), or from the environment:
+CLUSTRIX_SLURM_PASSWORD, CLUSTRIX_GPU_PASSWORD, HF_TOKEN.
 Cluster hosts are never hardcoded; the SLURM and SSH+GPU targets read their
 hostname from CLUSTRIX_TEST_SLURM_HOST and CLUSTRIX_TEST_SSH_HOST (plus a
 shared CLUSTRIX_TEST_USERNAME). Some hosts are split-DNS internal names, so

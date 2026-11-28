@@ -16,7 +16,6 @@ clustrix/
 ├── tests/               # unit/ + real_world/ + comprehensive/ (see tests/AGENTS.md)
 ├── scripts/             # dev/ops tooling; aws/ is operator cleanup, NOT a backend
 ├── docs/                # source/ (Sphinx) + evidence/ (committed proof) + build/ (generated)
-├── notes/               # session notes; per user policy, update as work proceeds
 ├── .claude/             # pm command system (commands/pm, scripts/pm, rules, agents)
 ├── .github/workflows/   # tests.yml, fast_ci.yml, real-world-tests.yml
 ├── build/               # STALE setuptools output — see NOTES
@@ -30,7 +29,7 @@ clustrix/
 |-|-|-|
 | Add a backend | `config.SUPPORTED_CLUSTER_TYPES` + `executor_core.py` dispatch + `executor_schedulers.py` | Gate: real job on real hardware, evidence committed |
 | Change execution flow | `executor_core.py` (ClusterExecutor), split across `executor_connections/_schedulers/_scheduler_status` | `executor.py` is a shim. Result polling starts at 1 s and backs off to `job_poll_interval` |
-| Loop division | `parallelize.py` (`plan`, `explain`, `run`), `loop_workers.py` (local worker subprocesses), `decorator._run_split_locally/_run_split_remotely` | The only analyser. Static rule + three run-time checks; cannot see state outside the loop's values. No SLURM arrays. `gpus=1` run on an ssh GPU host and a SLURM GPU partition (`docs/evidence/usecase-matrix.txt`); not run: local GPU counting, `gpus=2` or more, HuggingFace GPU flavors |
+| Loop division | `parallelize.py` (`plan`, `explain`, `run`), `loop_workers.py` (local worker subprocesses), `decorator._run_split_locally/_run_split_remotely` | The only analyser. Static rule + three run-time checks; cannot see state outside the loop's values. No SLURM arrays. `gpus=1` run on an ssh GPU host and a SLURM GPU partition, and HF Jobs `t4-small` computed on a `Tesla T4` (`docs/evidence/usecase-matrix.txt`); not run: local GPU counting, `gpus=2` or more, other HF GPU flavors |
 | Input staging | `auto_stage.py` (`prepare`), `@cluster(data=, no_data=)`, `ClusterConfig.auto_stage`, `auto_stage_max_bytes` | ssh/slurm only; not async, not HF; outputs are not brought back; nothing auto-deleted |
 | Touch serialization | `utils.py` `serialize_function`/`deserialize_function`, `generate_two_venv_execution_commands` | Keep each serialize/deserialize pair symmetric; never stdlib `pickle` |
 | Config change | `config.py` (ClusterConfig, configure, load_config) | No env-var overlay exists; only `CLUSTRIX_CONFIG_DIR` + `password_env_var`. `configure()` validates types and ranges. `ssh_port` is only a deprecated alias for `cluster_port`. `clustrix config`/`clustrix load` persist to `<config dir>/config.yml` |

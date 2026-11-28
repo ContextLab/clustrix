@@ -1,8 +1,8 @@
 [build-system]
 # No setuptools-scm. The version is the literal below, so nothing used scm
 # for versioning -- but merely being installed at build time registers its
-# file finder, which put every git-tracked file into the sdist: notes/,
-# .claude/, .github/ and all of tests/. What ships is decided by MANIFEST.in.
+# file finder, which put every git-tracked file into the sdist: .claude/,
+# .github/ and all of tests/. What ships is decided by MANIFEST.in.
 requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 

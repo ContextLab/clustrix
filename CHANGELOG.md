@@ -130,8 +130,10 @@ was not is marked.
   eight RTX A6000s, 24/24 cases correct; a university SLURM cluster, 21/21
   on its `standard` partition (the 3 GPU cases not run) and 24/24 on a GPU
   partition; HuggingFace Jobs `cpu-basic`, 18/18 (6 not run: 3 are for
-  `ssh` and `slurm` only, 3 need a GPU). **Not run: any HuggingFace GPU
-  flavor.**
+  `ssh` and `slurm` only, 3 need a GPU); HuggingFace Jobs `t4-small`, 20/20
+  (4 not run, all for `ssh` and `slurm` only), the GPU computation on a
+  `Tesla T4` with torch `2.15.0+cu132`. **Not run: any other HuggingFace
+  GPU flavor.**
 
 - **`plain_environment_variables`**: `NAME=value` lines for variables that
   are not secret (`["OMP_NUM_THREADS=4"]`). Saved in configuration files
@@ -193,7 +195,8 @@ was not is marked.
   **Not run: GPU counting with `cluster_type="local"` on a machine that has
   GPUs** -- what was run locally is the refusal when there is none, and the
   id rules against the text `nvidia-smi` prints -- **more than one GPU per
-  job, and any HuggingFace GPU flavor.**
+  job, and any HuggingFace GPU flavor other than `t4-small`**, on which the
+  computation ran on a `Tesla T4` with torch `2.15.0+cu132`.
 - **`clustrix.explain(function)`** returns the decision and, for a loop that
   is not divided, the line and the reason.
 - **Local timing.** A function's first local call divides its loop and
@@ -795,9 +798,10 @@ backend, and it stays.
 
 - **GPU paths not run:** device counting with `cluster_type="local"` on a
   machine that has GPUs, more than one GPU per job (`gpus=2` or more), and
-  any HuggingFace GPU flavor. `@cluster(gpus=1)` was run on an `ssh` host
-  with eight RTX A6000s and on a GPU partition of a university SLURM
-  cluster (`docs/evidence/usecase-matrix.txt`).
+  any HuggingFace GPU flavor other than `t4-small`. `@cluster(gpus=1)` was
+  run on an `ssh` host with eight RTX A6000s and on a GPU partition of a
+  university SLURM cluster, and HuggingFace Jobs `t4-small` computed on a
+  `Tesla T4` (`docs/evidence/usecase-matrix.txt`).
 - Only a `for` loop at the top level of the decorated function is divided,
   and only when it can be read from source. The run-time checks behind the
   analysis do not see state outside the values the loop was handed; see

@@ -45,11 +45,14 @@ jobs:
       # version, so no Python on the cluster has to match this one. The
       # container's own python3 is used because it is there, not because it
       # has to be this version. The cluster side needs outbound HTTPS (GitHub
-      # for uv and CPython, PyPI for packages).
+      # for uv and CPython, PyPI for packages). make and pandoc are for
+      # test_production_deployment_comprehensive.py, which builds the docs
+      # with `make html`; nbsphinx cannot render a notebook page without
+      # pandoc.
       run: |
         apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-          git python3 python3-venv python3-pip
+          git python3 python3-venv python3-pip make pandoc
 
     - name: Checkout code
       uses: actions/checkout@v4

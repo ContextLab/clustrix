@@ -228,8 +228,16 @@ def test_credentials_inside_a_directory_never_reach_the_cluster(
     for secret in (".env", "id_rsa", "credentials", ".aws", "hunter2", "link_out"):
         assert secret not in listing
     assert "data/table.csv" in listing and "data/subjects/s3.txt" in listing
+    # Everything under the work directory except what the environment builder
+    # downloads there: ``tools/`` (uv and a CPython) and ``envs/`` (packages
+    # from PyPI). Those hold no byte of this machine's files, and their
+    # binaries contain "PRIVATE KEY" as TLS code, so including them made this
+    # pass or fail by whether an earlier test had built an environment yet.
     assert (
-        _remote(f"grep -rl 'hunter2\\|PRIVATE KEY\\|secret_access' {WORK_DIR}").stdout
+        _remote(
+            "grep -rl --exclude-dir=tools --exclude-dir=envs "
+            f"'hunter2\\|PRIVATE KEY\\|secret_access' {WORK_DIR}"
+        ).stdout
         == ""
     )
     warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]

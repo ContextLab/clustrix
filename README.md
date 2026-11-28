@@ -189,10 +189,12 @@ Loop division:
 - There are no SLURM job arrays yet: each piece of a divided loop is its own
   `sbatch` submission.
 - `@cluster(gpus=1)` has been run on an `ssh` host with eight RTX A6000s and
-  on a GPU partition of a university SLURM cluster
+  on a GPU partition of a university SLURM cluster, and HuggingFace Jobs
+  with `hf_flavor="t4-small"` computed on a `Tesla T4` with torch
+  `2.15.0+cu132`, 20/20 applicable cases correct
   ([docs/evidence/usecase-matrix.txt](docs/evidence/usecase-matrix.txt)).
   Not run: GPU counting with `cluster_type="local"` on a machine that has
-  GPUs, more than one GPU per job, and any HuggingFace GPU flavor.
+  GPUs, more than one GPU per job, and any other HuggingFace GPU flavor.
   `auto_gpu_parallel` is accepted and does nothing.
 
 Files:

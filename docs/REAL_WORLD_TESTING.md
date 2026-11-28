@@ -148,6 +148,12 @@ controller: key authentication, SFTP, virtualenv builds, `sbatch`, `squeue`,
 `sacct`, `scancel`. The other `test_*_real.py` files use the same host for
 input staging, GPU requests, signals, job names and `~` in paths.
 
+No Python on the cluster host is used, so none has to match the one running
+pytest: each job's environment is built under the test's remote work
+directory by a uv that clustrix installs there, with a CPython uv downloads
+at the submitting interpreter's minor version. The host therefore needs
+outbound HTTPS to GitHub (uv, CPython) and PyPI.
+
 ### HuggingFace Jobs
 
 There is no HF Jobs test file under `tests/real_world/`; the round trip lives
@@ -290,8 +296,10 @@ a pull request from a fork must never be able to start it.
   Ubuntu 24.04 container and then `pytest tests/real_world/ -m real_world`
   with the four `CLUSTRIX_TEST_SSH_*` variables. It needs no secret. **It has
   not yet been run on GitHub**: the script and the suite were run in such a
-  container elsewhere, and that the hosted runner behaves the same is
-  inferred.
+  container elsewhere (most recently on Linux aarch64, under Docker Desktop
+  on a Mac), and that the hosted x86_64 runner behaves the same is
+  inferred. `make` and `pandoc` are installed for
+  `test_production_deployment_comprehensive.py`, which builds the docs.
 - `hf-jobs-integration` (manual, and weekly on the default branch) is gated
   on `HF_TOKEN` being present, resolved in a separate `check-secrets` job —
   the `secrets` context is not available in `if:` conditions, so the presence

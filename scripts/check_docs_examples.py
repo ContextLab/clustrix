@@ -1196,9 +1196,8 @@ def discover_targets() -> List[TargetFile]:
     # Deliberately NOT enforced: the development notes elsewhere under docs/
     # (session logs, design analyses, issue write-ups). Those are historical
     # records of what someone believed at the time, and several contain code
-    # that never ran. Rewriting them would falsify the record; they are
-    # inventoried in the session notes instead. Run with --include-notes to
-    # see them.
+    # that never ran. Rewriting them would falsify the record. Run with
+    # --include-notes to see them.
     docs_root = REPO_ROOT / "docs"
     targets.extend(_discover_under(docs_root / "source"))
 

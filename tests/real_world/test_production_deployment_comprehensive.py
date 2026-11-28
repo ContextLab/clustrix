@@ -25,6 +25,7 @@ import pytest
 import logging
 import os
 import subprocess
+import sys
 import json
 from pathlib import Path
 from typing import Dict, Any, Optional
@@ -189,6 +190,16 @@ class TestProductionDeploymentComprehensive:
 
     def setup_method(self):
         """Setup test environment."""
+        # ``python``, ``pip``, ``clustrix`` and ``sphinx-build`` below mean the
+        # ones of the environment running this test. Without this they are
+        # whatever PATH holds, which is that environment only when it has been
+        # activated: run as ``/path/to/venv/bin/python -m pytest`` on Ubuntu
+        # 24.04 there is no ``python`` at all and ``pip`` is the system's,
+        # which refuses to install (PEP 668).
+        self._original_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = (
+            f"{Path(sys.executable).parent}{os.pathsep}{self._original_path}"
+        )
         self.gh_available = check_gh_cli_available()
         self.twine_available = check_twine_available()
         self.github_creds = get_github_credentials()
@@ -196,6 +207,7 @@ class TestProductionDeploymentComprehensive:
 
     def teardown_method(self):
         """Cleanup test environment."""
+        os.environ["PATH"] = self._original_path
         # Clean up any build artifacts
         dist_dir = Path("dist")
         if dist_dir.exists():
