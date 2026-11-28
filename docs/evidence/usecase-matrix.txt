@@ -1,4 +1,4 @@
-caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+caller: local · python 3.12.14
 cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
 
 ==============================================================================
@@ -9,7 +9,7 @@ configuration used (secrets redacted):
 
   configure(
       auto_parallel=False,
-      cluster_host='discovery.dartmouth.edu',
+      cluster_host='SLURM cluster',
       cluster_type='slurm',
       default_cores=1,
       default_memory='4GB',
@@ -17,12 +17,12 @@ configuration used (secrets redacted):
       default_time='00:15:00',
       job_poll_interval=5,
       password='<redacted>',
-      remote_work_dir='/dartfs-hpc/scratch/f002d6b/clustrix_usecases',
-      username='f002d6b',
+      remote_work_dir='<remote_work_dir>',
+      username='<user>',
       venv_setup_timeout=1800,
   )
 
-submitting to discovery.dartmouth.edu
+submitting to SLURM cluster
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -40,9 +40,9 @@ def whoami(_):
     }
 
 call: whoami(0)
-  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=16701 macOS-26.6.2-arm64-arm-64bit
-  worker: q01.hpcc.dartmouth.edu pid=3210915 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
-          python 3.12.16 at /dartfs-hpc/scratch/f002d6b/clustrix_usecases/envs/py312_4f8f0db55e71/venv2_execution/bin/python
+  caller: local pid=16701 macOS-26.6.2-arm64-arm-64bit
+  worker: SLURM cluster node 1 pid=3210915 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at <remote_work_dir>/envs/py312_4f8f0db55e71/venv2_execution/bin/python
   OK — ran on a different machine
 
 --- case: arithmetic ------------------------------------------------
@@ -250,8 +250,8 @@ def squares_up_to_each(limits):
     return totals, ran_in
 
 call: squares_up_to_each([200000, 300000, 400000, 500000, 600000, 700000])
-  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('s08.hpcc.dartmouth.edu', 4136476), ('s08.hpcc.dartmouth.edu', 4136498), ('s08.hpcc.dartmouth.edu', 4136494), ('s08.hpcc.dartmouth.edu', 4136527), ('s14.hpcc.dartmouth.edu', 1339027), ('s08.hpcc.dartmouth.edu', 4136795)])
-  OK — same totals, from 6 processes: [('s08.hpcc.dartmouth.edu', 4136476), ('s08.hpcc.dartmouth.edu', 4136494), ('s08.hpcc.dartmouth.edu', 4136498), ('s08.hpcc.dartmouth.edu', 4136527), ('s08.hpcc.dartmouth.edu', 4136795), ('s14.hpcc.dartmouth.edu', 1339027)]
+  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('SLURM cluster node 2', 4136476), ('SLURM cluster node 2', 4136498), ('SLURM cluster node 2', 4136494), ('SLURM cluster node 2', 4136527), ('SLURM cluster node 3', 1339027), ('SLURM cluster node 2', 4136795)])
+  OK — same totals, from 6 processes: [('SLURM cluster node 2', 4136476), ('SLURM cluster node 2', 4136494), ('SLURM cluster node 2', 4136498), ('SLURM cluster node 2', 4136527), ('SLURM cluster node 2', 4136795), ('SLURM cluster node 3', 1339027)]
 
 --- case: input_file ------------------------------------------------
 def checksum(path):
@@ -293,7 +293,7 @@ slurm-1          PASSED   21/21 correct
                  not run  gpu_visible: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
                  not run  gpu_computation: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
                  not run  gpu_loop: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
-caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+caller: local · python 3.12.14
 cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
 
 ==============================================================================
@@ -304,7 +304,7 @@ configuration used (secrets redacted):
 
   configure(
       auto_parallel=False,
-      cluster_host='discovery.dartmouth.edu',
+      cluster_host='SLURM cluster',
       cluster_type='slurm',
       default_cores=1,
       default_memory='4GB',
@@ -312,12 +312,12 @@ configuration used (secrets redacted):
       default_time='00:15:00',
       job_poll_interval=5,
       password='<redacted>',
-      remote_work_dir='/dartfs-hpc/scratch/f002d6b/clustrix_usecases',
-      username='f002d6b',
+      remote_work_dir='<remote_work_dir>',
+      username='<user>',
       venv_setup_timeout=1800,
   )
 
-submitting to discovery.dartmouth.edu
+submitting to SLURM cluster
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -335,9 +335,9 @@ def whoami(_):
     }
 
 call: whoami(0)
-  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=18101 macOS-26.6.2-arm64-arm-64bit
-  worker: l40sx8.hpcc.dartmouth.edu pid=15759 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
-          python 3.12.16 at /dartfs-hpc/scratch/f002d6b/clustrix_usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
+  caller: local pid=18101 macOS-26.6.2-arm64-arm-64bit
+  worker: SLURM cluster node 4 pid=15759 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at <remote_work_dir>/envs/py312_44f1457fe30b/venv2_execution/bin/python
   OK — ran on a different machine
 
 --- case: arithmetic ------------------------------------------------
@@ -545,8 +545,8 @@ def squares_up_to_each(limits):
     return totals, ran_in
 
 call: squares_up_to_each([200000, 300000, 400000, 500000, 600000, 700000])
-  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('l40sx8.hpcc.dartmouth.edu', 17222), ('a01.hpcc.dartmouth.edu', 3138612), ('l40sx8.hpcc.dartmouth.edu', 17292), ('a01.hpcc.dartmouth.edu', 3138743), ('a01.hpcc.dartmouth.edu', 3138748), ('a01.hpcc.dartmouth.edu', 3138788)])
-  OK — same totals, from 6 processes: [('a01.hpcc.dartmouth.edu', 3138612), ('a01.hpcc.dartmouth.edu', 3138743), ('a01.hpcc.dartmouth.edu', 3138748), ('a01.hpcc.dartmouth.edu', 3138788), ('l40sx8.hpcc.dartmouth.edu', 17222), ('l40sx8.hpcc.dartmouth.edu', 17292)]
+  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('SLURM cluster node 4', 17222), ('SLURM cluster node 5', 3138612), ('SLURM cluster node 4', 17292), ('SLURM cluster node 5', 3138743), ('SLURM cluster node 5', 3138748), ('SLURM cluster node 5', 3138788)])
+  OK — same totals, from 6 processes: [('SLURM cluster node 5', 3138612), ('SLURM cluster node 5', 3138743), ('SLURM cluster node 5', 3138748), ('SLURM cluster node 5', 3138788), ('SLURM cluster node 4', 17222), ('SLURM cluster node 4', 17292)]
 
 --- case: input_file ------------------------------------------------
 def checksum(path):
@@ -646,8 +646,8 @@ def device_for_each(labels):
     return seen
 
 call: device_for_each(['a', 'b', 'c', 'd'])
-  actual  : [('a', 'a01.hpcc.dartmouth.edu', 3139069, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('b', 'a01.hpcc.dartmouth.edu', 3139175, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('c', 'a01.hpcc.dartmouth.edu', 3139170, 'MIG-1fbe8f19-4ee9-54d7-996f-ab93e57ec63f'), ('d', 'a01.hpcc.dartmouth.edu', 3139266, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc')]
-  OK — 4 piece(s), as (host, pid, device): [('a01.hpcc.dartmouth.edu', 3139069, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('a01.hpcc.dartmouth.edu', 3139170, 'MIG-1fbe8f19-4ee9-54d7-996f-ab93e57ec63f'), ('a01.hpcc.dartmouth.edu', 3139175, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('a01.hpcc.dartmouth.edu', 3139266, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc')]
+  actual  : [('a', 'SLURM cluster node 5', 3139069, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('b', 'SLURM cluster node 5', 3139175, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('c', 'SLURM cluster node 5', 3139170, 'MIG-1fbe8f19-4ee9-54d7-996f-ab93e57ec63f'), ('d', 'SLURM cluster node 5', 3139266, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc')]
+  OK — 4 piece(s), as (host, pid, device): [('SLURM cluster node 5', 3139069, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('SLURM cluster node 5', 3139170, 'MIG-1fbe8f19-4ee9-54d7-996f-ab93e57ec63f'), ('SLURM cluster node 5', 3139175, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc'), ('SLURM cluster node 5', 3139266, 'MIG-efcc6a50-e03b-5374-9d1c-3c45d6910bfc')]
 
 SLURM · $CLUSTRIX_TEST_SLURM_HOST: 24/24 cases returned the correct answer
 
@@ -655,7 +655,7 @@ SLURM · $CLUSTRIX_TEST_SLURM_HOST: 24/24 cases returned the correct answer
 SUMMARY
 ==============================================================================
 slurm-1          PASSED   24/24 correct
-caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+caller: local · python 3.12.14
 cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
 
 ==============================================================================
@@ -666,19 +666,19 @@ configuration used (secrets redacted):
 
   configure(
       auto_parallel=False,
-      cluster_host='tensor01.dartmouth.edu',
+      cluster_host='ssh GPU host',
       cluster_type='ssh',
       default_cores=1,
       default_memory='4GB',
       default_time='00:15:00',
       job_poll_interval=5,
-      key_file='~/.ssh/id_ed25519_clustrix_f002d6b_test_tensor01_gpu',
+      key_file='~/.ssh/<key file>',
       remote_work_dir='~/.clustrix/usecases',
-      username='f002d6b',
+      username='<user>',
       venv_setup_timeout=1800,
   )
 
-submitting to tensor01.dartmouth.edu
+submitting to ssh GPU host
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -696,9 +696,9 @@ def whoami(_):
     }
 
 call: whoami(0)
-  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=16665 macOS-26.6.2-arm64-arm-64bit
-  worker: tensor01.dartmouth.edu pid=1857353 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
-          python 3.12.16 at /home/f002d6b/.clustrix/usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
+  caller: local pid=16665 macOS-26.6.2-arm64-arm-64bit
+  worker: ssh GPU host pid=1857353 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at ~/.clustrix/usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
   OK — ran on a different machine
 
 --- case: arithmetic ------------------------------------------------
@@ -906,8 +906,8 @@ def squares_up_to_each(limits):
     return totals, ran_in
 
 call: squares_up_to_each([200000, 300000, 400000, 500000, 600000, 700000])
-  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('tensor01.dartmouth.edu', 1870744), ('tensor01.dartmouth.edu', 1870935), ('tensor01.dartmouth.edu', 1871127), ('tensor01.dartmouth.edu', 1871318), ('tensor01.dartmouth.edu', 1871509), ('tensor01.dartmouth.edu', 1871700)])
-  OK — same totals, from 6 processes: [('tensor01.dartmouth.edu', 1870744), ('tensor01.dartmouth.edu', 1870935), ('tensor01.dartmouth.edu', 1871127), ('tensor01.dartmouth.edu', 1871318), ('tensor01.dartmouth.edu', 1871509), ('tensor01.dartmouth.edu', 1871700)]
+  actual  : ([2666646666700000, 8999955000050000, 21333253333400000, 41666541666750000, 71999820000100000, 114333088333450000], [('ssh GPU host', 1870744), ('ssh GPU host', 1870935), ('ssh GPU host', 1871127), ('ssh GPU host', 1871318), ('ssh GPU host', 1871509), ('ssh GPU host', 1871700)])
+  OK — same totals, from 6 processes: [('ssh GPU host', 1870744), ('ssh GPU host', 1870935), ('ssh GPU host', 1871127), ('ssh GPU host', 1871318), ('ssh GPU host', 1871509), ('ssh GPU host', 1871700)]
 
 --- case: input_file ------------------------------------------------
 def checksum(path):
@@ -1007,8 +1007,8 @@ def device_for_each(labels):
     return seen
 
 call: device_for_each(['a', 'b', 'c', 'd'])
-  actual  : [('a', 'tensor01.dartmouth.edu', 1877936, '0'), ('b', 'tensor01.dartmouth.edu', 1878127, '1'), ('c', 'tensor01.dartmouth.edu', 1878318, '2'), ('d', 'tensor01.dartmouth.edu', 1878509, '3')]
-  OK — 4 piece(s), as (host, pid, device): [('tensor01.dartmouth.edu', 1877936, '0'), ('tensor01.dartmouth.edu', 1878127, '1'), ('tensor01.dartmouth.edu', 1878318, '2'), ('tensor01.dartmouth.edu', 1878509, '3')]
+  actual  : [('a', 'ssh GPU host', 1877936, '0'), ('b', 'ssh GPU host', 1878127, '1'), ('c', 'ssh GPU host', 1878318, '2'), ('d', 'ssh GPU host', 1878509, '3')]
+  OK — 4 piece(s), as (host, pid, device): [('ssh GPU host', 1877936, '0'), ('ssh GPU host', 1878127, '1'), ('ssh GPU host', 1878318, '2'), ('ssh GPU host', 1878509, '3')]
 
 SSH+GPU · $CLUSTRIX_TEST_SSH_HOST: 24/24 cases returned the correct answer
 
@@ -1016,7 +1016,7 @@ SSH+GPU · $CLUSTRIX_TEST_SSH_HOST: 24/24 cases returned the correct answer
 SUMMARY
 ==============================================================================
 gpu-1            PASSED   24/24 correct
-caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+caller: local · python 3.12.14
 cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
 
 ==============================================================================
@@ -1052,7 +1052,7 @@ def whoami(_):
     }
 
 call: whoami(0)
-  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=58196 macOS-26.6.2-arm64-arm-64bit
+  caller: local pid=58196 macOS-26.6.2-arm64-arm-64bit
   worker: j-contextlab-6b0a1d0954072e8b716b4679-hucf9kag-14e89-79fhf pid=1 Linux-6.12.110-135.201.amzn2023.x86_64-x86_64-with-glibc2.41
           python 3.12.16 at /usr/local/bin/python
   OK — ran on a different machine
@@ -1272,7 +1272,7 @@ hf               PASSED   18/18 correct
                  not run  gpu_visible: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
                  not run  gpu_computation: this target was not said to have GPUs (see cluster_test.env.example for the variable that says so)
                  not run  gpu_loop: this case is about ssh and slurm targets; this one is hf
-caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+caller: local · python 3.12.14
 cases : provenance, arithmetic, closure, module_global, helper_call, custom_class, local_module_function, local_module_class, local_instance_argument, disk_roundtrip, external_library, large_argument, third_party_import, returns_none, large_return, keyword_arguments, nested_data, raises, loop_divided, input_file, environment_variables, gpu_visible, gpu_computation, gpu_loop
 
 ==============================================================================
@@ -1309,7 +1309,7 @@ def whoami(_):
     }
 
 call: whoami(0)
-  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=5849 macOS-26.6.2-arm64-arm-64bit
+  caller: local pid=5849 macOS-26.6.2-arm64-arm-64bit
   worker: j-contextlab-6b0a349054072e8b716bae39-lqzsepo7-6c483-chtnq pid=1 Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.41
           python 3.12.16 at /usr/local/bin/python
   OK — ran on a different machine
@@ -1572,7 +1572,7 @@ hf-gpu           PASSED   20/20 correct
                  not run  input_file: this case is about ssh and slurm targets; this one is hf
                  not run  environment_variables: this case is about ssh and slurm targets; this one is hf
                  not run  gpu_loop: this case is about ssh and slurm targets; this one is hf
-caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+caller: local · python 3.12.14
 cases : provenance, gpu_pair, gpu_pair_loop, gpu_too_many
 
 ==============================================================================
@@ -1583,19 +1583,19 @@ configuration used (secrets redacted):
 
   configure(
       auto_parallel=False,
-      cluster_host='tensor01.dartmouth.edu',
+      cluster_host='ssh GPU host',
       cluster_type='ssh',
       default_cores=1,
       default_memory='4GB',
       default_time='00:15:00',
       job_poll_interval=5,
-      key_file='~/.ssh/id_ed25519_clustrix_f002d6b_test_tensor01_gpu',
+      key_file='~/.ssh/<key file>',
       remote_work_dir='~/.clustrix/usecases',
-      username='f002d6b',
+      username='<user>',
       venv_setup_timeout=1800,
   )
 
-submitting to tensor01.dartmouth.edu
+submitting to ssh GPU host
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -1613,9 +1613,9 @@ def whoami(_):
     }
 
 call: whoami(0)
-  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=44608 macOS-26.6.2-arm64-arm-64bit
-  worker: tensor01.dartmouth.edu pid=95469 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
-          python 3.12.16 at /home/f002d6b/.clustrix/usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
+  caller: local pid=44608 macOS-26.6.2-arm64-arm-64bit
+  worker: ssh GPU host pid=95469 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at ~/.clustrix/usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
   OK — ran on a different machine
 
 --- case: gpu_pair --------------------------------------------------
@@ -1683,8 +1683,8 @@ def device_pairs_for_each(labels):
     return seen
 
 call: device_pairs_for_each(['i0', 'i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7'])
-  actual  : [('i0', 'tensor01.dartmouth.edu', 96556, '0,1', 2), ('i1', 'tensor01.dartmouth.edu', 96556, '0,1', 2), ('i2', 'tensor01.dartmouth.edu', 96812, '2,3', 2), ('i3', 'tensor01.dartmouth.edu', 96812, '2,3', 2), ('i4', 'tensor01.dartmouth.edu', 97068, '4,5', 2), ('i5', 'tensor01.dartmouth.edu', 97068, '4,5', 2), ('i6', 'tensor01.dartmouth.edu', 97324, '6,7', 2), ('i7', 'tensor01.dartmouth.edu', 97324, '6… (list, len=8)
-  OK — 4 piece(s), each with 2 devices torch counts, as (host, pid, devices): [('tensor01.dartmouth.edu', 96556, '0,1'), ('tensor01.dartmouth.edu', 96812, '2,3'), ('tensor01.dartmouth.edu', 97068, '4,5'), ('tensor01.dartmouth.edu', 97324, '6,7')]
+  actual  : [('i0', 'ssh GPU host', 96556, '0,1', 2), ('i1', 'ssh GPU host', 96556, '0,1', 2), ('i2', 'ssh GPU host', 96812, '2,3', 2), ('i3', 'ssh GPU host', 96812, '2,3', 2), ('i4', 'ssh GPU host', 97068, '4,5', 2), ('i5', 'ssh GPU host', 97068, '4,5', 2), ('i6', 'ssh GPU host', 97324, '6,7', 2), ('i7', 'ssh GPU host', 97324, '6… (list, len=8)
+  OK — 4 piece(s), each with 2 devices torch counts, as (host, pid, devices): [('ssh GPU host', 96556, '0,1'), ('ssh GPU host', 96812, '2,3'), ('ssh GPU host', 97068, '4,5'), ('ssh GPU host', 97324, '6,7')]
 
 --- case: gpu_too_many ----------------------------------------------
   @cluster(gpus=9) on a target with 8 GPUs
@@ -1694,8 +1694,8 @@ def one_more_than_there_are(n):
     return {"ran": True, "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES")}
 
 call: one_more_than_there_are(0)
-  actual  : {'raised': 'ValueError: gpus=9 was requested and 8 GPU(s) were found on tensor01.dartmouth.edu'}
-  OK — refused: ValueError: gpus=9 was requested and 8 GPU(s) were found on tensor01.dartmouth.edu
+  actual  : {'raised': 'ValueError: gpus=9 was requested and 8 GPU(s) were found on ssh GPU host'}
+  OK — refused: ValueError: gpus=9 was requested and 8 GPU(s) were found on ssh GPU host
 
 SSH+GPU · $CLUSTRIX_TEST_SSH_HOST: 4/4 cases returned the correct answer
 
@@ -1703,7 +1703,7 @@ SSH+GPU · $CLUSTRIX_TEST_SSH_HOST: 4/4 cases returned the correct answer
 SUMMARY
 ==============================================================================
 gpu-1            PASSED   4/4 correct
-caller: tensor01.dartmouth.edu · python 3.12.16
+caller: ssh GPU host · python 3.12.16
 cases : provenance, gpu_loop, gpu_pair_loop, gpu_too_many
 
 ==============================================================================
@@ -1716,7 +1716,7 @@ configuration used (secrets redacted):
       auto_parallel=False,
   )
 
-submitting to this machine (tensor01.dartmouth.edu), cluster_type='local'
+submitting to this machine (ssh GPU host), cluster_type='local'
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -1734,9 +1734,9 @@ def whoami(_):
     }
 
 call: whoami(0)
-  caller: tensor01.dartmouth.edu pid=101054 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
-  worker: tensor01.dartmouth.edu pid=101054 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
-          python 3.12.16 at /home/f002d6b/clustrix_local_gpu_eval/src/../venv/bin/python
+  caller: ssh GPU host pid=101054 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
+  worker: ssh GPU host pid=101054 Linux-4.18.0-553.184.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at ~/clustrix_local_gpu_eval/src/../venv/bin/python
   NOT APPLICABLE — the local backend runs on the caller's machine
 
 --- case: gpu_loop --------------------------------------------------
@@ -1764,8 +1764,8 @@ def device_for_each(labels):
     return seen
 
 call: device_for_each(['i0', 'i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7', 'i8', 'i9', 'i10', 'i11', 'i12', 'i13', 'i14', 'i15'])
-  actual  : [('i0', 'tensor01.dartmouth.edu', 101065, '7'), ('i1', 'tensor01.dartmouth.edu', 101065, '7'), ('i2', 'tensor01.dartmouth.edu', 101064, '6'), ('i3', 'tensor01.dartmouth.edu', 101064, '6'), ('i4', 'tensor01.dartmouth.edu', 101063, '5'), ('i5', 'tensor01.dartmouth.edu', 101063, '5'), ('i6', 'tensor01.dartmouth.edu', 101062, '4'), ('i7', 'tensor01.dartmouth.edu', 101062, '4'), ('i8', 'tensor01.dartmo… (list, len=16)
-  OK — 8 piece(s), as (host, pid, device): [('tensor01.dartmouth.edu', 101058, '0'), ('tensor01.dartmouth.edu', 101059, '1'), ('tensor01.dartmouth.edu', 101060, '2'), ('tensor01.dartmouth.edu', 101061, '3'), ('tensor01.dartmouth.edu', 101062, '4'), ('tensor01.dartmouth.edu', 101063, '5'), ('tensor01.dartmouth.edu', 101064, '6'), ('tensor01.dartmouth.edu', 101065, '7')]
+  actual  : [('i0', 'ssh GPU host', 101065, '7'), ('i1', 'ssh GPU host', 101065, '7'), ('i2', 'ssh GPU host', 101064, '6'), ('i3', 'ssh GPU host', 101064, '6'), ('i4', 'ssh GPU host', 101063, '5'), ('i5', 'ssh GPU host', 101063, '5'), ('i6', 'ssh GPU host', 101062, '4'), ('i7', 'ssh GPU host', 101062, '4'), ('i8', 'ssh GPU host… (list, len=16)
+  OK — 8 piece(s), as (host, pid, device): [('ssh GPU host', 101058, '0'), ('ssh GPU host', 101059, '1'), ('ssh GPU host', 101060, '2'), ('ssh GPU host', 101061, '3'), ('ssh GPU host', 101062, '4'), ('ssh GPU host', 101063, '5'), ('ssh GPU host', 101064, '6'), ('ssh GPU host', 101065, '7')]
 
 --- case: gpu_pair_loop ---------------------------------------------
   plan: device_pairs_for_each:
@@ -1801,8 +1801,8 @@ def device_pairs_for_each(labels):
     return seen
 
 call: device_pairs_for_each(['i0', 'i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7', 'i8', 'i9', 'i10', 'i11', 'i12', 'i13', 'i14', 'i15'])
-  actual  : [('i0', 'tensor01.dartmouth.edu', 101141, '6,7', 2), ('i1', 'tensor01.dartmouth.edu', 101141, '6,7', 2), ('i2', 'tensor01.dartmouth.edu', 101141, '6,7', 2), ('i3', 'tensor01.dartmouth.edu', 101141, '6,7', 2), ('i4', 'tensor01.dartmouth.edu', 101140, '4,5', 2), ('i5', 'tensor01.dartmouth.edu', 101140, '4,5', 2), ('i6', 'tensor01.dartmouth.edu', 101140, '4,5', 2), ('i7', 'tensor01.dartmouth.edu', 10… (list, len=16)
-  OK — 4 piece(s), each with 2 devices torch counts, as (host, pid, devices): [('tensor01.dartmouth.edu', 101138, '0,1'), ('tensor01.dartmouth.edu', 101139, '2,3'), ('tensor01.dartmouth.edu', 101140, '4,5'), ('tensor01.dartmouth.edu', 101141, '6,7')]
+  actual  : [('i0', 'ssh GPU host', 101141, '6,7', 2), ('i1', 'ssh GPU host', 101141, '6,7', 2), ('i2', 'ssh GPU host', 101141, '6,7', 2), ('i3', 'ssh GPU host', 101141, '6,7', 2), ('i4', 'ssh GPU host', 101140, '4,5', 2), ('i5', 'ssh GPU host', 101140, '4,5', 2), ('i6', 'ssh GPU host', 101140, '4,5', 2), ('i7', 'ssh GPU host', 10… (list, len=16)
+  OK — 4 piece(s), each with 2 devices torch counts, as (host, pid, devices): [('ssh GPU host', 101138, '0,1'), ('ssh GPU host', 101139, '2,3'), ('ssh GPU host', 101140, '4,5'), ('ssh GPU host', 101141, '6,7')]
 
 --- case: gpu_too_many ----------------------------------------------
   @cluster(gpus=9) on a target with 8 GPUs
@@ -1822,7 +1822,7 @@ SUMMARY
 ==============================================================================
 local            PASSED   3/3 correct
                  not run  provenance: local backend
-caller: vpn-two-factor-general-229-130-47.dartmouth.edu · python 3.12.14
+caller: local · python 3.12.14
 cases : provenance, gpu_pair
 
 ==============================================================================
@@ -1833,7 +1833,7 @@ configuration used (secrets redacted):
 
   configure(
       auto_parallel=False,
-      cluster_host='discovery.dartmouth.edu',
+      cluster_host='SLURM cluster',
       cluster_type='slurm',
       default_cores=1,
       default_memory='4GB',
@@ -1841,12 +1841,12 @@ configuration used (secrets redacted):
       default_time='00:15:00',
       job_poll_interval=5,
       password='<redacted>',
-      remote_work_dir='/dartfs-hpc/scratch/f002d6b/clustrix_usecases',
-      username='f002d6b',
+      remote_work_dir='<remote_work_dir>',
+      username='<user>',
       venv_setup_timeout=1800,
   )
 
-submitting to discovery.dartmouth.edu
+submitting to SLURM cluster
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -1864,9 +1864,9 @@ def whoami(_):
     }
 
 call: whoami(0)
-  caller: vpn-two-factor-general-229-130-47.dartmouth.edu pid=45463 macOS-26.6.2-arm64-arm-64bit
-  worker: a01.hpcc.dartmouth.edu pid=3285399 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
-          python 3.12.16 at /dartfs-hpc/scratch/f002d6b/clustrix_usecases/envs/py312_44f1457fe30b/venv2_execution/bin/python
+  caller: local pid=45463 macOS-26.6.2-arm64-arm-64bit
+  worker: SLURM cluster node 5 pid=3285399 Linux-4.18.0-553.177.1.el8_10.x86_64-x86_64-with-glibc2.28
+          python 3.12.16 at <remote_work_dir>/envs/py312_44f1457fe30b/venv2_execution/bin/python
   OK — ran on a different machine
 
 --- case: gpu_pair --------------------------------------------------

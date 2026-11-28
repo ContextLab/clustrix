@@ -23,6 +23,9 @@ hostname from CLUSTRIX_TEST_SLURM_HOST and CLUSTRIX_TEST_SSH_HOST (plus a
 shared CLUSTRIX_TEST_USERNAME). Some hosts are split-DNS internal names, so
 they need a VPN; if a host variable is unset or the host does not resolve,
 that is what a skip means.
+
+The output is committed under ``docs/evidence/``, so hosts and accounts are
+printed only as neutral labels (``scripts/evidence_redaction.py``).
 """
 
 import argparse
@@ -37,13 +40,18 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dataclasses import asdict  # noqa: E402
 
 from clustrix import cluster, configure  # noqa: E402
 from clustrix.config import ClusterConfig  # noqa: E402
+from evidence_redaction import Redactor, install  # noqa: E402
 
 CRED_DIR = Path.home() / ".clustrix-dev-credentials"
+
+#: Rewrites every printed line so it names no host and no account.
+REDACT = Redactor()
 
 
 def slurm_password() -> Optional[str]:
@@ -136,6 +144,9 @@ def configure_slurm() -> str:
     remote_work_dir = os.environ.get(
         "CLUSTRIX_TEST_SLURM_REMOTE_DIR", "~/clustrix_evidence"
     )
+    REDACT.target(
+        "SLURM cluster", host=host, username=username, remote_work_dir=remote_work_dir
+    )
     configure(
         cluster_type="slurm",
         cluster_host=host,
@@ -165,6 +176,7 @@ def configure_gpu() -> str:
     password = gpu_password()
     if not key.exists() and not password:
         raise RuntimeError("no SSH key or password available for the GPU host")
+    REDACT.target("ssh GPU host", host=host, username=username)
     configure(
         cluster_type="ssh",
         cluster_host=host,
@@ -191,7 +203,7 @@ def configure_hf() -> str:
         hf_job_timeout="15m",
         auto_parallel=False,
     )
-    return "huggingface-jobs"
+    return "HF Jobs"
 
 
 TARGETS = {
@@ -245,6 +257,7 @@ def main() -> int:
     parser.add_argument("targets", nargs="*", choices=list(TARGETS) + [], default=None)
     args = parser.parse_args()
     chosen = args.targets or list(TARGETS)
+    install(REDACT)
 
     print(
         f"caller: {platform.node()} ({platform.machine()}, "

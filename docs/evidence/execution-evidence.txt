@@ -1,16 +1,16 @@
-caller: vpn-two-factor-general-229-128-226.dartmouth.edu (arm64, python 3.11.16)
+caller: local (arm64, python 3.11.16)
 
 ========================================================================
 slurm: SLURM scheduler ($CLUSTRIX_TEST_SLURM_HOST)
 ========================================================================
-submitting to ndoli.dartmouth.edu ...
+submitting to SLURM cluster ...
 Detecting GPU capabilities on remote cluster...
 Setting up two-venv environment...
 Conda available on remote system (/optnfs/common/miniconda3/etc/profile.d/conda.sh), using it for both venvs
 No GPUs detected, using standard VENV2 setup...
 RESULT (822s): {
   "gpus": "",
-  "host": "s12.hpcc.dartmouth.edu",
+  "host": "SLURM cluster node 1",
   "machine": "x86_64",
   "python": "3.11.15",
   "slurm_job_id": "9248669",
@@ -22,14 +22,14 @@ RESULT (822s): {
 ========================================================================
 gpu: SSH + GPU host ($CLUSTRIX_TEST_SSH_HOST)
 ========================================================================
-submitting to tensor01.dartmouth.edu ...
+submitting to ssh GPU host ...
 Detecting GPU capabilities on remote cluster...
 Setting up two-venv environment...
 Conda available on remote system, using it for both venvs
 GPU detected (8 devices), setting up GPU-enabled VENV2...
 RESULT (59s): {
   "gpus": "NVIDIA RTX A6000, 49140 MiB\nNVIDIA RTX A6000, 49140 MiB\nNVIDIA RTX A6000, 49140 MiB\nNVIDIA RTX A6000, 49140 MiB\nNVIDIA RTX A6000, 49140 MiB\nNVIDIA RTX A6000, 49140 MiB\nNVIDIA RTX A6000, 49140 MiB\nNVIDIA RTX A6000, 49140 MiB",
-  "host": "tensor01.dartmouth.edu",
+  "host": "ssh GPU host",
   "machine": "x86_64",
   "python": "3.11.15",
   "slurm_job_id": null,
@@ -56,6 +56,6 @@ RESULT (52s): {
 ========================================================================
 SUMMARY
 ========================================================================
-slurm  PASSED  s12.hpcc.dartmouth.edu  python 3.11.15  822.4s
-gpu    PASSED  tensor01.dartmouth.edu  python 3.11.15  58.5s
+slurm  PASSED  SLURM cluster node 1  python 3.11.15  822.4s
+gpu    PASSED  ssh GPU host  python 3.11.15  58.5s
 hf     PASSED  j-contextlab-6a8a46637c5c7dd379235757-aofyukpx-3abd7-62tpq  python 3.11.16  51.9s

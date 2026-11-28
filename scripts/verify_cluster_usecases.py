@@ -4,7 +4,9 @@
 A job that completes is not evidence. A job that completes and hands back the
 value the same function computes locally is. Every case here therefore:
 
-* prints the configuration it used, with secrets redacted;
+* prints the configuration it used, with secrets redacted, and names hosts and
+  accounts only by neutral labels (``scripts/evidence_redaction.py``), because
+  its output is committed under ``docs/evidence/``;
 * prints the decorated function, verbatim, as source;
 * computes the expected answer **locally** by calling the undecorated function;
 * runs it on the cluster and compares.
@@ -61,6 +63,7 @@ sys.path.insert(0, str(_ROOT))
 # A package that lives in the working tree and is installed nowhere -- the
 # shape of every real project with more than one file.
 sys.path.insert(0, str(_ROOT / "tests" / "unit" / "localproject"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from clustrix import cluster, configure, explain  # noqa: E402
 from clustrix.config import (  # noqa: E402
@@ -68,9 +71,21 @@ from clustrix.config import (  # noqa: E402
     SECRET_FIELDS,
     get_config,
 )
+from evidence_redaction import Redactor, install  # noqa: E402
 from mypkg.mathutils import SCALE, Widget, triple  # noqa: E402
 
 CRED_DIR = Path.home() / ".clustrix-dev-credentials"
+
+#: Rewrites every printed line so it names no host and no account.
+REDACT = Redactor()
+
+#: What each ``CLUSTRIX_TEST_<TARGET>_*`` target is called in the output.
+TARGET_LABELS = {
+    "SLURM": "SLURM cluster",
+    "SLURM_2": "SLURM cluster 2",
+    "SSH": "ssh GPU host",
+    "SSH_2": "ssh GPU host 2",
+}
 
 
 # Module-level state, referenced by the cases below. These exist to be *missing*
@@ -148,8 +163,8 @@ def redacted_config() -> str:
         if key in SECRET_FIELDS:
             value = "'<redacted>'"
         elif key == "key_file" and changed[key]:
-            # The directory is this machine's home; only the name is useful.
-            value = repr(f"~/.ssh/{Path(changed[key]).name}")
+            # Its name carries the username and the host.
+            value = repr("~/.ssh/<key file>")
         else:
             value = repr(changed[key])
         lines.append(f"    {key}={value},")
@@ -958,6 +973,12 @@ def _configure_remote(
     )
     if _setting(target, "PARTITION"):
         settings["default_partition"] = _setting(target, "PARTITION")
+    REDACT.target(
+        TARGET_LABELS[target],
+        host=host,
+        username=username,
+        remote_work_dir=settings["remote_work_dir"],
+    )
     configure(**settings)
     return host
 
@@ -1009,7 +1030,7 @@ def _configure_hf(flavor: str, rents_gpu: bool = False) -> str:
         hf_job_timeout="20m",
         auto_parallel=False,
     )
-    return f"huggingface-jobs ({namespace or 'the token owner'}, {flavor})"
+    return f"HF Jobs ({namespace or 'the token owner'}, {flavor})"
 
 
 def configure_hf() -> str:
@@ -1092,6 +1113,7 @@ def check_target(key: str) -> Dict[str, Any]:
             from huggingface_hub import whoami
 
             me = whoami(token=get_config().hf_token)
+            REDACT.target("HF Jobs", username=me["name"])
             orgs = ", ".join(org["name"] for org in me.get("orgs", [])) or "none"
             print(f"  token belongs to {me['name']}; organisations: {orgs}")
             print(f"  jobs would run as {where}; nothing was submitted")
@@ -1254,7 +1276,8 @@ def _explain_mismatch(expected: Any, actual: Any) -> str:
 
 
 def _abbrev(value: Any, limit: int = 110) -> str:
-    text = repr(value)
+    # Redacted before it is cut, or a cut could leave half a hostname.
+    text = REDACT(repr(value))
     if len(text) <= limit:
         return text
     return f"{text[:limit]}… ({type(value).__name__}, len={_safe_len(value)})"
@@ -1342,6 +1365,7 @@ def main() -> int:
         help="exit 0 even when a target was unreachable",
     )
     args = parser.parse_args()
+    install(REDACT)
 
     # `local` is run by name, on the machine it is about.
     targets = args.targets or [t for t in TARGETS if t != "local"]
