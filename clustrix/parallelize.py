@@ -81,8 +81,12 @@ real values, run behind it:
   was given, before and after its chunk. A difference means an iteration
   changed something its neighbours share.
 * **Hidden randomness.** The state of the process-wide generators of
-  ``random`` and NumPy is compared around each chunk, which catches a helper
-  that draws from them.
+  ``random``, NumPy and torch (its CPU generator) is compared around each
+  chunk, which catches a helper that draws from them.
+* **Late changes.** A write is logged with its values, not copies of them,
+  so each logged record is fingerprinted when it is made and again when the
+  chunk ends. ``out.extend(row)`` followed by ``row.append(99)`` changes the
+  record in between, and the loop runs in order.
 * **Identity.** The log does not copy an object that existed before the
   loop: it names it by where it lives (a variable or item, then indexes and
   attributes), and ``post`` puts the original back. So ``out.append(row)``
@@ -97,7 +101,9 @@ never run twice -- so the answer is the sequential one either way. If an
 iteration raises and the caller could see what the loop had collected by
 then (it collects into an argument), the loop is likewise run in order
 where the caller's objects are, so they are left as a direct call would
-have left them.
+have left them; and if a postponed write could itself have raised first,
+the loop is run in order where the work runs, so the error is the one a
+direct call raises.
 
 What no check can see: state that lives outside the values the loop was
 handed. A callee that updates a module-level cache, a library's internal
@@ -107,7 +113,10 @@ context, the working directory, an environment variable changed in the
 function), which a worker process does not have; so does an object whose
 pickle leaves its state out, since pickling is how a change is noticed.
 Identity is kept for objects found through lists, tuples, dict values and
-attributes, not for the elements of a set or the keys of a dict. Side
+attributes (``__slots__`` included), not for the elements of a set or the
+keys of a dict; a NumPy view of an array the loop was handed, or of another
+collected array, makes the loop run in order, because pickling a view
+copies it. Side
 effects of that kind still happen once per iteration, but in an unspecified
 order across chunks. That is the residual assumption of splitting a loop,
 and it is the user's to accept.
@@ -161,6 +170,28 @@ _RNG_CONSTRUCTORS = frozenset(
     }
 )
 
+#: torch's functions that draw from, or reseed, its process-wide CPU
+#: generator unless given a ``generator=`` of their own.
+_TORCH_RNG_MODULES = ("torch", "torch.random")
+_TORCH_RNG_CALLS = frozenset(
+    {
+        "rand",
+        "randn",
+        "randint",
+        "randperm",
+        "rand_like",
+        "randn_like",
+        "randint_like",
+        "normal",
+        "bernoulli",
+        "multinomial",
+        "poisson",
+        "manual_seed",
+        "seed",
+        "set_rng_state",
+    }
+)
+
 #: Builtins that build an iterable from their arguments without doing work
 #: that belongs on the cluster. Used to decide whether ``pre`` may run where
 #: the caller is rather than as a job of its own.
@@ -193,6 +224,10 @@ _CHEAP_METHODS = frozenset({"items", "keys", "values"})
 #: it changed them.
 _ITEMS = "the items being looped over"
 _RNG = "the global random number generator"
+_STALE = (
+    "a value it collected, after the write that collected it (a split "
+    "makes the write after the loop, so it would see the later value)"
+)
 
 #: What a name the function does not define may be when the loop calls a
 #: method on it or assigns through it: code. ``np.save(...)`` and
@@ -268,6 +303,13 @@ class ParallelPlan:
     #: (``xs.remove(v)``, ``counts[k] += 1``). If an iteration then fails,
     #: only running in order can say which error comes first.
     postpones_what_may_raise: bool = False
+    #: ``(collector, kind)`` for each postponed write that cannot raise only
+    #: when the collector is a list or deque ("sequence") or a dict
+    #: ("mapping"): ``out[i] = v`` on a list raises IndexError.
+    conditional_writes: Tuple[Tuple[str, str], ...] = ()
+    #: The same, for the writes inside ``try`` or ``with``. A collector of
+    #: another type there means the split is not made at all.
+    guarded_writes: Tuple[Tuple[str, str], ...] = ()
 
     @property
     def parallelizable(self) -> bool:
@@ -392,6 +434,20 @@ def _loaded(nodes: Sequence[ast.AST]) -> Set[str]:
         for sub in ast.walk(node)
         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load)
     }
+
+
+def _bound_on_entry(nodes: Sequence[ast.AST]) -> Set[str]:
+    """Names ``nodes`` need bound before they run: those read, and those
+    deleted or augmented in place (``del big``, ``scale += 1``), which fail
+    with UnboundLocalError on a name the function has not bound."""
+    needed = _loaded(nodes)
+    for node in nodes:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Del):
+                needed.add(sub.id)
+            elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name):
+                needed.add(sub.target.id)
+    return needed
 
 
 def _occurrences(nodes: Sequence[ast.AST], name: str) -> int:
@@ -604,6 +660,9 @@ class _Site:
     root: str
     payloads: List[ast.expr]
     replay: ast.stmt
+    #: Inside ``try`` or ``with``: made later only if the collector is of a
+    #: kind the write cannot raise on (:func:`_conditional_kind`).
+    guarded: bool = False
 
 
 def _slice_as_expression(node: ast.expr) -> ast.expr:
@@ -680,8 +739,12 @@ def _site_for(stmt: ast.stmt) -> _Site:
     elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
         target_node = stmt.targets[0]
         if isinstance(target_node, (ast.Subscript, ast.Attribute)):
+            # Python evaluates the right-hand side before any part of the
+            # target, and the record's fields are evaluated in slot order:
+            # ``out[row.pop()] = row.pop()`` pops the value first.
+            value = slot(stmt.value)
             root, target = chain(target_node, ast.Store())
-            replay = ast.Assign(targets=[target], value=slot(stmt.value))
+            replay = ast.Assign(targets=[target], value=value)
         elif isinstance(target_node, ast.Name) and isinstance(stmt.value, ast.BinOp):
             # acc = acc + value   or   acc = value + acc
             root = target_node.id
@@ -764,6 +827,9 @@ def _global_rng_calls(body: Sequence[ast.stmt]) -> List[Tuple[int, int, str, str
                 module, _, attribute = name.rpartition(".")
                 if module in _GLOBAL_RNG_MODULES:
                     if attribute not in _RNG_CONSTRUCTORS:
+                        calls.append((node.lineno, node.col_offset, name, attribute))
+                elif module in _TORCH_RNG_MODULES and attribute in _TORCH_RNG_CALLS:
+                    if not any(kw.arg == "generator" for kw in node.keywords):
                         calls.append((node.lineno, node.col_offset, name, attribute))
     return sorted(calls)
 
@@ -852,14 +918,45 @@ def _nested_scopes(nodes: Sequence[ast.AST]) -> List[ast.AST]:
     return found
 
 
-#: Method names that add to a builtin container and do not raise for a value
-#: the container can hold. Inside ``try`` or ``with`` only these, and plain
-#: item or attribute assignment, are recorded for later: ``counts[k] += 1``
-#: under ``except KeyError`` and ``seen.remove(x)`` under
-#: ``contextlib.suppress`` rely on raising *there*.
-_ADDING_METHODS = frozenset(
-    {"append", "appendleft", "extend", "extendleft", "add", "update", "insert"}
-)
+#: Method names that cannot raise on an exact list or deque, whatever they
+#: are given (``__cx_kinds`` checks the type). Inside ``try`` or ``with``
+#: only these, and ``acc[k] = v`` on a dict, are recorded for later:
+#: ``counts[k] += 1`` under ``except KeyError``, ``seen.remove(x)`` under
+#: ``contextlib.suppress``, ``out[i] = i`` on a list under ``except
+#: IndexError`` and ``seen.add(row)`` with an unhashable row all rely on
+#: raising *there*. ``extend``, ``add``, ``update`` and ``insert`` do raise,
+#: for an argument of the wrong kind.
+_APPENDING_METHODS = frozenset({"append", "appendleft"})
+
+
+def _conditional_kind(stmt: ast.stmt) -> Optional[str]:
+    """The kind of collector on which ``stmt`` cannot raise, if any.
+
+    "sequence" for ``acc.append(v)``, "mapping" for ``acc[k] = v`` with the
+    key hashed when the write is logged. Any other write can raise whatever
+    it is applied to.
+    """
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        function = stmt.value.func
+        if (
+            isinstance(function, ast.Attribute)
+            and function.attr in _APPENDING_METHODS
+            and isinstance(function.value, ast.Name)
+            and len(stmt.value.args) == 1
+            and not stmt.value.keywords
+            and not isinstance(stmt.value.args[0], ast.Starred)
+        ):
+            return "sequence"
+        return None
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        target = stmt.targets[0]
+        if (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and not isinstance(target.slice, ast.Slice)
+        ):
+            return "mapping"
+    return None
 
 
 def _guarded_statements(body: Sequence[ast.stmt]) -> Dict[int, str]:
@@ -890,18 +987,17 @@ def _guarded_statements(body: Sequence[ast.stmt]) -> Dict[int, str]:
 
 
 def _may_be_deferred(stmt: ast.stmt, guard: Optional[str]) -> bool:
-    """Whether a write to a collector may be made after the loop instead."""
+    """Whether a write to a collector may be made after the loop instead.
+
+    Under ``try`` or ``with``, only a write that cannot raise on a list,
+    deque or dict; that the collector *is* one is checked at run time,
+    before any chunk runs (``__cx_kinds``). ``acc.attr = v`` raises for a
+    property or a frozen object, ``acc[k] += v`` reads ``acc[k]`` first and
+    ``total += v`` raises for a value of the wrong type.
+    """
     if guard is None:
         return True
-    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-        function = stmt.value.func
-        return isinstance(function, ast.Attribute) and function.attr in _ADDING_METHODS
-    if isinstance(stmt, ast.Assign):
-        # ``acc[k] = v`` yes; ``acc.attr = v`` no -- a property or a frozen
-        # object refuses it by raising.
-        return all(isinstance(target, ast.Subscript) for target in stmt.targets)
-    # ``acc[k] += v`` reads acc[k] first, and that can raise KeyError.
-    return isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name)
+    return _conditional_kind(stmt) is not None
 
 
 def _resolve(func: Callable, identifier: str) -> Tuple[bool, Any]:
@@ -1062,6 +1158,7 @@ def _analyse_loop(
             deferred_refused.setdefault(site.root, stmt.lineno)
             mutated.setdefault(site.root, stmt.lineno)
             continue
+        site.guarded = guarded.get(id(stmt)) is not None
         candidates.setdefault(site.root, []).append(site)
         mutated.setdefault(site.root, stmt.lineno)
 
@@ -1199,17 +1296,25 @@ class _LogWrites(ast.NodeTransformer):
         if entry is None:
             return super().generic_visit(node)
         number, site = entry
-        record = ast.Tuple(
-            elts=[ast.Constant(value=number), *site.payloads], ctx=ast.Load()
-        )
+        payloads = list(site.payloads)
+        if site.guarded and _conditional_kind(site.stmt) == "mapping":
+            # ``acc[k] = v`` on a dict raises only for an unhashable key:
+            # hashed now, it raises where the handler around it can see it.
+            payloads[1] = ast.Call(
+                func=ast.Name(id=f"{_P}hashed", ctx=ast.Load()),
+                args=[payloads[1]],
+                keywords=[],
+            )
+        record = ast.Tuple(elts=[ast.Constant(value=number), *payloads], ctx=ast.Load())
         logged = ast.Expr(
             value=ast.Call(
-                func=ast.Attribute(
-                    value=ast.Name(id=f"{_P}log", ctx=ast.Load()),
-                    attr="append",
-                    ctx=ast.Load(),
-                ),
-                args=[record],
+                func=ast.Name(id=f"{_P}note", ctx=ast.Load()),
+                args=[
+                    ast.Name(id=f"{_P}log", ctx=ast.Load()),
+                    ast.Name(id=f"{_P}marks", ctx=ast.Load()),
+                    ast.Name(id=f"{_P}known", ctx=ast.Load()),
+                    record,
+                ],
                 keywords=[],
             )
         )
@@ -1511,6 +1616,19 @@ def {_P}index({_P}env, {_P}items, {_P}outer=None):
                 for name, e in attributes.items():
                     if type(name) is str and type(e) not in atomic:
                         stack.append((entry, ("a", name), e))
+            # ``__slots__`` attributes live in the object, not its __dict__.
+            for klass in type(obj).__mro__:
+                if not klass.__flags__ & 512:
+                    continue  # a built-in type
+                for name, member in vars(klass).items():
+                    if type(member) is not types.MemberDescriptorType:
+                        continue
+                    try:
+                        e = member.__get__(obj, type(obj))
+                    except AttributeError:
+                        continue  # a slot never assigned
+                    if type(e) not in atomic:
+                        stack.append((entry, ("a", name), e))
     return table
 
 
@@ -1521,6 +1639,7 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
     # lives is only worked out if the log turns out to contain one.
     import io
     import pickle
+    import sys
     import types
     try:
         from cloudpickle import Pickler as base
@@ -1535,12 +1654,18 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
     used = set()
     escaped = []
     tables = []
+    numpy = sys.modules.get("numpy")
+    ndarray = numpy.ndarray if numpy is not None else ()
+    arrays = {{}}
 
     class Tokens(base):
         def persistent_id(self, obj):
             kind = type(obj)
             if kind in atomic:
                 return None
+            if isinstance(obj, ndarray):
+                # Sent by value unless it turns out to be one of ``known``.
+                arrays[id(obj)] = obj
             if id(obj) in known:
                 if not tables:
                     tables.append(index(env, items, outer))
@@ -1555,6 +1680,7 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
                         used.add(steps[0][1])
                     elif steps[0][0] == "i":
                         used.add({_ITEMS!r})
+                    arrays.pop(id(obj), None)
                     return tuple(steps)
             elif (
                 kind is function
@@ -1572,6 +1698,9 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
             "a value it collects, which cannot be copied between processes "
             "(%s: %s)" % (type(error).__name__, error)
         )
+    view = {_P}shared_view(arrays, known) if arrays else None
+    if view is not None:
+        return None, [], view
     if escaped:
         return None, [], (
             "the variables of a function defined in the loop body (%s), "
@@ -1585,6 +1714,7 @@ def {_P}load({_P}blobs, {_P}env, {_P}items):
     # names *here*.
     import io
     import pickle
+    import types
     values = {{}}
 
     def resolve(path, start):
@@ -1602,8 +1732,24 @@ def {_P}load({_P}blobs, {_P}env, {_P}items):
                     values[id(obj)] = (obj, list(dict.values(obj)))
                 obj = values[id(obj)][1][key]
             else:
-                obj = obj.__dict__[key]
+                obj = attribute(obj, key)
         return obj
+
+    def attribute(obj, key):
+        # Found in __dict__ or in a slot, wherever the chunk found it: a
+        # class defined in __main__ reaches a worker rebuilt by value, and
+        # may keep there in __dict__ what it keeps here in a slot.
+        attributes = getattr(obj, "__dict__", None)
+        if type(attributes) is dict and key in attributes:
+            return attributes[key]
+        for klass in type(obj).__mro__:
+            member = vars(klass).get(key)
+            if type(member) is types.MemberDescriptorType:
+                return member.__get__(obj, type(obj))
+        raise LookupError(
+            "clustrix could not find %r on a %s that existed before the loop"
+            % (key, type(obj).__name__)
+        )
 
     class Tokens(pickle.Unpickler):
         start = 0
@@ -1617,6 +1763,155 @@ def {_P}load({_P}blobs, {_P}env, {_P}items):
         reader.start = start
         log.extend(reader.load())
     return log
+
+
+def {_P}shared_view({_P}arrays, {_P}known):
+    # Why a NumPy array the log holds cannot be sent as a copy, or None.
+    # A view shares its memory with the array it was taken from, and pickling
+    # a view copies it: ``rows.append(data[i])`` would no longer see what the
+    # code after the loop does to ``data``. That matters when the memory is
+    # also that of an array the chunk was handed, or of another array the
+    # log holds.
+    import sys
+    numpy = sys.modules["numpy"]
+
+    def root(array):
+        while isinstance(getattr(array, "base", None), numpy.ndarray):
+            array = array.base
+        return array if array.base is None else array.base
+
+    handed = {{}}
+    for _, obj in {_P}known.values():
+        if isinstance(obj, numpy.ndarray):
+            handed.setdefault(id(root(obj)), obj)
+    groups = {{}}
+    for array in {_P}arrays.values():
+        groups.setdefault(id(root(array)), []).append(array)
+    for key, members in groups.items():
+        views = [array for array in members if array.base is not None]
+        if not views:
+            continue
+        if key in handed:
+            return (
+                "a view of an array the loop was handed (%s), which would "
+                "come back as a copy" % type(handed[key]).__name__
+            )
+        for view in views:
+            for other in members:
+                if other is not view and numpy.may_share_memory(view, other):
+                    return (
+                        "two arrays it collects that share memory, which "
+                        "would come back as separate copies"
+                    )
+    return None
+
+
+def {_P}torch_rng():
+    # The state of torch's process-wide CPU generator, when torch is loaded.
+    # Its CUDA generators are not read: that would initialise CUDA.
+    import sys
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return None
+    try:
+        state = torch.random.get_rng_state()
+    except Exception:
+        return "unreadable"
+    try:
+        return state.numpy().tobytes()
+    except Exception:
+        return bytes(state.tolist())
+
+
+def {_P}seal({_P}record, {_P}known):
+    # A digest of a log record as it is now, each object the chunk was handed
+    # standing for itself. The log keeps the record's values, not copies, so
+    # what a write consumed must still be what the record holds when the
+    # chunk ends: ``out.extend(row)`` takes row's items *then*.
+    import hashlib
+    import pickle
+    try:
+        from cloudpickle import Pickler as base
+    except ImportError:
+        base = pickle.Pickler
+    atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
+    if atomic.issuperset(map(type, {_P}record)):
+        return ""
+    known = {_P}known
+
+    class Digest:
+        def __init__(self):
+            self.sha1 = hashlib.sha1()
+
+        def write(self, data):
+            self.sha1.update(data)
+
+    class Marks(base):
+        def persistent_id(self, obj):
+            return id(obj) if id(obj) in known else None
+
+    digest = Digest()
+    try:
+        Marks(digest, protocol=4).dump({_P}record)
+    except Exception:
+        return None
+    return digest.sha1.hexdigest()
+
+
+def {_P}note({_P}log, {_P}marks, {_P}known, {_P}record):
+    {_P}log.append({_P}record)
+    {_P}marks.append({_P}seal({_P}record, {_P}known))
+
+
+def {_P}stale({_P}log, {_P}marks, {_P}known):
+    # Whether a record changed after its write was logged.
+    for record, mark in zip({_P}log, {_P}marks):
+        if mark and {_P}seal(record, {_P}known) != mark:
+            return True
+    return False
+
+
+def {_P}hashed({_P}key):
+    hash({_P}key)
+    return {_P}key
+
+
+def {_P}kinds({_P}env, {_P}required):
+    # Why a write the split would postpone could raise, or None. Each of
+    # ``required`` is (collector, kind); the write cannot raise only on an
+    # exact list or deque ("sequence") or dict ("mapping").
+    import collections
+    allowed = {{
+        "sequence": (list, collections.deque),
+        "mapping": (dict,),
+    }}
+    for name, kind in {_P}required:
+        if name in {_P}env and type({_P}env[name]) not in allowed[kind]:
+            return (
+                "%s is a %s, and a change the loop makes to it could raise; "
+                "only appending to a list or deque, or setting an item of a "
+                "dict, is known not to" % (name, type({_P}env[name]).__name__)
+            )
+    return None
+
+
+def {_P}opened({_P}items):
+    # An object whose items come from its own Python code -- a class with
+    # ``__iter__`` (a generator method, say) or only ``__getitem__`` -- is
+    # asked for its iterator here, once, as the loop itself would ask. What
+    # that returns says whether the items can be listed before the first
+    # iteration: listing a generator would run it ahead of the loop.
+    import types
+    kind = type({_P}items)
+    if hasattr(kind, "__next__"):
+        return {_P}items
+    method = getattr(kind, "__iter__", None)
+    if isinstance(method, types.FunctionType) or (
+        method is None
+        and isinstance(getattr(kind, "__getitem__", None), types.FunctionType)
+    ):
+        return iter({_P}items)
+    return {_P}items
 """
 
 
@@ -1632,7 +1927,9 @@ def _generate(
 ) -> Tuple[ast.Module, Tuple[str, ...], Tuple[str, ...]]:
     accumulators = set(analysis.accumulators)
     body_names = tuple(sorted((_loaded(loop.body) & defined_before) - accumulators))
-    post_names = tuple(sorted(((_loaded(after) & defined_before) | accumulators)))
+    post_names = tuple(
+        sorted(((_bound_on_entry(after) & defined_before) | accumulators))
+    )
     env_names = tuple(sorted(set(body_names) | set(post_names)))
     # Names the body reads that are not the function's own: globals, the
     # variables of an enclosing function, builtins. Which of them are data
@@ -1653,8 +1950,19 @@ def _generate(
     transformer = _ReturnsAsTuples()
     pre_body.extend(transformer.visit(copy.deepcopy(stmt)) for stmt in before)
     written = tuple(sorted(accumulators))
+    guarded_writes = tuple(
+        sorted(
+            {
+                (site.root, kind)
+                for site in sites
+                if site.guarded
+                for kind in [_conditional_kind(site.stmt)]
+                if kind is not None
+            }
+        )
+    )
     pre_body.extend(_parse_statements(f"""
-            {_P}items = {ast.unparse(loop.iter)}
+            {_P}items = {_P}opened({ast.unparse(loop.iter)})
             {_P}scope = locals()
             {_P}found = {{{_P}n: {_P}scope[{_P}n] for {_P}n in {env_names!r} if {_P}n in {_P}scope}}
             {_P}outer = {_P}outside({outer_names!r}, {_P}found)
@@ -1664,6 +1972,8 @@ def _generate(
             # Decided before the items are listed: listing a generator uses
             # it up, and may run code that belongs between iterations.
             {_P}shared = {_P}lazy({_P}items, {_P}readable, {_P}reads)
+            if not {_P}shared:
+                {_P}shared = {_P}kinds({_P}found, {guarded_writes!r})
             if not {_P}shared:
                 {_P}shared = {_P}aliases({_P}readable, {written!r}, {_P}reads, {_P}items)
             if not {_P}shared and not isinstance({_P}items, range):
@@ -1694,8 +2004,9 @@ def _generate(
             {_P}names = ({_ITEMS!r},) + {body_names!r} + tuple(sorted({_P}outer))
             {_P}known = {{}}
             {_P}before = {_P}fingerprint({_P}watched, {_P}names, {_P}known)
-            {_P}rng_before = {_P}rng_state()
+            {_P}rng_before = ({_P}rng_state(), {_P}torch_rng())
             {_P}log = []
+            {_P}marks = []
             """))
     body_statements.append(
         ast.For(
@@ -1712,8 +2023,10 @@ def _generate(
                 n + ", which could not be checked for changes"
                 for n in sorted({_P}before) if {_P}before[n] is None
             )
-            if {_P}rng_state() != {_P}rng_before:
+            if ({_P}rng_state(), {_P}torch_rng()) != {_P}rng_before:
                 {_P}changed.append({_RNG!r})
+            if {_P}stale({_P}log, {_P}marks, {_P}known):
+                {_P}changed.append({_STALE!r})
             {_P}blob, {_P}used, {_P}problem = {_P}dump(
                 {_P}log, {_P}known, {_P}env, {_P}items, {_P}outer
             )
@@ -2214,6 +2527,19 @@ def plan(func: Callable) -> ParallelPlan:
         result.postpones_what_may_raise = any(
             not _may_be_deferred(site.stmt, "guarded") for site in sites
         )
+        kinds = [(site, _conditional_kind(site.stmt)) for site in sites]
+        result.conditional_writes = tuple(
+            sorted({(site.root, kind) for site, kind in kinds if kind is not None})
+        )
+        result.guarded_writes = tuple(
+            sorted(
+                {
+                    (site.root, kind)
+                    for site, kind in kinds
+                    if kind is not None and site.guarded
+                }
+            )
+        )
         own = set(parameters) - imported
         result.pre_is_cheap = _is_cheap_block(before, own) and _is_cheap_expression(
             stmt.iter, (own | _stored(before)) - imported
@@ -2253,6 +2579,8 @@ class SplitFunctions:
     rest: Callable[[Dict[str, Any], Sequence[Any]], Any]
     #: ``aliases(env, written, read)``: the run-time search for shared objects.
     aliases: Callable[..., List[tuple]]
+    #: ``kinds(env, required)``: why a postponed write could raise, or None.
+    kinds: Callable[..., Optional[str]]
 
 
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
@@ -2281,6 +2609,7 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
         post=namespace[f"{_P}post"],
         rest=namespace[f"{_P}rest"],
         aliases=namespace[f"{_P}aliases"],
+        kinds=namespace[f"{_P}kinds"],
     )
 
 
@@ -2391,8 +2720,9 @@ def run(
 
     split = bind(parallel_plan, func)
     arguments = bound_arguments(func, args, kwargs)
-    around_pre = _here if parallel_plan.pre_is_cheap else invoke
-    around_post = _here if parallel_plan.post_is_cheap else invoke
+    here: Invoke = _here
+    around_pre = here if parallel_plan.pre_is_cheap else invoke
+    around_post = here if parallel_plan.post_is_cheap else invoke
 
     # Wherever ``pre`` runs away from here, it runs the loop itself if the
     # aliasing check fails: the values are there, and may not travel.
@@ -2458,8 +2788,11 @@ def run(
     except Exception as error:
         collected = tuple(parallel_plan.chosen.accumulators)  # type: ignore[union-attr]
         handed_in = {f"argument {key}": value for key, value in arguments.items()}
+        may_raise = parallel_plan.postpones_what_may_raise or bool(
+            split.kinds(env, parallel_plan.conditional_writes)
+        )
         if invoke is _here and (
-            parallel_plan.postpones_what_may_raise
+            may_raise
             or split.aliases(
                 {**handed_in, **{key: env[key] for key in collected if key in env}},
                 collected,
@@ -2473,6 +2806,11 @@ def run(
             # raises what a direct call raises. Not a failed check, so
             # nobody is told.
             return split.rest(env, items)
+        if may_raise:
+            # Away from here the caller's objects are copies either way, but
+            # which error comes first is still only known by running the
+            # loop in order -- where the rest of the work runs.
+            return invoke(split.rest, env, items)
         if hasattr(error, "add_note"):
             error.add_note(
                 f"Raised in an iteration of the loop in {name}, which clustrix "
