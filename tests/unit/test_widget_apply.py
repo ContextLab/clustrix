@@ -782,7 +782,7 @@ class TestAProfileSettingWithNoControlIsCarried:
         widget = self._widget()
 
         widget.widgets["host"].value = "edited.example.edu"
-        widget.widgets["profile_dropdown"].value = "Local single-core"
+        widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
         widget.widgets["profile_dropdown"].value = "Under test"
 
         kept = widget.profile_manager.load_profile("Under test")
@@ -885,7 +885,7 @@ class TestWhatApplySaysAndShows:
 
         assert pill(widget) == "applied"
         assert applied(widget) == "in use"
-        assert "Saved to the profile 'Local single-core'." in told
+        assert "Saved to the profile 'Local (all CPUs)'." in told
 
     def test_a_host_typed_as_user_at_host_is_split_before_it_is_applied(self, capsys):
         widget = ModernClustrixWidget()
@@ -955,7 +955,7 @@ class TestHowAProfileWidensTheMenu:
 
         for _ in range(3):
             widget.widgets["profile_dropdown"].value = "Big Box"
-            widget.widgets["profile_dropdown"].value = "Local single-core"
+            widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
         widget.widgets["profile_dropdown"].value = "Big Box"
 
         assert list(menu.options) == baseline + ["a10g-large"]
@@ -1118,6 +1118,31 @@ class TestACoreCountNobodyGave:
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
+        )
+
+    def test_the_first_run_profile_leaves_the_cores_unset(self, capsys):
+        """A first run opens on the built-in default profile. It used to be
+        "Local single-core" with ``default_cores: 1``, so the first Apply
+        anyone pressed capped every local loop at one CPU."""
+        widget = ModernClustrixWidget()
+        selected = widget.widgets["profile_dropdown"].value
+        cpus = widget.widgets["cpus"]
+        print(f"first-run profile {selected!r}, CPUs field {cpus.value!r}")
+        assert selected == ProfileManager.DEFAULT_PROFILE == "Local (all CPUs)"
+        assert widget.widgets["cluster_type"].value == "local"
+        assert (cpus.value, cpus.placeholder) == ("", "all CPUs")
+
+        told = self._apply(widget, capsys)
+        print(told)
+
+        live = get_config()
+        assert live.cluster_type == "local", told
+        assert not default_cores_were_given(live), told
+        assert "all CPUs" in told
+        assert not default_cores_were_given(
+            ProfileManager(str(widget.profile_manager.config_dir)).load_profile(
+                selected
+            )
         )
 
     def test_an_unset_value_stays_unset_through_apply(self, capsys):

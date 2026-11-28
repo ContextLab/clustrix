@@ -81,7 +81,7 @@ def test_a_mutation_after_a_partial_restore_keeps_the_original_file(tmp_path):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         manager.set_active_profile("box")
-        manager.set_active_profile("Local single-core")
+        manager.set_active_profile("Local (all CPUs)")
     messages = [str(w.message) for w in caught]
     print("warnings on save:", *messages, sep="\n  ")
 
@@ -107,7 +107,7 @@ def test_a_corrupt_store_is_set_aside_not_replaced_by_the_templates(tmp_path):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        manager.clone_profile("Local single-core", "mine")
+        manager.clone_profile("Local (all CPUs)", "mine")
 
     backups = _backups(store)
     assert [b.read_text() for b in backups] == [corrupt]

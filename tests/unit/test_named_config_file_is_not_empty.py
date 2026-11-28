@@ -70,7 +70,7 @@ def _load(path, capsys):
     # Saved: Apply is what writes the form to the profile.
     widget._on_apply_config(widget.widgets["apply_btn"])
     # And an edit that is not saved, on another profile.
-    widget.widgets["profile_dropdown"].value = "Local single-core"
+    widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
     widget.widgets["cpus"].value = DRAFT_CORES
     before = dict(widget.profile_manager.profiles)
     widget.widgets["config_filename"].value = str(path)
@@ -89,7 +89,7 @@ def _assert_nothing_was_lost(widget, before):
     )
     assert before["SLURM cluster"].cluster_host == "kept.example.edu"
     assert list(widget.widgets["profile_dropdown"].options) == list(before)
-    assert widget.widgets["profile_dropdown"].value == "Local single-core"
+    assert widget.widgets["profile_dropdown"].value == "Local (all CPUs)"
     # Nor did it cost the edits that had not been applied yet.
     assert widget.widgets["cpus"].value == DRAFT_CORES
     assert widget.widgets["revert_btn"].disabled is False
@@ -283,5 +283,5 @@ class TestADiscoveredFileNeverStopsTheWidget:
         widget = ModernClustrixWidget()
 
         names = widget.profile_manager.get_profile_names()
-        assert "Local single-core" in names and "SLURM cluster" in names
+        assert "Local (all CPUs)" in names and "SLURM cluster" in names
         assert widget.widgets["profile_dropdown"].value in names

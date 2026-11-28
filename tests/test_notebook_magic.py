@@ -390,7 +390,7 @@ class TestApplyingASavedProfile:
 
     def test_it_also_becomes_the_active_profile_in_the_store(self, loaded):
         """ "Make a saved profile active": the widget opened next shows it."""
-        assert ProfileManager().active_profile == "Local single-core"
+        assert ProfileManager().active_profile == "Local (all CPUs)"
 
         loaded.run_line_magic("clustrix", "config SLURM cluster")
 
@@ -406,7 +406,7 @@ class TestApplyingASavedProfile:
             key_file="~/.ssh/id_hpc",
         )
 
-        loaded.run_line_magic("clustrix", "config Local single-core")
+        loaded.run_line_magic("clustrix", "config Local (all CPUs)")
 
         live = get_config()
         assert live.cluster_type == "local"
@@ -424,7 +424,7 @@ class TestApplyingASavedProfile:
             "    return os.getpid()\n",
         )
 
-        _run(loaded, "%clustrix config Local single-core\nran_in = here()\n")
+        _run(loaded, "%clustrix config Local (all CPUs)\nran_in = here()\n")
 
         assert loaded.user_ns["ran_in"] == os.getpid()
 
@@ -439,7 +439,7 @@ class TestApplyingASavedProfile:
         for name in ProfileManager().get_profile_names():
             assert name in captured.stdout
         assert _fields(get_config()) == before
-        assert ProfileManager().active_profile == "Local single-core"
+        assert ProfileManager().active_profile == "Local (all CPUs)"
 
 
 class TestLoadingAFile:

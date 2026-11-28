@@ -23,7 +23,7 @@ class TestProfileManager:
 
             names = pm.get_profile_names()
             assert set(names) == set(ProfileManager.BUILTIN_PROFILES)
-            assert pm.active_profile == "Local single-core"
+            assert pm.active_profile == "Local (all CPUs)"
 
     def test_every_backend_has_a_starting_profile(self):
         """A dropdown with one entry is a text field with extra steps."""
@@ -55,7 +55,7 @@ class TestProfileManager:
             for name in pm.get_profile_names():
                 pm.load_profile(name)
 
-            assert pm.active_profile == "Local single-core"
+            assert pm.active_profile == "Local (all CPUs)"
 
     def test_create_profile(self):
         """Test creating a new profile."""
@@ -85,9 +85,9 @@ class TestProfileManager:
 
             # Clone the default profile
             before = len(pm.get_profile_names())
-            new_name = pm.clone_profile("Local single-core")
+            new_name = pm.clone_profile("Local (all CPUs)")
 
-            assert new_name == "Local single-core (copy)"
+            assert new_name == "Local (all CPUs) (copy)"
             assert len(pm.get_profile_names()) == before + 1
             assert pm.active_profile == new_name
 
@@ -103,9 +103,9 @@ class TestProfileManager:
             before = len(pm.get_profile_names())
 
             # Remove the original profile
-            pm.remove_profile("Local single-core")
+            pm.remove_profile("Local (all CPUs)")
 
-            assert "Local single-core" not in pm.get_profile_names()
+            assert "Local (all CPUs)" not in pm.get_profile_names()
             assert len(pm.get_profile_names()) == before - 1
             assert pm.active_profile == "SSH Cluster"
 
@@ -157,6 +157,38 @@ class TestProfileManager:
             assert loaded_config.cluster_type == "slurm"
             assert loaded_config.default_cores == 16
             assert loaded_config.cluster_host == "cluster.university.edu"
+
+    def test_exporting_a_profile_with_no_secret_warns_about_nothing(self, tmp_path):
+        """An export writes one profile. The dropped-secrets notice compared
+        it against every profile held, so each other profile's settings --
+        cluster_type, default_cores, ... -- were reported as "not written to
+        disk", which is false and buries a real warning."""
+        import warnings
+
+        pm = ProfileManager(config_dir=str(tmp_path))
+        pm.create_profile("Mine", ClusterConfig(cluster_type="slurm"))
+        export_file = tmp_path / "mine.yml"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pm.export_profile("Mine", str(export_file))
+        said = [str(w.message) for w in caught]
+        print(said)
+        assert not [m for m in said if "not a credential store" in m]
+        assert "slurm" in export_file.read_text()
+
+        # A real secret is still reported (once per manager, so on the save
+        # that creating the profile triggers), and by its name alone.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pm.create_profile(
+                "Secret", ClusterConfig(cluster_type="ssh", password="pw")
+            )
+            pm.export_profile("Secret", str(tmp_path / "secret.yml"))
+        said = [str(w.message) for w in caught if "credential store" in str(w.message)]
+        print(said)
+        assert len(said) == 1
+        assert "credential store: password were not written" in said[0]
+        assert "pw" not in (tmp_path / "secret.yml").read_text()
 
     def test_export_import_profile(self):
         """Test exporting and importing individual profiles."""

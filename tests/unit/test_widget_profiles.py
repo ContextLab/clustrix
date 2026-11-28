@@ -115,32 +115,32 @@ class TestEditingIsADraft:
     """Editing never writes to a profile; only Apply does.
 
     Every edit used to be written into the profile on the way out of it, so
-    clicking a backend tile while looking at "Local single-core" and then
+    clicking a backend tile while looking at "Local (all CPUs)" and then
     choosing another profile turned that saved profile into a SLURM one.
     """
 
     def test_a_tile_click_and_a_profile_switch_leave_the_saved_profile_alone(
         self, widget
     ):
-        widget.widgets["profile_dropdown"].value = "Local single-core"
-        before = asdict(_on_disk(widget, "Local single-core"))
+        widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
+        before = asdict(_on_disk(widget, "Local (all CPUs)"))
 
         widget.widgets["cluster_type"].value = "slurm"
         widget.widgets["host"].value = "oops.example.edu"
         widget.widgets["profile_dropdown"].value = "B"
 
-        assert asdict(_on_disk(widget, "Local single-core")) == before
-        in_memory = widget.profile_manager.load_profile("Local single-core")
+        assert asdict(_on_disk(widget, "Local (all CPUs)")) == before
+        in_memory = widget.profile_manager.load_profile("Local (all CPUs)")
         assert in_memory.cluster_type == "local"
         assert in_memory.cluster_host is None
 
     def test_the_draft_is_what_comes_back_not_the_saved_profile(self, widget):
-        widget.widgets["profile_dropdown"].value = "Local single-core"
+        widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
         widget.widgets["cluster_type"].value = "slurm"
         widget.widgets["host"].value = "draft.example.edu"
 
         widget.widgets["profile_dropdown"].value = "B"
-        widget.widgets["profile_dropdown"].value = "Local single-core"
+        widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
 
         assert widget.widgets["cluster_type"].value == "slurm"
         assert widget.widgets["host"].value == "draft.example.edu"
@@ -412,7 +412,7 @@ class TestTheWidgetAgreesWithTheLibrary:
         widget = ModernClustrixWidget()
 
         assert widget.widgets["profile_dropdown"].value == "Current configuration"
-        assert "Local single-core" in widget.profile_manager.get_profile_names()
+        assert "Local (all CPUs)" in widget.profile_manager.get_profile_names()
 
     def test_the_displayed_values_match_the_selected_profile(self):
         """Fresh widgets showed 16GB while the profile held 16.25GB."""
@@ -421,7 +421,13 @@ class TestTheWidgetAgreesWithTheLibrary:
         stored = widget.profile_manager.load_profile(name)
 
         assert widget.widgets["ram"].value == stored.default_memory
-        assert widget.widgets["cpus"].value == str(stored.default_cores)
+        # The default profile leaves default_cores unset, which the CPUs
+        # field shows as empty, not as the 4 an unset value equals.
+        assert not default_cores_were_given(stored)
+        assert widget.widgets["cpus"].value == ""
+        widget.widgets["profile_dropdown"].value = "SLURM cluster"
+        stored = widget.profile_manager.load_profile("SLURM cluster")
+        assert widget.widgets["cpus"].value == str(stored.default_cores) == "8"
 
     def test_apply_replaces_rather_than_merges(self):
         """Applying ssh then local left cluster_host pointing at the old host."""

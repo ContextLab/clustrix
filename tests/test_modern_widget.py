@@ -807,7 +807,7 @@ class TestApply:
 
         widget = ModernClustrixWidget()
         assert "ssh on no-such-host.invalid" in widget.widgets["in_use"].value
-        widget.widgets["profile_dropdown"].value = "Local single-core"
+        widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
         told = _click(widget, "apply_btn", capsys)
 
         assert "Applied. New @cluster calls run on: local" in told
@@ -877,7 +877,7 @@ class TestApply:
         told = _click(widget, "apply_btn", capsys)
 
         assert "per job    2 CPUs, 8GB, 00:20:00" in told
-        assert "Saved to the profile 'Local single-core'." in told
+        assert "Saved to the profile 'Local (all CPUs)'." in told
 
     def test_every_action_button_is_disabled_while_an_action_runs(self, capsys):
         """The kernel is busy; a click then would queue silently behind it.
@@ -945,7 +945,7 @@ class TestTheTwoIndicators:
         action has run, so there is no result to show."""
         widget = ModernClustrixWidget()
 
-        assert widget.widgets["profile_dropdown"].value == "Local single-core"
+        assert widget.widgets["profile_dropdown"].value == "Local (all CPUs)"
         assert str(get_config().default_cores) != widget.widgets["cpus"].value
         assert applied(widget) == "not applied"
         assert pill(widget) == ""
@@ -1129,9 +1129,9 @@ class TestProfileButtons:
         widget = ModernClustrixWidget()
         before = len(widget.profile_manager.get_profile_names())
 
-        widget.widgets["profile_dropdown"].value = "Local single-core"
+        widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
         _click(widget, "add_profile_btn", capsys)
-        widget.widgets["profile_dropdown"].value = "Local single-core"
+        widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
         _click(widget, "add_profile_btn", capsys)
 
         names = widget.profile_manager.get_profile_names()

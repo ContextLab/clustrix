@@ -59,7 +59,7 @@ def test_an_edit_in_one_session_is_not_undone_by_a_save_in_the_other(two_session
     second.set_active_profile("Local all cores")  # picks "shared" up
 
     first.save_profile("shared", ssh_profile("new.example.edu"))
-    second.set_active_profile("Local single-core")
+    second.set_active_profile("Local (all CPUs)")
 
     assert fresh(first).load_profile("shared").cluster_host == "new.example.edu"
     assert second.load_profile("shared").cluster_host == "new.example.edu"
@@ -84,7 +84,7 @@ def test_a_removal_in_one_session_is_not_resurrected_by_the_other(two_sessions):
     assert "doomed" in second.get_profile_names()
 
     first.remove_profile("doomed")
-    second.set_active_profile("Local single-core")
+    second.set_active_profile("Local (all CPUs)")
 
     assert "doomed" not in fresh(first).get_profile_names()
     assert "doomed" not in second.get_profile_names()
@@ -108,7 +108,7 @@ def test_a_rename_in_one_session_does_not_leave_both_names(two_sessions):
     second.set_active_profile("Local all cores")
 
     first.rename_profile("before", "after")
-    second.clone_profile("Local single-core", "unrelated")
+    second.clone_profile("Local (all CPUs)", "unrelated")
 
     names = fresh(first).get_profile_names()
     assert "after" in names and "unrelated" in names

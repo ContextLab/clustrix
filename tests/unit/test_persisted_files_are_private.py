@@ -443,7 +443,7 @@ def _exercise_notebook_widget(home):
     # And one left typed but unapplied: a draft, which is memory only.
     controls["profile_dropdown"].value = "SLURM cluster"
     controls["password"].value = SENTINELS["password"]
-    controls["profile_dropdown"].value = "Local single-core"
+    controls["profile_dropdown"].value = "Local (all CPUs)"
 
     # A profile the user never looks at, holding every credential a
     # ClusterConfig can -- awkward values included. Export writes it from

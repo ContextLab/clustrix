@@ -154,7 +154,7 @@ def test_a_saved_profile_that_sets_one_is_not_loaded_and_the_reason_is_given(tmp
         for message in messages
     )
     assert "old" not in reopened.get_profile_names()
-    assert "Local single-core" in reopened.get_profile_names()
+    assert "Local (all CPUs)" in reopened.get_profile_names()
 
 
 def test_the_decorator_refuses_environment_and_says_why():

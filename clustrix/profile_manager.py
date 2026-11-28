@@ -396,9 +396,11 @@ class ProfileManager:
     #:
     #: These are templates: clone one, fill it in, and save.
     BUILTIN_PROFILES: Dict[str, Dict[str, Any]] = {
-        "Local single-core": {
+        "Local (all CPUs)": {
+            # default_cores is left unset, as it is with no configuration at
+            # all: a local loop uses every CPU this process may use, and the
+            # widget's CPUs field opens empty (config._CoresNotGiven).
             "cluster_type": "local",
-            "default_cores": 1,
             "default_memory": "16GB",
             "default_time": "01:00:00",
         },
@@ -445,7 +447,7 @@ class ProfileManager:
     }
 
     #: Selected when the widget opens and nothing else is configured.
-    DEFAULT_PROFILE = "Local single-core"
+    DEFAULT_PROFILE = "Local (all CPUs)"
 
     def _load_default_profiles(self) -> None:
         """Install the built-in templates if no profiles exist yet."""
@@ -788,9 +790,12 @@ class ProfileManager:
             return
         dropped = {
             field
+            # Only the profiles being written: an export writes one, and every
+            # other profile's settings were reported as dropped from it.
             for name, config in self.profiles.items()
+            if name in persisted
             for field, value in without_cores_nobody_gave(asdict(config)).items()
-            if value and field not in persisted.get(name, {})
+            if value and field not in persisted[name]
         }
         if not dropped:
             return

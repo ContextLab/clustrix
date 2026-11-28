@@ -56,7 +56,7 @@ refused. From a real IPython session, with the returned values left out:
    resources    : every CPU (12 here), 8GB, 01:00:00
 
    In [3]: %clustrix config nope
-   ❌ No profile named 'nope'. Available: HuggingFace Jobs (CPU), HuggingFace Jobs (GPU), Local all cores, Local single-core, SLURM cluster, SSH remote machine
+   ❌ No profile named 'nope'. Available: HuggingFace Jobs (CPU), HuggingFace Jobs (GPU), Local (all CPUs), Local all cores, SLURM cluster, SSH remote machine
 
    In [4]: c = %clustrix config Local all cores
    ✅ Applied profile 'Local all cores'
@@ -79,7 +79,7 @@ The widget
 There is one widget, :class:`clustrix.ModernClustrixWidget`.
 
 .. image:: ../_static/widget/first-run.png
-   :alt: The widget on first use: the Local single-core profile, Local selected, not applied
+   :alt: The widget on first use: the Local (all CPUs) profile, Local selected, not applied
    :width: 640px
 
 The pictures on this page were taken in a real Jupyter Notebook 7 session by
@@ -124,7 +124,7 @@ Controls
      - What it does
    * - Saved profile, Rename to, Duplicate, Delete
      - Choose, rename, copy and remove profiles. Six are provided at first:
-       Local single-core, Local all cores, SLURM cluster, SSH remote machine,
+       Local (all CPUs), Local all cores, SLURM cluster, SSH remote machine,
        HuggingFace Jobs (CPU) and HuggingFace Jobs (GPU). **Duplicate** copies
        what is on screen except a password or token that was entered: those
        are not copied, are no longer held afterwards, and the result panel
