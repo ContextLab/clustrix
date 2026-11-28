@@ -666,12 +666,15 @@ def test_an_interrupt_does_not_wait_for_the_tasks_or_leave_workers(tmp_path):
     assert left == [], f"worker processes left behind: {left}"
 
 
-@pytest.mark.parametrize("how", [signal.SIGKILL, signal.SIGTERM])
-def test_workers_do_not_outlive_a_parent_that_was_killed(tmp_path, how):
+# By name: this module is collected on Windows too (and then skipped), and
+# signal.SIGKILL does not exist there.
+@pytest.mark.parametrize("signal_name", ["SIGKILL", "SIGTERM"])
+def test_workers_do_not_outlive_a_parent_that_was_killed(tmp_path, signal_name):
     """#176 W1. A real ``@cluster`` loop in a real process that is then
     killed. Its workers used to finish their chunks -- every remaining
     iteration ran, for nobody. Each iteration leaves a marker file when it
     starts, so "kept computing" is something that can be counted."""
+    how = getattr(signal, signal_name)
     markers = tmp_path / "markers"
     markers.mkdir()
     script = tmp_path / "driver.py"

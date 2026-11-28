@@ -50,23 +50,28 @@ def get_password_gui(prompt: str) -> Optional[str]:
         prompt: Password prompt message
 
     Returns:
-        Password string or None if cancelled
+        Password string, or None if cancelled or if no dialog can be shown
+        (tkinter missing, or no display for it to open on)
     """
     try:
         import tkinter as tk
         from tkinter import simpledialog
-
-        root = tk.Tk()
-        root.withdraw()  # Hide main window
-        root.attributes("-topmost", True)  # Bring to front
-
-        password = simpledialog.askstring("Cluster Authentication", prompt, show="*")
-        root.destroy()
-        return password
-
     except ImportError:
-        logger.debug("tkinter not available, trying ipywidgets fallback")
-        return get_password_widget(prompt)
+        logger.debug("tkinter not available")
+        return None
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        # Installed, but nothing to draw on: a kernel on a headless machine.
+        logger.debug("tkinter cannot open a window: %s", error)
+        return None
+    root.withdraw()  # Hide main window
+    root.attributes("-topmost", True)  # Bring to front
+
+    password = simpledialog.askstring("Cluster Authentication", prompt, show="*")
+    root.destroy()
+    return password
 
 
 def get_password_widget(prompt: str) -> Optional[str]:

@@ -2317,7 +2317,20 @@ _SAME_INSTRUCTION = {"LOAD_METHOD": "LOAD_ATTR", "CALL_METHOD": "CALL_FUNCTION"}
 _JUMPS = frozenset(dis.hasjrel) | frozenset(dis.hasjabs)
 
 
-def _instructions(code: types.CodeType) -> List[Tuple[str, Any]]:
+def _without_definition_site(value: Any, prefix: str) -> Any:
+    """``value``, minus ``prefix`` when it is a qualified name starting there.
+
+    Before Python 3.11 a function stores the qualified name of every function
+    made inside it as a constant (``outer.<locals>.f.<locals>.<genexpr>``).
+    That name starts with wherever the function was defined, which a copy
+    compiled on its own cannot share, so it is compared by what follows.
+    """
+    if prefix and isinstance(value, str) and value.startswith(prefix):
+        return ("qualified name", value[len(prefix) :])
+    return value
+
+
+def _instructions(code: types.CodeType, prefix: str = "") -> List[Tuple[str, Any]]:
     """What ``code`` does, as a list that ignores where its source lines fall.
 
     Bytecode is not a pure function of the syntax tree: the compiler picks
@@ -2331,7 +2344,7 @@ def _instructions(code: types.CodeType) -> List[Tuple[str, Any]]:
         name = _SAME_INSTRUCTION.get(instruction.opname, instruction.opname)
         if name in _LAYOUT_ONLY:
             continue
-        value: Any = instruction.argval
+        value: Any = _without_definition_site(instruction.argval, prefix)
         if instruction.opcode in _JUMPS or isinstance(value, types.CodeType):
             value = None
         elif not isinstance(value, (str, int, float, bytes, type(None), tuple)):
@@ -2340,20 +2353,34 @@ def _instructions(code: types.CodeType) -> List[Tuple[str, Any]]:
     return result
 
 
-def _same_code(ours: types.CodeType, theirs: types.CodeType) -> bool:
-    """Whether two code objects are the same program, wherever they came from."""
+def _same_code(
+    ours: types.CodeType,
+    theirs: types.CodeType,
+    qualnames: Tuple[str, str] = ("", ""),
+) -> bool:
+    """Whether two code objects are the same program, wherever they came from.
+
+    ``qualnames`` is the qualified name of each side's function; see
+    ``_without_definition_site``.
+    """
+    mine_prefix, other_prefix = (
+        f"{name}.<locals>." if name else "" for name in qualnames
+    )
     for attribute in ("co_names", "co_varnames", "co_freevars"):
         if getattr(ours, attribute) != getattr(theirs, attribute):
             return False
-    if _instructions(ours) != _instructions(theirs):
+    if _instructions(ours, mine_prefix) != _instructions(theirs, other_prefix):
         return False
     if len(ours.co_consts) != len(theirs.co_consts):
         return False
     for mine, other in zip(ours.co_consts, theirs.co_consts):
         if isinstance(mine, types.CodeType) and isinstance(other, types.CodeType):
-            if not _same_code(mine, other):
+            if not _same_code(mine, other, qualnames):
                 return False
-        elif type(mine) is not type(other) or mine != other:
+            continue
+        mine = _without_definition_site(mine, mine_prefix)
+        other = _without_definition_site(other, other_prefix)
+        if type(mine) is not type(other) or mine != other:
             return False
     return True
 
@@ -2406,7 +2433,10 @@ def _compiles_to(node: ast.FunctionDef, func: Callable) -> bool:
     while pending:
         candidate = pending.pop()
         if candidate.co_name == node.name and candidate is not compiled:
-            return _same_code(candidate, code)
+            alone_qualname = (
+                f"{_P}outer.<locals>.{node.name}" if code.co_freevars else node.name
+            )
+            return _same_code(candidate, code, (alone_qualname, func.__qualname__))
         pending.extend(c for c in candidate.co_consts if isinstance(c, types.CodeType))
     return False
 
