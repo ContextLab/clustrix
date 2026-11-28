@@ -1322,6 +1322,8 @@ def _distribution_records() -> Dict[str, Dict[str, Any]]:
     editable install plus the ``.egg-info`` in the source tree it points at.
     The unreproducible reading of a name wins, so an editable install cannot
     be laundered into a plain pin by whichever copy is enumerated last.
+    Between two plain installs of one name, the first on ``sys.path`` wins,
+    because that is the one ``import`` loads; the other is shadowed.
 
     Returns:
         Canonical name -> ``{"name", "version", "reason", "dist"}``, where
@@ -1382,7 +1384,13 @@ def _distribution_records() -> Dict[str, Dict[str, Any]]:
         }
         canonical = _canonical_package_name(name)
         previous = records.get(canonical)
-        if previous is not None and previous["reason"] and not record["reason"]:
+        # Otherwise the first copy wins: ``distributions()`` walks sys.path in
+        # order, so the first is the one ``import`` loads. A later one is
+        # shadowed -- Colab has numpy 2.x in /usr/local/... and Debian's
+        # numpy 1.26.4 in /usr/lib/python3/dist-packages, and letting the last
+        # copy win pinned 1.26.4, which uv then compiled from source for
+        # Python 3.13.
+        if previous is not None and (previous["reason"] or not record["reason"]):
             continue
         records[canonical] = record
 

@@ -6,6 +6,7 @@ to disk. Nothing is mocked: a test that wants an editable install creates a real
 ``sys.path`` entry at it.
 """
 
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -189,6 +190,27 @@ def test_a_name_found_twice_keeps_its_unreproducible_reading(fake_site, tmp_path
         assert "twicepkg" not in get_environment_requirements()
     finally:
         sys.path.remove(str(source_tree))
+
+
+def test_a_shadowed_copy_does_not_set_the_pin(fake_site, tmp_path):
+    """Two plain installs of one name: the pin is the copy ``import`` loads.
+
+    This is Colab: numpy 2.x in /usr/local/lib/python3.X/dist-packages, first
+    on sys.path, and Debian's numpy 1.26.4 in /usr/lib/python3/dist-packages,
+    later. Pinning the shadowed 1.26.4 made the worker compile it from source.
+    """
+    write_distribution(fake_site, "shadowpkg", "2.4.6")
+    shadowed_site = tmp_path / "shadowed_site"
+    shadowed_site.mkdir()
+    write_distribution(shadowed_site, "shadowpkg", "1.26.4")
+    sys.path.append(str(shadowed_site))
+    try:
+        assert importlib.metadata.version("shadowpkg") == "2.4.6"
+        print("pinned:", get_environment_requirements().get("shadowpkg"))
+        assert get_environment_requirements()["shadowpkg"] == "2.4.6"
+        assert _distribution_records()["shadowpkg"]["version"] == "2.4.6"
+    finally:
+        sys.path.remove(str(shadowed_site))
 
 
 def test_clustrix_is_never_replicated():
