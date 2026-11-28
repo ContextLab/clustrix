@@ -25,8 +25,8 @@ Loop parallelisation
   ``try``. At most one loop per function is divided.
 * A loop is not divided when an iteration uses a value from the previous
   one, contains ``break`` or ``return``, assigns a name that is used after
-  the loop, writes a global, or draws from the unseeded global ``random`` or
-  NumPy generator. :func:`clustrix.explain` names the line and the reason.
+  the loop, changes something the function did not create, or uses the
+  global ``random`` or NumPy generator at all (seeding it included). :func:`clustrix.explain` names the line and the reason.
 * Run-time checks catch a shared value being modified and the global random
   state moving, and fall back to the sequential loop.
 * **No check sees state outside the values the loop was handed**: a
@@ -208,7 +208,8 @@ fallback, and you get a clear refusal that names the object:
    it rather than receiving a copy.
 
 **If it does not**, ``_dumps_by_value`` falls back through
-``dill(recurse=True)`` -> ``dill`` -> ``cloudpickle`` -> ``pickle``. The
+``dill(recurse=True)`` -> ``dill`` -> ``cloudpickle``, and raises if all
+three fail. The
 ``recurse=True`` attempt fails on the socket; the plain ``dill.dumps`` attempt
 succeeds *by not capturing the offending global at all*. Submission looks fine
 and the failure surfaces on the worker:
@@ -270,71 +271,12 @@ write its own output to a durable location -- a file on the cluster, a
 database -- and return only a path or a summary.
 
 
-.. _removed-backends:
+Backends that are not supported
+-------------------------------
 
-Backends Clustrix does not support
-----------------------------------
-
-Seven schedulers and cloud providers you might expect to find are absent. If
-you came here looking for one of them, this is the list, and each row links to
-the issue tracking its arrival.
-
-The gate for admitting any of them is the same gate the four supported backends
-have already passed: a real job, on real hardware, whose result comes back and
-is checked in as evidence under ``docs/evidence/``. Clustrix will not publish a
-backend on the strength of code that compiles. A backend that has never
-completed a job is not a feature with rough edges; it is an untested code path
-with a plausible-looking API in front of it, and the failure mode is that you
-write against it, it appears to submit, and you learn much later that no result
-was ever produced.
-
-Setting ``cluster_type`` to any of these names raises a ``ValueError`` that
-names the backend and its issue, so you find out at configuration time rather
-than three stages into a submission.
-
-=================  =============  ====================================================
-Backend            Issue          What the name would select
-=================  =============  ====================================================
-PBS                `#140`_        ``cluster_type="pbs"`` -- the PBS/Torque scheduler.
-SGE                `#141`_        ``cluster_type="sge"`` -- Sun/Son of Grid Engine.
-Kubernetes         `#142`_        ``cluster_type="kubernetes"``, the ``k8s_*``
-                                  settings, and cluster auto-provisioning.
-AWS                `#143`_        ``provider="aws"`` -- EC2 and EKS.
-GCP                `#144`_        ``provider="gcp"`` -- Google Compute Engine.
-Azure              `#145`_        ``provider="azure"`` -- Azure VMs.
-Lambda Cloud       `#146`_        ``provider="lambda"`` -- Lambda Labs GPU cloud.
-=================  =============  ====================================================
-
-.. _#140: https://github.com/ContextLab/clustrix/issues/140
-.. _#141: https://github.com/ContextLab/clustrix/issues/141
-.. _#142: https://github.com/ContextLab/clustrix/issues/142
-.. _#143: https://github.com/ContextLab/clustrix/issues/143
-.. _#144: https://github.com/ContextLab/clustrix/issues/144
-.. _#145: https://github.com/ContextLab/clustrix/issues/145
-.. _#146: https://github.com/ContextLab/clustrix/issues/146
-
-Two adjacent things are absent for the same reason:
-
-* **A HuggingFace Spaces provider.** Take care with the name: HuggingFace
-  *Jobs* is ``cluster_type="huggingface"``, and that one is supported and
-  verified. Spaces is a different product and Clustrix has no backend for it.
-* **A cost monitoring and cloud pricing API** -- no
-  ``cost_tracking_decorator``, ``get_cost_monitor``, ``start_cost_monitoring``,
-  ``generate_cost_report`` or ``get_pricing_info``. Those priced the cloud VM
-  backends, which are not here to be priced.
-
-What to do instead
-~~~~~~~~~~~~~~~~~~
-
-* **PBS or SGE**: no direct substitute in Clustrix today. Follow `#140`_ /
-  `#141`_. If your site also runs SLURM, ``cluster_type="slurm"`` is verified.
-* **Kubernetes**: no substitute. Follow `#142`_.
-* **A cloud GPU**: ``cluster_type="huggingface"`` submits to HuggingFace Jobs,
-  which runs your function in a container on rented GPUs and is verified end to
-  end. Otherwise, bring up a VM yourself and use ``cluster_type="ssh"``, which
-  is also verified.
-* **Cost estimates**: use your provider's own pricing calculator. Clustrix
-  does not ship one.
+PBS, SGE, Kubernetes and the cloud VM providers are not supported, and naming
+one in ``cluster_type`` raises a ``ValueError``. :ref:`removed-backends` lists
+them with their tracking issues.
 
 
 Windows clients: config and credential files are not permission-restricted
@@ -349,9 +291,8 @@ On Linux and macOS, files that can hold credentials are created with mode
 ``0600`` -- readable and writable by the owner only:
 
 * the config file written by :meth:`ClusterConfig.save_to_file` and
-  ``clustrix.config.save_config`` (with ``include_secrets=True``, or with a
-  secret in ``environment_variables``, this file contains plaintext
-  credentials);
+  ``clustrix.config.save_config`` (with ``include_secrets=True`` this file
+  contains plaintext credentials);
 * ``~/.clustrix/.env``, the credential template and store;
 * the SSH keys and ``~/.ssh/config`` entries clustrix generates.
 
@@ -394,10 +335,9 @@ Smaller sharp edges
 
 * **A failed or timed-out environment build raises.** There is no other
   environment to fall back to.
-* **Local jobs cannot be cancelled.** ``cluster_type="local"`` runs the
-  function *during* ``submit_job``, so by the time you could cancel it, it has
-  finished and its side effects have happened. ``cancel_job`` raises rather
-  than pretending otherwise.
+* **A local call is not a job.** ``ClusterExecutor.submit_job`` refuses
+  ``cluster_type="local"``; a local call runs in the calling process or its
+  loop workers.
 * **An environment directory proves nothing.** Reuse requires the
   ``.clustrix_ready`` marker, written only after the build finished.
 * **A package with no build for the cluster's platform is skipped**, with a
@@ -420,15 +360,13 @@ Smaller sharp edges
   how ``@cluster(cluster_type="local")`` fails: ``cluster_type`` is a
   *configuration* setting, not a decorator keyword, so the decorator warns and
   ignores it. Use ``configure(cluster_type="local")``.
-* **Some recognised** ``@cluster`` **keywords are still ignored by their
-  backend.**
-  ``hf_namespace``, ``hf_token``, ``hf_username`` and ``key_file`` are
-  accepted, but no backend reads them from the decorator. This produces no
-  warning, because the keywords are on the recognised list. Set them through
+* ``hf_namespace``, ``hf_token``, ``hf_username`` **and** ``key_file`` **are
+  configuration, not decorator keywords.** Passed to ``@cluster`` they get
+  the same "no effect" warning as any other unknown keyword. Set them with
   ``clustrix.configure()``.
-* **The first job on a new host is slow.** It builds a Python environment
-  there. In a run against a local test host the first job took 27 seconds and
-  the next one 3.
+* **The first job on a new host is slow.** It downloads uv and a CPython and
+  builds a Python environment there; later jobs with the same requirements
+  reuse it.
 * **Printed output of a remote job is not shown.** It is in the job's log
   files on the cluster.
 

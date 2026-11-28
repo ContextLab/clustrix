@@ -168,179 +168,131 @@ Core Implementation
 Usage Examples
 --------------
 
-Basic Operations
-~~~~~~~~~~~~~~~~
+The blocks without a ``# cluster-required`` first line run against a local
+directory and are executed by ``scripts/check_docs_examples.py``.
 
-Against a real remote cluster, ``config`` would carry ``cluster_host`` and
-credentials (this specific block needs one to run, so it's marked
-accordingly); everything below it runs identically against a local
-directory, and is executed for real against this project's own checkout as
-part of this page's own test suite:
+Results are relative to the directory searched
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``cluster_ls``, ``cluster_find`` and ``cluster_glob`` return names relative
+to the directory they were given, not to the working directory. Join the
+directory back on before passing a name to ``cluster_stat`` or
+``cluster_exists``:
+
+.. code-block:: python
+
+    import os
+
+    from clustrix import cluster_find, cluster_stat
+    from clustrix.config import ClusterConfig
+
+    config = ClusterConfig(cluster_type="local", local_work_dir=".")
+
+    os.makedirs("data/sub", exist_ok=True)
+    for name, text in [("data/a.csv", "x\n1\n"), ("data/sub/b.csv", "x\n2\n3\n")]:
+        with open(name, "w") as handle:
+            handle.write(text)
+
+    found = sorted(cluster_find("*.csv", "data", config))
+    print(found)                                   # ['a.csv', 'sub/b.csv']
+    sizes = {name: cluster_stat(os.path.join("data", name), config).size
+             for name in found}
+    print(sizes)                                   # {'a.csv': 4, 'sub/b.csv': 6}
+
+Against a cluster
+~~~~~~~~~~~~~~~~~
+
+The same calls, given a configuration with a host, run over SFTP:
 
 .. code-block:: python
 
     # cluster-required: needs a real, reachable remote host
-    from clustrix import cluster_ls, cluster_find, cluster_stat
+    import os
+
+    from clustrix import cluster_exists, cluster_glob, cluster_stat
     from clustrix.config import ClusterConfig
 
     config = ClusterConfig(
         cluster_type="slurm",
         cluster_host="cluster.example.edu",
         username="researcher",
-        remote_work_dir="/scratch/project"
+        remote_work_dir="/scratch/project",
     )
 
-    files = cluster_ls("data/", config)
-    csv_files = cluster_find("*.csv", "datasets/", config)
-    file_info = cluster_stat("large_dataset.h5", config)
-    print(f"Size: {file_info.size:,} bytes")
+    csv_files = cluster_glob("*.csv", "datasets", config)
+    if cluster_exists("results/output.json", config):
+        print("results already computed")
+    info = cluster_stat(os.path.join("datasets", csv_files[0]), config)
+    print(f"Size: {info.size:,} bytes")
+
+Choosing inputs before a call
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Look at the filesystem in the calling process, and pass what you found to
+the decorated function. The loop in ``row_counts`` is then divided among
+workers or jobs (``path`` is private to each iteration and ``counts`` is
+only written to), and ``clustrix.explain(row_counts)`` says so:
 
 .. code-block:: python
 
-    from clustrix import cluster_ls, cluster_find, cluster_stat
+    import os
+
+    from clustrix import cluster, cluster_glob
     from clustrix.config import ClusterConfig
 
     config = ClusterConfig(cluster_type="local", local_work_dir=".")
 
-    # List directory contents
-    files = cluster_ls(".", config)
+    @cluster(cores=2)
+    def row_counts(paths):
+        counts = {}
+        for path in paths:
+            with open(path) as handle:
+                counts[path] = sum(1 for _ in handle) - 1
+        return counts
 
-    # Find Python files recursively
-    py_files = cluster_find("*.py", ".", config)
+    paths = [os.path.join("data", name) for name in sorted(cluster_glob("*.csv", "data", config))]
+    print(row_counts(paths))                       # {'data/a.csv': 1}
 
-    # Get file information
-    with open("example.txt", "w") as f:
-        f.write("sample\n")
-    file_info = cluster_stat("example.txt", config)
-    print(f"Size: {file_info.size:,} bytes")
+On ``ssh`` and ``slurm`` the paths passed as arguments are staged for the
+job automatically (:doc:`../input_files`).
 
-Data-Driven Workflows
-~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: python
-
-    from clustrix import cluster, cluster_glob, cluster_stat
-
-    @cluster(cores=8)
-    def process_datasets(config):
-        # Find all data files on the cluster
-        data_files = cluster_glob("*.csv", "input/", config)
-        
-        results = []
-        # This loop is divided among workers or jobs: filename and file_info
-        # are private to an iteration, config is only read, and results is
-        # only appended to. clustrix.explain(process_datasets) prints that.
-        for filename in data_files:
-            # Check file size before processing
-            file_info = cluster_stat(filename, config)
-            if file_info.size > 100_000_000:  # Large files
-                result = process_large_file(filename, config)
-            else:
-                result = process_small_file(filename, config)
-            results.append(result)
-        
-        return results
-
-Local vs Remote Operations
+Patterns, counts and usage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The same function call works against either kind of config -- only the
-config object passed to it changes:
-
 .. code-block:: python
 
-    from clustrix import cluster_ls
-    from clustrix.config import ClusterConfig
-
-    local_config = ClusterConfig(cluster_type="local", local_work_dir=".")
-    local_files = cluster_ls(".", local_config)
-
-.. code-block:: python
-
-    # cluster-required: needs a real, reachable remote host
-    from clustrix import cluster_ls
-    from clustrix.config import ClusterConfig
-
-    remote_config = ClusterConfig(
-        cluster_type="slurm",
-        cluster_host="cluster.example.edu",
-        username="researcher"
-    )
-    remote_files = cluster_ls(".", remote_config)
-
-Pattern Matching
-~~~~~~~~~~~~~~~~
-
-.. code-block:: python
-
-    from clustrix import cluster_find, cluster_glob, cluster_count_files
+    from clustrix import cluster_count_files, cluster_du, cluster_glob
     from clustrix.config import ClusterConfig
 
     config = ClusterConfig(cluster_type="local", local_work_dir=".")
 
-    # Find all Python files
-    py_files = cluster_find("*.py", "clustrix/", config)
+    # Plain globs: brace expansion is a shell feature, so match each
+    # extension separately.
+    tables = cluster_glob("*.csv", "data", config) + cluster_glob("*.json", "data", config)
 
-    # Use glob patterns
-    # Patterns are plain shell globs -- brace expansion is not supported,
-    # so match each extension separately.
-    data_files = (
-        cluster_glob("*.yml", ".", config)
-        + cluster_glob("*.json", ".", config)
-    )
+    print(cluster_count_files("data", "*.csv", config))   # recursive: 2
+    usage = cluster_du("data", config)
+    print(usage.file_count, usage.total_bytes)
 
-    # Count files by type
-    total_files = cluster_count_files(".", "*", config)
-    python_files = cluster_count_files(".", "*.py", config)
-
-Directory Usage Analysis
-~~~~~~~~~~~~~~~~~~~~~~~~
+Missing paths
+~~~~~~~~~~~~~
 
 .. code-block:: python
 
-    from clustrix import cluster_du
-    from clustrix.config import ClusterConfig
-
-    config = ClusterConfig(cluster_type="local", local_work_dir="clustrix")
-
-    # Get directory usage information
-    usage = cluster_du(".", config)
-    print(f"Total size: {usage.total_gb:.2f} GB")
-    print(f"File count: {usage.file_count:,}")
-    if usage.file_count > 0:
-        print(f"Average file size: {usage.total_mb/usage.file_count:.1f} MB")
-
-Error Handling
---------------
-
-.. code-block:: python
-
-    from clustrix import cluster_stat, cluster_exists
+    from clustrix import cluster_exists, cluster_stat
     from clustrix.config import ClusterConfig
 
     config = ClusterConfig(cluster_type="local", local_work_dir=".")
 
     try:
-        file_info = cluster_stat("nonexistent.txt", config)
+        cluster_stat("nonexistent.txt", config)
     except FileNotFoundError:
         print("File does not exist")
 
-    # Safe existence check
-    if cluster_exists("setup.py", config):
-        file_info = cluster_stat("setup.py", config)
-
-Best Practices
---------------
-
-1. **Use config-driven execution**: Pass `ClusterConfig` objects to enable local/remote switching
-2. **Check file existence**: Use `cluster_exists()` before operations that assume file presence
-3. **Handle large directories carefully**: Remote operations on large directories may be slow
-4. **Use appropriate patterns**: Leverage `cluster_find()` and `cluster_glob()` for efficient file discovery
-5. **Cache results**: Store file listings locally when processing many files
+    print(cluster_exists("nonexistent.txt", config))      # False
 
 See Also
 --------
 
-- :doc:`../tutorials/filesystem_tutorial` - worked examples of each call
 - :doc:`config` - Configuration management
 - :doc:`decorator` - Using filesystem utilities with the @cluster decorator

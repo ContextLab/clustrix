@@ -75,9 +75,10 @@ names are staged first (:doc:`input_files`). For remote execution it pickles the
 function *by value* using ``dill(recurse=True)`` with a ``cloudpickle``
 fallback, so closures, nested functions and module-level globals the body
 references all travel with it; the arguments are pickled the same way.
-That payload plus a captured requirements list is uploaded over SFTP, a
-scheduler script is generated for your ``cluster_type``, the job is submitted,
-and Clustrix polls it. On success it downloads ``result.pkl``; on failure it
+That payload plus a captured requirements list is uploaded over SFTP, the
+job's Python environment is built (or reused) under ``remote_work_dir``, a
+job script is generated for your ``cluster_type``, the job is submitted, and
+Clustrix polls it. On success it downloads ``result.pkl``; on failure it
 downloads ``error.pkl`` and re-raises. :doc:`execution_model` describes each
 of those stages in detail.
 
@@ -100,8 +101,10 @@ Clustrix equivalent of a partitioned DataFrame, no lazy graph, no shuffle. The
 unit of work is one Python function call.
 
 **It is not a long-lived cluster runtime.** There is no scheduler daemon, no
-worker pool that stays warm between calls, no actor model, no shared object
-store. Each decorated call is an independent job.
+actor model and no shared object store. On a cluster each call, and each
+piece of a divided loop, is an independent job. Locally, the worker
+subprocesses a divided loop runs in are kept between calls, but they are not
+something your code can address or keep state in.
 
 **It is not a workflow engine.** There are no task dependencies, no DAG, no
 retries-with-backoff policy, no provenance database. If you need "run A, then
@@ -211,8 +214,8 @@ For a one-off, this is fine, and it is what Clustrix does underneath for the
 accumulates, the environment on the far end drifts, and eventually you cannot
 tell whether the number you got came from the code currently in your editor.
 
-Clustrix's version of this is the ``ssh`` cluster type, which is verified
-end to end. It adds serialization of the exact function object you called,
+Clustrix's version of this is the ``ssh`` cluster type
+(:doc:`backends`). It adds serialization of the exact function object you called,
 environment capture, result retrieval, and -- worth calling out -- host key
 verification against your ``known_hosts`` by default, with an unknown key
 rejected rather than silently trusted.
@@ -233,30 +236,14 @@ Do not use it if:
   cluster.** Then the cluster's own tooling, or Dask/Spark, is closer to the
   shape of the problem.
 - **You need stateful workers.** Every remote call starts a fresh process.
-- **You need guaranteed-correct dependency resolution on the remote side.**
-  Clustrix reconstructs an environment from your local requirements. That
-  works well for pure-Python and common scientific stacks, and it can fail for
-  packages with heavy system-level or GPU-driver-specific builds. Pin what
-  matters and check the first job's output.
+- **You need packages the cluster cannot install.** Clustrix rebuilds your
+  environment on the cluster from your installed ``name==version`` pins. A
+  pin that has no build for the cluster's platform is skipped and named in a
+  warning, and a job whose own code imports it is refused
+  (:ref:`two-venv`). Nothing the cluster already has installed is used
+  instead.
 - **You need PBS, SGE, Kubernetes or a cloud VM provider.** None of those is
   currently supported; see :ref:`removed-backends`.
-
-.. _maturity:
-
-Backend maturity
-----------------
-
-Clustrix ships exactly four backends, and each one has been exercised against
-the real thing. ``slurm``, ``ssh`` and ``huggingface`` have each submitted a
-real job to real infrastructure and returned its result; ``local`` runs on
-the calling machine. :ref:`supported-cluster-types` on the front page is the
-authoritative list, and ``cluster_type`` accepts nothing outside it.
-
-PBS, SGE, Kubernetes and the AWS / GCP / Azure / Lambda Cloud VM providers are
-**not supported**. Setting ``cluster_type`` to any of them raises a
-``ValueError`` that names the backend and its tracking issue rather than
-failing somewhere deeper. Each is planned for a future release -- see
-:ref:`removed-backends`.
 
 Where to go next
 ----------------
@@ -264,6 +251,7 @@ Where to go next
 - :doc:`installation` -- install it, including the optional extras.
 - :doc:`quickstart` -- a working result in five minutes, starting with a
   backend that needs no cluster at all.
+- :doc:`backends` -- the four backends and what has been run on each.
 - :doc:`execution_model` -- what actually happens between your call and your
   result.
 - :doc:`configuration` -- every setting, where it can be set, and how

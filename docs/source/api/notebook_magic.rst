@@ -53,7 +53,7 @@ refused. From a real IPython session, with the returned values left out:
 
    In [2]: %clustrix status
    backend      : local
-   resources    : 4 cores, 8GB, 01:00:00
+   resources    : every CPU (12 here), 8GB, 01:00:00
 
    In [3]: %clustrix config nope
    ❌ No profile named 'nope'. Available: HuggingFace Jobs (CPU), HuggingFace Jobs (GPU), Local all cores, Local single-core, SLURM cluster, SSH remote machine
@@ -78,8 +78,18 @@ The widget
 
 There is one widget, :class:`clustrix.ModernClustrixWidget`.
 
+.. image:: ../_static/widget/first-run.png
+   :alt: The widget on first use: the Local single-core profile, Local selected, not applied
+   :width: 640px
+
+The pictures on this page were taken in a real Jupyter Notebook 7 session by
+``scripts/render_widget_screenshots.py``, which presses the widget's own
+buttons; the connection pictures are against the single-node test cluster
+of ``scripts/setup_local_slurm.sh`` (``clx@127.0.0.1:2222``). The widget
+takes its colours from the notebook's theme:
+
 .. image:: ../_static/widget/widget-slurm.png
-   :alt: The configuration widget in JupyterLab's dark theme, SLURM selected
+   :alt: The same form in the dark theme with SLURM selected, which adds the Partition field
    :width: 640px
 
 Three things are kept apart
@@ -123,7 +133,13 @@ Controls
      - One tile per supported backend: Local, SSH, SLURM, Hugging Face. The
        tiles are built from ``clustrix.config.SUPPORTED_CLUSTER_TYPES``.
    * - CPUs per job, Memory per job, Time limit per job
-     - ``default_cores``, ``default_memory``, ``default_time``.
+     - ``default_cores``, ``default_memory``, ``default_time``. On Local,
+       CPUs is the number of worker processes a divided loop uses; ``-1``
+       means every CPU (the "Local all cores" profile). Left empty, the
+       field leaves ``default_cores`` unset, and its placeholder says what
+       that means: every CPU on Local, 4 for each SSH or SLURM job. A number
+       typed there is applied as given, so a Local profile applied with 4
+       uses 4 workers, not every CPU.
    * - Partition
      - ``default_partition`` (SLURM only).
    * - Host, Port, Username
@@ -201,8 +217,8 @@ in the result console when the second field is left and again on Apply. It
 says the same of a name written twice in the first field, where the last
 line wins.
 
-.. image:: ../_static/widget/widget-advanced.png
-   :alt: The widget with the advanced settings shown
+.. image:: ../_static/widget/advanced.png
+   :alt: The advanced settings expanded under an SSH form that Apply refused as invalid
    :width: 640px
 
 **Export** writes every saved profile to the named file, without
@@ -219,8 +235,15 @@ offered and a **Trust this host** button. Pressing it records exactly that
 key in ``~/.ssh/known_hosts`` and tries again. Check the fingerprint against
 the one your cluster's administrators publish before pressing it.
 
-.. image:: ../_static/widget/widget-unknown-host.png
-   :alt: The widget showing an unknown host's fingerprint and the Trust this host button
+.. image:: ../_static/widget/unknown-host.png
+   :alt: Test connection to an unknown host: the SHA256 fingerprint it offered and the Trust this host button
+   :width: 640px
+
+After **Trust this host** the connection is retried and the console names
+the ``known_hosts`` file the key was recorded in:
+
+.. image:: ../_static/widget/trusted.png
+   :alt: After Trust this host: connected, and the key recorded in known_hosts
    :width: 640px
 
 ``ssh_host_key_policy`` and ``hf_image`` are never applied from a profile.
@@ -314,13 +337,3 @@ container without displaying it.
 .. autofunction:: clustrix.create_modern_cluster_widget
 
 .. autofunction:: clustrix.load_ipython_extension
-
-Removed
--------
-
-``EnhancedClusterConfigWidget``, ``DEFAULT_CONFIGS``,
-``detect_config_files``, ``load_config_from_file``, ``validate_ip_address``,
-``validate_hostname`` and the modules ``clustrix.notebook_magic_widget`` and
-``clustrix.notebook_magic_config`` no longer exist. Use
-``ModernClustrixWidget`` for the form and :func:`clustrix.config.load_config`
-to read a file.

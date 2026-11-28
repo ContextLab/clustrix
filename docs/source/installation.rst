@@ -29,7 +29,10 @@ Requirements
 - **No Python on the remote side.** For ``ssh`` and ``slurm`` Clustrix
   downloads a CPython of your minor version and builds the job's environment
   under ``remote_work_dir``; nothing installed there is used. The machine
-  must be Linux or macOS on x86_64 or arm64, with ``bash`` and ``tar``.
+  must be Linux or macOS on x86_64 or arm64, with ``bash``, ``tar`` and
+  ``sha256sum`` or ``shasum``, and must be able to reach PyPI and the
+  CPython builds uv downloads (uv itself is uploaded from your machine if
+  the host cannot download it). See :ref:`two-venv`.
 - For remote backends: SSH access to the target machine, and the scheduler's
   own client tools (``sbatch``/``squeue``) present *on that machine*. Nothing
   scheduler-specific is needed locally.
@@ -74,15 +77,6 @@ For the interactive configuration widget and the ``%%remote`` magic:
 
 Importing ``clustrix`` registers the magic but deliberately displays nothing.
 Run ``%%remote`` in a cell to show the widget.
-
-Kubernetes and cloud provider extras
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-There are none, and there is nothing to install. Clustrix has no Kubernetes
-backend and no AWS / GCP / Azure / Lambda Cloud VM backend, and no cost
-monitoring or cloud pricing API. Each backend is planned for a future release
-and each has a tracking issue -- see :ref:`removed-backends` for the list and
-the links.
 
 Documentation
 ~~~~~~~~~~~~~
@@ -156,5 +150,6 @@ Next
 ----
 
 - :doc:`quickstart` -- a working result in five minutes.
+- :doc:`backends` -- choosing where functions run.
 - :doc:`introduction` -- what Clustrix is for, and when to reach for
   something else.

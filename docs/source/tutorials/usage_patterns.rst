@@ -120,13 +120,3 @@ local or remote.
 
     host, pid = where()
     assert (host, pid) == (socket.gethostname(), os.getpid())  # local: same process
-
-If you were looking for Kubernetes, PBS, SGE or a cloud VM
-----------------------------------------------------------
-
-Clustrix has no backend for them; ``cluster_type`` accepts ``local``, ``ssh``,
-``slurm`` and ``huggingface``, and anything else raises ``ValueError`` when it
-is configured. :ref:`removed-backends` lists the tracking issues. In the
-meantime: a VM you start yourself is reachable with ``cluster_type="ssh"``
-(:doc:`03_ssh_cluster`), and rented GPUs are available through Hugging Face
-Jobs (:doc:`07_huggingface_jobs`).

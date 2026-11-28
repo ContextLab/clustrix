@@ -145,8 +145,9 @@ With logging at ``INFO`` each input is reported with what was done and why:
    INFO clustrix.auto_stage: Input /shared/project/data/table.csv (8 B): in place (the cluster has it at the same path: same size and sha256)
    INFO clustrix.auto_stage: Input /home/researcher/project/data/in.csv (8 B): uploaded as /home/clx/clustrix/data/2d75b0345428fe7c99e2/in.csv (not readable at that path on the cluster)
 
-Comparing in place hashes the whole file on both sides, however large. It
-is done once per input per Python session: a second call does not hash
+Comparing in place hashes the whole input on both sides up to 256 MB, and
+the sampled blocks described above beyond that. It is done once per input
+per Python session: a second call does not hash
 again unless the local file's size or modification time changed. A copy
 changed *on the cluster* between two calls of one session is therefore not
 noticed.
@@ -156,9 +157,9 @@ The copies are private and read-only
 
 ``<remote_work_dir>/data`` is mode ``0700``, each copy inside it ``0500``
 and each file ``0400``, whatever the cluster's umask: a file that only you
-can read here is not readable by other accounts there. A store created by
-an earlier version with open permissions is closed the next time a call
-stages something.
+can read here is not readable by other accounts there. A store whose
+permissions are wider than that is closed the next time a call stages
+something.
 
 Because a copy is read-only, **a job cannot write to a path that was
 staged**. That matters when an existing *output* file is among the
@@ -375,5 +376,4 @@ and delete.
    Build the package with force_local=True so that its contents travel with
    the job."). On those backends, let large files be staged automatically,
    or put them on the cluster's filesystem yourself. That error was read from
-   the source; the path that raises it was not executed in this documentation
-   build, which has no HuggingFace token.
+   the source; the path that raises it was not run for this page.

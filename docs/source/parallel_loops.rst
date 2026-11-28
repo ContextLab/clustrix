@@ -233,8 +233,9 @@ Where the pieces run
        in which case it runs in the caller. If one job fails, the jobs after
        it are cancelled and the error is raised.
    * - ``huggingface``
-     - Same as ``ssh``/``slurm``: one HuggingFace job per piece. Not executed
-       in this documentation build.
+     - Same as ``ssh``/``slurm``: one HuggingFace job per piece. A divided
+       loop is not among the cases that were run on HuggingFace Jobs
+       (:ref:`backend-evidence`).
 
 ``cores=-1`` with ``cluster_type="slurm"`` raises ``ValueError``: a scheduler
 has to be asked for a number.
@@ -265,8 +266,9 @@ Local behaviour in more detail
   exits within about a second, in the middle of whatever iteration it was
   running: a file that iteration was writing is left as it is, and a
   process the iteration itself started is not stopped.
-* The loop's iterable is turned into a list before it is divided, so a
-  generator is consumed completely first.
+* The loop's items are listed before it is divided only when they come from
+  a container or an iterator that merely walks one; a generator runs the
+  loop in order (see `What is checked while the loop runs`_).
 
 On SLURM
 ~~~~~~~~
@@ -470,6 +472,8 @@ succeed after an earlier one changed some hidden state raises in a worker
 where a direct call would have returned; the exception carries a note saying
 the loop was divided, and ``parallel=False`` is the fix.
 
+.. _parallel-loops-gpus:
+
 GPUs
 ----
 
@@ -611,11 +615,8 @@ Not available
 * SLURM job arrays.
 * ``auto_gpu_parallel``. It is accepted, warns, and does nothing. What
   ``gpus=N`` has and has not been run on is in the warning above.
-* The keyword protocol of earlier releases (a function accepting
-  ``_chunk_range_<var>`` or ``_parallel_<var>`` and returning a list of
-  per-chunk results) and the module ``clustrix.loop_analysis``. Both were
-  removed; a function written for that protocol now receives no such
-  keywords.
+* Division of a loop inside a helper function, or nested under ``if``,
+  ``with`` or ``try``.
 
 See also
 --------

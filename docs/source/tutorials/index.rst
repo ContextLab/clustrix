@@ -39,17 +39,17 @@ about Clustrix.
 7. :doc:`07_huggingface_jobs` -- Hugging Face Jobs: token, namespace,
    hardware, billing.
 
-Two shorter pages sit beside them:
+A shorter page sits beside them:
 
 .. toctree::
    :maxdepth: 1
 
    usage_patterns
-   filesystem_tutorial
 
 - :doc:`usage_patterns` -- how to lay out code that uses ``@cluster``.
-- :doc:`filesystem_tutorial` -- the read-only ``cluster_*`` helpers for
-  looking at files on a cluster.
+
+The read-only ``cluster_*`` helpers for looking at files on a cluster are
+described, with examples, in :doc:`../api/filesystem`.
 
 To run a tutorial yourself, download the ``.ipynb`` from
 ``docs/source/tutorials/`` in the repository and replace the host, user and

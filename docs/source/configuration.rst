@@ -9,8 +9,8 @@ the fields on that dataclass: what each one actually does, what its real
 default is, and -- for the ones that read like settings but change nothing --
 that it is inert.
 
-Defaults quoted here were read out of the dataclass rather than out of an
-older version of this document, and the field list was checked the same way.
+Defaults quoted here were read out of the dataclass, and the field list was
+checked the same way.
 Concretely, every name returned by ``dataclasses.fields(ClusterConfig)``
 appears somewhere below, either with an effect or in the table of fields that
 have none.
@@ -38,20 +38,20 @@ one-time search of these paths, in order, stopping at the first that exists:
 ``<config dir>`` is ``~/.clustrix``, unless ``CLUSTRIX_CONFIG_DIR`` is set, in
 which case it is that (expanded).
 
-The search used to run at import, which meant importing the library read your
-home directory and your working directory before you had asked it for
-anything, and an unreadable ``~/.clustrix`` made ``import clustrix`` raise
-``PermissionError``. It is deferred so that neither happens. The singleton
-itself is still built at import; only the file read moved.
+The search is deferred so that importing the library reads neither your home
+directory nor your working directory before you have asked it for anything,
+and an unreadable ``~/.clustrix`` cannot make ``import clustrix`` raise
+``PermissionError``. The singleton itself is built at import; only the file
+read waits.
 
 A candidate that **cannot be examined at all** -- an unreadable directory, a
 dead automount -- is logged at ``WARNING`` and the search moves on to the next
 one.
 
 A candidate that **is found and then fails to load** -- malformed YAML, a
-misspelled setting -- raises ``clustrix.config.ConfigFileError``. It used to be
-skipped in silence, which left the process running on built-in defaults while
-you believed your file was in force; a ``cluster_host`` that never took effect
+misspelled setting -- raises ``clustrix.config.ConfigFileError``. It is not
+skipped: skipping it would leave the process running on built-in defaults
+while you believed your file was in force; a ``cluster_host`` that never took effect
 means the job runs somewhere other than where you said. Fix the file, move it
 aside, or call ``clustrix.config.load_config(path)`` with a different one --
 an explicit load replaces the configuration and supersedes the search.
@@ -184,12 +184,11 @@ automatically, at first use. Changing directory afterwards does not reload it.
    keep is kept, along with the reason it is not handed your credential.
    Deleting the profile and starting a new process is what clears it.
 
-   **Upgrading from a version that did not record this.** A profile store
-   written before clustrix recorded provenance says nothing about where its
-   profiles came from, and clustrix does not guess. It used to: it worked out
-   the source from where the store now sat, which is ``~/.clustrix``, which
-   is trusted -- so the rule above protected nobody whose store had already
-   been written into. Silence now fails closed.
+   **A profile with no recorded source.** A profile store that says nothing
+   about where a profile came from is not trusted for it, and clustrix does
+   not guess: working the source out from where the store sits would give
+   ``~/.clustrix``, which is trusted, and so would protect nobody whose
+   store had already been written into. Silence fails closed.
 
    What you see the first time you open such a store is a warning naming the
    profiles concerned, and, if you go on to use one with a stored credential
@@ -280,15 +279,19 @@ starts from it. See :doc:`cli`.
    ValueError: bad.yml contains unknown setting(s): cleanup_remote_files
    (did you mean cleanup_on_success?)
 
-**Per call.** Five settings can be overridden on the decorator: ``cores``,
-``memory``, ``time``, ``partition`` and ``environment``. Everything else is
-configuration-only, with the exception of the pass-through extras listed under
-:ref:`decorator-extras`. The removed ``queue`` spelling now arrives as an
-unrecognized extra and produces a warning; use ``partition`` for SLURM.
+**Per call.** The decorator takes ``cores``, ``memory``, ``time``,
+``partition``, ``gpus``, ``parallel`` and ``async_submit``, and four extras:
+``hf_flavor`` and ``hf_timeout`` (:ref:`decorator-extras`), ``data`` and
+``no_data`` (:doc:`input_files`). ``cores``, ``memory``, ``time`` and
+``partition`` override ``default_cores``, ``default_memory``,
+``default_time`` and ``default_partition``; ``parallel`` overrides
+``auto_parallel``. Any other keyword -- ``cluster_type``, ``queue``,
+``hf_token`` or ``key_file`` among them -- is reported as having no effect;
+``environment=`` raises. See :doc:`api/decorator`.
 
 **Effective precedence**
 
-1. ``@cluster(...)`` arguments (the five above, plus the extras).
+1. ``@cluster(...)`` arguments.
 2. ``clustrix.configure()`` / direct attribute assignment.
 3. The configuration file found by the first-use search.
 4. Dataclass defaults.
@@ -376,14 +379,14 @@ Choosing a backend
    * - ``cluster_type``
      - ``"local"``
      - One of ``local``, ``ssh``, ``slurm``, ``huggingface``
-       (``SUPPORTED_CLUSTER_TYPES``). Anything else raises a ``ValueError``
+       (``SUPPORTED_CLUSTER_TYPES``; see :doc:`backends`). Anything else raises a ``ValueError``
        that names the supported set. The default runs on this machine. A
        ``cluster_host`` given without a ``cluster_type`` -- in
        ``configure()``, a ``ClusterConfig`` or a file -- is refused, because
        the host would be ignored: say ``ssh`` or ``slurm``. (Before 0.2.0
        the default was ``slurm``.) An ``ssh`` or ``slurm`` configuration
-       with no host still runs locally -- see :ref:`execution-model`. PBS, SGE, Kubernetes and the cloud VM providers
-       are not supported; see :ref:`removed-backends`. This is a
+       with no host still runs locally -- see :ref:`execution-model`. PBS,
+       SGE, Kubernetes and the cloud VM providers are not supported; see :ref:`removed-backends`. This is a
        *configuration* setting and not a ``@cluster`` keyword: passing
        ``@cluster(cluster_type=...)`` warns and has no effect.
    * - ``cluster_host``
@@ -598,15 +601,6 @@ Paths and the remote environment
      - ``[]``
      - Raw shell lines emitted before execution. Not validated, not quoted.
 
-``conda_env_name``, ``python_executable``, ``package_manager`` and
-``use_two_venv`` are not fields. Each chose something on the cluster to run a
-job with, or a way to build there, and clustrix now always builds the
-environment itself (:ref:`two-venv`). ``configure(<name>=...)`` and a
-configuration file that sets one raise ``ValueError`` naming the setting, and
-``ClusterConfig(<name>=...)`` raises ``TypeError``. A file or profile saved by
-an earlier version, which holds all four at their old defaults (``None``,
-``"python"``, ``"pip"``, ``True``), loads; the four keys are dropped.
-
 .. code-block:: python
 
    import clustrix
@@ -661,9 +655,6 @@ Execution behaviour
      - ``rm -rf`` the remote job directory after a successful collection. A
        **failed** job's directory is always kept. Staged input data is not
        touched.
-   * - ``prefer_local_parallel``
-     - ``False``
-     - Run on this machine even when a ``cluster_host`` is configured.
 
 .. _decorator-extras:
 
@@ -703,11 +694,11 @@ HuggingFace Jobs (``cluster_type="huggingface"``)
      - ``None`` -> ``"30m"``
      - Job timeout. Per-call override: ``@cluster(hf_timeout="2h")``.
 
-Per-call overrides that are actually read: ``hf_flavor`` and
-``hf_timeout``. ``@cluster`` also accepts ``hf_namespace``, ``hf_token`` and
-``hf_username``, but ``HFJobsManager`` resolves all three from the
-configuration (and, for the token, from ``HF_TOKEN`` or the ``hf auth login``
-cache), so passing them per call has no effect on this backend.
+Two of these can be overridden per call: ``@cluster(hf_flavor=...)`` and
+``@cluster(hf_timeout=...)``. ``hf_namespace``, ``hf_token`` and
+``hf_username`` are read only from the configuration (and, for the token,
+from ``HF_TOKEN`` or the ``hf auth login`` cache); passed to ``@cluster``
+they are reported as having no effect.
 
 .. code-block:: python
 
@@ -854,7 +845,7 @@ A worked configuration
        default_time="04:00:00",
        default_partition="compute",
        module_loads=["cuda/12.1"],
-       environment_variables={"OMP_NUM_THREADS": "8"},
+       plain_environment_variables=["OMP_NUM_THREADS=8"],
        excluded_packages=["tensorflow-macos", "tensorflow-metal"],
        cluster_packages=["torch==2.1.0"],
        job_poll_interval=15,
@@ -884,8 +875,8 @@ working directory -- along with the credential restriction described above:
    default_partition: compute
    module_loads:
      - cuda/12.1
-   environment_variables:
-     OMP_NUM_THREADS: "8"
+   plain_environment_variables:
+     - OMP_NUM_THREADS=8
    excluded_packages:
      - tensorflow-macos
      - tensorflow-metal

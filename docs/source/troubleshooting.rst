@@ -136,11 +136,15 @@ Your function reaches into a package that exists only on your machine -- an
 editable install, a git checkout, a bare source tree. The message names the
 package and how it was installed. :doc:`limitations` lists the workarounds.
 
-**"The remote system has Python 3.x, but this session runs Python 3.y."**
+**"Failed to setup two-venv environment. The build script (...) ended with: ..."**
 
-Refused at submit time on purpose. dill embeds CPython bytecode, so a
-minor-version mismatch produces ``unknown opcode`` at run time -- a far more
-confusing failure than this one.
+The environment build on the cluster failed; the message carries the build's
+output. The build needs a supported platform (Linux or macOS, x86_64 or
+arm64), ``bash``, ``tar``, ``sha256sum`` or ``shasum``, and network access to
+PyPI and the CPython downloads. The script is ``clustrix_env_setup.sh`` in
+the job directory, and the environments are under
+``<remote_work_dir>/envs/<key>/``; see :ref:`two-venv`. A pin that could not
+be installed is listed in ``<key>/.clustrix_skipped``.
 
 **Exit 127, no other output**
 
@@ -214,10 +218,10 @@ When the answer looks wrong rather than missing
   result depends on such state, use ``@cluster(parallel=False)``. See
   :ref:`parallel-loops-unseen`.
 - Passing a keyword to ``@cluster`` that it does not recognise is accepted and
-  **ignored**, with a warning. ``hf_namespace``, ``hf_token``,
-  ``hf_username`` and ``key_file`` are accepted without a warning and are
-  also not read from the decorator. If a setting seems not to apply, check
-  :doc:`configuration` for whether it is read at all.
+  **ignored**, with a warning -- ``cluster_type``, ``hf_token`` and
+  ``key_file`` included, which are configuration settings. If a setting
+  seems not to apply, check :doc:`configuration` for whether it is read at
+  all.
 
 Getting help
 ------------

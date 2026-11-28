@@ -190,26 +190,17 @@ setting.
 Which backend?
 --------------
 
-+----------------------------------------+---------------------------+
-| Situation                              | ``cluster_type``          |
-+========================================+===========================+
-| Writing and debugging; one machine     | ``local``                 |
-+----------------------------------------+---------------------------+
-| A cluster with a SLURM scheduler       | ``slurm``                 |
-+----------------------------------------+---------------------------+
-| One lab machine or rented server       | ``ssh``                   |
-+----------------------------------------+---------------------------+
-| No machine of your own                 | ``huggingface``           |
-+----------------------------------------+---------------------------+
-
-Those four are the only values accepted. ``pbs``, ``sge``, ``kubernetes`` and
-the cloud VM providers are not supported, and naming one raises a
-``ValueError`` that points at its tracking issue; see :ref:`removed-backends`.
+``local`` for writing and debugging, ``ssh`` for one machine you can log in
+to, ``slurm`` for a cluster with a SLURM scheduler, ``huggingface`` when you
+have no machine of your own. Those four are the only values accepted;
+:doc:`backends` describes each, what has been run on it, and the backends
+that are not supported.
 
 Where to go next
 ----------------
 
 - :doc:`tutorials/index` -- the seven tutorials, in order.
+- :doc:`backends` -- the four backends.
 - :doc:`introduction` -- what Clustrix is for, and when to use something else.
 - :doc:`configuration` -- every setting and where it can be set.
 - :doc:`troubleshooting` -- when something goes wrong.

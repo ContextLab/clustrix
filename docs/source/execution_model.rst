@@ -25,7 +25,10 @@ Decoration time versus call time
 At import time, ``@cluster(...)`` builds a wrapper with ``functools.wraps`` and
 attaches the raw (un-defaulted) arguments to it as ``_cluster_config``. It does
 **not** read the configuration, does not contact a cluster, does not serialize
-anything, and does not inspect your function's source.
+anything, and does not inspect your function's source. The only checks made
+then are on the arguments themselves: a ``cores`` that is not a positive
+integer or ``-1``, and the removed ``environment=`` keyword, raise
+``ValueError``.
 
 .. code-block:: python
 
@@ -44,7 +47,7 @@ everything you left out:
 
    {'cores': 8, 'memory': '16GB', 'time': None, 'partition': None,
     'gpus': None, 'parallel': None, 'auto_gpu_parallel': None,
-    'environment': None, 'async_submit': None}
+    'async_submit': None}
 
 The consequence is that **configuration order does not matter**. Decorating
 before ``clustrix.configure()`` is fine; the wrapper calls ``get_config()`` on
@@ -58,8 +61,7 @@ ignored option is worse than a rejected one:
 .. code-block:: text
 
    WARNING clustrix.decorator: @cluster received unrecognised option(s) gpu_type;
-   they have no effect. Recognised extras: data, hf_flavor, hf_namespace,
-   hf_timeout, hf_token, hf_username, key_file, no_data
+   they have no effect. Recognised extras: data, hf_flavor, hf_timeout, no_data
 
 The authoritative list is ``passthrough_params`` plus ``INPUT_DATA_OPTIONS``
 in ``clustrix/decorator.py``; the warning prints it sorted.
@@ -87,17 +89,15 @@ The order of operations on a call
 11. Clean up the remote job directory if the job succeeded and
     ``cleanup_on_success`` is set.
 
-The section headings below keep their older step numbers.
 
 Steps 7--10 differ per backend; see :ref:`per-backend-divergence`.
 
 
-Step 2: resource resolution
----------------------------
+Resource resolution
+-------------------
 
-Each of ``cores``, ``memory``, ``time``, ``partition`` and ``environment``
-falls back to a configuration default when the decorator left
-it as ``None``:
+Each of ``cores``, ``memory``, ``time`` and ``partition`` falls back to a
+configuration default when the decorator left it as ``None``:
 
 ===============  =============================
 Decorator arg    Config fallback
@@ -139,8 +139,8 @@ Memory strings are rewritten per scheduler by ``normalize_memory``:
    print(normalize_memory("8GB", "slurm"))  # SLURM wants 8G
 
 
-Step 3: local or remote
------------------------
+Local or remote
+---------------
 
 ``_choose_execution_mode`` answers this, in this order:
 
@@ -179,23 +179,26 @@ The pool is shared by the whole process, but each job runs under the
 configuration that was live when it was submitted, so a ``load_config`` or
 ``configure`` between two async calls applies to the second.
 
-Step 6: serialization
----------------------
+Serialization
+-------------
 
 ``serialize_function(func, args, kwargs)`` produces a plain dict. This is the
 payload every backend receives:
 
 .. code-block:: text
 
-   function:        <198 bytes>          # the function, by value
-   function_source: None                 # inspect.getsource(func), or None
-   args:            <16 bytes>
-   kwargs:          <21 bytes>
-   requirements:    <559 packages>       # name -> version of your environment
-   func_info:       {'name': 'demo', 'module': '__main__', 'file': None,
-                     'source': None}
-   python_version:  '3.9.13 (main, Aug 25 2022, 18:24:45) \n[Clang 12.0.0 ]'
-   working_directory: '/path/where/you/called/it'
+   function:               <213 bytes>       # the function, by value
+   function_source:        None              # inspect.getsource(func), or None
+   args:                   <16 bytes>
+   kwargs:                 <21 bytes>
+   local_modules:          None              # project modules imported in a body
+   requirements:           <130 packages>    # name -> version of your environment
+   required_packages:      {...}             # what the payload itself imports
+   imported_distributions: ['dill']
+   func_info:              {'name': 'demo', 'job_name': 'demo',
+                            'module': '__main__', 'file': None, 'source': None}
+   python_version:         '3.12.11 (main, Oct  7 2025, 15:53:48) [Clang 20.1.4 ]'
+   working_directory:      '/path/where/you/called/it'
 
 ``function``, ``args`` and ``kwargs`` all go through the same private helper,
 ``_dumps_by_value``. Arguments get the same treatment as the function on
@@ -243,7 +246,10 @@ How ``_dumps_by_value`` chooses a serializer
 
 4. If there are no project-local modules, try in order:
    ``dill.dumps(obj, protocol=4, recurse=True)``, then plain ``dill.dumps``,
-   then ``cloudpickle.dumps``, then stdlib ``pickle.dumps``.
+   then ``cloudpickle.dumps``. If all three fail the submission raises
+   ``RuntimeError``; stdlib ``pickle`` is never used, because it stores a
+   function by name and a fresh interpreter has no ``__main__`` to find it
+   in.
 
    ``recurse=True`` is the important one: plain ``dill.dumps(func)`` captures
    closure cells but **not** ``func.__globals__``, so a function that calls a
@@ -266,8 +272,8 @@ See :ref:`limitation-sourceless`.
 
 .. _environment-replication:
 
-Step 6b: environment replication
---------------------------------
+Environment replication
+-----------------------
 
 ``get_environment_requirements()`` reads ``importlib.metadata`` directly -- not
 ``pip freeze``, not ``uv pip freeze``. Those two disagree about the same
@@ -372,8 +378,8 @@ the same environment at the same moment build it once.
 
 .. _two-venv:
 
-Step 7: the two-venv model
---------------------------
+The two-venv model
+------------------
 
 This is the part of Clustrix that is most often misunderstood, so it is worth
 being precise.
@@ -381,8 +387,10 @@ being precise.
 ``setup_two_venv_environment`` builds **two** environments on the cluster:
 
 * **VENV1 -- the serialization environment.** Contains ``dill`` and
-  ``cloudpickle`` and nothing else. Its job is to turn bytes into objects and
-  objects back into bytes.
+  ``cloudpickle`` and nothing else. It never rebuilds your objects: the first
+  program unpacks the envelope and hands the function, argument and module
+  bytes on to VENV2 unchanged, and the last one signs the result bytes VENV2
+  wrote.
 * **VENV2 -- the execution environment.** A mirror of your local environment:
   every ``name==version`` from ``get_environment_requirements()`` (minus
   ``excluded_packages``), plus ``cluster_packages``, plus any
@@ -537,8 +545,8 @@ macOS, x86_64 or arm64) and needs ``bash``, ``tar`` and either ``sha256sum``
 or ``shasum``.
 
 
-Step 7b: the job directory and the signing key
-----------------------------------------------
+The job directory and the signing key
+-------------------------------------
 
 For every SSH-reachable backend, ``_stage_job_directory`` does this:
 
@@ -560,8 +568,8 @@ For every SSH-reachable backend, ``_stage_job_directory`` does this:
    ``function_data.pkl``.
 
 
-Step 7c: the job script
------------------------
+The job script
+--------------
 
 ``create_job_script`` dispatches on cluster type to ``_create_slurm_script``
 and ``_create_ssh_script``. Anything else raises
@@ -657,8 +665,8 @@ variable, so your function -- and everything it imports -- never sees the
 secret it would need to forge a result.
 
 
-Steps 8--9: polling, verification, and the result
--------------------------------------------------
+Polling, verification, and the result
+-------------------------------------
 
 ``wait_for_result`` polls ``check_job_status`` until the status is
 ``completed`` or ``failed``. The first check is one second after submission
@@ -766,7 +774,7 @@ Per-backend divergence
 ===================  ==================================================================
 Backend              How the flow differs
 ===================  ==================================================================
-``local``            Never submitted: it is Step 3's local route. No SSH, no job
+``local``            Never submitted: it is the local route above. No SSH, no job
                      script, no venvs, no HMAC.
                      ``ClusterExecutor.submit_job`` refuses ``cluster_type="local"``
                      with ``ValueError``.
@@ -787,10 +795,8 @@ Backend              How the flow differs
                      outcome, not a failed job.
 ===================  ==================================================================
 
-``pbs``, ``sge``, ``kubernetes`` and the ``provider="aws"|"gcp"|"azure"|"lambda"``
-cloud VM path are **not in this table and not supported**. Clustrix has no
-dispatch for them; naming one raises a ``ValueError``. Each is planned for a
-future release; see :ref:`removed-backends` for the tracking issues.
+No other ``cluster_type`` is accepted; :ref:`removed-backends` lists the
+ones that are not supported.
 
 Two things every backend does share: the payload produced by
 ``serialize_function``, and the rule that results are dill-serialized and
@@ -803,13 +809,15 @@ Failure modes, stage by stage
 =========================  =======================================================
 Stage                      What you see when it goes wrong
 =========================  =======================================================
-Decoration                 Nothing. Errors cannot occur here.
+Decoration                 ``ValueError`` for an unusable ``cores`` or for
+                           ``environment=``. Nothing else is checked.
 Resource resolution        ``WARNING ... unrecognised option(s) X``; the option is
                            ignored.
 Serialization              ``RuntimeError: Cannot serialize this job: ...`` naming
                            the offending object, **or** (no project-local module
-                           involved) a silent fallback to a payload missing that
-                           global, which fails remotely with ``NameError``.
+                           involved) a payload from plain ``dill`` that is
+                           missing an unpicklable global, which fails remotely
+                           with ``NameError``.
 Environment scan           ``RuntimeError: This function uses package(s) that
                            cannot be installed on the cluster: ...``
 SSH connection             ``ValueError: cluster_host must be specified for

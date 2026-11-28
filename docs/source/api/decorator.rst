@@ -26,6 +26,13 @@ Parameters
        ``default_time``.
    * - ``partition``
      - SLURM partition. Default: ``default_partition``.
+   * - ``gpus``
+     - GPUs per job (per piece of a divided loop). SLURM:
+       ``--gres=gpu:N``. ``ssh`` and local: checked against the devices
+       the machine has, and each piece of a divided loop gets its own
+       through ``CUDA_VISIBLE_DEVICES``. HuggingFace: no effect, with a
+       warning. See :ref:`parallel-loops-gpus`, including what has not been
+       run.
    * - ``parallel``
      - ``False`` runs the function as one unit; ``True`` or unset divides a
        loop when one qualifies. Default: ``auto_parallel`` (on). See
@@ -42,16 +49,16 @@ Parameters
      - A list of local paths that must not be staged.
    * - ``hf_flavor``, ``hf_timeout``
      - Per-function hardware flavor and time limit for HuggingFace Jobs.
-   * - ``hf_namespace``, ``hf_token``, ``hf_username``, ``key_file``
-     - Accepted without a warning, but **no backend reads them from the
-       decorator**. Set them with :func:`clustrix.configure`.
    * - ``auto_gpu_parallel``
      - No effect. Accepted so that old call sites keep working; passing it
        logs a warning.
 
-Any other keyword is ignored, with a warning that names it. In particular
+``environment=`` raises ``ValueError``: it named an existing conda
+environment, and clustrix now always builds the environment itself. Any other
+keyword is ignored, with a warning that names it. In particular
 ``cluster_type`` is **not** a decorator keyword: the backend is chosen with
-:func:`clustrix.configure`.
+:func:`clustrix.configure`. Nor are ``hf_namespace``, ``hf_token``,
+``hf_username`` or ``key_file``, which are configuration settings.
 
 .. code-block:: python
 
@@ -72,7 +79,7 @@ Any other keyword is ignored, with a warning that names it. In particular
 
 .. code-block:: text
 
-   WARNING clustrix.decorator: @cluster received unrecognised option(s) cluster_type; they have no effect. Recognised extras: data, hf_flavor, hf_namespace, hf_timeout, hf_token, hf_username, key_file, no_data
+   WARNING clustrix.decorator: @cluster received unrecognised option(s) cluster_type; they have no effect. Recognised extras: data, hf_flavor, hf_timeout, no_data
    WARNING clustrix.decorator: @cluster(cores=2) has no effect here: double has no loop that can be split. Locally, cores is the number of worker processes a loop in the function is divided among; with no loop that can be divided, the function runs once, in this process. clustrix.explain(function) says why a loop was not divided.
    42
 
