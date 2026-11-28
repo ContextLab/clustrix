@@ -46,6 +46,7 @@ from .config import (
     DEFAULT_CLUSTER_TYPE,
     ClusterConfig,
     SUPPORTED_CLUSTER_TYPES,
+    config_document,
     config_source_for_discovered_path,
     configure,
     default_cores_were_given,
@@ -55,7 +56,12 @@ from .config import (
     split_plain_environment_variable,
 )
 from .utils import MEMORY_PATTERN
-from .profile_manager import ProfileManager, _mkdir_private
+from .profile_manager import (
+    NOT_APPLIED_FROM_A_PROFILE,
+    ProfileManager,
+    _mkdir_private,
+    carry_profile_provenance,
+)
 from .ssh_security import HostKeyVerificationError, trust_offered_host_key
 from .widget_controls import set_choice
 from .widget_style import STYLESHEET
@@ -112,13 +118,6 @@ SECRET_PLACEHOLDERS = {
 }
 SECRET_HELD = "entered; kept in memory only"
 
-#: Profile settings Apply never forwards to ``configure()``. Both weaken a
-#: check -- host-key verification, and which container image is handed the
-#: HuggingFace token -- and clustrix honours them only from a configuration
-#: source it trusts. ``configure()`` *is* such a source, so passing a
-#: profile's value through it would turn "a file said so" into "the user
-#: said so". They stay in the profile; setting them is done in code.
-NOT_APPLIED_FROM_A_PROFILE = frozenset({"ssh_host_key_policy", "hf_image"})
 
 #: A shell-safe environment variable name.
 ENVIRONMENT_VARIABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -486,6 +485,9 @@ class ModernClustrixWidget:
         self._retry_after_trust: Optional[str] = None
         # The profile whose deletion is awaiting a second click.
         self._delete_armed_for: Optional[str] = None
+        # The settings with no control that the last Apply took from its
+        # profile, so the next Apply of another profile can take them back.
+        self._carried_by_last_apply: Dict[str, Any] = {}
         self.widgets: Dict[str, Any] = {}
 
         self._create_controls()
@@ -1120,16 +1122,34 @@ class ModernClustrixWidget:
         live = get_config()
         if _comparable(asdict(live)) != _comparable(asdict(ClusterConfig())):
             # Never overwrite a profile of this name left by an earlier
-            # session: it may hold settings the live config does not.
-            name = LIVE_PROFILE_NAME
+            # session: it may hold settings the live config does not. One
+            # that holds exactly what this one would save is the same
+            # profile, and is reused. Compared as saved, because a profile
+            # comes back without the secrets the live configuration holds,
+            # and comparing those made every opening add another profile.
+            def as_saved(config: ClusterConfig) -> Dict[str, Any]:
+                return _comparable(config_document(config))
+
             existing = self.profile_manager.get_profile_names()
-            if name in existing and _comparable(
-                asdict(self.profile_manager.load_profile(name))
-            ) != _comparable(asdict(live)):
+            earlier = [
+                n
+                for n in existing
+                if n == LIVE_PROFILE_NAME or n.startswith(f"{LIVE_PROFILE_NAME} (")
+            ]
+            name = next(
+                (
+                    n
+                    for n in earlier
+                    if as_saved(self.profile_manager.load_profile(n)) == as_saved(live)
+                ),
+                "",
+            )
+            if not name:
+                name = LIVE_PROFILE_NAME
                 suffix = 2
-                while f"{name} ({suffix})" in existing:
+                while name in existing:
+                    name = f"{LIVE_PROFILE_NAME} ({suffix})"
                     suffix += 1
-                name = f"{name} ({suffix})"
             self._save_profile(name, live)
             self._show_profile(name)
         elif self.profile_manager.active_profile:
@@ -1565,13 +1585,29 @@ class ModernClustrixWidget:
                 # with it, where it differs from the default; a setting made
                 # from code that the profile has no opinion on is left alone.
                 defaults = asdict(ClusterConfig())
+                carried: Dict[str, Any] = {}
                 for field, value in self._settings_without_a_control().items():
                     if (
                         field not in NOT_APPLIED_FROM_A_PROFILE
                         and value != defaults[field]
                     ):
                         settings[field] = value
+                        carried[field] = value
+                # What an earlier Apply carried from *another* profile goes
+                # back to its default, unless code has changed it since: it
+                # was that profile's setting, not this one's.
+                live = get_config()
+                for field, value in self._carried_by_last_apply.items():
+                    if field not in carried and getattr(live, field) == value:
+                        settings[field] = defaults[field]
                 configure(**settings)
+                self._carried_by_last_apply = carried
+                if name:
+                    carry_profile_provenance(
+                        get_config(),
+                        self.profile_manager.load_profile(name),
+                        reset_weakening=False,
+                    )
             except (ValueError, TypeError, OSError) as e:
                 print(f"Not applied: {e}")
                 self.set_status("error", "not applied")
@@ -2131,16 +2167,38 @@ class ModernClustrixWidget:
             if field not in WIDGET_MANAGED_FIELDS
         }
 
+    def _with_the_profiles_provenance(self, config: ClusterConfig) -> ClusterConfig:
+        """``config``, marked untrusted when the selected profile is.
+
+        Both rebuilds below are fresh objects, and a fresh object is trusted:
+        without this a repository's ``hf_image`` or ``auto_add`` was honoured
+        by the test buttons, and Save wrote the profile back as the user's.
+        """
+        name = self.widgets["profile_dropdown"].value
+        if name in self.profile_manager.get_profile_names():
+            carry_profile_provenance(config, self.profile_manager.load_profile(name))
+        return config
+
     def _config_for_backend(self) -> ClusterConfig:
         """The configuration a test or a job started from this form uses."""
-        return ClusterConfig(
-            **{**self._settings_without_a_control(), **self._config_data_for_backend()}
+        return self._with_the_profiles_provenance(
+            ClusterConfig(
+                **{
+                    **self._settings_without_a_control(),
+                    **self._config_data_for_backend(),
+                }
+            )
         )
 
     def _get_config_from_widgets(self) -> ClusterConfig:
         """The profile as it would be saved: the form over what it cannot show."""
-        return ClusterConfig(
-            **{**self._settings_without_a_control(), **self._config_data_from_widgets()}
+        return self._with_the_profiles_provenance(
+            ClusterConfig(
+                **{
+                    **self._settings_without_a_control(),
+                    **self._config_data_from_widgets(),
+                }
+            )
         )
 
     def _cores_on_screen(self) -> Any:

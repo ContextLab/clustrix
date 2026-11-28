@@ -1321,7 +1321,11 @@ class TestExportingAndImportingAFile:
         )
         # The selection travels with the file.
         assert second.widgets["profile_dropdown"].value == "HuggingFace Jobs (CPU)"
-        assert second.widgets["hf_namespace"].value == "contextlab"
+        # Not carried: the widget imports a file outside ~/.clustrix as
+        # untrusted (it may be one the picker offered from a cloned
+        # repository), and an untrusted source may not choose the
+        # HuggingFace account (finding S1). This asserted "contextlab".
+        assert second.widgets["hf_namespace"].value == ""
         assert second.widgets["hf_timeout"].value == "45m"
         assert second.secret("hf_token") == ""
         second.widgets["profile_dropdown"].value = "SLURM cluster"

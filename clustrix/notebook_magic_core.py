@@ -156,7 +156,11 @@ class ClusterfyMagics(Magics):
             return get_config()
 
         if command == "config" and argument:
-            from .profile_manager import ProfileManager
+            from .profile_manager import (
+                NOT_APPLIED_FROM_A_PROFILE,
+                ProfileManager,
+                carry_profile_provenance,
+            )
 
             manager = ProfileManager()
             profiles = manager.get_profile_names()
@@ -170,7 +174,21 @@ class ClusterfyMagics(Magics):
             # into it: dropping its unset fields left the previous profile's
             # cluster_host in place, so applying a local profile after a SLURM
             # one still sent jobs to the cluster.
-            configure(**asdict(manager.set_active_profile(argument)))
+            #
+            # By the widget's Apply rules: the settings that weaken a check
+            # are not forwarded, and the live configuration keeps the
+            # profile's provenance. ``configure(**asdict(profile))`` made a
+            # repository's profile "the user said so" -- its hf_image,
+            # auto_add and cluster_packages all honoured (finding G1).
+            profile = manager.set_active_profile(argument)
+            configure(
+                **{
+                    field: value
+                    for field, value in asdict(profile).items()
+                    if field not in NOT_APPLIED_FROM_A_PROFILE
+                }
+            )
+            carry_profile_provenance(get_config(), profile, reset_weakening=False)
             print(f"✅ Applied profile {argument!r}")
             return get_config()
 

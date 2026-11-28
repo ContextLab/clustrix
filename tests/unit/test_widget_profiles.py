@@ -656,9 +656,12 @@ class TestOpeningTheWidgetIsSafe:
         password to be written out world-readable in plaintext. A token
         therefore no longer survives a restart *by design*, which is
         asserted directly below rather than left implicit here.
-        ``hf_namespace`` is the same shape of setting without being a
-        secret, so it still pins what this test is actually about: opening
-        the widget must not clobber a saved profile.
+        ``hf_namespace`` was the marker after that, until an untrusted
+        store -- and ``PM(config_dir=...)`` is one -- stopped being allowed
+        to choose the HuggingFace account (finding S1). ``hf_job_timeout``
+        is the same shape of setting without choosing anybody's account, so
+        it still pins what this test is actually about: opening the widget
+        must not clobber a saved profile.
         """
         import clustrix
         from clustrix.profile_manager import ProfileManager as PM
@@ -667,14 +670,14 @@ class TestOpeningTheWidgetIsSafe:
         first = PM(config_dir=store)
         first.save_profile(
             "Current configuration",
-            ClusterConfig(cluster_type="huggingface", hf_namespace="my-org"),
+            ClusterConfig(cluster_type="huggingface", hf_job_timeout="45m"),
         )
 
         clustrix.configure(cluster_type="local", default_cores=4)
         ModernClustrixWidget(profile_manager=PM(config_dir=store))
 
         reopened = PM(config_dir=store).load_profile("Current configuration")
-        assert reopened.hf_namespace == "my-org"
+        assert reopened.hf_job_timeout == "45m"
         assert reopened.cluster_type == "huggingface"
 
     def test_a_token_lives_for_the_session_but_never_reaches_disk(self, tmp_path):

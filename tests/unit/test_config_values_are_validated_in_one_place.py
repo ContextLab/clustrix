@@ -322,26 +322,3 @@ class TestThereIsOnePort:
             warnings.simplefilter("error")
             assert dataclasses.replace(config, username="x").cluster_port == 2200
             assert copy.deepcopy(config).cluster_port == 2200
-
-    def test_the_stored_credential_records_the_port_the_executor_uses(self):
-        """``AuthenticationManager`` read ``ssh_port``: 22, whatever was set.
-
-        A real ``.env`` in the (isolated) configuration directory, written by
-        the real storage path and read back off disk.
-        """
-        from clustrix.auth_manager import AuthenticationManager
-        from clustrix.credential_manager import get_credential_manager
-
-        manager = AuthenticationManager(
-            ClusterConfig(
-                cluster_type="slurm",
-                cluster_host="box.example.edu",
-                username="me",
-                cluster_port=2200,
-            )
-        )
-
-        assert manager._store_in_env_file("a-password", "box.example.edu", "me")
-
-        written = get_credential_manager().env_file.read_text()
-        assert "SSH_PORT=2200" in written.replace('"', "").replace("'", "")

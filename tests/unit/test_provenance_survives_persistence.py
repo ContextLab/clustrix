@@ -155,7 +155,7 @@ _PROCESS_ONE = """
         get_config_source,
         _HOSTS_NAMED_BY_UNTRUSTED_SOURCES,
     )
-    from clustrix.auth_methods import stored_credential_is_for_config
+    from clustrix.credential_release import stored_credential_is_for_config
     from clustrix.profile_manager import ProfileManager
 
     bundle = os.environ["CLUSTRIX_TEST_BUNDLE"]
@@ -184,7 +184,7 @@ _PROCESS_TWO = """
         get_config_source,
         _HOSTS_NAMED_BY_UNTRUSTED_SOURCES,
     )
-    from clustrix.auth_methods import stored_credential_is_for_config
+    from clustrix.credential_release import stored_credential_is_for_config
     from clustrix.profile_manager import ProfileManager
 
     sentinel = os.environ["CLUSTRIX_TEST_SENTINEL"]
@@ -456,7 +456,7 @@ _AFTER_UPGRADE = """
         configure, get_config, get_config_dir, get_config_source,
         config_source_is_trusted,
     )
-    from clustrix.auth_methods import stored_credential_is_for_config
+    from clustrix.credential_release import stored_credential_is_for_config
     from clustrix.executor_connections import ConnectionManager
     from clustrix.profile_manager import ProfileManager
     import clustrix.credential_manager as credential_manager
@@ -581,7 +581,7 @@ def test_a_store_that_records_nothing_is_not_an_answer(tmp_path):
     trusted.
     """
     from clustrix.config import _HOSTS_NAMED_BY_UNTRUSTED_SOURCES, get_config_dir
-    from clustrix.auth_methods import stored_credential_is_for_config
+    from clustrix.credential_release import stored_credential_is_for_config
 
     store = get_config_dir() / "profiles" / ProfileManager.STORE_FILENAME
     store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -612,7 +612,7 @@ def test_the_refusal_for_an_unrecorded_store_says_what_it_is(tmp_path):
     for a *permanent* record; this one is undoable.
     """
     from clustrix.config import get_config_dir
-    from clustrix.auth_methods import stored_credential_is_for_config
+    from clustrix.credential_release import stored_credential_is_for_config
 
     store = get_config_dir() / "profiles" / ProfileManager.STORE_FILENAME
     store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

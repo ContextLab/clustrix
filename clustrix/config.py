@@ -1714,8 +1714,7 @@ def normalize_hostname(hostname: object) -> str:
     string -- ``None``, a stray ``0``, whitespace -- normalises to ``""``,
     which every caller then refuses outright.
 
-    Lives here rather than in ``auth_methods`` (which imported it from a
-    private name) because the provenance record below compares hostnames
+    Lives here because the provenance record below compares hostnames
     too, and two normalisations would be two different answers to "is this
     the same host".
     """
@@ -1917,6 +1916,31 @@ def config_built_from_file(source: str) -> Iterator[None]:
         _CONFIG_SOURCE_BEING_READ.reset(token)
 
 
+#: Settings that choose whose HuggingFace account is used: the token a job or
+#: data package is created with, the namespace jobs run in (``hf_username`` is
+#: its older spelling), and the repo staged data is uploaded to. A file
+#: nobody chose that sets them sends the user's jobs and data to whoever wrote
+#: the file, so a config read from an untrusted source loses them -- see
+#: :func:`set_config_source`. So does ``hf_allow_gpu_flavors``, the opt-in to
+#: GPU flavors that bill by the second, which only the person paying may give.
+#: The flavor itself (``hf_flavor``, older spelling ``hf_hardware``) is kept:
+#: without the opt-in a GPU flavor is refused by ``HFJobsManager._flavor``
+#: with a message naming it, so an untrusted flavor can choose only among
+#: CPU flavors; and stripping it reset the built-in "HuggingFace Jobs (GPU)"
+#: template to CPU, with a warning, in every profile store outside
+#: ``~/.clustrix``. Each is reset to its field default. ``hf_image`` and
+#: ``cluster_packages``
+#: are the same class and are refused where they are used, by
+#: ``HFJobsManager._image`` and ``HFJobsManager._extra_packages``.
+HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
+    "hf_token",
+    "hf_username",
+    "hf_namespace",
+    "hf_data_repo",
+    "hf_allow_gpu_flavors",
+)
+
+
 def set_config_source(
     config: ClusterConfig, source: str, *, record_host: bool = True
 ) -> None:
@@ -1966,6 +1990,44 @@ def set_config_source(
     setattr(config, "_clustrix_config_source", source)
     if record_host:
         record_discovered_hostname(getattr(config, "cluster_host", None), source)
+        _drop_hf_settings_an_untrusted_source_named(config, source)
+
+
+def _drop_hf_settings_an_untrusted_source_named(
+    config: ClusterConfig, source: str
+) -> None:
+    """Remove :data:`HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` from an untrusted read.
+
+    Only on ``record_host`` -- a loader that knows which file it opened --
+    because a source merely *inferred* in ``__post_init__`` may be the guess
+    that a construction elsewhere in the process overlapped an untrusted read,
+    and the user's own ``ClusterConfig(hf_token=...)`` must not lose its token
+    to that guess. Every config actually built from a file passes here with
+    ``record_host`` True. Removed rather than ignored at use, so that no
+    rebuild of this object into a trusted one carries them forward.
+    """
+    if source not in UNTRUSTED_CONFIG_SOURCES:
+        return
+    defaults = {f.name: f.default for f in fields(ClusterConfig)}
+    named = [
+        name
+        for name in HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET
+        if getattr(config, name, defaults[name]) != defaults[name]
+    ]
+    if not named:
+        return
+    for name in named:
+        setattr(config, name, defaults[name])
+    warnings.warn(
+        f"Ignoring {', '.join(named)} from the {source} configuration: these "
+        f"choose whose HuggingFace account and repository your jobs and data "
+        f"go to and what hardware you are billed for, and only a "
+        f"configuration you chose may set them. Set them "
+        f"with clustrix.configure(...), in {get_config_dir() / 'config.yml'}, "
+        f"or in a file you load with clustrix.load_config(path).",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def record_discovered_hostname(hostname: object, source: str) -> None:

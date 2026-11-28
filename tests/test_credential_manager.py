@@ -160,7 +160,11 @@ class TestEnvironmentCredentialSource:
         creds = source.get_credentials("ssh")
 
         assert creds is not None
-        assert creds["host"] == "test.example.com"
+        # Previously asserted ``creds["host"] == "test.example.com"``. An
+        # inherited SSH_HOST is not the user naming who may receive the
+        # password (review finding S2), so the environment source names no
+        # host and the password goes only to a cluster_host the user chose.
+        assert "host" not in creds
         assert creds["username"] == "testuser"
         assert creds["password"] == "testpass"
         assert creds["port"] == "22"
@@ -189,11 +193,16 @@ class TestEnvironmentCredentialSource:
         assert hf_creds is None
 
     def test_the_default_port_still_applies_to_a_real_credential(self, monkeypatch):
-        """The default must not have been removed, only narrowed."""
-        monkeypatch.setenv("SSH_HOST", "cluster.example.edu")
+        """The default must not have been removed, only narrowed.
+
+        Was ``SSH_HOST`` alone; the environment source no longer reads a
+        host (review finding S2), so a lone username is the real credential.
+        """
+        monkeypatch.delenv("SSH_HOST", raising=False)
+        monkeypatch.setenv("SSH_USERNAME", "researcher")
         creds = EnvironmentCredentialSource().get_credentials("ssh")
 
-        assert creds == {"host": "cluster.example.edu", "port": "22"}
+        assert creds == {"username": "researcher", "port": "22"}
 
     @pytest.mark.parametrize(
         "provider", ["aws", "azure", "gcp", "kubernetes", "lambda_cloud"]
