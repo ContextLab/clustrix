@@ -281,3 +281,38 @@ def test_resume_refuses_what_it_cannot_take_back():
     configure(cluster_host="h2")
     with pytest.raises(LookupError):
         clustrix.resume(key)
+
+
+def test_identical_pieces_of_one_loop_have_different_keys():
+    # A loop whose chunks are identical: [5, 5] and [5, 5].
+    def body(env, chunk):
+        return [x * x for x in chunk]
+
+    def piece_key(position):
+        return job_records.call_key(
+            body,
+            ({}, [5, 5]),
+            {},
+            config=ClusterConfig(**SLURM),
+            job_config={"cores": 1},
+            requirements={},
+            piece=(position, 2),
+        )
+
+    assert piece_key(0) != piece_key(1)
+    assert piece_key(0) == piece_key(0)
+    assert _key(_plain) != piece_key(0)
+
+
+def test_a_job_this_call_already_holds_is_not_adopted_twice():
+    from clustrix.executor_core import ClusterExecutor
+
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    _record_on_disk(key, config)
+    record = job_records.JobRecord.load(key, config)
+    executor = ClusterExecutor(config)
+    # As if an earlier, identical piece of this call had adopted job 4242.
+    executor.active_jobs["4242"] = {"manager": "scheduler", "job_id": "4242"}
+    # Refused before any connection is attempted (h does not resolve).
+    assert executor.adopt(record) is None

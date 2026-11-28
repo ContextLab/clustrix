@@ -163,6 +163,9 @@ class ClusterExecutor:
         wanted = (SUBMITTED, DELIVERED) if reuse else (SUBMITTED,)
         if record.state not in wanted or not data.get("job_id"):
             return None
+        if data["job_id"] in self.active_jobs:
+            # Already this call's: one job is never two pieces' result.
+            return None
         # Its target was checked against this configuration when it was
         # loaded (``JobRecord.load``); its directory is checked here, where
         # the verified work root is known.

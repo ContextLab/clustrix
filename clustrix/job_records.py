@@ -80,7 +80,7 @@ import sysconfig
 import time
 import types
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .config import (
     config_dir_is_default,
@@ -382,8 +382,12 @@ def call_key(
     job_config: Dict[str, Any],
     requirements: Dict[str, str],
     inputs: Iterable[Any] = (),
+    piece: Optional[Tuple[int, int]] = None,
 ) -> str:
     """The SHA-256 naming this call on this target with these resources.
+
+    ``piece`` is ``(position, count)`` for one piece of a divided loop:
+    two pieces whose chunks hold the same items are still two jobs.
 
     The input files ``auto_stage`` staged reach the key through
     ``job_config["data_links"]``: each names the remote copy, which for an
@@ -392,6 +396,7 @@ def call_key(
     """
     document = {
         "version": KEY_VERSION,
+        "piece": list(piece) if piece is not None else None,
         "python": list(sys.version_info[:2]),
         "function": canonical_digest(func),
         "args": canonical_digest(args),

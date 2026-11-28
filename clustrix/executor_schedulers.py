@@ -383,9 +383,15 @@ class SchedulerManager:
                     "so it does not know which remote process it is."
                 )
             # The recorded pid is the wrapper shell; job.sh and the Python
-            # running the function are under it.
+            # running the function are under it. It was started in the job
+            # directory, so where /proc can say, a pid whose working
+            # directory is anything else is a recycled one and not killed.
+            remote_dir = shlex.quote(self.active_jobs[job_id]["remote_dir"])
             self.connection_manager.execute_remote_command(
-                process_tree_kill_command(pid)
+                f"if [ -d /proc/{int(pid)} ] && "
+                f'[ "$(readlink /proc/{int(pid)}/cwd)" != {remote_dir} ]; '
+                "then true; else "
+                f"{process_tree_kill_command(pid)}; fi"
             )
 
         if job_id in self.active_jobs:

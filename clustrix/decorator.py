@@ -651,7 +651,7 @@ def _execute_single(
     ``serialize_function`` already covers every case they were meant to
     rescue, so there was nothing left to keep.
     """
-    job_id, record = _submit_or_adopt(executor, func, args, kwargs, job_config)
+    job_id, _ = _submit_or_adopt(executor, func, args, kwargs, job_config)
 
     # Wait for completion and get result
     try:
@@ -663,8 +663,6 @@ def _execute_single(
         # that outlasted job_wait_timeout, is a different matter and is
         # not touched.
         _cancel_abandoned(executor, [job_id])
-        if record is not None:
-            record.save(state=job_records.CANCELLED)
         raise
 
 
@@ -674,6 +672,7 @@ def _submit_or_adopt(
     args: tuple,
     kwargs: dict,
     job_config: dict,
+    piece: Optional[Tuple[int, int]] = None,
 ) -> Tuple[str, Optional[job_records.JobRecord]]:
     """Submit ``func(*args, **kwargs)``, or take back the job already running it.
 
@@ -702,6 +701,7 @@ def _submit_or_adopt(
                 job_config=job_config,
                 requirements=func_data["requirements"],
                 inputs=job_config.get("inputs", ()),
+                piece=piece,
             )
         except job_records.Unkeyable as error:
             # A record only saves work; it is never why a call cannot run.
@@ -769,12 +769,29 @@ def resume(key: str) -> Any:
 
 
 def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> None:
-    """Cancel jobs whose results nobody is going to collect."""
+    """Cancel jobs whose results nobody is going to collect.
+
+    A job that has already completed or failed is left alone: there is
+    nothing to stop, and on an ssh host its pid may by now belong to some
+    other process. A completed one keeps its record as submitted, so the
+    next identical call takes its result back (#183); a cancelled one's
+    record says cancelled, so the next call submits it again.
+    """
     for job_id in job_ids:
+        try:
+            status = executor.get_job_status(job_id)
+        except Exception:  # noqa: BLE001 - not knowing is no reason to leave it
+            status = "unknown"
+        if status in ("completed", "failed"):
+            continue
         try:
             executor.cancel_job(job_id)
         except Exception as error:  # noqa: BLE001 - best effort
             logger.warning("Could not cancel job %s: %s", job_id, error)
+            continue
+        record = executor.records.pop(job_id, None)
+        if record is not None:
+            record.save(state=job_records.CANCELLED)
 
 
 #: What is known about a function's loop is kept against its *code object*,
@@ -958,7 +975,12 @@ def _run_split_remotely(
                 # the next call takes back the pieces that finished or are
                 # still running and submits only the rest.
                 job_id, _ = _submit_or_adopt(
-                    executor, body, (env, chunk), {}, chunk_config
+                    executor,
+                    body,
+                    (env, chunk),
+                    {},
+                    chunk_config,
+                    piece=(position, len(chunks)),
                 )
                 executor.hold_delivery(job_id)
                 job_ids.append(job_id)
