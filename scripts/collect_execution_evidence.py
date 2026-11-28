@@ -15,9 +15,9 @@ Usage::
     python scripts/collect_execution_evidence.py            # all reachable targets
     python scripts/collect_execution_evidence.py slurm gpu  # a subset
 
-Credentials come from ~/.clustrix-dev-credentials (``op_<name>.json``
-exports of 1Password notes, read by ``_op_note``), or from the environment:
-CLUSTRIX_SLURM_PASSWORD, CLUSTRIX_GPU_PASSWORD, HF_TOKEN.
+Passwords come from the environment only: CLUSTRIX_SLURM_PASSWORD and
+CLUSTRIX_GPU_PASSWORD. The HuggingFace token comes from HF_TOKEN, else
+~/.clustrix-dev-credentials/huggingface_token, else the `hf auth login` cache.
 Cluster hosts are never hardcoded; the SLURM and SSH+GPU targets read their
 hostname from CLUSTRIX_TEST_SLURM_HOST and CLUSTRIX_TEST_SSH_HOST (plus a
 shared CLUSTRIX_TEST_USERNAME). Some hosts are split-DNS internal names, so
@@ -29,7 +29,6 @@ import argparse
 import json
 import os
 import platform
-import re
 import socket
 import sys
 import time
@@ -47,31 +46,12 @@ from clustrix.config import ClusterConfig  # noqa: E402
 CRED_DIR = Path.home() / ".clustrix-dev-credentials"
 
 
-def _op_note(name: str) -> Dict[str, str]:
-    """Parse a 1Password secure note exported to the local credential cache."""
-    path = CRED_DIR / f"op_{name}.json"
-    if not path.exists():
-        return {}
-    doc = json.loads(path.read_text(), strict=False)
-    fields: Dict[str, str] = {}
-    for field in doc.get("fields", []):
-        for line in (field.get("value") or "").splitlines():
-            match = re.match(r"\s*-?\s*(\w+)\s*:\s*(.+)", line)
-            if match:
-                fields.setdefault(match.group(1), match.group(2).strip())
-    return fields
-
-
 def slurm_password() -> Optional[str]:
-    return os.environ.get("CLUSTRIX_SLURM_PASSWORD") or _op_note(
-        "clustrix-ssh-slurm"
-    ).get("password")
+    return os.environ.get("CLUSTRIX_SLURM_PASSWORD")
 
 
 def gpu_password() -> Optional[str]:
-    return os.environ.get("CLUSTRIX_GPU_PASSWORD") or _op_note("clustrix-ssh-gpu").get(
-        "password"
-    )
+    return os.environ.get("CLUSTRIX_GPU_PASSWORD")
 
 
 def hf_token() -> Optional[str]:

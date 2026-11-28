@@ -41,9 +41,7 @@ names the hardware to rent.
 
 import argparse
 import inspect
-import json
 import os
-import re
 import secrets
 import socket
 import sys
@@ -99,30 +97,12 @@ class Point:
 # ---------------------------------------------------------------- credentials
 
 
-def _op_note(name: str) -> Dict[str, str]:
-    path = CRED_DIR / f"op_{name}.json"
-    if not path.exists():
-        return {}
-    doc = json.loads(path.read_text(), strict=False)
-    out: Dict[str, str] = {}
-    for field in doc.get("fields", []):
-        for line in (field.get("value") or "").splitlines():
-            m = re.match(r"\s*-?\s*(\w+)\s*:\s*(.+)", line)
-            if m:
-                out.setdefault(m.group(1), m.group(2).strip())
-    return out
-
-
 def slurm_password() -> Optional[str]:
-    return os.environ.get("CLUSTRIX_SLURM_PASSWORD") or _op_note(
-        "clustrix-ssh-slurm"
-    ).get("password")
+    return os.environ.get("CLUSTRIX_SLURM_PASSWORD")
 
 
 def gpu_password() -> Optional[str]:
-    return os.environ.get("CLUSTRIX_GPU_PASSWORD") or _op_note("clustrix-ssh-gpu").get(
-        "password"
-    )
+    return os.environ.get("CLUSTRIX_GPU_PASSWORD")
 
 
 def hf_token() -> Optional[str]:
