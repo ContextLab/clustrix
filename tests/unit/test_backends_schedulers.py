@@ -57,12 +57,13 @@ def test_no_scheduler_carries_its_own_copy_of_the_venv_setup(method_name):
 @pytest.mark.parametrize("cluster_type", ["slurm", "ssh"])
 def test_generated_script_runs_the_shared_execution_block(cluster_type):
     config = ClusterConfig(cluster_type=cluster_type, remote_work_dir="/scratch/x")
-    config.venv_info = dict(BUILT_ENVIRONMENT)
+    venv_info = dict(BUILT_ENVIRONMENT)
     script = create_job_script(
         cluster_type=cluster_type,
         job_config=JOB_CONFIG,
         remote_job_dir="/scratch/x/job_1",
         config=config,
+        venv_info=venv_info,
     )
 
     # The environments the (now shared) environment setup builds.
@@ -70,14 +71,14 @@ def test_generated_script_runs_the_shared_execution_block(cluster_type):
     assert '/scratch/x/envs/k/venv2_execution/bin/python -c "' in script
     # The result signing the caller verifies before unpickling.
     assert "result.pkl.hmac" in script
-    assert "CLUSTRIX_RESULT_KEY" in script
+    assert 'exec 3<<<"$_clustrix_key"' in script
     # The file PBS used to try to run and which nothing ever creates.
     assert "execute_function.py" not in script
 
 
 def test_ssh_and_slurm_scripts_execute_identically():
     config = ClusterConfig(remote_work_dir="/scratch/x")
-    config.venv_info = dict(BUILT_ENVIRONMENT)
+    venv_info = dict(BUILT_ENVIRONMENT)
     scripts = {}
     for cluster_type in ("ssh", "slurm"):
         config.cluster_type = cluster_type
@@ -86,9 +87,10 @@ def test_ssh_and_slurm_scripts_execute_identically():
             job_config=JOB_CONFIG,
             remote_job_dir="/scratch/x/job_1",
             config=config,
+            venv_info=venv_info,
         )
 
     def execution_part(script):
-        return script[script.index("export CLUSTRIX_RESULT_KEY") :]
+        return script[script.index("_clustrix_key=;") :]
 
     assert execution_part(scripts["ssh"]) == execution_part(scripts["slurm"])

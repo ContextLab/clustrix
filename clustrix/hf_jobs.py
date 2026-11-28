@@ -46,6 +46,7 @@ from typing import Any, Dict, List, Optional
 
 from .config import config_source_is_trusted, get_config_source
 from .credential_release import HUGGINGFACE_ENDPOINT, huggingface_client_kwargs
+from .utils import local_module_registration_lines
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,58 @@ def _constant_time_equals(candidate: str, expected: str) -> bool:
         return False
 
 
+def _function_runner_source() -> str:
+    """The program that runs the user's function, in a process of its own.
+
+    It never holds the signing key: the bootstrap that does starts it with
+    the key already gone from the environment, and it hands back bytes for
+    the bootstrap to sign. Arguments: the payload file, which it deletes
+    once read, and the file to write its outcome to -- ``r`` and the dill
+    bytes of the return value, or ``e`` and those of an error report.
+    """
+    return (
+        "import os,sys,traceback\n"
+        "import cloudpickle\n"
+        "import dill\n"
+        "_ser=dill\n"
+        "with open(sys.argv[1],'rb') as _fh:\n"
+        "    p=dill.loads(_fh.read())\n"
+        "os.unlink(sys.argv[1])\n"
+        "try:\n"
+        # Project modules the function imports inside its body travel as a
+        # payload of their own; registered exactly as the SSH and SLURM
+        # worker registers them.
+        + "\n".join(local_module_registration_lines("p.get('local_modules')")) + "\n"
+        "    try:\n"
+        "        f=dill.loads(p['function'])\n"
+        "    except Exception:\n"
+        # serialize_function() falls back to cloudpickle when dill cannot
+        # handle a function, so the container has to try both.
+        "        f=cloudpickle.loads(p['function'])\n"
+        # dill, not pickle: args may carry classes defined in the caller's
+        # __main__, which stdlib pickle can only store by qualified name.
+        "    a=dill.loads(p['args'])\n"
+        "    kw=dill.loads(p['kwargs'])\n"
+        "    r=f(*a,**kw)\n"
+        "    _out=b'r'+dill.dumps(r)\n"
+        "except Exception as e:\n"
+        # The exception OBJECT travels alongside the message so the caller can
+        # catch the type the function raised. An exception that will not
+        # serialize must not suppress the error report itself.
+        "    _p={'error':str(e),'traceback':traceback.format_exc()}\n"
+        "    try:\n"
+        "        dill.dumps(e)\n"
+        "        _p['exception']=e\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    _out=b'e'+dill.dumps(_p)\n"
+        # The traceback stays in the job log.
+        "    traceback.print_exc()\n"
+        "with open(sys.argv[2],'wb') as _fh:\n"
+        "    _fh.write(_out)\n"
+    )
+
+
 def _bootstrap_source() -> str:
     """The program the container runs.
 
@@ -148,25 +201,42 @@ def _bootstrap_source() -> str:
     Everything it emits is tagged with an HMAC over the emitted bytes, keyed
     by the per-job secret, so the caller can tell its own output apart from
     anything else that reaches the log stream.
+
+    **The function does not run in this process.** It used to, so the
+    function -- and every package it imports -- could read the key from this
+    program's globals and print a validly tagged forgery, which the caller
+    then unpickles: code execution on the submitting machine. The function
+    runs in a child process (:func:`_function_runner_source`) started after
+    the key has left the environment, and on Linux this process is marked
+    not dumpable first, which makes its memory and its ``/proc`` entries --
+    where a popped variable is still visible in the original environment
+    block -- unreadable to that child.
     """
     return (
-        "import base64,hashlib,hmac,os,subprocess,sys\n"
+        "import base64,hashlib,hmac,os,subprocess,sys,tempfile\n"
         # pop, not [] , and before pip runs: the key is the only thing that
         # distinguishes a real result block from one printed by anything else
         # in this container. Whatever can read it can emit a validly tagged
         # forgery, so it leaves the environment before any third-party code
         # -- including a package's own install hooks -- gets to run.
         "k=os.environ.pop('CLUSTRIX_HMAC_KEY').encode()\n"
+        # PR_SET_DUMPABLE (4) = 0. Linux only; elsewhere there is no /proc to
+        # read another process's memory through.
+        "try:\n"
+        "    import ctypes\n"
+        "    ctypes.CDLL(None).prctl(4,0,0,0,0)\n"
+        "except Exception:\n"
+        "    pass\n"
         # The base image carries nothing but Python. Everything the function
         # imports has to be installed here, so CLUSTRIX_PACKAGES names what
         # config.cluster_packages asked for -- the same field the SSH and SLURM
         # backends honour, so a function is not tied to one backend.
         "_pkgs=['dill','cloudpickle']+os.environ.get('CLUSTRIX_PACKAGES','').split()\n"
         "subprocess.run([sys.executable,'-m','pip','install','-q']+_pkgs,check=True)\n"
-        "import cloudpickle\n"
         "import dill\n"
-        "def emit(begin,end,obj):\n"
-        "    b=dill.dumps(obj)\n"
+        # Takes the exact bytes to emit: this process never rebuilds the
+        # function's objects, it only signs what the function's process wrote.
+        "def emit(begin,end,b):\n"
         "    print(begin)\n"
         "    print(hmac.new(k,b,hashlib.sha256).hexdigest())\n"
         "    print(base64.b64encode(b).decode())\n"
@@ -190,41 +260,61 @@ def _bootstrap_source() -> str:
         # the environment when third-party code starts running.
         "        token=os.environ.pop('CLUSTRIX_HF_TOKEN'))\n"
         "    _enc=open(_f).read()\n"
-        "p=dill.loads(base64.b64decode(_enc))\n"
-        "try:\n"
-        "    try:\n"
-        "        f=dill.loads(p['function'])\n"
-        "    except Exception:\n"
-        # serialize_function() falls back to cloudpickle when dill cannot
-        # handle a function, so the container has to try both.
-        "        f=cloudpickle.loads(p['function'])\n"
-        # dill, not pickle: args may carry classes defined in the caller's
-        # __main__, which stdlib pickle can only store by qualified name.
-        "    a=dill.loads(p['args'])\n"
-        "    kw=dill.loads(p['kwargs'])\n"
-        "    r=f(*a,**kw)\n"
-        f"    emit('{RESULT_BEGIN}','{RESULT_END}',r)\n"
-        "except Exception as e:\n"
-        "    import traceback\n"
-        # The exception OBJECT travels alongside the message so the caller can
-        # catch the type the function raised. An exception that will not
-        # serialize must not suppress the error report itself.
-        "    _p={'error':str(e),'traceback':traceback.format_exc()}\n"
-        "    try:\n"
-        "        dill.dumps(e)\n"
-        "        _p['exception']=e\n"
-        "    except Exception:\n"
-        "        pass\n"
-        f"    emit('{ERROR_BEGIN}','{ERROR_END}',_p)\n"
-        # The traceback stays in the job log, but the process exits cleanly.
+        "_d=tempfile.mkdtemp()\n"
+        "_in=os.path.join(_d,'payload')\n"
+        "_out=os.path.join(_d,'outcome')\n"
+        "with open(_in,'wb') as _fh:\n"
+        "    _fh.write(base64.b64decode(_enc))\n"
+        "sys.stdout.flush()\n"
+        # Base64, because the bootstrap may hold no quote, backslash or dollar
+        # sign (see test_bootstrap_survives_shell_embedding) and the runner's
+        # source, spelled as a literal, would need all three.
+        "_runner=base64.b64decode('"
+        + base64.b64encode(_function_runner_source().encode()).decode()
+        + "').decode()\n"
+        "_rc=subprocess.run([sys.executable,'-c',_runner,_in,_out]).returncode\n"
+        "if os.path.exists(_out):\n"
+        "    with open(_out,'rb') as _fh:\n"
+        "        _o=_fh.read()\n"
+        "    _kind,_b=_o[:1],_o[1:]\n"
+        "else:\n"
+        # The function's process ended without reporting: sys.exit(), a
+        # signal, the kernel's OOM killer. Say so, signed, rather than leave
+        # the caller to find no block at all.
+        "    _kind=b'e'\n"
+        "    _b=dill.dumps({'error':'the function process ended with status '+"
+        "str(_rc)+' before it reported a result','traceback':''})\n"
+        "if _kind==b'r':\n"
+        f"    emit('{RESULT_BEGIN}','{RESULT_END}',_b)\n"
+        "else:\n"
+        f"    emit('{ERROR_BEGIN}','{ERROR_END}',_b)\n"
         # A function raising ValueError is an ordinary outcome that clustrix
-        # re-raises locally with its original type -- not a failed job. Exiting
-        # non-zero marked the job ERROR in the Hugging Face console and sent
-        # the account owner a "status changed to ERROR" email for every such
-        # exception. Only a failure to *report* is a job failure, and that path
-        # still propagates: if emit() itself raises, this exit is never reached.
-        "    traceback.print_exc()\n"
-        "    sys.exit(0)\n"
+        # re-raises locally with its original type -- not a failed job, so the
+        # process exits cleanly. Exiting non-zero marked the job ERROR in the
+        # Hugging Face console and sent the account owner a "status changed to
+        # ERROR" email for every such exception. Only a failure to *report*,
+        # or a function process that did not end normally, is a job failure:
+        # if emit() raises, this exit is never reached.
+        "sys.exit(_rc)\n"
+    )
+
+
+def _job_payload(func_data: Dict[str, Any]) -> bytes:
+    """The bytes a job carries: what ``serialize_function`` produced.
+
+    Re-wrapped rather than re-serialized, so this backend runs exactly the
+    payload every other backend receives -- ``local_modules`` included: the
+    project modules a function imports inside its body, which this backend
+    used to drop, so such a function failed here and nowhere else.
+    """
+    return dill.dumps(
+        {
+            "function": func_data["function"],
+            "args": func_data["args"],
+            "kwargs": func_data["kwargs"],
+            "local_modules": func_data.get("local_modules"),
+        },
+        protocol=4,
     )
 
 
@@ -453,14 +543,7 @@ class HFJobsManager:
         # (or cloudpickle, or pickle) bytes and "args"/"kwargs" are pickle
         # bytes. Re-wrapping them rather than re-serializing keeps this
         # backend on exactly the same payload every other backend receives.
-        payload = dill.dumps(
-            {
-                "function": func_data["function"],
-                "args": func_data["args"],
-                "kwargs": func_data["kwargs"],
-            },
-            protocol=4,
-        )
+        payload = _job_payload(func_data)
         encoded = base64.b64encode(payload).decode()
         staged: Optional[Dict[str, str]] = None
         if len(encoded) > MAX_PAYLOAD_BYTES:

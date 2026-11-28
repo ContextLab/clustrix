@@ -111,15 +111,22 @@ def test_the_name_is_the_job_scripts_job_name_directive():
     job_config = {"cores": 1, "memory": "1GB", "time": "00:05:00"}
     config = ClusterConfig(cluster_type="slurm", cluster_host="login.example.edu")
     # What a submission records once the job's environment is built.
-    config.venv_info = {
+    venv_info = {
         "venv1_path": "/w/envs/k/venv1_serialization",
         "venv2_path": "/w/envs/k/venv2_execution",
     }
 
     named = create_job_script(
-        "slurm", job_config, "/scratch/job_1", config, job_name="simulate_market.body"
+        "slurm",
+        job_config,
+        "/scratch/job_1",
+        config,
+        job_name="simulate_market.body",
+        venv_info=venv_info,
     )
-    unnamed = create_job_script("slurm", job_config, "/scratch/job_1", config)
+    unnamed = create_job_script(
+        "slurm", job_config, "/scratch/job_1", config, venv_info=venv_info
+    )
 
     assert _directive(named) == "#SBATCH --job-name=simulate_market.body"
     assert _directive(unnamed) == f"#SBATCH --job-name={DEFAULT_JOB_NAME}"

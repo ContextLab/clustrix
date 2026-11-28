@@ -5,8 +5,8 @@
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=4G
 #SBATCH --time=01:00:00
+_clustrix_key=; if [ -e /remote/job/.clustrix_result_key ]; then IFS= read -r _clustrix_key < /remote/job/.clustrix_result_key; rm -f /remote/job/.clustrix_result_key || exit 1; fi
 cd /remote/job
-export CLUSTRIX_RESULT_KEY=$(cat /remote/job/.clustrix_result_key 2>/dev/null || true)
 # Two-venv approach for cross-version compatibility
 # VENV1: Serialization/deserialization with compatible Python
 # VENV2: Function execution with proper environment
@@ -14,8 +14,6 @@ export CLUSTRIX_RESULT_KEY=$(cat /remote/job/.clustrix_result_key 2>/dev/null ||
 # Step 1: Use VENV1 to deserialize function data
 . /remote/job/venv1_serialization/bin/activate || exit 1
 python -c "
-import os as _os
-_CLUSTRIX_KEY = _os.environ.pop('CLUSTRIX_RESULT_KEY', '')
 import pickle
 try:
     import dill as _ser
@@ -72,22 +70,15 @@ except Exception as e:
     if not _os.path.exists('error.pkl'):
         with open('error.pkl', 'wb') as f:
             f.write(_blob)
-        import hashlib as _hashlib
-        import hmac as _hmac
-        if _CLUSTRIX_KEY:
-            _tag = _hmac.new(_CLUSTRIX_KEY.encode(), _blob, _hashlib.sha256).hexdigest()
-            with open('error.pkl.hmac', 'w') as _sigf:
-                _sigf.write(_tag)
     raise
 "
-_clustrix_rc=$?; [ "$_clustrix_rc" -eq 0 ] || exit "$_clustrix_rc"
+_clustrix_status=$?
 
 # Step 2: Use VENV2 to execute the function
 deactivate
+if [ "$_clustrix_status" -eq 0 ]; then
 . /remote/job/venv2_execution/bin/activate || exit 1
 /remote/job/venv2_execution/bin/python -c "
-import os as _os
-_CLUSTRIX_KEY = _os.environ.pop('CLUSTRIX_RESULT_KEY', '')
 import pickle
 try:
     import dill as _ser
@@ -160,22 +151,19 @@ except Exception as e:
     if not _os.path.exists('error.pkl'):
         with open('error.pkl', 'wb') as f:
             f.write(_blob)
-        import hashlib as _hashlib
-        import hmac as _hmac
-        if _CLUSTRIX_KEY:
-            _tag = _hmac.new(_CLUSTRIX_KEY.encode(), _blob, _hashlib.sha256).hexdigest()
-            with open('error.pkl.hmac', 'w') as _sigf:
-                _sigf.write(_tag)
     raise
 "
-_clustrix_rc=$?; [ "$_clustrix_rc" -eq 0 ] || exit "$_clustrix_rc"
-
-# Step 3: Use VENV1 to serialize the result
+_clustrix_status=$?
 deactivate
+fi
+
+# Step 3: Use VENV1 to sign the result, or the earlier stage's
+# error report. The key reaches this program, and no other, on
+# descriptor 3, after the function's process has exited.
 . /remote/job/venv1_serialization/bin/activate || exit 1
+export CLUSTRIX_STAGE_STATUS="$_clustrix_status"
+exec 3<<<"$_clustrix_key"
 python -c "
-import os as _os
-_CLUSTRIX_KEY = _os.environ.pop('CLUSTRIX_RESULT_KEY', '')
 import pickle
 try:
     import dill as _ser
@@ -189,13 +177,33 @@ except ImportError:
             'are exchanged as dill bytes, which stdlib pickle cannot '
             'read. Install it on the cluster (pip install dill) and '
             're-submit.')
+import os
 import sys
 import traceback
+try:
+    with open(3) as _keyf:
+        _CLUSTRIX_KEY = _keyf.read().strip()
+except OSError:
+    _CLUSTRIX_KEY = ''
+_status = int(os.environ.pop('CLUSTRIX_STAGE_STATUS', '1') or 1)
+
+if _status != 0:
+    # An earlier stage failed. Sign the report it left, and end
+    # with its status; there is no result to sign.
+    if os.path.exists('error.pkl'):
+        with open('error.pkl', 'rb') as f:
+            _blob = f.read()
+        import hashlib as _hashlib
+        import hmac as _hmac
+        if _CLUSTRIX_KEY:
+            _tag = _hmac.new(_CLUSTRIX_KEY.encode(), _blob, _hashlib.sha256).hexdigest()
+            with open('error.pkl.hmac', 'w') as _sigf:
+                _sigf.write(_tag)
+    sys.exit(_status)
 
 print('VENV1 - Signing result')
 
 try:
-    import os
     if not os.path.exists('result_raw.pkl'):
         raise FileNotFoundError('result_raw.pkl not found - VENV2 execution may have failed')
     # Bytes in, the same bytes out: see stage 1 for why the result
@@ -239,3 +247,4 @@ except Exception as e:
                 _sigf.write(_tag)
     raise
 "
+_clustrix_rc=$?; exec 3<&-; [ "$_clustrix_status" -eq 0 ] || exit "$_clustrix_status"; exit "$_clustrix_rc"

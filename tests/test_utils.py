@@ -200,7 +200,7 @@ class TestScriptGeneration:
             environment_variables={"TEST_VAR": "value"},
             pre_execution_commands=["export CUSTOM_PATH=/opt/custom"],
         )
-        config.venv_info = dict(BUILT_ENVIRONMENT)
+        venv_info = dict(BUILT_ENVIRONMENT)
 
         job_config = {
             "cores": 8,
@@ -210,7 +210,11 @@ class TestScriptGeneration:
         }
 
         script = create_job_script(
-            "slurm", job_config, "/scratch/test/jobs/job_123", config
+            "slurm",
+            job_config,
+            "/scratch/test/jobs/job_123",
+            config,
+            venv_info=venv_info,
         )
 
         # Check SLURM directives
@@ -246,11 +250,13 @@ class TestScriptGeneration:
     def test_create_job_script_ssh(self):
         """Test SSH script generation."""
         config = ClusterConfig(remote_work_dir="/home/user")
-        config.venv_info = dict(BUILT_ENVIRONMENT)
+        venv_info = dict(BUILT_ENVIRONMENT)
 
         job_config = {"cores": 2, "memory": "4GB", "time": "00:30:00"}
 
-        script = create_job_script("ssh", job_config, "/home/user/job_789", config)
+        script = create_job_script(
+            "ssh", job_config, "/home/user/job_789", config, venv_info=venv_info
+        )
 
         # Check SSH script structure
         assert "#!/bin/bash" in script

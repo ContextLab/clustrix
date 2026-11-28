@@ -11,8 +11,10 @@ job script that was really uploaded:
   caller's packages.
 * **The script runs through the environment that was built**, not through a
   path computed some other way.
-* **A submission writes ``venv_info`` and nothing else** onto the
-  configuration, which is a process-wide singleton and outlives the job.
+* **A submission writes nothing** onto the configuration, which is a
+  process-wide singleton and outlives the job. It used to write the
+  environment it built (``venv_info``) there, and two submissions on
+  different threads could then write a script from each other's.
 * **A job whose own code imports a package the cluster could not install is
   refused**, by name, and one that does not is submitted.
 
@@ -130,7 +132,12 @@ def _payload(requirements=None, imported=()):
 
 
 def submit_all(server, cluster_type, payloads):
-    """Really submit each payload; return the uploaded scripts and the config."""
+    """Really submit each payload.
+
+    Returns the uploaded scripts, the config, and the environment layout
+    the submissions resolved to (one: every payload here shares one set of
+    requirements per call).
+    """
     config = _config(server, cluster_type)
     executor = ClusterExecutor(config)
     scripts = []
@@ -147,12 +154,13 @@ def submit_all(server, cluster_type, payloads):
             scripts.append((pathlib.Path(job_dir) / "job.sh").read_text())
     finally:
         executor.disconnect()
-    return scripts, config
+    (info,) = executor.scheduler_manager._environments.values()
+    return scripts, config, info
 
 
 def submit(server, cluster_type, **payload):
-    scripts, config = submit_all(server, cluster_type, [_payload(**payload)])
-    return scripts[0], config
+    scripts, config, info = submit_all(server, cluster_type, [_payload(**payload)])
+    return scripts[0], config, info
 
 
 def stage_lines(script):
@@ -170,10 +178,9 @@ def test_venv2_never_runs_in_venv1(cluster, cluster_type):
     activate`` above decides which one that is; stage two names VENV2's
     interpreter outright. A VENV2 block that activated or launched VENV1
     would run the user's function in clustrix's serialization environment."""
-    script, config = submit(cluster, cluster_type)
+    script, config, info = submit(cluster, cluster_type)
     print(script)
     activations, launches = stage_lines(script)
-    info = config.venv_info
 
     assert activations == [
         f". {info['venv1_path']}/bin/activate || exit 1",
@@ -190,8 +197,7 @@ def test_venv2_never_runs_in_venv1(cluster, cluster_type):
 def test_the_script_runs_through_the_environment_that_was_built(cluster, cluster_type):
     """The paths in the script are interpreters that exist on the host, under
     the work directory, at this interpreter's minor version."""
-    script, config = submit(cluster, cluster_type)
-    info = config.venv_info
+    script, config, info = submit(cluster, cluster_type)
     work = pathlib.Path(config.remote_work_dir)
 
     assert info["remote_python_version"] == HERE
@@ -203,15 +209,15 @@ def test_the_script_runs_through_the_environment_that_was_built(cluster, cluster
 
 
 @pytest.mark.parametrize("cluster_type", BACKENDS)
-def test_a_submission_writes_only_venv_info_onto_the_configuration(
-    cluster, cluster_type
-):
+def test_a_submission_writes_nothing_onto_the_configuration(cluster, cluster_type):
+    """R6: the environment is handed to the script generator, not parked on
+    the shared configuration where a concurrent submission could read it."""
     before = asdict(_config(cluster, cluster_type))
-    _, config = submit(cluster, cluster_type)
+    _, config, info = submit(cluster, cluster_type)
     after = asdict(config)
 
-    assert before.pop("venv_info") is None
-    assert after.pop("venv_info")
+    assert info["venv2_python"]
+    assert after["venv_info"] is None
     assert after == before
 
 
@@ -219,7 +225,7 @@ def test_jobs_with_the_same_requirements_build_the_environment_once(cluster):
     """A loop divided into N jobs submits N payloads with one set of
     requirements; the build script runs for the first and not again."""
     before = sum("clustrix_env_setup.sh" in command for command in cluster.commands)
-    scripts, _ = submit_all(cluster, "ssh", [_payload(), _payload(), _payload()])
+    scripts, _, _ = submit_all(cluster, "ssh", [_payload(), _payload(), _payload()])
     after = sum("clustrix_env_setup.sh" in command for command in cluster.commands)
 
     assert after - before == 1
@@ -249,14 +255,14 @@ def test_a_job_that_does_not_import_it_is_submitted_and_told_what_was_skipped(
 ):
     name, version = UNINSTALLABLE_HERE
     with caplog.at_level("WARNING", logger="clustrix.utils"):
-        script, config = submit(
+        script, config, info = submit(
             cluster,
             cluster_type,
             requirements={name: version, "six": "1.17.0"},
             imported=["six"],
         )
-    assert config.venv_info["skipped_packages"] == [f"{name}=={version}"]
+    assert info["skipped_packages"] == [f"{name}=={version}"]
     assert any(
         f"{name}=={version}" in record.getMessage() for record in caplog.records
     ), caplog.text
-    assert stage_lines(script)[1][1] == f'{config.venv_info["venv2_python"]} -c "'
+    assert stage_lines(script)[1][1] == f'{info["venv2_python"]} -c "'

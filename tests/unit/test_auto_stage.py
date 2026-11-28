@@ -1319,7 +1319,7 @@ class TestNamesClustrixWritesItself:
 
         config = ClusterConfig(cluster_type="ssh", remote_work_dir="/w")
         # What a submission records once the job's environment is built.
-        config.venv_info = {
+        venv_info = {
             "venv1_path": "/w/envs/k/venv1_serialization",
             "venv2_path": "/w/envs/k/venv2_execution",
         }
@@ -1330,6 +1330,7 @@ class TestNamesClustrixWritesItself:
                 {"cores": 1, "memory": "1GB", "time": "00:01:00"},
                 "/w/job_1",
                 config,
+                venv_info=venv_info,
             )
             named |= set(re.findall(r"open\('([^'/]+)'", script))
             named |= {

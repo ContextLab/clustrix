@@ -25,20 +25,16 @@ from clustrix.config import ClusterConfig
 from clustrix.utils import (
     create_job_script,
     environment_setup_lines,
-    result_key_export_line,
+    result_key_capture_line,
     validate_env_var_name,
     validate_shell_fragment,
 )
 
-
-def _with_an_environment(config: ClusterConfig) -> ClusterConfig:
-    """``config`` as a submission leaves it once the job's environment is
-    built; a job script is generated only after that."""
-    config.venv_info = {
-        "venv1_path": "/scratch/envs/k/venv1_serialization",
-        "venv2_path": "/scratch/envs/k/venv2_execution",
-    }
-    return config
+#: The environment a submission builds before it writes a job script.
+ENVIRONMENT = {
+    "venv1_path": "/scratch/envs/k/venv1_serialization",
+    "venv2_path": "/scratch/envs/k/venv2_execution",
+}
 
 
 def _bash(script: str, cwd: Path) -> subprocess.CompletedProcess:
@@ -127,7 +123,7 @@ class TestQuotedSites:
         marker = tmp_path / "pwn_workdir"
         job_dir = f"/scratch/$(touch {marker})/job_1"
 
-        line = result_key_export_line(job_dir)
+        line = result_key_capture_line(job_dir)
         result = _bash(line, tmp_path)
 
         assert not marker.exists(), f"injection ran: {line}"
@@ -136,12 +132,15 @@ class TestQuotedSites:
     def test_ssh_script_cd_line_does_not_run_a_substitution(self, tmp_path):
         marker = tmp_path / "pwn_cd"
         job_dir = f"/scratch/$(touch {marker})/job_1"
-        config = _with_an_environment(ClusterConfig(cluster_type="ssh"))
+        config = ClusterConfig(cluster_type="ssh")
 
-        script = create_job_script("ssh", dict(BASE_JOB_CONFIG), job_dir, config)
-        # Only the directory-handling prologue is executed; the body needs
-        # environments that do not exist here.
-        prologue = "\n".join(script.splitlines()[:3])
+        script = create_job_script(
+            "ssh", dict(BASE_JOB_CONFIG), job_dir, config, venv_info=ENVIRONMENT
+        )
+        # Only the directory-handling prologue is executed (the `cd` and the
+        # key capture); the body needs environments that do not exist here.
+        prologue = "\n".join(script.splitlines()[:4])
+        assert "_clustrix_key" in prologue
         _bash(prologue, tmp_path)
 
         assert not marker.exists(), f"injection ran:\n{prologue}"
@@ -295,7 +294,8 @@ class TestValidatedSites:
             "ssh",
             dict(BASE_JOB_CONFIG),
             hostile_dir,
-            _with_an_environment(ClusterConfig()),
+            ClusterConfig(),
+            venv_info=ENVIRONMENT,
         )
 
         # No unquoted occurrence of the payload anywhere in the script.
@@ -402,13 +402,19 @@ class TestSecretsLeaveTheEnvironment:
         assert "os.environ.pop('CLUSTRIX_HF_TOKEN')" in source
         assert "os.environ['CLUSTRIX_HF_TOKEN']" not in source
 
-    def test_generated_job_scripts_pop_the_result_key(self):
-        config = _with_an_environment(ClusterConfig())
+    def test_generated_job_scripts_never_export_the_result_key(self):
+        """R1: the key is a shell variable only stage 3 is handed; it used to
+        be exported, and every stage -- the function's included -- held it."""
         script = create_job_script(
-            "slurm", dict(BASE_JOB_CONFIG), "/scratch/jobs/job_1", config
+            "slurm",
+            dict(BASE_JOB_CONFIG),
+            "/scratch/jobs/job_1",
+            ClusterConfig(),
+            venv_info=ENVIRONMENT,
         )
-        assert "_os.environ.pop('CLUSTRIX_RESULT_KEY', '')" in script
-        assert "_os.environ.get('CLUSTRIX_RESULT_KEY'" not in script
+        assert "CLUSTRIX_RESULT_KEY" not in script
+        assert "export _clustrix_key" not in script
+        assert script.count("_clustrix_key") == 3, script
 
 
 class TestLogBlockSelectionIsNotSpoofable:

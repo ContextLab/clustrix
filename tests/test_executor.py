@@ -255,7 +255,7 @@ class TestClusterExecutor:
         """Real generator, real output -- create_job_script is pure."""
         config = ClusterConfig(cluster_type=cluster_type, remote_work_dir="/scratch/w")
         # What a submission records once the job's environment is built.
-        config.venv_info = {
+        venv_info = {
             "venv1_path": "/scratch/w/envs/k/venv1_serialization",
             "venv2_path": "/scratch/w/envs/k/venv2_execution",
         }
@@ -265,6 +265,7 @@ class TestClusterExecutor:
             job_config={"cores": 4, "memory": "8GB", "time": "01:00:00"},
             remote_job_dir="/scratch/w/job_1",
             config=config,
+            venv_info=venv_info,
         )
 
         assert script.startswith("#!/bin/bash")
@@ -282,6 +283,7 @@ class TestClusterExecutor:
             job_config={"cores": 4, "memory": "8GB", "time": "01:00:00"},
             remote_job_dir="/scratch/w/job_1",
             config=config,
+            venv_info=venv_info,
         )
         assert directive not in ssh_script
         assert "#SBATCH" not in ssh_script

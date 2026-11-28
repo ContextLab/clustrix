@@ -164,12 +164,13 @@ class TestEveryBackendRunsTheSameBody:
         from clustrix.utils import create_job_script
 
         config = ClusterConfig(cluster_type=scheduler)
-        config.venv_info = {"venv1_path": VENVS[0], "venv2_path": VENVS[1]}
+        venv_info = {"venv1_path": VENVS[0], "venv2_path": VENVS[1]}
         return create_job_script(
             scheduler,
             {"cores": 2, "memory": "8GB", "time": "01:00:00"},
             "/remote/job",
             config,
+            venv_info=venv_info,
         )
 
     @pytest.mark.parametrize("scheduler", SCHEDULERS)
@@ -192,15 +193,14 @@ class TestEveryBackendRunsTheSameBody:
     def test_every_backend_signs_its_result(self, scheduler):
         script = self._script(scheduler)
         assert "result.pkl.hmac" in script
-        assert "CLUSTRIX_RESULT_KEY" in script
+        assert 'exec 3<<<"$_clustrix_key"' in script
 
     def test_the_bodies_are_identical_across_backends(self):
         """Only the directive header should differ between backends.
 
-        The slice starts at the result-key export rather than at the first
-        `cd`. The SSH script emits its own `cd <job dir>` before the shared
-        block, so the shared block itself begins one line later; comparing
-        from the first `cd` would compare SSH's redundant one against SLURM's
+        The slice starts at the result-key capture, where the shared block
+        begins. The SSH script emits its own `cd <job dir>` before it;
+        comparing from the first `cd` would compare SSH's against SLURM's
         and report a difference that is not in the executed body. Everything
         that actually runs the function -- venv activation, both `python -c`
         programs, the signing step -- is inside the compared region.
@@ -208,6 +208,6 @@ class TestEveryBackendRunsTheSameBody:
         bodies = {}
         for scheduler in self.SCHEDULERS:
             script = self._script(scheduler)
-            body = script[script.index("export CLUSTRIX_RESULT_KEY") :]
+            body = script[script.index("_clustrix_key=;") :]
             bodies[scheduler] = body
         assert bodies["slurm"] == bodies["ssh"]

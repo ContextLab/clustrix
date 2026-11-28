@@ -34,7 +34,7 @@ from clustrix.executor_core import ClusterExecutor
 from clustrix.executor_scheduler_status import SchedulerStatusManager
 from clustrix.utils import (
     PayloadAuthenticationError,
-    generate_two_venv_execution_commands,
+    job_execution_lines,
     serialize_function,
     verify_signed_payload,
 )
@@ -303,9 +303,10 @@ def environments(tmp_path_factory):
     )
 
 
-def _job_body(venv1: Path, venv2: Path) -> str:
-    """What a job script runs after it has changed to the job directory."""
-    return "\n".join(generate_two_venv_execution_commands(str(venv1), str(venv2)))
+def _job_body(venv1: Path, venv2: Path, directory: Path = Path("/e/job")) -> str:
+    """What a job script runs: key capture, then the three stages."""
+    venv_info = {"venv1_path": str(venv1), "venv2_path": str(venv2)}
+    return "\n".join(job_execution_lines(str(directory), venv_info, []))
 
 
 def _write_function_data(directory: Path, func, args=(), kwargs=None) -> None:
@@ -314,10 +315,18 @@ def _write_function_data(directory: Path, func, args=(), kwargs=None) -> None:
         pickle.dump(data, handle, protocol=4)
 
 
-def _run_worker(directory: Path, body: str, key: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ, CLUSTRIX_RESULT_KEY=key)
+def _run_worker(directory: Path, venvs, key: str) -> subprocess.CompletedProcess:
+    """Run the job body the way a job script does.
+
+    The key is where the submitter leaves it, ``.clustrix_result_key`` in the
+    job directory with mode 0600, and nowhere else: not in the environment.
+    """
+    key_file = directory / ".clustrix_result_key"
+    key_file.write_text(key)
+    key_file.chmod(0o600)
+    env = {k: v for k, v in os.environ.items() if k != "CLUSTRIX_RESULT_KEY"}
     return subprocess.run(
-        ["bash", "-c", body],
+        ["bash", "-c", _job_body(*venvs, directory=directory)],
         cwd=directory,
         env=env,
         capture_output=True,
@@ -339,7 +348,7 @@ class TestGeneratedWorkerSignsWhatItWrites:
         self, tmp_path, environments
     ):
         _write_function_data(tmp_path, _boom)
-        result = _run_worker(tmp_path, _job_body(*environments), KEY)
+        result = _run_worker(tmp_path, environments, KEY)
 
         assert result.returncode != 0, result.stdout
         blob = (tmp_path / "error.pkl").read_bytes()
@@ -352,7 +361,7 @@ class TestGeneratedWorkerSignsWhatItWrites:
         self, tmp_path, environments
     ):
         _write_function_data(tmp_path, _read_the_key)
-        result = _run_worker(tmp_path, _job_body(*environments), KEY)
+        result = _run_worker(tmp_path, environments, KEY)
 
         assert result.returncode == 0, result.stderr
         blob = (tmp_path / "result.pkl").read_bytes()
@@ -365,7 +374,7 @@ class TestGeneratedWorkerSignsWhatItWrites:
     ):
         """V5 on the SSH path: anything in the job could forge a result."""
         _write_function_data(tmp_path, _read_the_key)
-        result = _run_worker(tmp_path, _job_body(*environments), KEY)
+        result = _run_worker(tmp_path, environments, KEY)
 
         assert result.returncode == 0, result.stderr
         blob = (tmp_path / "result.pkl").read_bytes()
@@ -373,6 +382,95 @@ class TestGeneratedWorkerSignsWhatItWrites:
             blob, (tmp_path / "result.pkl.hmac").read_text(), KEY, "worker"
         )
         assert dill.loads(blob) is None, "the function could still read the key"
+
+    def test_the_function_can_reach_the_key_by_no_route(self, tmp_path, environments):
+        """R1: the function runs with no key in its environment, its globals
+        or any file it can open -- and the result is still signed.
+
+        Runs the whole job body the way a job script does: the key is in
+        ``.clustrix_result_key`` in the job directory, as the submitter
+        leaves it.
+        """
+        _write_function_data(
+            tmp_path, _hunt_for_the_key, (hashlib.sha256(KEY.encode()).hexdigest(),)
+        )
+        result = _run_worker(tmp_path, environments, KEY)
+        key_file = tmp_path / ".clustrix_result_key"
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        blob = (tmp_path / "result.pkl").read_bytes()
+        verify_signed_payload(
+            blob, (tmp_path / "result.pkl.hmac").read_text(), KEY, "worker"
+        )
+        found = dill.loads(blob)
+        print("routes the function found the key by:", found)
+        assert found == [], f"the function could reach the key: {found}"
+        assert not key_file.exists(), "the key file outlived the job"
+
+    def test_a_failing_function_is_signed_without_holding_the_key(
+        self, tmp_path, environments
+    ):
+        """error.pkl is signed by stage 3, after the function has exited."""
+        _write_function_data(tmp_path, _boom)
+        result = _run_worker(tmp_path, environments, KEY)
+
+        assert result.returncode != 0, result.stdout
+        blob = (tmp_path / "error.pkl").read_bytes()
+        verify_signed_payload(
+            blob, (tmp_path / "error.pkl.hmac").read_text(), KEY, "worker"
+        )
+        assert isinstance(dill.loads(blob)["exception"], ValueError)
+        assert dill.loads(blob)["stage"] == "venv2_execute"
+
+    def test_a_function_that_exits_leaves_its_status_and_nothing_signed(
+        self, tmp_path, environments
+    ):
+        """A function that calls sys.exit writes no report; stage 3 must not
+        invent one, and the script must end with the function's status."""
+        _write_function_data(tmp_path, _exit_with_seven)
+        result = _run_worker(tmp_path, environments, KEY)
+
+        assert result.returncode == 7, result.stdout + result.stderr
+        assert not (tmp_path / "result.pkl").exists()
+        assert not (tmp_path / "error.pkl").exists()
+
+
+def _exit_with_seven():
+    sys.exit(7)
+
+
+def _hunt_for_the_key(key_digest):
+    """Every route by which code inside the job could read the signing key.
+
+    Given only the key's SHA-256, so that the function's own bytes (which
+    are in the job directory) do not contain the key and count as a find.
+    """
+    import __main__
+    import glob as _glob
+    import hashlib as _hashlib
+    import re as _re
+
+    def holds_key(text):
+        return any(
+            _hashlib.sha256(token.encode()).hexdigest() == key_digest
+            for token in _re.findall(r"[0-9a-f]{64}", str(text))
+        )
+
+    found = []
+    for name, value in os.environ.items():
+        if holds_key(value):
+            found.append(f"environment variable {name}")
+    for name, value in vars(__main__).items():
+        if isinstance(value, (str, bytes)) and holds_key(value):
+            found.append(f"__main__.{name}")
+    for path in _glob.glob(".*") + _glob.glob("*"):
+        try:
+            with open(path, errors="replace") as handle:
+                if holds_key(handle.read()):
+                    found.append(f"file {path}")
+        except OSError:
+            pass
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -426,7 +524,7 @@ class TestSerializerRequirementIsExplicit:
         job = tmp_path / "job"
         job.mkdir()
         _write_function_data(job, _read_the_key)
-        result = _run_worker(job, body, KEY)
+        result = _run_worker(job, (bare, environments[1]), KEY)
 
         assert result.returncode != 0
         assert "pip install dill" in result.stderr, result.stderr

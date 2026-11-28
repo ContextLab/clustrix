@@ -2286,18 +2286,33 @@ def refuse_uninstallable_imports(
         )
 
 
-def result_key_export_line(remote_job_dir: str) -> str:
-    """Shell line making the per-job result-signing key available to the job.
+def result_key_capture_line(remote_job_dir: str) -> str:
+    """Shell line taking the per-job result-signing key off the disk.
 
-    Read from a 0600 file in the job directory rather than baked into job.sh,
-    which is world-readable on some shared filesystems.
+    The key arrives as a 0600 file in the job directory rather than in
+    job.sh, which is world-readable on some shared filesystems. This line
+    reads it into a shell variable that is *not exported* and deletes the
+    file, before anything the user wrote runs: the user's function, every
+    package it imports, the module loads and the pre-execution commands all
+    run without the key in their environment or on disk. Whatever can read
+    the key can forge a result that the submitting machine then unpickles,
+    so the only program that is handed it is the stage-3 signer, after the
+    function has exited (:func:`generate_two_venv_execution_commands`).
+
+    ``read`` is a shell builtin, so the key never appears in a process's
+    argument list. Failing to delete the file stops the job: carrying on
+    would leave the key where the function can read it.
 
     The path is quoted: it is an ordinary shell word, and it comes from
     ``config.remote_work_dir``, so an unquoted ``$(...)`` in that setting ran
     as a command inside the very line meant to protect the key.
     """
-    key_file = shlex.quote(f"{remote_job_dir}/.clustrix_result_key")
-    return f"export CLUSTRIX_RESULT_KEY=$(cat {key_file} 2>/dev/null || true)"
+    key_file = shlex.quote(f"{remote_job_dir}/{JOB_RESULT_KEY_NAME}")
+    return (
+        f"_clustrix_key=; if [ -e {key_file} ]; then "
+        f"IFS= read -r _clustrix_key < {key_file}; "
+        f"rm -f {key_file} || exit 1; fi"
+    )
 
 
 #: Where the two module systems in use install the script that defines the
@@ -2425,13 +2440,19 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
     quoted_venv1 = shlex.quote(venv1_path)
     quoted_venv2 = shlex.quote(venv2_path)
 
-    # After each stage. A later stage cannot do anything useful once an
-    # earlier one has failed, and letting it run replaced the real ending
-    # with its own: a function that called sys.exit(), or was killed, left
-    # stage 3 to report "result_raw.pkl not found" as though that were the
-    # error. Stopping here leaves the stage's own exit status as the script's.
-    stop_on_failure = (
-        '_clustrix_rc=$?; [ "$_clustrix_rc" -eq 0 ] || exit "$_clustrix_rc"'
+    # Stage 3 always runs, because it is the only program that holds the
+    # signing key and so the only one that can sign an error.pkl. It is told
+    # how the earlier stages ended, and after one failed it signs the report
+    # that stage left (if any) and does nothing else: running on as though
+    # it had succeeded replaced the real ending with its own -- a function
+    # that called sys.exit(), or was killed, left it to report
+    # "result_raw.pkl not found" as though that were the error. The script
+    # ends with the failed stage's own exit status.
+    record_status = "_clustrix_status=$?"
+    end_with_first_failure = (
+        "_clustrix_rc=$?; exec 3<&-; "
+        '[ "$_clustrix_status" -eq 0 ] || exit "$_clustrix_status"; '
+        'exit "$_clustrix_rc"'
     )
 
     def _serializer_preamble() -> list:
@@ -2442,7 +2463,7 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         and pickle cannot read dill's bytes. The job then died somewhere in
         the unpickler naming neither the missing package nor the real cause.
         """
-        return key_capture_lines() + [
+        return [
             "import pickle",
             "try:",
             "    import dill as _ser",
@@ -2458,7 +2479,7 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "            're-submit.')",
         ]
 
-    def _error_handler(stage: str, message: str) -> list:
+    def _error_handler(stage: str, message: str, signed: bool = False) -> list:
         """Lines recording a stage failure without masking an earlier one.
 
         Each stage writes its own ``error_<stage>.pkl`` unconditionally, but
@@ -2468,7 +2489,9 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
 
         ``error.pkl`` is signed exactly like ``result.pkl``: the caller
         deserializes it with dill, so an unsigned one would make "make the
-        job fail" a way to hand the submitting machine arbitrary code.
+        job fail" a way to hand the submitting machine arbitrary code. Only
+        stage 3 holds the key (``signed``); an earlier stage's report is
+        signed by stage 3 once that stage has exited.
         """
         return (
             [
@@ -2496,7 +2519,11 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
                 "        with open('error.pkl', 'wb') as f:",
                 "            f.write(_blob)",
             ]
-            + payload_signing_lines("_blob", "error.pkl", indent="        ")
+            + (
+                payload_signing_lines("_blob", "error.pkl", indent="        ")
+                if signed
+                else []
+            )
             + [
                 "    raise",
             ]
@@ -2547,10 +2574,11 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         + _error_handler("venv1_deserialize", "VENV1 - Error during deserialization:")
         + [
             '"',
-            stop_on_failure,
+            record_status,
             "",
             "# Step 2: Use VENV2 to execute the function",
             "deactivate",
+            'if [ "$_clustrix_status" -eq 0 ]; then',
             f". {quoted_venv2}/bin/activate || exit 1",
             f'{quoted_venv2}/bin/python -c "',
         ]
@@ -2603,22 +2631,44 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         + _error_handler("venv2_execute", "VENV2 - Error during execution:")
         + [
             '"',
-            stop_on_failure,
-            "",
-            "# Step 3: Use VENV1 to serialize the result",
+            record_status,
             "deactivate",
+            "fi",
+            "",
+            "# Step 3: Use VENV1 to sign the result, or the earlier stage's",
+            "# error report. The key reaches this program, and no other, on",
+            "# descriptor 3, after the function's process has exited.",
             f". {quoted_venv1}/bin/activate || exit 1",
+            'export CLUSTRIX_STAGE_STATUS="$_clustrix_status"',
+            'exec 3<<<"$_clustrix_key"',
             'python -c "',
         ]
         + _serializer_preamble()
         + [
+            "import os",
             "import sys",
             "import traceback",
+            "try:",
+            "    with open(3) as _keyf:",
+            "        _CLUSTRIX_KEY = _keyf.read().strip()",
+            "except OSError:",
+            "    _CLUSTRIX_KEY = ''",
+            "_status = int(os.environ.pop('CLUSTRIX_STAGE_STATUS', '1') or 1)",
+            "",
+            "if _status != 0:",
+            "    # An earlier stage failed. Sign the report it left, and end",
+            "    # with its status; there is no result to sign.",
+            "    if os.path.exists('error.pkl'):",
+            "        with open('error.pkl', 'rb') as f:",
+            "            _blob = f.read()",
+        ]
+        + payload_signing_lines("_blob", "error.pkl", indent="        ")
+        + [
+            "    sys.exit(_status)",
             "",
             "print('VENV1 - Signing result')",
             "",
             "try:",
-            "    import os",
             "    if not os.path.exists('result_raw.pkl'):",
             "        raise FileNotFoundError('result_raw.pkl not found - VENV2 execution may have failed')",
             "    # Bytes in, the same bytes out: see stage 1 for why the result",
@@ -2639,10 +2689,13 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "    ",
         ]
         + _error_handler(
-            "venv1_serialize", "VENV1 - Error during result serialization:"
+            "venv1_serialize",
+            "VENV1 - Error during result serialization:",
+            signed=True,
         )
         + [
             '"',
+            end_with_first_failure,
             "",
         ]
     )
@@ -2727,20 +2780,24 @@ def create_job_script(
     remote_job_dir: str,
     config: ClusterConfig,
     job_name: str = DEFAULT_JOB_NAME,
+    venv_info: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Create job submission script for different cluster types.
 
-    ``job_name`` is what the scheduler lists the job as -- see
-    :func:`scheduler_job_name`. The ``ssh`` backend has no scheduler and no
-    use for it.
+    ``venv_info`` is the environment the job runs in -- see
+    :func:`job_execution_lines`. ``job_name`` is what the scheduler lists
+    the job as -- see :func:`scheduler_job_name`. The ``ssh`` backend has no
+    scheduler and no use for it.
     """
 
     job_config = resolve_job_resources(job_config, config)
 
     if cluster_type == "slurm":
-        return _create_slurm_script(job_config, remote_job_dir, config, job_name)
+        return _create_slurm_script(
+            job_config, remote_job_dir, config, venv_info, job_name
+        )
     elif cluster_type == "ssh":
-        return _create_ssh_script(job_config, remote_job_dir, config)
+        return _create_ssh_script(job_config, remote_job_dir, config, venv_info)
     else:
         raise ValueError(f"Unsupported cluster type: {cluster_type}")
 
@@ -2764,22 +2821,6 @@ def local_module_registration_lines(source: str) -> list:
         "        import sys as _sys",
         "        for _name, _module in _ser.loads(_local_modules).items():",
         "            _sys.modules.setdefault(_name, _module)",
-    ]
-
-
-def key_capture_lines(indent: str = "") -> list:
-    """Take CLUSTRIX_RESULT_KEY out of the environment, keeping its value.
-
-    The key is the whole basis on which the caller believes a result came
-    from this job, so anything that can read it can forge one -- and the
-    user's function, plus every dependency it imports, runs in this same
-    process. Nothing needs the variable after this point: the signing lines
-    below use the captured value, so the environment the function inherits no
-    longer carries the secret.
-    """
-    return [
-        f"{indent}import os as _os",
-        f"{indent}_CLUSTRIX_KEY = _os.environ.pop('CLUSTRIX_RESULT_KEY', '')",
     ]
 
 
@@ -2808,7 +2849,11 @@ def payload_signing_lines(payload_var: str, target: str, indent: str = "    ") -
     ]
 
 
-def job_execution_lines(remote_job_dir: str, config: ClusterConfig) -> list:
+def job_execution_lines(
+    remote_job_dir: str,
+    venv_info: Optional[Dict[str, Any]],
+    setup_lines: Sequence[str],
+) -> list:
     """The lines that actually run the user's function in a job script.
 
     Shared by every scheduler, rather than living inside one generator: the
@@ -2817,28 +2862,40 @@ def job_execution_lines(remote_job_dir: str, config: ClusterConfig) -> list:
     fix made to the SLURM one.
 
     The function runs through the two environments clustrix built for it,
-    which ``config.venv_info`` names (:func:`setup_two_venv_environment`).
-    There is no other way to run one: a script written without them would
-    run the function under whatever ``python`` the host's PATH resolves to.
+    which ``venv_info`` names (:func:`setup_two_venv_environment`). There is
+    no other way to run one: a script written without them would run the
+    function under whatever ``python`` the host's PATH resolves to. It is
+    an argument rather than a field of the configuration because the
+    configuration is shared: two submissions on different threads each
+    wrote their own environment onto it and could generate a script from
+    the other's.
+
+    The signing key is taken off the disk first (:func:`result_key_capture_line`),
+    so ``setup_lines`` -- the module loads, variables and pre-execution
+    commands from :func:`environment_setup_lines` -- already run without it.
 
     Args:
         remote_job_dir: Remote working directory for this job.
-        config: Cluster configuration.
+        venv_info: The layout ``setup_two_venv_environment`` returned.
+        setup_lines: The job's environment setup lines.
 
     Raises:
-        RuntimeError: when ``config.venv_info`` is not set.
+        RuntimeError: when ``venv_info`` is not given.
     """
-    venv_info = getattr(config, "venv_info", None)
     if not venv_info:
         raise RuntimeError(
             "No environment has been built for this job, so there is nothing "
             "to run it in: clustrix runs an ssh or slurm job only through the "
             "environments setup_two_venv_environment() builds on the cluster."
         )
+    # `cd` takes an ordinary shell word, so the job directory is quoted. It
+    # comes after the setup lines: a pre-execution command may change
+    # directory, and the stages find their files relative to this one.
+    change_to_job_dir = f"cd {shlex.quote(remote_job_dir)}"
     return [
-        # `cd` takes an ordinary shell word, so the job directory is quoted.
-        f"cd {shlex.quote(remote_job_dir)}",
-        result_key_export_line(remote_job_dir),
+        result_key_capture_line(remote_job_dir),
+        *setup_lines,
+        change_to_job_dir,
         *generate_two_venv_execution_commands(
             venv_info["venv1_path"], venv_info["venv2_path"]
         ),
@@ -2849,6 +2906,7 @@ def _create_slurm_script(
     job_config: Dict[str, Any],
     remote_job_dir: str,
     config: ClusterConfig,
+    venv_info: Optional[Dict[str, Any]],
     job_name: str,
 ) -> str:
     """Create SLURM job script."""
@@ -2880,16 +2938,18 @@ def _create_slurm_script(
         # CUDA_VISIBLE_DEVICES in the job.
         script_lines.append(f"#SBATCH --gres=gpu:{int(job_config['gpus'])}")
 
-    # Add environment setup
-    script_lines.extend(environment_setup_lines(config))
-
-    script_lines.extend(job_execution_lines(remote_job_dir, config))
+    script_lines.extend(
+        job_execution_lines(remote_job_dir, venv_info, environment_setup_lines(config))
+    )
 
     return "\n".join(script_lines)
 
 
 def _create_ssh_script(
-    job_config: Dict[str, Any], remote_job_dir: str, config: ClusterConfig
+    job_config: Dict[str, Any],
+    remote_job_dir: str,
+    config: ClusterConfig,
+    venv_info: Optional[Dict[str, Any]],
 ) -> str:
     """Create simple execution script for SSH."""
 
@@ -2910,14 +2970,9 @@ def _create_ssh_script(
         script_lines.append(f"export CUDA_VISIBLE_DEVICES={devices}")
         script_lines.append("")
 
-    # Add environment setup (module loads, environment variables, pre-execution commands)
-    setup_lines = environment_setup_lines(config)
-    if setup_lines:
-        script_lines.append("# Environment setup")
-        script_lines.extend(setup_lines)
-        script_lines.append("")
-
-    script_lines.extend(job_execution_lines(remote_job_dir, config))
+    script_lines.extend(
+        job_execution_lines(remote_job_dir, venv_info, environment_setup_lines(config))
+    )
 
     return "\n".join(script_lines)
 
