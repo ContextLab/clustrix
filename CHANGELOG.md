@@ -214,6 +214,20 @@ Remote jobs:
 
 ### Added
 
+- **Resuming an ssh or slurm job whose result was never delivered** (#183,
+  first stage). Each single-job call has a call key (`clustrix.job_records`:
+  SHA-256 over the function, arguments, staged inputs, files named in the
+  new `@cluster(inputs=[...])`, target, resources and environment) and a
+  0600 job record in `~/.clustrix/jobs/<key>.json`, written before
+  submission. A later identical call takes the job back -- a finished one's
+  result is downloaded and HMAC-verified with the recorded key, a running
+  one is waited for -- instead of submitting it again; `clustrix.jobs()`
+  lists the records and `clustrix.resume(key)` collects one. Run against
+  the local SLURM and sshd test host with the client killed by SIGKILL
+  (`tests/real_world/test_resume_jobs_real.py`). Not yet: the pieces of a
+  divided loop, HuggingFace Jobs, reuse of a delivered result
+  (`reuse_results`), and resuming on another machine. The key cannot see
+  what the function reads that no argument names.
 - **Loading a configuration from an `https://` URL**:
   `clustrix.config.load_config(url)`, `ProfileManager.import_profile(url)`
   and `ModernClustrixWidget.load_url(url)`, with
