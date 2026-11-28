@@ -27,12 +27,62 @@ from .config import (
     config_source_for_discovered_path,
     get_config_dir,
     get_config_source,
+    normalize_hostname,
     set_config_source,
     strip_secret_fields,
     without_cores_nobody_gave,
     write_config_file_securely,
     write_text_securely,
 )
+
+#: Profile settings never forwarded to ``configure()`` when a profile is
+#: applied, by the widget's Apply or by ``%clustrix config <profile>``. Both
+#: weaken a check -- host-key verification, and which container image is
+#: handed the HuggingFace token -- and clustrix honours them only from a
+#: configuration source it trusts. ``configure()`` *is* such a source, so
+#: passing a profile's value through it would turn "a file said so" into
+#: "the user said so". They stay in the profile; setting them is done in code.
+NOT_APPLIED_FROM_A_PROFILE = frozenset({"ssh_host_key_policy", "hf_image"})
+
+
+def carry_profile_provenance(
+    config: ClusterConfig, profile: object, *, reset_weakening: bool = True
+) -> ClusterConfig:
+    """Mark ``config``, rebuilt from ``profile``'s values, as coming from where it did.
+
+    A rebuild -- ``ClusterConfig(**...)``, ``configure(**...)`` -- is
+    ``runtime``, the trusted end of the scale, and that promoted every
+    setting a repository's profile made: ``hf_image`` and ``auto_add`` on the
+    widget's test buttons, ``cluster_packages`` once applied. The hostname
+    record covers only a profile that names a host, and a HuggingFace profile
+    names none. So an untrusted profile's source is stamped on the rebuild.
+
+    **Unless the user typed their own host over the profile's.** The host is
+    what receives a credential, and a host the user typed is theirs; the
+    widget has always let typing it over a found profile make the result
+    usable. What such a rebuild may not keep is a profile setting that
+    weakens a check (:data:`NOT_APPLIED_FROM_A_PROFILE`), because it would
+    then be honoured as the user's: those are reset to their defaults on it.
+    Pass ``reset_weakening=False`` for the live configuration, whose values
+    of those settings are already the user's own -- Apply never forwards
+    the profile's.
+
+    ``record_host=False``: the profile's own load already recorded its host.
+    """
+    source = get_config_source(profile)
+    if source not in UNTRUSTED_CONFIG_SOURCES:
+        return config
+    same_host = normalize_hostname(
+        getattr(config, "cluster_host", None)
+    ) == normalize_hostname(getattr(profile, "cluster_host", None))
+    if same_host:
+        set_config_source(config, source, record_host=False)
+    elif reset_weakening:
+        defaults = ClusterConfig()
+        for field in NOT_APPLIED_FROM_A_PROFILE:
+            setattr(config, field, getattr(defaults, field))
+    return config
+
 
 #: The widest a clustrix-owned directory may be: the owner, nobody else.
 #: Traversal alone is enough to reach a file inside by name even when the
