@@ -17,6 +17,15 @@ from clustrix.ssh_security import configure_host_key_policy
 
 logger = logging.getLogger(__name__)
 
+#: Seconds a remote command or SFTP transfer may go without the host sending
+#: anything before it is abandoned. Generous, because a command that hashes
+#: input files (``clustrix.auto_stage``) prints nothing until it is done.
+REMOTE_COMMAND_TIMEOUT = 300
+
+#: Seconds between SSH keepalive messages on an idle connection, so that a
+#: NAT or firewall in between does not silently drop it while a job runs.
+KEEPALIVE_INTERVAL = 30
+
 
 def is_home_relative(path: str) -> bool:
     """Whether ``path`` is ``~`` or starts with ``~/``.
@@ -232,6 +241,25 @@ class ConnectionManager:
                 "or a VPN that is not connected) or too busy to accept the "
                 "connection."
             ) from exc
+        transport = self.ssh_client.get_transport()
+        if transport is not None:
+            transport.set_keepalive(KEEPALIVE_INTERVAL)
+
+    def _open_sftp(self) -> paramiko.SFTPClient:
+        """An SFTP channel whose reads give up after ``REMOTE_COMMAND_TIMEOUT``.
+
+        Without it a transfer to a host that stopped answering blocked as
+        long as a remote command did: forever.
+        """
+        if self.ssh_client is None:
+            raise RuntimeError(
+                "SSH client not connected. Call setup_ssh_connection() first."
+            )
+        sftp = self.ssh_client.open_sftp()
+        channel = sftp.get_channel()
+        if channel is not None:
+            channel.settimeout(REMOTE_COMMAND_TIMEOUT)
+        return sftp
 
     def execute_remote_command(self, command: str, check: bool = False) -> tuple:
         """Execute command on remote cluster.
@@ -246,9 +274,23 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        stdin, stdout, stderr = self.ssh_client.exec_command(command)
-        out = stdout.read().decode()
-        err = stderr.read().decode()
+        # Bounded. With no timeout a host that stopped answering -- a dropped
+        # VPN, a login node that hung, a NAT that forgot the connection --
+        # held the read forever: every job status poll goes through here, so
+        # job_wait_timeout never fired and the call never returned.
+        stdin, stdout, stderr = self.ssh_client.exec_command(
+            command, timeout=REMOTE_COMMAND_TIMEOUT
+        )
+        try:
+            out = stdout.read().decode()
+            err = stderr.read().decode()
+        except TimeoutError as exc:
+            stdout.channel.close()
+            raise TimeoutError(
+                f"{self.config.cluster_host} sent nothing for "
+                f"{REMOTE_COMMAND_TIMEOUT}s in reply to a remote command, so "
+                f"it was abandoned: {command}"
+            ) from exc
         if check:
             status = stdout.channel.recv_exit_status()
             if status != 0:
@@ -289,7 +331,7 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self.ssh_client.open_sftp()
+        sftp = self._open_sftp()
         try:
             sftp.put(local_path, remote_path)
         finally:
@@ -301,7 +343,7 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self.ssh_client.open_sftp()
+        sftp = self._open_sftp()
         try:
             sftp.get(remote_path, local_path)
         finally:
@@ -319,7 +361,7 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self.ssh_client.open_sftp()
+        sftp = self._open_sftp()
         try:
             with sftp.open(remote_path, "w") as f:
                 if mode is not None:
@@ -352,7 +394,7 @@ class ConnectionManager:
         # Opened outside the try: a channel that failed to open is not one to
         # close, and failing to open one says nothing about the file, so it
         # propagates.
-        sftp = self.ssh_client.open_sftp()
+        sftp = self._open_sftp()
         # The close has to be in a finally, and this method is the reason:
         # a missing file is its *expected* answer, not an error, and
         # sftp.stat raises for it. With the close inside the try, every
