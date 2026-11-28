@@ -150,6 +150,62 @@ def test_a_file_saved_by_0_1_does_not_cap_a_local_loop_at_its_old_default(tmp_pa
     assert distinct_workers(cluster()(processes_used)) == available_cpus()
 
 
+def test_a_file_saved_by_0_1_does_not_send_jobs_to_its_shared_tmp_directory(
+    tmp_path, caplog
+):
+    """0.1's ``remote_work_dir`` default was ``/tmp/clustrix``, shared by all."""
+    path = tmp_path / "clustrix.yml"
+    path.write_text(SAVED_BY_0_1_1.replace("cluster_type: local", "cluster_type: ssh"))
+
+    with caplog.at_level("WARNING", logger="clustrix.config"):
+        load_config(str(path))
+
+    assert get_config().remote_work_dir == "~/.clustrix/jobs"
+    assert any(
+        "/tmp/clustrix" in r.getMessage() and "ignored" in r.getMessage()
+        for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]
+
+
+def test_a_0_1_file_with_a_work_directory_somebody_chose_keeps_it(tmp_path):
+    path = tmp_path / "clustrix.yml"
+    path.write_text(SAVED_BY_0_1_1.replace("/tmp/clustrix", "/scratch/me/clustrix"))
+
+    load_config(str(path))
+
+    assert get_config().remote_work_dir == "/scratch/me/clustrix"
+
+
+def test_a_file_saved_by_0_1_untouched_runs_here_as_it_did_in_0_1(tmp_path):
+    """0.1.1's default ``cluster_type: slurm`` with no host ran on this machine.
+
+    Read as a choice it now raises "nowhere to send the job".
+    """
+    path = tmp_path / "clustrix.yml"
+    path.write_text(
+        SAVED_BY_0_1_1.replace("cluster_type: local", "cluster_type: slurm")
+    )
+
+    load_config(str(path))
+
+    assert get_config().cluster_type == "local"
+    assert cluster()(lambda: 6 * 7)() == 42
+
+
+def test_a_0_1_file_naming_a_slurm_host_keeps_slurm(tmp_path):
+    path = tmp_path / "clustrix.yml"
+    path.write_text(
+        SAVED_BY_0_1_1.replace("cluster_type: local", "cluster_type: slurm").replace(
+            "cluster_host: null", "cluster_host: hpc.example.edu"
+        )
+    )
+
+    load_config(str(path))
+
+    assert get_config().cluster_type == "slurm"
+    assert get_config().cluster_host == "hpc.example.edu"
+
+
 @needs_cpus
 def test_a_file_saved_by_0_1_with_another_count_caps_it(tmp_path):
     """A 0.1 file whose ``default_cores`` is not 4 was edited: that is a choice."""

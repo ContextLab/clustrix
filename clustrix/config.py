@@ -530,12 +530,8 @@ class ClusterConfig:
         # bookkeeping key from the caller's dict would make a second load of
         # the same content validate differently than the first.
         content = without_removed_saved_settings(mapping, where)
-        if _written_by_0_1(mapping) and _is_shipped_default_cores(
-            content.get("default_cores")
-        ):
-            # 0.1 wrote every default into every file, so its 4 says what
-            # its removed settings at their defaults say: nothing.
-            content["default_cores"] = _CoresNotGiven(_SHIPPED_DEFAULT_CORES)
+        if _written_by_0_1(mapping):
+            _without_0_1_defaults(content, where)
         recorded = content.pop(CONFIG_SOURCES_KEY, None)
         effective = config_source_for_saved_entry(source, recorded)
         _validate_config_mapping(content, where)
@@ -688,9 +684,46 @@ def _written_by_0_1(mapping: Mapping[str, Any]) -> bool:
     return any(name in mapping for name in REMOVED_SAVED_SETTINGS)
 
 
-def _is_shipped_default_cores(value: Any) -> bool:
+#: 0.1.1's ``remote_work_dir`` default: one directory in ``/tmp`` for every
+#: user of a login node, owned by whoever submitted first.
+_REMOTE_WORK_DIR_0_1_DEFAULT = "/tmp/clustrix"
+
+
+def _without_0_1_defaults(content: Dict[str, Any], where: str) -> None:
+    """Read the 0.1.1 defaults a 0.1 file carries as what they were: unset.
+
+    Every 0.1.1 default was compared with today's; three differ in effect:
+
+    * ``default_cores: 4`` -- the same number, but today a 4 somebody wrote
+      caps a local loop. Kept as the default nobody set.
+    * ``remote_work_dir: /tmp/clustrix`` -- dropped, so today's private
+      ``~/.clustrix/jobs`` applies, with a warning: jobs and their results
+      move, and the old directory was shared with every user of the host.
+    * ``cluster_type: slurm`` with no ``cluster_host`` -- 0.1 ran such a
+      call on this machine; today it raises "nowhere to send the job".
+      Dropped, so the backend is today's default, ``local``. With a host it
+      is somebody's slurm and is kept.
+
+    ``api_key: null`` is handled with the removed settings; every other
+    0.1.1 default equals today's.
+    """
+    cores = content.get("default_cores")
     # ``True == 1``; a bool is never a core count (see is_worker_count).
-    return type(value) is int and value == _SHIPPED_DEFAULT_CORES
+    if type(cores) is int and cores == _SHIPPED_DEFAULT_CORES:
+        content["default_cores"] = _CoresNotGiven(_SHIPPED_DEFAULT_CORES)
+    if content.get("remote_work_dir") == _REMOTE_WORK_DIR_0_1_DEFAULT:
+        del content["remote_work_dir"]
+        logger.warning(
+            "%s was saved by clustrix 0.1 and carries its default "
+            "remote_work_dir %s, a directory every user of a host shares. It "
+            "has been ignored: jobs go to %s. To keep a work directory, set "
+            "remote_work_dir to one of your own.",
+            where,
+            _REMOTE_WORK_DIR_0_1_DEFAULT,
+            ClusterConfig.__dataclass_fields__["remote_work_dir"].default,
+        )
+    if content.get("cluster_type") == "slurm" and not content.get("cluster_host"):
+        del content["cluster_type"]
 
 
 def without_removed_saved_settings(
