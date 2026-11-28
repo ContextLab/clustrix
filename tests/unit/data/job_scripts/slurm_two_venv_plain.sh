@@ -5,6 +5,7 @@
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=4G
 #SBATCH --time=01:00:00
+_clustrix_exit_record=/remote/job/job.exit; trap '_clustrix_end=$?; echo "$_clustrix_end" > "$_clustrix_exit_record.tmp" && mv -f "$_clustrix_exit_record.tmp" "$_clustrix_exit_record"' EXIT
 _clustrix_key=; if [ -e /remote/job/.clustrix_result_key ]; then IFS= read -r _clustrix_key < /remote/job/.clustrix_result_key; rm -f /remote/job/.clustrix_result_key || exit 1; fi
 cd /remote/job
 # Two-venv approach for cross-version compatibility

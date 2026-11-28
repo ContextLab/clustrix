@@ -2938,6 +2938,19 @@ def _create_slurm_script(
         # CUDA_VISIBLE_DEVICES in the job.
         script_lines.append(f"#SBATCH --gres=gpu:{int(job_config['gpus'])}")
 
+    # The completion record, written last however the script ends -- the
+    # same record the ssh backend's wrapper writes, read the same way
+    # (``SchedulerStatusManager``). Once squeue stops listing a job, its
+    # presence is what says the job is over and result.pkl and its signature
+    # are whole: result.pkl alone exists a moment before its signature, and
+    # the words "error" or "traceback" in slurm-*.out are the user's output.
+    exit_record = shlex.quote(f"{remote_job_dir}/{JOB_EXIT_NAME}")
+    script_lines.append(
+        f"_clustrix_exit_record={exit_record}; trap '_clustrix_end=$?; "
+        'echo "$_clustrix_end" > "$_clustrix_exit_record.tmp" && '
+        'mv -f "$_clustrix_exit_record.tmp" "$_clustrix_exit_record"\' EXIT'
+    )
+
     script_lines.extend(
         job_execution_lines(remote_job_dir, venv_info, environment_setup_lines(config))
     )
