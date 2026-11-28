@@ -224,10 +224,13 @@ Remote jobs:
   one is waited for -- instead of submitting it again; `clustrix.jobs()`
   lists the records and `clustrix.resume(key)` collects one. Run against
   the local SLURM and sshd test host with the client killed by SIGKILL
-  (`tests/real_world/test_resume_jobs_real.py`). Not yet: the pieces of a
-  divided loop, HuggingFace Jobs, reuse of a delivered result
-  (`reuse_results`), and resuming on another machine. The key cannot see
-  what the function reads that no argument names.
+  (`tests/real_world/test_resume_jobs_real.py`). Each piece of a divided
+  loop has its own key, so after an interruption a re-run submits only the
+  missing pieces. `@cluster(reuse_results=True)` (opt-in) reuses an
+  already delivered result until the call or an `inputs=[...]` file
+  changes. Not yet: HuggingFace Jobs and resuming on another machine. The
+  key cannot see what the function reads that no argument or `inputs`
+  entry names.
 - **Loading a configuration from an `https://` URL**:
   `clustrix.config.load_config(url)`, `ProfileManager.import_profile(url)`
   and `ModernClustrixWidget.load_url(url)`, with
