@@ -169,6 +169,10 @@ def config(
         )
         if value is not None
     }
+    # This machine takes no host, and there is no option that clears one, so
+    # choosing it clears the host; naming one as well is still refused.
+    if cluster_type == "local" and cluster_host is None:
+        config_updates["cluster_host"] = None
 
     if config_updates or config_file:
         try:

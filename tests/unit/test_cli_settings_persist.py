@@ -389,6 +389,33 @@ def test_a_named_file_that_cannot_hold_the_variables_is_refused(tmp_path):
     assert not target.exists()
 
 
+def test_cluster_type_local_clears_the_host():
+    """G6: the CLI had no way back from ssh to this machine -- a host with
+    ``cluster_type=local`` is refused, and no option cleared the host."""
+    first = clustrix(
+        "config", "--cluster-type", "ssh", "--cluster-host", "box.example.edu"
+    )
+    assert first.returncode == 0
+
+    result = clustrix("config", "--cluster-type", "local")
+
+    assert result.returncode == 0, result.stderr
+    shown = clustrix("config").stdout
+    assert "cluster_type: local" in shown
+    assert "cluster_host: None" in shown
+    assert "cluster_host" not in yaml.safe_load(default_config_file().read_text())
+
+
+def test_local_with_a_host_is_still_refused():
+    result = clustrix(
+        "config", "--cluster-type", "local", "--cluster-host", "box.example.edu"
+    )
+
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert not default_config_file().exists()
+
+
 def test_a_save_writes_only_what_differs_from_the_defaults():
     """G7: every default was written, so a default that changes later --
     ``default_cores`` became "every CPU" locally -- stayed frozen at the old
