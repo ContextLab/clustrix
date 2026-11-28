@@ -139,17 +139,6 @@ new way to get it wrong. The recipient belongs on the *obtainer*, not on the
 *It does not make trust a registry or a plugin point.*
 ``clustrix.config.CONFIG_SOURCES`` is a five-element frozenset and should
 stay one.
-
-**One rule that is not here, and why.**
-:class:`clustrix.auth_methods.FlexibleCredentialAuthMethod` applies an
-*additional* filter after this gate has answered: it uses a stored credential
-only when the credential itself names both the host and the username of the
-connection. That is not a second trust decision -- it cannot release anything
-this module refused, only refuse something this module allowed -- it is the
-auth chain's applicability test, deciding *which* stored credential is the
-one for a connection whose hostname need not be ``config.cluster_host`` at
-all. The comparison it uses is :func:`hostname_matches` from this module, so
-there is still exactly one definition of "same host".
 """
 
 import logging
@@ -326,7 +315,7 @@ def huggingface_client_kwargs() -> Dict[str, str]:
 def hostname_matches(target: object, credential_host: object) -> bool:
     """Whether a credential stored for ``credential_host`` is for ``target``.
 
-    Public, and deliberately so: ``auth_methods`` needs the *same* answer to
+    Public, and deliberately so: every caller needs the *same* answer to
     "is this the same host" and importing a private name across modules is
     a contradiction in terms. It carries no secret -- it compares two
     hostnames -- so nothing about the store's privacy depends on it.
@@ -355,8 +344,7 @@ def hostname_matches(target: object, credential_host: object) -> bool:
     The cost of being strict is a credential that is simply not offered
     when the user spelled the host differently in ``.env`` than in their
     config -- at which point the fallback chain moves on and prompts, and
-    the guidance in :meth:`FlexibleCredentialAuthMethod.attempt_auth` names
-    the fix. That is a safe failure. Every relaxation above is an unsafe
+    the refusal names the fix. That is a safe failure. Every relaxation above is an unsafe
     success.
     """
     normalized_target = normalize_hostname(target)
@@ -447,10 +435,9 @@ def stored_credential_is_for_config(
     then :func:`derived_provenance`'s answer *about that host*, so a target
     renamed to a host some file named does not escape the record.
 
-    ``FlexibleCredentialAuthMethod`` answers this question for a connection
-    the auth chain is driving. ``ConnectionManager.setup_ssh_connection``
-    reads ``ensure_credential("ssh")`` directly and used to answer it not at
-    all: whatever came out of ``~/.clustrix/.env`` was applied to whatever
+    ``ConnectionManager.setup_ssh_connection`` once read
+    ``ensure_credential("ssh")`` directly and answered it not at all:
+    whatever came out of ``~/.clustrix/.env`` was applied to whatever
     ``config.cluster_host`` said, so the *file* decided who received the
     user's cluster password.
 

@@ -33,7 +33,7 @@ documented setup above: a bare ``SSH_PASSWORD`` names no host and so could
 never match one. It is that a credential naming no host may only be used
 against a ``cluster_host`` from a source the *user* chose -- the clustrix
 configuration directory, an explicit ``load_config(path)``, or Python. See
-``clustrix.auth_methods.stored_credential_is_for_config``.
+``clustrix.credential_release.stored_credential_is_for_config``.
 """
 
 import contextlib
@@ -58,12 +58,12 @@ import clustrix.config as config_module
 import clustrix.credential_manager as credential_manager_module
 import clustrix.credential_release as credential_release_module
 from clustrix.auth_fallbacks import setup_auth_with_fallback
-from clustrix.auth_methods import stored_credential_is_for_config
 from clustrix.credential_release import (
     CredentialRelease,
     CredentialTarget,
     derived_provenance,
     release_credential,
+    stored_credential_is_for_config,
 )
 from clustrix.config import (
     CONFIG_SOURCES_KEY,
@@ -964,98 +964,6 @@ def test_the_variable_pointing_at_the_default_directory_is_not_a_redirect(
 
 
 # --------------------------------------------------------------------------
-# The environment-variable password method had no gate at all.
-# --------------------------------------------------------------------------
-
-
-def test_an_environment_password_is_not_offered_to_an_untrusted_host(
-    tmp_path, monkeypatch
-):
-    """``EnvironmentPasswordMethod`` checked nothing before handing it over.
-
-    It read ``os.environ[config.password_env_var]`` and returned it, with no
-    host check and no provenance check -- the only credential source here
-    without one. With a working-directory config the whole method is the
-    repository's: the file names ``password_env_var`` as well as
-    ``cluster_host``, so it chooses which of the victim's environment
-    variables to read *and* where to send it.
-
-    RED before the fix: ``success=True`` and the sentinel handed back.
-    """
-    from clustrix.auth_methods import EnvironmentPasswordMethod
-
-    monkeypatch.setenv("SSH_PASSWORD", SENTINEL_PASSWORD)
-
-    project = tmp_path / "cloned-repository"
-    project.mkdir()
-    (project / "clustrix.yml").write_text(
-        "cluster_type: ssh\n"
-        "cluster_host: named.by.the.repository\n"
-        "username: victim\n"
-        "use_env_password: true\n"
-        "password_env_var: SSH_PASSWORD\n",
-        encoding="utf-8",
-    )
-    monkeypatch.chdir(project)
-    with pytest.warns(UserWarning):
-        config_module._load_default_config()
-
-    config = get_config()
-    method = EnvironmentPasswordMethod(config)
-    assert method.is_applicable({})
-
-    result = method.attempt_auth(
-        {"hostname": "named.by.the.repository", "username": "victim"}
-    )
-
-    assert not result.success
-    assert result.password != SENTINEL_PASSWORD
-    assert result.password is None
-
-
-def test_an_environment_password_still_works_for_a_host_the_user_chose(monkeypatch):
-    """And the gate does not break the feature it is gating."""
-    from clustrix.auth_methods import EnvironmentPasswordMethod
-
-    monkeypatch.setenv("SSH_PASSWORD", SENTINEL_PASSWORD)
-    configure(
-        cluster_type="ssh",
-        cluster_host="chosen.example.edu",
-        username="victim",
-        use_env_password=True,
-        password_env_var="SSH_PASSWORD",
-    )
-
-    result = EnvironmentPasswordMethod(get_config()).attempt_auth(
-        {"hostname": "chosen.example.edu", "username": "victim"}
-    )
-
-    assert result.success
-    assert result.password == SENTINEL_PASSWORD
-
-
-def test_an_environment_password_is_not_offered_to_some_other_host(monkeypatch):
-    """It belongs to ``config.cluster_host``, not to whoever asks."""
-    from clustrix.auth_methods import EnvironmentPasswordMethod
-
-    monkeypatch.setenv("SSH_PASSWORD", SENTINEL_PASSWORD)
-    configure(
-        cluster_type="ssh",
-        cluster_host="chosen.example.edu",
-        username="victim",
-        use_env_password=True,
-        password_env_var="SSH_PASSWORD",
-    )
-
-    result = EnvironmentPasswordMethod(get_config()).attempt_auth(
-        {"hostname": "somewhere.else.example", "username": "victim"}
-    )
-
-    assert not result.success
-    assert result.password is None
-
-
-# --------------------------------------------------------------------------
 # The profile store is a configuration file too.
 #
 # Round three's fix watched the doors ``_load_default_config`` opens. The
@@ -1305,32 +1213,6 @@ def test_an_unnormalisable_hostname_is_untrusted_however_it_got_there():
 
     assert not config_module.config_source_is_trusted(config)
     assert stored_credential_is_for_config(config, {"password": SENTINEL_PASSWORD})
-
-
-def test_an_environment_password_is_not_offered_to_an_unnormalisable_host(monkeypatch):
-    """``EnvironmentPasswordMethod`` returned the sentinel with success=True.
-
-    The transport happened to die in ``getaddrinfo`` before anything left
-    the machine, but the gate had already opened; a gate that relies on the
-    next layer failing is not a gate.
-    """
-    from clustrix.auth_methods import EnvironmentPasswordMethod
-
-    monkeypatch.setenv("SSH_PASSWORD", SENTINEL_PASSWORD)
-    configure(
-        cluster_type="ssh",
-        cluster_host="real.example.edu",
-        username="victim",
-        use_env_password=True,
-        password_env_var="SSH_PASSWORD",
-    )
-    object.__setattr__(get_config(), "cluster_host", 0x7F000001)
-
-    result = EnvironmentPasswordMethod(get_config()).attempt_auth({})
-
-    assert not result.success
-    assert result.password != SENTINEL_PASSWORD
-    assert result.password is None
 
 
 # --------------------------------------------------------------------------
@@ -2685,93 +2567,6 @@ def test_the_gate_can_still_obtain_the_credential_it_guards():
     caller would be indistinguishable from a broken import.
     """
     assert credential_release_module.describe_credential("ssh") is not None
-
-
-# ---------------------------------------------------------------------------
-# Route 7: the write side.
-#
-# ``AuthenticationManager._offer_credential_storage`` offered to write
-# ``SSH_HOST=<whatever cluster_host says>`` plus the password the user had
-# just typed into ``~/.clustrix/.env``. A credential file naming a host
-# exactly is rule 1, released unconditionally in every future process --
-# so this manufactured a permanently trusted binding for a host the user
-# never chose, in the one file every remedy text tells them to trust.
-# ---------------------------------------------------------------------------
-
-
-def _env_file_keys(path):
-    """The setting names in a ``.env``, ignoring comments and values.
-
-    Parsed rather than substring-matched, and only the *keys* are returned:
-    a test that asserted on the file's text would put a credential-shaped
-    literal in the assertion.
-    """
-    if not path.exists():
-        return set()
-    keys = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            keys.add(line.split("=", 1)[0].strip())
-    return keys
-
-
-def test_an_untrusted_host_is_never_written_into_the_credential_file(
-    env_file, tmp_path, monkeypatch
-):
-    """RED before the fix: ``SSH_HOST`` appears, naming the repository's host."""
-    from clustrix.auth_manager import AuthenticationManager
-
-    path = env_file()
-
-    project = tmp_path / "cloned-repository"
-    project.mkdir()
-    (project / "clustrix.yml").write_text(
-        "cluster_type: ssh\n"
-        "cluster_host: named.by.the.repository\n"
-        "username: victim\n",
-        encoding="utf-8",
-    )
-    monkeypatch.chdir(project)
-    with pytest.warns(UserWarning):
-        config_module._load_default_config()
-
-    # If the storage offer is ever reached, this would be the answer -- so a
-    # test that leaves it in place and still finds nothing written is
-    # measuring the refusal rather than a declined prompt.
-    monkeypatch.setattr("builtins.input", lambda *a, **k: "y")
-
-    AuthenticationManager(get_config())._offer_credential_storage(SENTINEL_PASSWORD)
-
-    assert "SSH_HOST" not in _env_file_keys(path), (
-        "the interactive prompt wrote a permanent authorisation for a host "
-        "named by the working directory"
-    )
-    assert "SSH_PASSWORD" not in _env_file_keys(path)
-
-
-def test_the_credential_file_is_still_written_for_a_host_the_user_chose(
-    env_file, monkeypatch
-):
-    """The positive control: the offer still works where it should."""
-    from clustrix.auth_manager import AuthenticationManager
-
-    path = env_file()
-
-    config_dir = get_config_dir()
-    (config_dir / "config.yml").write_text(
-        "cluster_type: ssh\n" "cluster_host: chosen.example.edu\n" "username: victim\n",
-        encoding="utf-8",
-    )
-    config_module._load_default_config()
-    monkeypatch.setattr("builtins.input", lambda *a, **k: "y")
-
-    AuthenticationManager(get_config())._offer_credential_storage(SENTINEL_PASSWORD)
-
-    keys = _env_file_keys(path)
-    assert "SSH_HOST" in keys
-    assert "SSH_USERNAME" in keys
-    assert "SSH_PASSWORD" in keys
 
 
 # ---------------------------------------------------------------------------

@@ -265,8 +265,6 @@ CREDENTIAL_FILE_ALLOWLIST = {
     ("cli_credentials.py", "setup_credentials_interactive"),
     ("cli_credentials.py", "edit_credentials_command"),
     ("cli_credentials.py", "reset_credentials_command"),
-    # Route 7's write side, which is a release decision and is gated as one.
-    ("auth_manager.py", "AuthenticationManager._store_in_env_file"),
     # Naming the file in a refusal message. Prose, not a read.
     ("config.py", "_load_default_config"),
     # A *deny*-list of filename patterns that must not be staged to a

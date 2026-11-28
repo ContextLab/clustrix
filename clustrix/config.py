@@ -1630,8 +1630,7 @@ def normalize_hostname(hostname: object) -> str:
     string -- ``None``, a stray ``0``, whitespace -- normalises to ``""``,
     which every caller then refuses outright.
 
-    Lives here rather than in ``auth_methods`` (which imported it from a
-    private name) because the provenance record below compares hostnames
+    Lives here because the provenance record below compares hostnames
     too, and two normalisations would be two different answers to "is this
     the same host".
     """
