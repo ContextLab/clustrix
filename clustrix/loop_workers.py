@@ -180,6 +180,23 @@ def available_cpus() -> int:
     return max(1, os.cpu_count() or 1)
 
 
+def is_worker_count(value: object) -> bool:
+    """Whether ``value`` can be a number of workers.
+
+    ``bool`` is excluded deliberately. It subclasses ``int``, so
+    ``isinstance(True, int)`` is true: ``@cluster(cores=True)`` was accepted
+    and quietly read as a request for one worker, while ``False`` was
+    rejected as "not a positive integer" -- a message that is confusing for
+    ``True``, which is not a positive integer in any sense the caller means
+    (#152).
+
+    ``None`` ("use the configured default") and ``-1`` ("every CPU this
+    process may use", local execution only) are not counts; ``@cluster``
+    checks for them itself.
+    """
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 def in_worker() -> bool:
     """Whether this process is one of a pool's workers (or was started by one)."""
     return bool(os.environ.get(IN_WORKER_VARIABLE))
@@ -775,14 +792,21 @@ def gpu_pool(device_groups: Sequence[str]) -> WorkerPool:
     ``CUDA_VISIBLE_DEVICES`` set to its group (``"0"``, ``"2,3"``).
 
     Kept between calls like the shared pool, and for the same reason; a
-    framework's start-up on a GPU costs more than an interpreter's.
+    framework's start-up on a GPU costs more than an interpreter's. A group
+    may appear more than once, for workers that share a device.
+
+    Each worker is also given its share of the CPUs in the threads numerical
+    libraries start, as the shared pool's are (:func:`_threads_per_worker`):
+    the code around a GPU kernel still runs on the CPU.
     """
     key = tuple(device_groups)
     with _SHARED_LOCK:
         pool = _PINNED.get(key)
         if pool is None:
+            threads = _threads_per_worker(len(key))
             pool = _PINNED[key] = WorkerPool(
-                len(key), [{"CUDA_VISIBLE_DEVICES": group} for group in key]
+                len(key),
+                [{**threads, "CUDA_VISIBLE_DEVICES": group} for group in key],
             )
             pool.prestart()
         return pool

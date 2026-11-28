@@ -29,6 +29,7 @@ from .config import (
     get_config_source,
     set_config_source,
     strip_secret_fields,
+    without_cores_nobody_gave,
     write_config_file_securely,
     write_text_securely,
 )
@@ -788,7 +789,7 @@ class ProfileManager:
         dropped = {
             field
             for name, config in self.profiles.items()
-            for field, value in asdict(config).items()
+            for field, value in without_cores_nobody_gave(asdict(config)).items()
             if value and field not in persisted.get(name, {})
         }
         if not dropped:

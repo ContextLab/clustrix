@@ -810,7 +810,9 @@ class TestGlancingAtAnotherBackend:
 
         kept = PM(config_dir=str(tmp_path / "store")).load_profile("myssh")
         assert kept.cluster_type == "local"
-        assert (kept.cluster_host, kept.username) == ("h.edu", "bob")
+        # The host is the one setting a local profile cannot hold: a local
+        # configuration that names a host is refused.
+        assert (kept.cluster_host, kept.username) == (None, "bob")
         assert kept.remote_work_dir == "/scratch/bob"
 
     def test_apply_does_not_send_a_local_job_to_a_cluster(self):

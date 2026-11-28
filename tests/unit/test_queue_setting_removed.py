@@ -25,10 +25,10 @@ separate change -- so the decorator reports it instead of ignoring it.
 
 import inspect
 import logging
+import socket
 
 import pytest
 
-import sys
 import sys
 
 if sys.platform == "win32":
@@ -110,9 +110,9 @@ def test_queue_never_reaches_the_job_config_the_backends_read(monkeypatch):
     """The value the executor is handed carries no ``queue`` key at all.
 
     A real ``ClusterExecutor`` subclass that records its argument and then does
-    the actual submission -- ``cluster_type="local"`` dispatches to
-    ``LocalJobManager``, which runs the function here, so this is a genuine
-    end-to-end submission rather than a stand-in.
+    the actual submission, to a host that does not resolve: the job config is
+    what a backend would have read, and the call fails where a real one to
+    that host would.
     """
     seen = {}
 
@@ -123,12 +123,15 @@ def test_queue_never_reaches_the_job_config_the_backends_read(monkeypatch):
 
     monkeypatch.setattr("clustrix.decorator.ClusterExecutor", RecordingExecutor)
     configure(
-        cluster_type="local",
-        cluster_host="host-the-local-manager-ignores",
+        cluster_type="ssh",
+        cluster_host="no-such-host.invalid",
+        username="nobody",
+        auto_stage=False,
         default_queue="gpu",
     )
 
-    assert cluster(queue="gpu")(twice)(21) == 42
+    with pytest.raises(socket.gaierror):
+        cluster(queue="gpu")(twice)(21)
     assert seen, "the executor was never reached"
     assert "queue" not in seen, seen
     assert "partition" in seen, seen

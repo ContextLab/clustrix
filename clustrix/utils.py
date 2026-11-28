@@ -2939,6 +2939,20 @@ def gpu_device_groups(devices: Sequence[str], per_job: int, at_most: int) -> Lis
     ]
 
 
+def one_gpu_per_worker(devices: Sequence[str], workers: int) -> List[str]:
+    """``CUDA_VISIBLE_DEVICES`` for each of ``workers`` local workers that
+    were not asked for GPUs: one of ``devices`` each, in turn.
+
+    ``one_gpu_per_worker(["0", "1"], 4)`` is ``["0", "1", "0", "1"]``: the
+    number of workers is the number of CPUs, so with more workers than GPUs
+    the devices are shared, each by as few workers as possible. No devices
+    is no assignment.
+    """
+    if not devices:
+        return []
+    return [devices[index % len(devices)] for index in range(workers)]
+
+
 #: ``nvidia-smi`` arguments that list every GPU the driver shows, as
 #: ``<index>, <uuid>``. Run here by :func:`local_gpu_devices` and on an ssh
 #: host by :func:`remote_gpu_devices`.
@@ -2983,23 +2997,38 @@ def usable_gpu_devices(listing: str, visible: Optional[str]) -> List[str]:
     return usable
 
 
+#: What ``nvidia-smi`` listed the first time it was asked in this process,
+#: and ``""`` once it was found not to be installed. A divided local loop
+#: asks on every call, and a machine's GPUs do not come and go while a
+#: Python process runs; a failure that may pass (a timeout, a driver error)
+#: is not kept.
+_GPU_LISTING: List[str] = []
+
+
 def local_gpu_devices() -> List[str]:
     """The GPUs this process may use; none without ``nvidia-smi``.
 
-    See :func:`usable_gpu_devices` for how ``CUDA_VISIBLE_DEVICES`` counts.
+    See :func:`usable_gpu_devices` for how ``CUDA_VISIBLE_DEVICES`` counts;
+    it is read on every call, and only the listing is kept
+    (``_GPU_LISTING``).
     """
-    try:
-        listing = subprocess.run(
-            ["nvidia-smi", *GPU_LISTING_ARGUMENTS],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if listing.returncode != 0:
-        return []
-    return usable_gpu_devices(listing.stdout, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if not _GPU_LISTING:
+        try:
+            listing = subprocess.run(
+                ["nvidia-smi", *GPU_LISTING_ARGUMENTS],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except FileNotFoundError:
+            _GPU_LISTING.append("")
+            return []
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if listing.returncode != 0:
+            return []
+        _GPU_LISTING.append(listing.stdout)
+    return usable_gpu_devices(_GPU_LISTING[0], os.environ.get("CUDA_VISIBLE_DEVICES"))
 
 
 #: The listing, preceded by the shell's ``CUDA_VISIBLE_DEVICES`` if it has one.

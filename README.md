@@ -86,9 +86,14 @@ running_total:
 Where the pieces run depends on the backend:
 
 - **Locally**, `cores` is the number of worker processes (`cores=-1` uses
-  every CPU available to the process). The first call of a function divides
-  its loop and measures what an iteration costs; a later call whose loop is
-  too short to be worth dividing runs in the calling process.
+  every CPU available to the process). With neither `cores` nor a
+  `default_cores` given, a loop is divided among every CPU available to the
+  process. When `nvidia-smi` lists GPUs and `gpus` is not given, each worker
+  is started with one of them in `CUDA_VISIBLE_DEVICES`, in turn. The first
+  call of a function divides its loop and measures what an iteration costs;
+  a later call whose loop is too short to be worth dividing runs in the
+  calling process. `async_submit=True` returns at once and runs the same
+  divided loop.
 - **On `ssh` and `slurm`**, each piece is one job with the resources the
   decorator names, at most `max_parallel_jobs` of them. The same function as
   eight iterations on SLURM with `max_parallel_jobs=4`, returning the job ID
@@ -193,8 +198,11 @@ Loop division:
   with `hf_flavor="t4-small"` computed on a `Tesla T4` with torch
   `2.15.0+cu132`, 20/20 applicable cases correct
   ([docs/evidence/usecase-matrix.txt](docs/evidence/usecase-matrix.txt)).
-  Not run: GPU counting with `cluster_type="local"` on a machine that has
-  GPUs, more than one GPU per job, and any other HuggingFace GPU flavor.
+  Locally, with no `gpus`, a divided loop on a machine with eight RTX
+  A6000s ran as 64 workers given `CUDA_VISIBLE_DEVICES` `0` to `7` in turn,
+  each seeing one device. Not run: `gpus=N` counting locally on a machine
+  that has GPUs, more than one GPU per job, and any other HuggingFace GPU
+  flavor.
   `auto_gpu_parallel` is accepted and does nothing.
 
 Files:

@@ -38,9 +38,13 @@ Loop parallelisation
 * ``@cluster(gpus=1)`` has been run on an ``ssh`` host with eight RTX A6000s
   and on a GPU partition of a university SLURM cluster, and HuggingFace Jobs
   with ``hf_flavor="t4-small"`` computed on a ``Tesla T4`` with torch
-  ``2.15.0+cu132`` (``docs/evidence/usecase-matrix.txt``). Not run: GPU
-  counting with ``cluster_type="local"`` on a machine that has GPUs, more
-  than one GPU per job, and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does nothing.
+  ``2.15.0+cu132`` (``docs/evidence/usecase-matrix.txt``). Locally, with no
+  ``gpus``, a divided loop on a machine with eight RTX A6000s and 64 CPUs
+  ran as 64 workers whose ``CUDA_VISIBLE_DEVICES`` were ``0`` to ``7``,
+  eight each, each seeing one device. Not run: ``gpus=N`` counting with
+  ``cluster_type="local"`` on a machine that has GPUs, more than one GPU per
+  job, and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does
+  nothing.
 * Locally, a function with no loop that can be divided runs once in the
   calling process whatever ``cores`` says, and a warning says so.
 
@@ -405,7 +409,11 @@ Smaller sharp edges
 * ``cores`` **must be a positive integer, or -1.** ``@cluster(cores=0)``,
   ``@cluster(cores=-2)`` and ``@cluster(cores=True)`` raise ``ValueError``
   when the decorator is applied. ``-1`` means every CPU available to the
-  calling process and is refused for a SLURM job.
+  calling process and is refused for a SLURM job. Locally, giving neither
+  ``cores`` nor ``default_cores`` means the same as ``-1``.
+* ``cluster_type="local"`` **cannot have a** ``cluster_host``. The pair is
+  refused by ``configure()``, ``ClusterConfig(...)`` and a configuration
+  file; a widget profile set to local does not keep the host.
 * **Unknown** ``@cluster`` **keywords are warned about, not rejected.** The
   warning goes to the ``clustrix.decorator`` logger on every call, so a typo in
   a keyword name is easy to miss if nothing is watching that logger. This is

@@ -12,11 +12,12 @@ import pytest
 
 from clustrix import cluster, configure
 from clustrix.config import ClusterConfig
-from clustrix.loop_workers import available_cpus, gpu_pool
+from clustrix.loop_workers import THREAD_COUNT_VARIABLES, available_cpus, gpu_pool
 from clustrix.utils import (
     create_job_script,
     gpu_device_groups,
     local_gpu_devices,
+    one_gpu_per_worker,
     read_gpu_probe,
     remote_gpu_devices,
     usable_gpu_devices,
@@ -52,6 +53,34 @@ def test_no_two_jobs_are_given_the_same_device():
 def test_fewer_devices_than_one_job_needs_is_an_error(devices, per_job):
     with pytest.raises(ValueError, match=f"gpus={per_job} was requested"):
         gpu_device_groups(devices, per_job, 4)
+
+
+@pytest.mark.parametrize(
+    "devices,workers,expected",
+    [
+        # More workers than GPUs: the devices are shared, in turn.
+        (["0", "1"], 4, ["0", "1", "0", "1"]),
+        (["0", "1", "2"], 4, ["0", "1", "2", "0"]),
+        # Fewer: each worker its own, and some GPUs unused.
+        (["0", "1", "2", "3", "4", "5", "6", "7"], 3, ["0", "1", "2"]),
+        # The ids given, as given: CUDA_VISIBLE_DEVICES narrowed them.
+        (["4", "6"], 3, ["4", "6", "4"]),
+        (["GPU-aaaa", "GPU-bbbb"], 2, ["GPU-aaaa", "GPU-bbbb"]),
+        # No GPUs, or CUDA_VISIBLE_DEVICES="": nothing is assigned.
+        ([], 4, []),
+    ],
+)
+def test_workers_not_asked_for_gpus_are_given_one_each_in_turn(
+    devices, workers, expected
+):
+    assert one_gpu_per_worker(devices, workers) == expected
+
+
+def test_no_device_is_given_to_more_workers_than_it_must_be():
+    assigned = one_gpu_per_worker([str(n) for n in range(3)], 8)
+    counts = sorted(assigned.count(device) for device in set(assigned))
+    assert counts == [2, 3, 3]
+    assert all(len(device.split(",")) == 1 for device in assigned)
 
 
 #: What ``nvidia-smi --query-gpu=index,uuid --format=csv,noheader`` prints
@@ -166,6 +195,50 @@ def test_each_worker_of_a_gpu_pool_sees_only_its_own_devices():
     assert gpu_pool(["0", "1,2"]) is pool, "kept between calls"
 
 
+def reads_its_devices_and_threads():
+    return (
+        os.environ.get("CUDA_VISIBLE_DEVICES"),
+        {name: os.environ.get(name) for name in THREAD_COUNT_VARIABLES},
+        os.getpid(),
+    )
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [["2", "3,4"], one_gpu_per_worker(["0", "1"], 4)],
+    ids=["gpus=N groups", "one per worker, shared"],
+)
+def test_each_worker_of_a_gpu_pool_gets_its_device_and_its_share_of_threads(
+    groups, monkeypatch
+):
+    """Real worker processes. The thread share is the shared pool's: CPUs
+    divided among the workers. A GPU pool used to set no thread count, so
+    each worker's BLAS started a pool as wide as the machine."""
+    for name in THREAD_COUNT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    pool = gpu_pool(groups)
+    share = str(max(1, available_cpus() // len(groups)))
+
+    seen = pool.map(reads_its_devices_and_threads, [()] * (2 * len(groups)))
+    print(seen)
+
+    by_process = {pid: (devices, threads) for devices, threads, pid in seen}
+    assert os.getpid() not in by_process
+    assert {devices for devices, _ in by_process.values()} <= set(groups)
+    for _, threads in by_process.values():
+        assert threads == dict.fromkeys(THREAD_COUNT_VARIABLES, share)
+
+
+def test_a_gpu_pool_leaves_a_thread_count_the_user_set(monkeypatch):
+    name = THREAD_COUNT_VARIABLES[0]
+    monkeypatch.setenv(name, "3")
+    pool = gpu_pool(["5", "6"])
+
+    seen = pool.map(reads_its_devices_and_threads, [(), ()])
+
+    assert all(threads[name] == "3" for _, threads, _ in seen)
+
+
 no_gpu_here = pytest.mark.skipif(
     shutil.which("nvidia-smi") is not None,
     reason="This machine has nvidia-smi; the test is about a machine without GPUs.",
@@ -213,9 +286,17 @@ def has_a_loop(n):
         (has_a_loop, dict(cores=1), {}),
         (has_a_loop, dict(cores=4, parallel=False), {}),
         (has_a_loop, dict(cores=4, async_submit=True), {}),
-        (no_loop, dict(), dict(cluster_type="local", cluster_host="localhost")),
+        (
+            no_loop,
+            dict(),
+            dict(
+                cluster_type="ssh",
+                cluster_host="gpu.example.edu",
+                prefer_local_parallel=True,
+            ),
+        ),
     ],
-    ids=["no loop", "cores=1", "parallel=False", "async_submit", "cluster_type=local"],
+    ids=["no loop", "cores=1", "parallel=False", "async_submit", "prefer_local"],
 )
 def test_every_local_route_refuses_gpus_this_machine_does_not_have(
     function, options, setting
@@ -249,6 +330,38 @@ def test_the_refusal_says_when_the_environment_restricts_the_devices(monkeypatch
         cluster(gpus=1)(no_loop)(1)
 
     assert "CUDA_VISIBLE_DEVICES='3' is set in this process" in str(raised.value)
+
+
+@no_gpu_here
+def test_without_gpus_a_divided_loop_sets_no_device():
+    """No ``nvidia-smi``: exactly what happened before GPUs were assigned."""
+    if available_cpus() < 2:
+        pytest.skip("With one CPU the loop is not divided.")
+    configure(cluster_type="local", cluster_host=None)
+
+    @cluster(cores=2)
+    def devices_each_piece_sees(n):
+        seen = []
+        for _ in range(n):
+            seen.append((os.environ.get("CUDA_VISIBLE_DEVICES"), os.getpid()))
+        return seen
+
+    seen = devices_each_piece_sees(8)
+
+    assert os.getpid() not in {pid for _, pid in seen}, "the loop was not divided"
+    assert {devices for devices, _ in seen} == {os.environ.get("CUDA_VISIBLE_DEVICES")}
+
+
+@no_gpu_here
+def test_looking_for_gpus_on_a_machine_without_nvidia_smi_is_asked_once():
+    """A divided loop asks on every call; the missing program is remembered."""
+    import time
+
+    local_gpu_devices()
+    started = time.perf_counter()
+    for _ in range(1000):
+        assert local_gpu_devices() == []
+    assert time.perf_counter() - started < 0.5
 
 
 def test_asking_for_no_gpus_looks_for_none():

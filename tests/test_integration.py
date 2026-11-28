@@ -154,7 +154,7 @@ class TestIntegration:
         # ``configure(cluster_type="ssh")`` -- the value already in force --
         # so the assertions below held even if ``load_config`` did nothing.
         configure(
-            cluster_type="local",
+            cluster_type="slurm",
             cluster_host="elsewhere.example.edu",
             username="someone-else",
             default_cores=1,

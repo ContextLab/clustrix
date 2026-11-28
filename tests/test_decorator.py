@@ -153,39 +153,53 @@ class TestClusterDecorator:
         assert parallel_func._cluster_config["parallel"] is True
         assert sequential_func._cluster_config["parallel"] is False
 
-    def test_kwargs_handling(self):
-        """Keyword arguments must reach the function that runs on the cluster.
+    def test_kwargs_handling(self, monkeypatch):
+        """Keyword arguments must reach the function that is sent to the cluster.
 
         The previous version of this test asserted that a mocked executor's
         ``submit_job`` had been called once and that the decorator returned
         whatever the mock's ``wait_for_result`` was told to return. Neither
         statement mentions the kwargs, so deleting the kwargs entirely from
         ``decorator._execute_single`` -- ``serialize_function(func, args, {})``
-        -- left all 38 tests in this file green. It asserted that the call
-        completed, which was never in doubt.
+        -- left all 38 tests in this file green.
 
-        This version asserts on the values the function actually received.
-        Nothing is mocked: ``cluster_type="local"`` is a real backend, so the
-        decorator builds a real ``ClusterExecutor``, really serialises the
-        function through ``serialize_function``, and really runs it. A
-        ``cluster_host`` is set because that is what makes
-        ``_choose_execution_mode`` take the remote branch -- the branch where
-        the kwargs pass-through lives.
+        This version asserts on the values the function actually receives.
+        The executor is the real one; it records the job it was handed and
+        then submits it for real, to a host that does not resolve, so the
+        call fails there. The recorded job is loaded with the real
+        ``deserialize_function`` and called, as a worker would.
         """
+        from clustrix.executor import ClusterExecutor
+        from clustrix.utils import deserialize_function
+
+        handed = []
+
+        class RecordingExecutor(ClusterExecutor):
+            def submit_job(self, func_data, job_config):
+                handed.append(func_data)
+                return super().submit_job(func_data, job_config)
+
+        monkeypatch.setattr("clustrix.decorator.ClusterExecutor", RecordingExecutor)
         configure(
-            cluster_type="local",
-            cluster_host="localhost",
+            cluster_type="ssh",
+            cluster_host="no-such-host.invalid",
+            username="nobody",
             auto_parallel=False,
+            auto_stage=False,
         )
 
         @cluster(cores=1)
         def records_what_it_received(a, b=10, c=20):
             return {"a": a, "b": b, "c": c, "total": a + b + c}
 
-        result = records_what_it_received(5, c=30)
+        with pytest.raises(socket.gaierror):
+            records_what_it_received(5, c=30)
 
+        assert len(handed) == 1, "the executor was never handed the job"
+        func, args, kwargs = deserialize_function(handed[0])
+        result = func(*args, **kwargs)
         assert result == {"a": 5, "b": 10, "c": 30, "total": 45}, (
-            "the function ran on the cluster with the wrong arguments. "
+            "the function was sent with the wrong arguments. "
             f"Got {result!r}. A 'c' of 20 means the keyword argument was "
             "dropped somewhere between the decorator and serialisation."
         )

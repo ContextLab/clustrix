@@ -47,10 +47,6 @@ DEAD_BUT_ACCEPTED_FIELDS: Dict[str, str] = {
     "gpu_memory_fraction": (
         "nothing divides GPU memory; the fan-out that used to was deleted"
     ),
-    "local_parallel_threshold": (
-        "a loop is divided among local workers when timing its first "
-        "iteration shows that is worth doing, not by an iteration threshold"
-    ),
     "auto_gpu_packages": "nothing auto-installs CUDA packages any more",
     "prefer_gpu_execution": (
         "backend choice is exactly what cluster_type says; nothing prefers"
@@ -108,6 +104,39 @@ class _BackendNotNamed(str):
     strings; only the second is somebody's decision. ``__post_init__``
     replaces this with a plain ``str``.
     """
+
+
+class _CoresNotGiven(int):
+    """The default ``default_cores``, told apart from one that was written.
+
+    ``ClusterConfig()`` and ``ClusterConfig(default_cores=4)`` hold equal
+    numbers; only the second is somebody's decision. Unlike
+    ``_BackendNotNamed`` this is not replaced in ``__post_init__``: it stays
+    on the configuration, as the number an ssh or slurm job asks for, until
+    ``configure(default_cores=...)``, a file or a constructor argument puts
+    a plain ``int`` in its place. :func:`default_cores_were_given` reads it.
+    """
+
+
+def default_cores_were_given(config: "ClusterConfig") -> bool:
+    """Whether ``config.default_cores`` is a number somebody chose.
+
+    A value passed to ``ClusterConfig(...)`` or ``configure(...)`` or read
+    from a configuration file is -- 4 included. Only the value nobody set is
+    not, and it means different things by backend: four cores for each ssh
+    or slurm job, and every CPU this process may use on this machine.
+    """
+    return type(config.default_cores) is not _CoresNotGiven
+
+
+def _refuse_a_host_for_this_machine(source: str) -> None:
+    raise ValueError(
+        f"{source} names a cluster_host together with cluster_type="
+        f"{DEFAULT_CLUSTER_TYPE!r}, which runs on this machine: the host "
+        "would be ignored and the work would run here. Say which it is: "
+        "cluster_type='ssh' for one remote machine, cluster_type='slurm' for "
+        "a SLURM scheduler, or cluster_host=None to run on this machine."
+    )
 
 
 def _refuse_a_host_with_no_backend(source: str) -> None:
@@ -181,7 +210,10 @@ class ClusterConfig:
     stage_max_bytes: int = 5 * 1024 * 1024 * 1024  # 5 GB
 
     # Resource defaults
-    default_cores: int = 4
+    # Cores each ssh or slurm job asks for. On this machine it is the number
+    # of worker processes a loop is divided among, and the value nobody set
+    # means every CPU this process may use (see _CoresNotGiven).
+    default_cores: int = _CoresNotGiven(4)
     default_memory: str = "8GB"
     default_time: str = "01:00:00"
     default_partition: Optional[str] = None
@@ -230,7 +262,6 @@ class ClusterConfig:
     # the cluster's copy as it is.
     auto_stage_on_mismatch: str = "error"
     prefer_local_parallel: bool = False
-    local_parallel_threshold: int = 1000  # Use local if iterations < threshold
     async_submit: bool = False  # Use asynchronous job submission
 
     # Seconds paramiko waits to establish an SSH connection. The OS default
@@ -346,6 +377,8 @@ class ClusterConfig:
         # hostname is the first thing to say about it.
         if self.cluster_host and not backend_named:
             _refuse_a_host_with_no_backend("This configuration")
+        if self.cluster_host and self.cluster_type == DEFAULT_CLUSTER_TYPE:
+            _refuse_a_host_for_this_machine("This configuration")
 
         # Where this configuration came from. A ``ClusterConfig(...)`` call is
         # somebody's Python, so the default is the trusted end of the scale --
@@ -500,10 +533,16 @@ class ClusterConfig:
         # Work on a copy: the mapping belongs to the caller, and removing the
         # bookkeeping key from the caller's dict would make a second load of
         # the same content validate differently than the first.
-        content = without_removed_environment_settings(mapping, where)
+        content = without_removed_saved_settings(mapping, where)
         recorded = content.pop(CONFIG_SOURCES_KEY, None)
         effective = config_source_for_saved_entry(source, recorded)
         _validate_config_mapping(content, where)
+        if content.get("cluster_host") and (
+            content.get("cluster_type") == DEFAULT_CLUSTER_TYPE
+        ):
+            # Here rather than only in ``__post_init__``, so the refusal
+            # names the file.
+            _refuse_a_host_for_this_machine(where)
         with config_built_from_file(effective):
             config = cls(**content)
         # The loader opened the file, so it -- unlike ``__post_init__``,
@@ -581,27 +620,57 @@ def _removed_setting_reason(name: str) -> Optional[str]:
     return None
 
 
-#: Settings that chose where an ssh or slurm job's Python came from, mapped
-#: to (what each did, the value it had when nobody set it). They are gone
-#: because the choice is: clustrix builds the environment itself, every time.
-#: Every configuration file and profile saved before the removal carries all
-#: four at their defaults, so a default is not a claim and is dropped
-#: silently; any other value is somebody's instruction and is refused.
-REMOVED_ENVIRONMENT_SETTINGS: Dict[str, Tuple[str, Any]] = {
-    "conda_env_name": ("named an existing conda environment to run jobs in", None),
-    "python_executable": ("named the interpreter on the cluster", "python"),
+#: What became of the settings that chose where a job's Python came from.
+_ENVIRONMENT_IS_BUILT = (
+    "For ssh and slurm jobs clustrix always builds the environment itself, "
+    "under remote_work_dir: your Python version and your packages at your "
+    "versions, using nothing installed on the cluster."
+)
+
+#: Settings that are gone and that saved files still carry, mapped to (what
+#: each did, the value it had when nobody set it, what holds instead). Every
+#: configuration file and profile saved before a removal carries the setting
+#: at its default, so a default is not a claim and is dropped silently; any
+#: other value is somebody's instruction and is refused.
+#:
+#: The first four chose where an ssh or slurm job's Python came from: the
+#: choice is gone because clustrix builds the environment itself, every
+#: time. ``local_parallel_threshold`` was read by nothing.
+REMOVED_SAVED_SETTINGS: Dict[str, Tuple[str, Any, str]] = {
+    "conda_env_name": (
+        "named an existing conda environment to run jobs in",
+        None,
+        _ENVIRONMENT_IS_BUILT,
+    ),
+    "python_executable": (
+        "named the interpreter on the cluster",
+        "python",
+        _ENVIRONMENT_IS_BUILT,
+    ),
     "package_manager": (
         "chose the program that built the cluster environment",
         "pip",
+        _ENVIRONMENT_IS_BUILT,
     ),
-    "use_two_venv": ("switched the two-environment layout off", True),
+    "use_two_venv": (
+        "switched the two-environment layout off",
+        True,
+        _ENVIRONMENT_IS_BUILT,
+    ),
+    "local_parallel_threshold": (
+        "was an iteration count that nothing read",
+        1000,
+        "On this machine a loop is divided among worker processes when "
+        "timing it shows that is worth doing: one per CPU this process may "
+        "use, unless cores or default_cores says how many.",
+    ),
 }
 
 
-def without_removed_environment_settings(
+def without_removed_saved_settings(
     mapping: Mapping[str, Any], origin: str = ""
 ) -> Dict[str, Any]:
-    """``mapping`` less the removed environment settings, or a refusal.
+    """``mapping`` less the settings of ``REMOVED_SAVED_SETTINGS``, or a refusal.
 
     Applied to everything that arrives as named settings -- a configuration
     file, a saved profile, ``configure(...)`` -- before the names are checked
@@ -611,7 +680,7 @@ def without_removed_environment_settings(
         ValueError: when one is set to anything but its old default.
     """
     kept = dict(mapping)
-    for name, (what, old_default) in REMOVED_ENVIRONMENT_SETTINGS.items():
+    for name, (what, old_default, instead) in REMOVED_SAVED_SETTINGS.items():
         if name not in kept:
             continue
         value = kept.pop(name)
@@ -619,10 +688,7 @@ def without_removed_environment_settings(
             continue
         raise ValueError(
             f"{origin + ' sets ' if origin else ''}{name}={value!r}, which "
-            f"{what} and has been removed. For ssh and slurm jobs clustrix "
-            "always builds the environment itself, under remote_work_dir: "
-            "your Python version and your packages at your versions, using "
-            "nothing installed on the cluster. Remove the setting."
+            f"{what} and has been removed. {instead} Remove the setting."
         )
     return kept
 
@@ -1110,14 +1176,27 @@ def strip_secret_fields(config_data: dict) -> dict:
     * it is not a declared credential field (``SECRET_FIELDS``);
     * it is not a field whose values the user chooses and clustrix
       therefore cannot classify (``UNCLASSIFIABLE_FIELDS``).
+
+    A ``default_cores`` nobody set is left out as well: see
+    :func:`without_cores_nobody_gave`.
     """
     return {
         k: v
-        for k, v in config_data.items()
+        for k, v in without_cores_nobody_gave(config_data).items()
         if k in PERSISTABLE_KEYS
         and k not in SECRET_FIELDS
         and k not in UNCLASSIFIABLE_FIELDS
     }
+
+
+def without_cores_nobody_gave(config_data: Mapping[str, Any]) -> Dict[str, Any]:
+    """``config_data`` less a ``default_cores`` that is only the default.
+
+    Written to a file it would be read back as somebody's choice, and a
+    choice of 4 limits this machine to four worker processes (see
+    :class:`_CoresNotGiven`).
+    """
+    return {k: v for k, v in config_data.items() if type(v) is not _CoresNotGiven}
 
 
 def config_document(config: "ClusterConfig", include_secrets: bool = False) -> dict:
@@ -1146,7 +1225,7 @@ def config_document(config: "ClusterConfig", include_secrets: bool = False) -> d
     therefore keeps meaning "a human wrote this file", which is what keeps a
     hand-written ``~/.clustrix/config.yml`` trusted.
     """
-    config_data = asdict(config)
+    config_data = without_cores_nobody_gave(asdict(config))
     if not include_secrets:
         config_data = strip_secret_fields(config_data)
     source = get_config_source(config)
@@ -1980,7 +2059,7 @@ def configure(**kwargs) -> None:
         # DECLARED_FIELD_NAMES is the existing derivation of "what a field is" --
         # a fourth spelling of ``{f.name for f in fields(ClusterConfig)}`` is how
         # these drift apart.
-        kwargs = without_removed_environment_settings(kwargs, "configure()")
+        kwargs = without_removed_saved_settings(kwargs, "configure()")
         for key in kwargs:
             if key in ACCEPTED_SETTING_NAMES:
                 continue
@@ -2041,6 +2120,11 @@ def configure(**kwargs) -> None:
             and _config.cluster_type == DEFAULT_CLUSTER_TYPE
         ):
             _refuse_a_host_with_no_backend("configure()")
+        if {"cluster_host", "cluster_type"} & set(kwargs) and (
+            kwargs.get("cluster_host", _config.cluster_host)
+            and kwargs.get("cluster_type", _config.cluster_type) == DEFAULT_CLUSTER_TYPE
+        ):
+            _refuse_a_host_for_this_machine("configure()")
 
         # Bound once. Even under the lock, re-reading the global on every
         # iteration would make this loop depend on _config not being rebound

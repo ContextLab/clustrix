@@ -1,6 +1,6 @@
 """Dead-but-accepted ClusterConfig fields say so when set (#161).
 
-Eleven fields are accepted, stored, and read by nothing -- leftovers of the
+Ten fields are accepted, stored, and read by nothing -- leftovers of the
 automatic-GPU machinery whose execution path was deleted. Silently ignoring
 them is the defect class #158 removed for ``default_queue``: the caller
 believes they changed something. Each one now warns at construction when it
@@ -18,7 +18,6 @@ DEAD_FIELDS = [
     "max_gpu_parallel_jobs",
     "gpu_detection_enabled",
     "gpu_memory_fraction",
-    "local_parallel_threshold",
     "auto_gpu_packages",
     "prefer_gpu_execution",
     "cache_credentials",
@@ -74,8 +73,8 @@ def test_the_warning_says_the_field_has_no_effect():
 
 
 def test_the_dead_field_is_still_stored_not_dropped():
-    config = ClusterConfig(local_parallel_threshold=42)
-    assert config.local_parallel_threshold == 42
+    config = ClusterConfig(max_gpu_parallel_jobs=42)
+    assert config.max_gpu_parallel_jobs == 42
 
 
 def test_configure_also_announces_a_dead_field():

@@ -15,7 +15,9 @@ Parameters
    * - ``cores``
      - CPUs per job. Locally, the number of worker processes a loop is
        divided among; ``-1`` means every CPU available to the process.
-       ``-1`` is refused for a SLURM job. Default: ``default_cores``.
+       ``-1`` is refused for a SLURM job. Default: ``default_cores``, and
+       locally, when that was not set either, every CPU available to the
+       process.
    * - ``memory``
      - Memory per job, for example ``"8GB"``. Recorded but not enforced by
        the local backend. Default: ``default_memory``.
@@ -30,7 +32,8 @@ Parameters
        :doc:`../parallel_loops`.
    * - ``async_submit``
      - ``True`` returns an ``AsyncJobResult`` at once; call ``.get_result()``
-       on it. Loop division and automatic input staging do not apply to an
+       on it. Locally the loop is divided as in a direct call; on a cluster,
+       loop division and automatic input staging do not apply to an
        asynchronous call.
    * - ``data``
      - A list of local paths to stage for calls of this function, in addition
@@ -88,14 +91,16 @@ Decided on every call from the live configuration:
      - As a HuggingFace job.
    * - No ``cluster_host`` (whatever ``cluster_type`` says)
      - On this machine. A loop that qualifies is divided among ``cores``
-       worker processes.
+       worker processes (every CPU when neither ``cores`` nor
+       ``default_cores`` was given), each given one GPU in turn when
+       ``gpus`` was not given and ``nvidia-smi`` lists GPUs.
    * - ``cluster_host`` set, ``prefer_local_parallel=True``
      - On this machine, as above.
    * - ``cluster_host`` set, ``cluster_type="ssh"`` or ``"slurm"``
      - On the cluster.
    * - ``cluster_host`` set, ``cluster_type="local"``
-     - On this machine through the same submit-and-collect path a remote
-       job takes, as one unit of work.
+     - Never: ``configure()``, ``ClusterConfig(...)`` and a configuration
+       file refuse the pair with ``ValueError``.
 
 Both spellings of the decorator work:
 

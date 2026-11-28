@@ -10,6 +10,7 @@ real_world/
 ├── credential_manager.py  # credential lookup from ~/.clustrix/.env and the environment
 ├── test_local_sshd_slurm.py   # @cluster against a real sshd + single-node SLURM
 ├── test_*_real.py         # same cluster: input staging, GPU requests, signals, job names, paths
+├── test_local_gpu_assignment_real.py  # a divided local loop on a machine with 2+ NVIDIA GPUs; skips elsewhere
 └── test_filesystem_real.py    # the filesystem helpers on this machine; needs no cluster
 ```
 

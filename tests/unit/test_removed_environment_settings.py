@@ -1,4 +1,5 @@
-"""The settings that chose a job's Python environment are gone, and say so.
+"""Settings that are gone (a job's Python environment; a threshold nothing
+read) say so.
 
 ``conda_env_name``, ``python_executable``, ``package_manager`` and
 ``use_two_venv`` each named something on the cluster to use, or a way to
@@ -17,7 +18,7 @@ import yaml
 
 from clustrix import cluster
 from clustrix.config import (
-    REMOVED_ENVIRONMENT_SETTINGS,
+    REMOVED_SAVED_SETTINGS,
     ClusterConfig,
     configure,
     get_config,
@@ -44,11 +45,15 @@ OLD_DEFAULTS = {
 
 ALWAYS_BUILDS = "clustrix always builds the environment itself"
 
+#: ``local_parallel_threshold`` was read by nothing, and is removed by the
+#: same mechanism; every file saved before the removal carries it at 1000.
+NEVER_READ_DEFAULT = {"local_parallel_threshold": 1000}
+
 
 def test_the_old_defaults_are_the_ones_recorded():
     assert {
-        name: default for name, (_, default) in REMOVED_ENVIRONMENT_SETTINGS.items()
-    } == OLD_DEFAULTS
+        name: default for name, (_, default, _) in REMOVED_SAVED_SETTINGS.items()
+    } == {**OLD_DEFAULTS, **NEVER_READ_DEFAULT}
 
 
 def test_none_of_them_is_a_field_any_more():
@@ -172,3 +177,43 @@ def test_the_decorator_records_no_environment():
         return x
 
     assert "environment" not in work._cluster_config
+
+
+def test_local_parallel_threshold_is_not_a_field_any_more():
+    assert "local_parallel_threshold" not in ClusterConfig.__dataclass_fields__
+    with pytest.raises(TypeError, match="local_parallel_threshold"):
+        ClusterConfig(local_parallel_threshold=50)
+
+
+def test_configure_refuses_a_threshold_somebody_set_and_says_what_holds_instead():
+    with pytest.raises(ValueError) as refused:
+        configure(local_parallel_threshold=50)
+    message = str(refused.value)
+    print(message)
+    assert "local_parallel_threshold=50" in message
+    assert "has been removed" in message
+    assert "one per CPU this process may use" in message
+
+
+def test_a_file_saved_with_the_threshold_at_its_default_still_loads(tmp_path):
+    path = tmp_path / "clustrix.yml"
+    path.write_text(
+        yaml.safe_dump(dict(NEVER_READ_DEFAULT, cluster_type="local", default_cores=6))
+    )
+
+    load_config(str(path))
+
+    assert get_config().default_cores == 6
+    assert not hasattr(get_config(), "local_parallel_threshold")
+
+
+def test_a_file_that_sets_the_threshold_is_refused_naming_the_file(tmp_path):
+    path = tmp_path / "clustrix.yml"
+    path.write_text(
+        yaml.safe_dump({"cluster_type": "local", "local_parallel_threshold": 10})
+    )
+
+    with pytest.raises(ValueError) as refused:
+        load_config(str(path))
+    assert str(path) in str(refused.value)
+    assert "local_parallel_threshold=10" in str(refused.value)

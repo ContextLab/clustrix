@@ -48,7 +48,8 @@ Step 2: let a loop use your CPUs
 --------------------------------
 
 If the function has a loop whose iterations do not depend on one another,
-``cores`` is the number of worker processes the loop is divided among.
+it is divided among worker processes: one per CPU this process may use, or
+``cores`` of them.
 
 .. code-block:: python
 
