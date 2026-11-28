@@ -8,7 +8,8 @@ Pre-push verification: the checks GitHub Actions runs, run here first.
    is clean, at most ``BLACK_PASSES`` times. If black changed anything, the
    run fails at the end: CI checks the commit, and the commit is not what
    black just wrote.
-2. flake8, mypy and pytest -- each run once. Re-running them could only turn
+2. flake8, mypy, ``scripts/check_claude_md.py`` (CLAUDE.md's checkable
+   claims still hold) and pytest -- each run once. Re-running them could only turn
    a failure into a pass by luck: a test that passes on a retry is a flaky
    test, and the retry is what hid it.
 
@@ -111,9 +112,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         # as it is for CI.
         run(_tool("flake8", *SOURCE_DIRS), "Flake8 linting"),
         run(_tool("mypy", "clustrix/"), "MyPy type checking"),
+        run(
+            [sys.executable, "scripts/check_claude_md.py"],
+            "CLAUDE.md claims check",
+        ),
         run(_tool("pytest", *pytest_args), "Tests"),
     ]
-    if options.coverage and results[-1]:
+    if options.coverage and results[-1]:  # the pytest run
         _report_coverage()
 
     if formatted is None:
