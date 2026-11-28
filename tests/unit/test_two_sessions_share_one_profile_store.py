@@ -56,7 +56,7 @@ def test_an_edit_in_one_session_is_not_undone_by_a_save_in_the_other(two_session
     """The second session never touched that profile; its stale copy must lose."""
     first, second = two_sessions
     first.create_profile("shared", ssh_profile("old.example.edu"))
-    second.set_active_profile("Local all cores")  # picks "shared" up
+    second.set_active_profile("SLURM cluster")  # picks "shared" up
 
     first.save_profile("shared", ssh_profile("new.example.edu"))
     second.set_active_profile("Local (all CPUs)")
@@ -69,7 +69,7 @@ def test_a_change_made_here_wins_over_a_change_made_elsewhere(two_sessions):
     """Both edited the same profile: the one being saved is the one kept."""
     first, second = two_sessions
     first.create_profile("shared", ssh_profile("old.example.edu"))
-    second.set_active_profile("Local all cores")
+    second.set_active_profile("SLURM cluster")
 
     first.save_profile("shared", ssh_profile("first.example.edu"))
     second.save_profile("shared", ssh_profile("second.example.edu"))
@@ -80,7 +80,7 @@ def test_a_change_made_here_wins_over_a_change_made_elsewhere(two_sessions):
 def test_a_removal_in_one_session_is_not_resurrected_by_the_other(two_sessions):
     first, second = two_sessions
     first.create_profile("doomed", ssh_profile("doomed.example.edu"))
-    second.set_active_profile("Local all cores")
+    second.set_active_profile("SLURM cluster")
     assert "doomed" in second.get_profile_names()
 
     first.remove_profile("doomed")
@@ -94,10 +94,10 @@ def test_a_removal_in_one_session_is_not_resurrected_by_the_other(two_sessions):
 def test_a_removal_here_survives_the_other_session_still_holding_it(two_sessions):
     first, second = two_sessions
     first.create_profile("doomed", ssh_profile("doomed.example.edu"))
-    second.set_active_profile("Local all cores")
+    second.set_active_profile("SLURM cluster")
 
     second.remove_profile("doomed")
-    first.set_active_profile("Local all cores")
+    first.set_active_profile("SLURM cluster")
 
     assert "doomed" not in fresh(first).get_profile_names()
 
@@ -105,7 +105,7 @@ def test_a_removal_here_survives_the_other_session_still_holding_it(two_sessions
 def test_a_rename_in_one_session_does_not_leave_both_names(two_sessions):
     first, second = two_sessions
     first.create_profile("before", ssh_profile("box.example.edu"))
-    second.set_active_profile("Local all cores")
+    second.set_active_profile("SLURM cluster")
 
     first.rename_profile("before", "after")
     second.clone_profile("Local (all CPUs)", "unrelated")

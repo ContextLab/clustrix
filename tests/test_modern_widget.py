@@ -1059,13 +1059,19 @@ class TestTheTwoIndicators:
         assert in_use.widgets["revert_btn"].disabled is True
 
     def test_selecting_another_profile_is_not_applied_until_it_is(self, in_use, capsys):
-        in_use.widgets["profile_dropdown"].value = "Local all cores"
+        in_use.widgets["profile_dropdown"].value = "SLURM cluster"
         assert applied(in_use) == "not applied"
         assert pill(in_use) == ""
+        # The template leaves the fields only the user can know blank.
+        in_use.widgets["host"].value = "hpc.example.edu"
+        in_use.widgets["username"].value = "researcher"
+        assert applied(in_use) == "not applied"
+        assert get_config().cluster_type == "local"
 
         _click(in_use, "apply_btn", capsys)
         assert applied(in_use) == "in use"
-        assert get_config().default_cores == -1
+        assert get_config().cluster_type == "slurm"
+        assert get_config().default_cores == 8
 
     def test_a_change_made_from_code_shows_up_when_the_form_is_next_touched(
         self, in_use
@@ -1214,7 +1220,7 @@ class TestProfileButtons:
         if interruption == "edit":
             controls["cpus"].value = "9"
         elif interruption == "switch profile":
-            controls["profile_dropdown"].value = "Local all cores"
+            controls["profile_dropdown"].value = "Local (all CPUs)"
         else:
             _click(widget, "test_submit_btn", capsys)
 
@@ -1304,7 +1310,7 @@ class TestExportingAndImportingAFile:
         assert "not been applied" not in told
 
         second = ModernClustrixWidget()
-        second.widgets["profile_dropdown"].value = "Local all cores"
+        second.widgets["profile_dropdown"].value = "SLURM cluster"
         second.widgets["config_filename"].value = str(target)
         told = _click(second, "load_btn", capsys)
 

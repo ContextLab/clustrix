@@ -150,7 +150,7 @@ def test_the_offer_is_forgotten_once_the_form_changes(widget, server, change):
     if change == "edit":
         widget.widgets["username"].value = "someone-else"
     elif change == "switch profile":
-        widget.widgets["profile_dropdown"].value = "Local all cores"
+        widget.widgets["profile_dropdown"].value = "SLURM cluster"
     else:
         widget._on_revert_profile(None)
 

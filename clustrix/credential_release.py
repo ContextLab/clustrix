@@ -1204,3 +1204,63 @@ def assert_called_from(module: str, allowed: Sequence[str] = ()) -> None:
             f"{caller!r}.{function} called the store directly. See issue "
             "#167 and the module docstring of clustrix.credential_release."
         )
+
+
+class ValidationCredentials:
+    """HuggingFace credentials for external service validation.
+
+    HuggingFace only. There used to be a ``get_ssh_credentials`` here that
+    returned ``None`` unconditionally, which is worse than not having one:
+    a caller reads the ``None`` as "no SSH credentials are configured"
+    rather than "this class never had any to give". SSH credentials come
+    from :mod:`clustrix.credential_manager`.
+    """
+
+    def __init__(self):
+        logger.info("Using the clustrix credential manager for validation credentials")
+
+    def get_huggingface_credentials(self) -> Optional[Dict[str, str]]:
+        """Get HuggingFace credentials from every supported source.
+
+        This read ``os.environ`` directly, which worked only by accident:
+        some earlier lookup in the same process called ``load_dotenv`` and
+        exported ``~/.clustrix/.env`` into the environment, so a token that
+        lived *only* in that file appeared to be an environment variable.
+        Removing that process-wide export (issue #153) made the accident
+        visible as a regression -- ``tests/real_world/test_credential_access.py``
+        and ``scripts/debug_huggingface_auth.py`` both stopped finding a
+        token they were correctly configured to have.
+
+        Going through :func:`release_credential` fixes it properly rather
+        than by re-exporting: that is the supported lookup,
+        it consults the environment *and* ``~/.clustrix/.env``, and it
+        honours the ``HUGGINGFACE_*``/``HF_*`` aliases from one table so the
+        two sources cannot disagree about which names count.
+
+        The recipient is ``huggingface.co``, and it is a
+        :meth:`CredentialTarget.fixed_service` because no configuration file
+        can move it: unlike ``cluster_host``,
+        nothing untrusted can have chosen who receives this token.
+
+        That was not true when this class was first written (in the deleted
+        ``clustrix.secure_credentials``), and route 13b is why:
+        the *decision* named ``huggingface.co``, but every client built
+        around the released token was ``HfApi(token=...)`` with no
+        ``endpoint=``, which ``huggingface_hub`` fills in from
+        ``$HF_ENDPOINT``. An inherited environment variable chose where the
+        token actually went. It is true now because
+        :func:`huggingface_client_kwargs` pins the client to the host the
+        gate decided about.
+        """
+        target = CredentialTarget.fixed_service(
+            "huggingface.co",
+            why="the HuggingFace Hub API, which is compiled in rather than configured",
+        )
+        release = release_credential(target, provider="huggingface")
+        if not release.token:
+            return None
+        return {
+            "token": release.token,
+            # Kept as "" rather than absent: every caller indexes it.
+            "username": describe_credential("huggingface").username,
+        }

@@ -737,6 +737,13 @@ The test suite and CI:
   template. Git history has them.
 - **`clustrix credentials migrate`.** It did nothing but print that
   1Password support had been removed.
+- **`clustrix.secure_credentials`.** `SecureCredentialManager` was the inert
+  remnant of the 1Password integration: every lookup returned `None` and
+  `store_credential` raised. `ValidationCredentials` is now in
+  `clustrix.credential_release`. *Migration:* `from clustrix.credential_release
+  import ValidationCredentials`.
+- **The "Local all cores" built-in widget profile.** It did the same as
+  "Local (all CPUs)", the default. A saved profile of that name is kept.
 
 ### Known limitations
 

@@ -20,7 +20,7 @@ from typing import Dict, Optional
 from pathlib import Path
 
 # The supported credential path. Guarded so that this module still imports
-# when clustrix itself cannot be; HAS_SECURE_CREDENTIALS gates every use.
+# when clustrix itself cannot be; HAS_CLUSTRIX_CREDENTIALS gates every use.
 try:
     from clustrix.config import get_config_dir
     from clustrix.credential_release import (
@@ -28,11 +28,11 @@ try:
         describe_credential,
         release_credential,
     )
-    from clustrix.secure_credentials import ValidationCredentials
+    from clustrix.credential_release import ValidationCredentials
 
-    HAS_SECURE_CREDENTIALS = True
+    HAS_CLUSTRIX_CREDENTIALS = True
 except ImportError:  # pragma: no cover - clustrix is a hard dependency of tests
-    HAS_SECURE_CREDENTIALS = False
+    HAS_CLUSTRIX_CREDENTIALS = False
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +126,7 @@ def env_file_path() -> Optional[Path]:
     The location follows CLUSTRIX_CONFIG_DIR, so this asks clustrix rather
     than rebuilding `~/.clustrix/.env` here.
     """
-    if not HAS_SECURE_CREDENTIALS:
+    if not HAS_CLUSTRIX_CREDENTIALS:
         return None
     try:
         return get_config_dir() / ".env"
@@ -192,7 +192,7 @@ def _clustrix_credentials(
     place a re-introduced export would do the most damage, so the guard
     stays -- and it is cheap.
     """
-    if not HAS_SECURE_CREDENTIALS:
+    if not HAS_CLUSTRIX_CREDENTIALS:
         return {}
     environment = dict(os.environ)
     try:
@@ -327,7 +327,7 @@ class RealWorldCredentialManager:
         self.is_local_development = not self.is_github_actions
 
         self._validation_creds = None
-        if HAS_SECURE_CREDENTIALS:
+        if HAS_CLUSTRIX_CREDENTIALS:
             try:
                 self._validation_creds = ValidationCredentials()
             except Exception as e:

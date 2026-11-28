@@ -133,13 +133,13 @@ def test_a_profile_cannot_be_given_an_empty_name(tmp_path, bad_name):
     before = manager.get_profile_names()
 
     with pytest.raises(ValueError, match="non-empty string"):
-        manager.rename_profile("Local all cores", bad_name)
+        manager.rename_profile("SLURM cluster", bad_name)
     with pytest.raises(ValueError, match="non-empty string"):
         manager.create_profile(bad_name, ClusterConfig())
     with pytest.raises(ValueError, match="non-empty string"):
         manager.save_profile(bad_name, ClusterConfig())
     with pytest.raises(ValueError, match="non-empty string"):
-        manager.clone_profile("Local all cores", bad_name or "")
+        manager.clone_profile("SLURM cluster", bad_name or "")
 
     assert manager.get_profile_names() == before
 
@@ -151,11 +151,11 @@ def test_a_profile_must_be_a_cluster_config(tmp_path):
     with pytest.raises(TypeError, match="must be a ClusterConfig, not dict"):
         manager.create_profile("from-a-dict", {"cluster_type": "ssh"})
     with pytest.raises(TypeError, match="must be a ClusterConfig, not dict"):
-        manager.save_profile("Local all cores", {"cluster_type": "ssh"})
+        manager.save_profile("SLURM cluster", {"cluster_type": "ssh"})
 
     assert "from-a-dict" not in manager.get_profile_names()
     # And the store still saves.
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        manager.set_active_profile("Local all cores")
+        manager.set_active_profile("SLURM cluster")
     assert manager.store_path.exists()

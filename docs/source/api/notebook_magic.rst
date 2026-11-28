@@ -56,13 +56,13 @@ refused. From a real IPython session, with the returned values left out:
    resources    : every CPU (12 here), 8GB, 01:00:00
 
    In [3]: %clustrix config nope
-   ❌ No profile named 'nope'. Available: HuggingFace Jobs (CPU), HuggingFace Jobs (GPU), Local (all CPUs), Local all cores, SLURM cluster, SSH remote machine
+   ❌ No profile named 'nope'. Available: HuggingFace Jobs (CPU), HuggingFace Jobs (GPU), Local (all CPUs), SLURM cluster, SSH remote machine
 
-   In [4]: c = %clustrix config Local all cores
-   ✅ Applied profile 'Local all cores'
+   In [4]: c = %clustrix config SSH remote machine
+   ✅ Applied profile 'SSH remote machine'
 
    In [5]: print(c.cluster_type, c.default_cores, c.cluster_host)
-   local -1 None
+   ssh 4 None
 
    In [6]: %clustrix frobnicate
    ❌ Unknown command 'frobnicate'. Try: status | config | config <profile> | load <file>
@@ -123,9 +123,9 @@ Controls
    * - Control
      - What it does
    * - Saved profile, Rename to, Duplicate, Delete
-     - Choose, rename, copy and remove profiles. Six are provided at first:
-       Local (all CPUs), Local all cores, SLURM cluster, SSH remote machine,
-       HuggingFace Jobs (CPU) and HuggingFace Jobs (GPU). **Duplicate** copies
+     - Choose, rename, copy and remove profiles. Five are provided at first:
+       Local (all CPUs), SLURM cluster, SSH remote machine, HuggingFace
+       Jobs (CPU) and HuggingFace Jobs (GPU). **Duplicate** copies
        what is on screen except a password or token that was entered: those
        are not copied, are no longer held afterwards, and the result panel
        says so.
@@ -135,11 +135,11 @@ Controls
    * - CPUs per job, Memory per job, Time limit per job
      - ``default_cores``, ``default_memory``, ``default_time``. On Local,
        CPUs is the number of worker processes a divided loop uses; ``-1``
-       means every CPU (the "Local all cores" profile). Left empty, the
-       field leaves ``default_cores`` unset, and its placeholder says what
-       that means: every CPU on Local, 4 for each SSH or SLURM job. A number
-       typed there is applied as given, so a Local profile applied with 4
-       uses 4 workers, not every CPU.
+       means every CPU. Left empty, the field leaves ``default_cores``
+       unset, and its placeholder says what that means: every CPU on Local,
+       4 for each SSH or SLURM job. A number typed there is applied as
+       given, so a Local profile applied with 4 uses 4 workers, not every
+       CPU.
    * - Partition
      - ``default_partition`` (SLURM only).
    * - Host, Port, Username

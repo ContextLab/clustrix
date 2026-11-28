@@ -64,8 +64,9 @@ clustrix credentials test     # validates each configured credential for real
 
 `setup_validation_credentials.py` used to duplicate this and was deleted: it
 gated everything behind a 1Password CLI check, and 1Password support was
-removed in #97, so `is_op_available()` returns `False` unconditionally. Every
-run exited at that check and told the reader to install a CLI clustrix no
+removed in #97, after which `is_op_available()` returned `False`
+unconditionally (the shim that held it, `clustrix/secure_credentials.py`, is
+now deleted too). Every run exited at that check and told the reader to install a CLI clustrix no
 longer uses.
 
 ## Workflow Integration

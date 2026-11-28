@@ -29,7 +29,7 @@ import pytest
 
 import clustrix.credential_manager as credential_manager_module
 from clustrix.config import get_config_dir
-from clustrix.secure_credentials import ValidationCredentials
+from clustrix.credential_release import ValidationCredentials
 
 #: Assembled rather than written as a literal, so no token-shaped string
 #: appears in the repository.
@@ -124,3 +124,25 @@ def test_the_lookup_does_not_export_the_file_into_the_environment():
 
     assert os.environ.get("HF_TOKEN") is None
     assert os.environ.get("SSH_PASSWORD") is None
+
+
+def test_hf_token_in_the_environment_is_found(monkeypatch):
+    """``HF_TOKEN`` is an alias of ``HUGGINGFACE_TOKEN`` in the environment
+    too, not only in the file."""
+    monkeypatch.setenv("HF_TOKEN", TOKEN)
+    credential_manager_module._credential_manager = None
+
+    credentials = ValidationCredentials().get_huggingface_credentials()
+
+    assert credentials == {"token": TOKEN, "username": ""}
+
+
+def test_ssh_credentials_are_not_offered_here():
+    """The method is gone, not returning ``None``.
+
+    The old ``get_ssh_credentials`` could only ever return ``None``, which
+    reads to the next caller as "SSH is supported here and you have none
+    configured". SSH credentials come from ``clustrix.credential_manager``;
+    this class only ever answered for HuggingFace.
+    """
+    assert not hasattr(ValidationCredentials(), "get_ssh_credentials")

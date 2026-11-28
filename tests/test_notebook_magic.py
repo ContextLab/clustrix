@@ -382,11 +382,11 @@ class TestApplyingASavedProfile:
 
     def test_a_profile_name_may_contain_spaces(self, loaded):
         with capture_output() as captured:
-            loaded.run_line_magic("clustrix", "config Local all cores")
+            loaded.run_line_magic("clustrix", "config SSH remote machine")
 
-        assert "Applied profile 'Local all cores'" in captured.stdout
-        assert get_config().cluster_type == "local"
-        assert get_config().default_cores == -1
+        assert "Applied profile 'SSH remote machine'" in captured.stdout
+        assert get_config().cluster_type == "ssh"
+        assert get_config().default_cores == 4
 
     def test_it_also_becomes_the_active_profile_in_the_store(self, loaded):
         """ "Make a saved profile active": the widget opened next shows it."""

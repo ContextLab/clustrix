@@ -404,13 +404,6 @@ class ProfileManager:
             "default_memory": "16GB",
             "default_time": "01:00:00",
         },
-        "Local all cores": {
-            # -1 means "every core on this machine".
-            "cluster_type": "local",
-            "default_cores": -1,
-            "default_memory": "16GB",
-            "default_time": "01:00:00",
-        },
         "SLURM cluster": {
             "cluster_type": "slurm",
             "default_cores": 8,
