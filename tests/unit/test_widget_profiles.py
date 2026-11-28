@@ -799,10 +799,19 @@ class TestPasswordAuthenticationIsReachable:
 class TestGlancingAtAnotherBackend:
     def test_it_does_not_erase_the_profile_being_left(self, tmp_path):
         """Collection was gated on the current cluster type, so flipping the
-        menu before switching profiles dropped the remote settings."""
+        menu before switching profiles dropped the remote settings.
+
+        The store is the clustrix configuration directory: a store anywhere
+        else is an untrusted source, which may not set ``remote_work_dir``
+        (``WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``), so this used
+        to pass a ``tmp_path`` store and now names the trusted one.
+        """
+        from clustrix.config import get_config_dir
         from clustrix.profile_manager import ProfileManager as PM
 
-        manager = PM(config_dir=str(tmp_path / "store"))
+        store = str(get_config_dir())
+
+        manager = PM(config_dir=store)
         manager.save_profile(
             "myssh",
             ClusterConfig(
@@ -823,7 +832,7 @@ class TestGlancingAtAnotherBackend:
         widget._on_apply_config(widget.widgets["apply_btn"])
         widget.widgets["profile_dropdown"].value = "other"
 
-        kept = PM(config_dir=str(tmp_path / "store")).load_profile("myssh")
+        kept = PM(config_dir=store).load_profile("myssh")
         assert kept.cluster_type == "local"
         # The host is the one setting a local profile cannot hold: a local
         # configuration that names a host is refused.

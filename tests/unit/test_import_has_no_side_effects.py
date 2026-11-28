@@ -325,16 +325,22 @@ def test_a_flat_config_of_pure_typos_still_raises(unloaded_config):
 
 
 def test_a_dict_valued_field_is_not_mistaken_for_a_bundle(unloaded_config):
-    """``environment_variables`` is a legitimate field whose value is a
-    mapping; a flat configuration containing it must still be adopted."""
+    """``gpu_requirements`` is a legitimate field whose value is a mapping; a
+    flat configuration containing it must still be adopted.
+
+    This used ``environment_variables``, which a redirected configuration
+    directory -- the source this fixture is -- may no longer set
+    (``CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``); the bundle check
+    being tested does not depend on which mapping field it is.
+    """
     (unloaded_config / "config.yml").write_text(
-        'cluster_type: local\nenvironment_variables:\n  MY_FLAG: "1"\n'
+        'cluster_type: local\ngpu_requirements:\n  MY_FLAG: "1"\n'
     )
 
     config = get_config()
 
     assert config.cluster_type == "local"
-    assert config.environment_variables == {"MY_FLAG": "1"}
+    assert config.gpu_requirements == {"MY_FLAG": "1"}
 
 
 def test_an_unusable_file_keeps_failing_rather_than_failing_once(unloaded_config):
