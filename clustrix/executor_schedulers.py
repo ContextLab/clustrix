@@ -26,6 +26,7 @@ from .utils import (
     JOB_SCRIPT_NAME,
     JOB_STDERR_NAME,
     JOB_STDOUT_NAME,
+    _private_directory_lines,
     create_job_script,
     process_tree_kill_command,
     refuse_uninstallable_imports,
@@ -68,8 +69,16 @@ class SchedulerManager:
         # the signing key into it, and forge a result -- turning the defence
         # into a code-execution path on the *submitting* machine. Create it
         # exclusively, and refuse to continue if that fails.
+        #
+        # The work root it sits in is held to the rule tools/ and envs/ are
+        # (S4): this account's, writable by nobody else. 0.1's default was
+        # /tmp/clustrix: whoever created that first owns it, and in a root
+        # others can write to (without the sticky bit) the job directory
+        # can be renamed away and replaced after the exclusive mkdir, and
+        # whatever replaced it would be read back as this job's.
         self.connection_manager.execute_remote_command(
-            f"mkdir -p {shlex.quote(os.path.dirname(remote_job_dir))}", check=True
+            "\n".join(_private_directory_lines(os.path.dirname(remote_job_dir))),
+            check=True,
         )
         self.connection_manager.execute_remote_command(
             f"mkdir -m 700 {shlex.quote(remote_job_dir)}", check=True
