@@ -1,0 +1,10 @@
+# The configuration tutorial 5 loads into the notebook widget. The
+# notebook pins this file's SHA-256 digest; change one, change both.
+cluster_type: ssh
+cluster_host: 127.0.0.1
+cluster_port: 2222
+username: clx
+key_file: ~/.ssh/id_ed25519
+remote_work_dir: ~/clustrix-tutorial
+replicate_local_environment: false
+max_parallel_jobs: 3

@@ -131,6 +131,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CLUSTER_REQUIRED_RE = re.compile(r"^#\s*cluster-required\b\s*:?\s*(.*)$", re.IGNORECASE)
 FILE_MARKER_RE = re.compile(r"^#\s*([A-Za-z_][A-Za-z0-9_]*\.py)\s*$")
 
+#: A tutorial's configuration file as a notebook names it on GitHub, on a
+#: branch written out or as ``{CLUSTRIX_BRANCH}``. Group 1 is the path in
+#: the repository.
+RAW_CONFIG_URL_RE = re.compile(
+    r"https://raw\.githubusercontent\.com/ContextLab/clustrix/"
+    r"(?:\{CLUSTRIX_BRANCH\}|[A-Za-z0-9._-]+)/"
+    r"(docs/source/tutorials/configs/[A-Za-z0-9._-]+)"
+)
+
+#: The digest a notebook pins its configuration file to.
+PINNED_SHA256_RE = re.compile(r"CONFIG_SHA256\s*=\s*[\"']([^\"']*)[\"']")
+
 
 @dataclass
 class CodeBlock:
@@ -756,6 +768,53 @@ def _cell_source(cell: dict) -> str:
     return "".join(source) if isinstance(source, list) else source
 
 
+def _configs_from_this_checkout(source: str) -> str:
+    """``source`` with each tutorial configuration URL replaced by the file in
+    this checkout. A notebook names its configuration on GitHub, which holds
+    what was pushed, not what is being checked; the file here is what CI
+    must test. ``load_config`` and ``load_url`` take a path as well as a URL
+    and check a ``sha256=`` against it the same way."""
+    return RAW_CONFIG_URL_RE.sub(lambda m: (REPO_ROOT / m.group(1)).as_posix(), source)
+
+
+def _config_pin_problems(path: Path) -> List[tuple[int, str]]:
+    """Each cell naming a tutorial configuration must name one that exists
+    and pin it with a ``CONFIG_SHA256`` equal to that file's digest: a
+    changed file with an old digest would fail for every reader."""
+    import hashlib
+
+    problems = []
+    for index, cell in enumerate(_read_notebook(path).get("cells", [])):
+        source = _cell_source(cell)
+        named = RAW_CONFIG_URL_RE.findall(source)
+        if cell.get("cell_type") != "code" or not named:
+            continue
+        pins = PINNED_SHA256_RE.findall(source)
+        if len(named) != 1 or len(pins) != 1:
+            problems.append(
+                (
+                    index,
+                    f"names {len(named)} configuration URL(s) and {len(pins)} "
+                    "CONFIG_SHA256; a cell names one of each",
+                )
+            )
+            continue
+        config = REPO_ROOT / named[0]
+        if not config.is_file():
+            problems.append((index, f"{named[0]} is not in the repository"))
+            continue
+        actual = hashlib.sha256(config.read_bytes()).hexdigest()
+        if pins[0].lower() != actual:
+            problems.append(
+                (
+                    index,
+                    f"CONFIG_SHA256 is {pins[0]}, but {named[0]} has SHA-256 "
+                    f"{actual}; update the notebook",
+                )
+            )
+    return problems
+
+
 def extract_notebook_blocks(target: TargetFile) -> List[CodeBlock]:
     """One block per non-empty code cell, in document order."""
     blocks: List[CodeBlock] = []
@@ -865,6 +924,9 @@ def _execute_notebook(path: Path) -> tuple:
     from nbclient import NotebookClient
 
     notebook = nbformat.read(str(path), as_version=4)
+    for cell in notebook.cells:
+        if cell.cell_type == "code":
+            cell.source = _configs_from_this_checkout(cell.source)
     with tempfile.TemporaryDirectory(prefix="clustrix_nb_jupyter_") as jupyter_root:
         with tempfile.TemporaryDirectory(prefix="clustrix_nb_run_") as workdir:
             with tempfile.TemporaryDirectory(prefix="clustrix_nb_cfg_") as config_dir:
@@ -997,6 +1059,8 @@ def check_notebook(target: TargetFile, blocks: List[CodeBlock]) -> List[Result]:
         results.append(Result(block, mode, passed, detail))
 
     static = [verify_static(block) for block in blocks]
+    for cell_index, detail in _config_pin_problems(target.path):
+        attach(cell_index, "static", False, detail)
 
     raw = {
         index: _cell_source(cell)
