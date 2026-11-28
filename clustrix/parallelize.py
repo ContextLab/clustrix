@@ -1816,12 +1816,23 @@ def {_P}shared_view({_P}arrays, {_P}known):
 
 
 def {_P}torch_rng():
-    # The state of torch's process-wide CPU generator, when torch is loaded.
+    # The state of torch's process-wide CPU generator, when torch is installed.
     # Its CUDA generators are not read: that would initialise CUDA.
+    # Like NumPy in rng_state, torch is imported here when it is installed,
+    # not only looked up: a loop whose first iteration imports it would
+    # otherwise have no state before and one after, and be refused for
+    # moving a generator nobody had drawn from. (torch seeds that generator
+    # at random on import, so a state recorded later cannot stand in.)
+    import importlib.util
     import sys
     torch = sys.modules.get("torch")
     if torch is None:
-        return None
+        if importlib.util.find_spec("torch") is None:
+            return None
+        try:
+            import torch
+        except Exception:
+            return None
     try:
         state = torch.random.get_rng_state()
     except Exception:

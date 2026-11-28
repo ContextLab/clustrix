@@ -560,6 +560,77 @@ def test_a_loop_that_first_imports_numpy_is_divided_and_a_seed_still_caught(
     assert "random number generator" in seeds["reasons"][0]
 
 
+_FIRST_TORCH_IMPORT_MODULE = """
+def imports_torch_in_the_loop(n):
+    out = []
+    for i in range(n):
+        import torch
+
+        out.append(int(torch.tensor(i) * 2))
+    return out
+
+
+def seed_torch():
+    import torch
+
+    torch.manual_seed(0)
+    return float(torch.rand(1))
+
+
+def seeds_torch_through_a_helper(n):
+    out = []
+    for _ in range(n):
+        out.append(seed_torch())
+    return out
+"""
+
+
+def test_a_loop_that_first_imports_torch_is_divided_and_a_seed_still_caught(
+    tmp_path,
+):
+    """The NumPy case above, for torch's own CPU generator, which the
+    run-time check reads too. torch was not loaded before the first chunk
+    and was after, so its state looked moved when nothing had drawn from
+    it. Run in a fresh interpreter, where torch really is imported for the
+    first time inside the loop; a helper that seeds torch's global generator
+    must still be caught."""
+    pytest.importorskip("torch")
+    import json
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "first_import.py").write_text(_FIRST_TORCH_IMPORT_MODULE)
+    runner = (
+        _FIRST_IMPORT_RUNNER.replace('"numpy" in sys.modules', '"torch" in sys.modules')
+        .replace("numpy_loaded_at_start", "torch_loaded_at_start")
+        .replace("imports_numpy_in_the_loop", "imports_torch_in_the_loop")
+        .replace("seeds_numpy_through_a_helper", "seeds_torch_through_a_helper")
+    )
+    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    path = [str(tmp_path), root] + os.environ.get("PYTHONPATH", "").split(os.pathsep)
+    finished = subprocess.run(
+        [sys.executable, "-c", runner],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in path if p)},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert finished.returncode == 0, finished.stderr
+    report = json.loads(finished.stdout.strip().splitlines()[-1])
+    print(json.dumps(report, indent=2))
+
+    assert report["torch_loaded_at_start"] is False, "the test proves nothing"
+    imports = report["imports_torch_in_the_loop"]
+    assert imports["split"] and imports["reasons"] == []
+    assert imports["result"] == [0, 2, 4, 6, 8, 10]
+    seeds = report["seeds_torch_through_a_helper"]
+    assert seeds["split"]
+    assert len(seeds["reasons"]) == 1
+    assert "random number generator" in seeds["reasons"][0]
+
+
 def test_the_code_before_the_loop_runs_once_even_when_the_split_is_abandoned():
     calls = []
 
