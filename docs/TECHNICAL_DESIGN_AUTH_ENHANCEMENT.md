@@ -5,8 +5,7 @@
 > as a description of current behaviour.
 >
 > - **Built:** `ClusterConfig.use_env_password` and `.password_env_var`
->   (`clustrix/config.py`); `AuthenticationManager` (`clustrix/auth_manager.py`)
->   with the methods in `clustrix/auth_methods.py`; the environment-aware
+>   (`clustrix/config.py`); the environment-aware
 >   password chain in `clustrix/auth_fallbacks.py` (`get_cluster_password`,
 >   `setup_auth_with_fallback`), reached via
 >   `clustrix.setup_ssh_keys_with_fallback`.
@@ -19,6 +18,9 @@
 >   `credential_cache_ttl` are accepted but do nothing
 >   (`config.DEAD_BUT_ACCEPTED_FIELDS`): there is no credential cache. The
 >   notebook widget is `clustrix/modern_notebook_widget.py`.
+> - **Built, then deleted (#122):** `AuthenticationManager`
+>   (`clustrix/auth_manager.py`) and the methods in `clustrix/auth_methods.py`.
+>   Nothing else in clustrix imported them.
 > - **Not built:** `create_cluster_widget`, `clustrix/validation.py`
 >   (`validate_cluster_auth`, `validate_ssh_key_auth`,
 >   `validate_kerberos_auth`), Kerberos/GSSAPI authentication, the
