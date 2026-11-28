@@ -317,10 +317,13 @@ class TestFormAndConfigurationAgree:
 
         shown = _managed(widget._get_config_from_widgets())
         expected = _managed(ClusterConfig())
-        # A dropdown has to show something: an unset flavor is displayed, and
-        # read back, as the cheapest one rather than as nothing.
-        assert expected.pop("hf_flavor") is None
-        assert shown.pop("hf_flavor") == "cpu-basic"
+        # A dropdown has to show something: an unset flavor is displayed as
+        # the cheapest one, but read back as unset. Reading it back as
+        # "cpu-basic" (what this test used to assert) made Apply write a
+        # setting into a profile that never made it, so re-importing that
+        # profile's file could not tell it apart from one edited by hand.
+        assert expected["hf_flavor"] is None
+        assert widget.widgets["hf_flavor"].value == "cpu-basic"
         assert shown == expected
         for key in (
             "host",

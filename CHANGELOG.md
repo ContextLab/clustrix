@@ -169,6 +169,15 @@ Remote jobs:
 
 ### Added
 
+- **Loading a configuration from an `https://` URL**:
+  `clustrix.config.load_config(url)`, `ProfileManager.import_profile(url)`
+  and `ModernClustrixWidget.load_url(url)`, with
+  `ModernClustrixWidget.apply()` to press Apply from code. Only https,
+  10 s in all, 256 KB at most, YAML without anchors or aliases. A URL
+  configuration is untrusted (source `url`): the settings only a trusted
+  source may set, plus `ssh_host_key_policy` and `hf_image`, are removed
+  when it is read, and no credential is offered to the host it names.
+  Tested against a real HTTPS server on 127.0.0.1.
 - **Automatic loop parallelisation** (`clustrix.parallelize`). A top-level
   `for` loop, or a single-`for` comprehension statement, whose iterations are
   independent is divided: among `cores` worker processes locally (`cores=-1`

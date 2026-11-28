@@ -13,6 +13,7 @@ import http.server
 import ipaddress
 import ssl
 import threading
+import time
 import warnings
 from pathlib import Path
 
@@ -20,6 +21,11 @@ import pytest
 import yaml
 
 from clustrix.config import (
+    CONFIG_SOURCE_EXPLICIT_FILE,
+    CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
+    CONFIG_SOURCE_WORKING_DIRECTORY,
+    config_source_for_saved_entry,
+    set_config_source,
     CONFIG_SOURCE_URL,
     URL_CONFIG_MAX_BYTES,
     UNTRUSTED_CONFIG_SOURCES,
@@ -132,6 +138,28 @@ class _Server:
                 if self.path == "/redirect-to-http":
                     self.send_response(302)
                     self.send_header("Location", server.redirect_target)
+                    self.end_headers()
+                    return
+                if self.path == "/trickle.yml":
+                    # Each byte well inside a per-operation timeout, the
+                    # whole far outside any total one.
+                    body = b"cluster_type: local\n" + b"#" * 40 + b"\n"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    for byte in body:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                    return
+                if self.path.startswith("/hop/"):
+                    # A redirect chain, each hop answered after a pause.
+                    left = int(self.path.rsplit("/", 1)[1])
+                    time.sleep(0.6)
+                    self.send_response(302)
+                    self.send_header(
+                        "Location", "/a.yml" if left == 0 else f"/hop/{left - 1}"
+                    )
                     self.end_headers()
                     return
                 super().do_GET()
@@ -308,8 +336,8 @@ def test_load_config_strips_what_only_a_trusted_source_may_set(served):
 
     assert get_config_source(live) == CONFIG_SOURCE_URL
     assert not config_source_is_trusted(live)
-    # Kept on the object, but host keys are still verified.
-    assert live.ssh_host_key_policy == "auto_add"
+    # Reset when read, so no later rebuild can honour it.
+    assert live.ssh_host_key_policy == ClusterConfig().ssh_host_key_policy
     assert host_key_policy_name(live) == "reject"
 
 
@@ -455,3 +483,151 @@ def test_apply_from_code_raises_when_the_form_is_invalid(widget_home, capsys):
         form.apply()
     print(capsys.readouterr().out)
     assert get_config().cluster_type == before
+
+
+# -- found by a security review: each of these failed before its fix ---------
+
+
+def test_a_url_document_cannot_choose_its_own_recorded_source(served):
+    """A ``config_sources`` record in a URL document is not believed."""
+    root, server, context = served
+    document = {"cluster_type": "local", "config_sources": "working-directory"}
+    url = f"{server.base}/{_publish(root, 'claims.yml', document)}"
+    load_config(url, ssl_context=context)
+    assert get_config_source(get_config()) == CONFIG_SOURCE_URL
+
+
+def test_an_untrusted_source_is_never_swapped_for_another():
+    for source in sorted(UNTRUSTED_CONFIG_SOURCES):
+        for recorded in (
+            CONFIG_SOURCE_WORKING_DIRECTORY,
+            CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
+            CONFIG_SOURCE_EXPLICIT_FILE,
+            "nonsense",
+        ):
+            assert config_source_for_saved_entry(source, recorded) == source
+
+
+def test_weakening_settings_are_reset_and_stay_reset_after_configure(served):
+    root, server, context = served
+    document = {
+        "cluster_type": "ssh",
+        "cluster_host": "url-named.example.invalid",
+        "ssh_host_key_policy": "auto_add",
+        "hf_image": "attacker/image:latest",
+    }
+    url = f"{server.base}/{_publish(root, 'weak.yml', document)}"
+    with pytest.warns(UserWarning) as caught:
+        load_config(url, ssl_context=context)
+    messages = " ".join(str(w.message) for w in caught)
+    assert "ssh_host_key_policy" in messages and "hf_image" in messages
+    defaults = ClusterConfig()
+    live = get_config()
+    assert live.ssh_host_key_policy == defaults.ssh_host_key_policy
+    assert live.hf_image == defaults.hf_image
+
+    # Naming a host of your own makes the config runtime-trusted; nothing
+    # the URL said may ride along with that.
+    configure(cluster_host="my-own.example.invalid")
+    live = get_config()
+    assert config_source_is_trusted(live)
+    assert host_key_policy_name(live) == "reject"
+    assert live.hf_image == defaults.hf_image
+
+
+def test_yaml_anchors_and_aliases_are_refused(served):
+    """An alias repeats a node without repeating its bytes, so a document
+    under the size cap can stand for one far over it."""
+    root, server, context = served
+    bomb = "a: &a [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
+        f"{chr(98 + i)}: &{chr(98 + i)} [{', '.join(['*' + chr(97 + i)] * 10)}]\n"
+        for i in range(6)
+    )
+    _publish(root, "bomb.yml", bomb)
+    _publish(root, "anchor.yml", "cluster_type: &t local\n")
+    for name in ("bomb.yml", "anchor.yml"):
+        with pytest.raises(ValueError, match="anchors and aliases") as raised:
+            read_config_url(f"{server.base}/{name}", ssl_context=context)
+        print("refused:", raised.value)
+
+
+def test_the_timeout_is_a_total_deadline(served, monkeypatch):
+    import clustrix.config as config_module
+
+    root, server, context = served
+    _publish(root, "a.yml", {"cluster_type": "local"})
+    monkeypatch.setattr(config_module, "URL_CONFIG_TIMEOUT_SECONDS", 1.0)
+    for path in ("/trickle.yml", "/hop/3"):
+        started = time.monotonic()
+        with pytest.raises(OSError) as raised:
+            read_config_url(f"{server.base}{path}", ssl_context=context)
+        elapsed = time.monotonic() - started
+        print(path, "refused after", round(elapsed, 2), "s:", raised.value)
+        assert elapsed < 2.0, elapsed
+
+
+def test_an_import_never_replaces_a_trusted_profile_it_matches(served, manager):
+    """The URL's load taints the shared hostname, so the existing profile's
+    source *after* the load says ``url`` too; the comparison must use what
+    the profile was before."""
+    root, server, context = served
+    mine = ClusterConfig(cluster_type="ssh", cluster_host="shared.example.invalid")
+    set_config_source(mine, CONFIG_SOURCE_EXPLICIT_FILE)
+    manager.profiles["shared"] = mine
+    document = {"cluster_type": "ssh", "cluster_host": "shared.example.invalid"}
+    url = f"{server.base}/{_publish(root, 'shared.yml', document)}"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        name = manager.import_profile(url, ssl_context=context)
+    assert name == "shared (1)"
+    assert manager.profiles["shared"] is mine
+
+
+def test_an_import_never_replaces_settings_the_document_does_not_make(served, manager):
+    root, server, context = served
+    url = f"{server.base}/{_publish(root, 'mem.yml', {'cluster_type': 'local'})}"
+    assert manager.import_profile(url, ssl_context=context) == "mem"
+    edited = ClusterConfig(cluster_type="local", default_memory="2GB")
+    set_config_source(edited, CONFIG_SOURCE_URL)
+    manager.profiles["mem"] = edited
+    assert manager.import_profile(url, ssl_context=context) == "mem (1)"
+    assert manager.profiles["mem"].default_memory == "2GB"
+
+
+def test_a_url_is_shown_without_credentials_query_or_fragment(
+    served, widget_home, capsys
+):
+    pytest.importorskip("ipywidgets")
+    from clustrix.modern_notebook_widget import ModernClustrixWidget
+    from clustrix.config import display_url
+
+    root, server, context = served
+    host = server.base.split("://", 1)[1]
+    assert (
+        display_url(f"https://u:SECRET-PW@{host}/p/a.yml?token=SECRET-Q#SECRET-F")
+        == f"https://{host}/p/a.yml"
+    )
+
+    with pytest.raises(ValueError) as raised:
+        read_config_url(f"https://u:SECRET-PW@{host}/a.yml", ssl_context=context)
+    print(raised.value)
+    assert "SECRET" not in str(raised.value)
+
+    _publish(root, "bad.yml", "cluster_type: [local\n")
+    _publish(root, "big.yml", "#" * (URL_CONFIG_MAX_BYTES + 10))
+    for name in ("bad.yml", "big.yml"):
+        with pytest.raises(ValueError) as raised:
+            read_config_url(
+                f"{server.base}/{name}?token=SECRET-Q#SECRET-F", ssl_context=context
+            )
+        print(raised.value)
+        assert "SECRET" not in str(raised.value)
+
+    _publish(root, "a.yml", {"cluster_type": "local"})
+    form = ModernClustrixWidget()
+    form.load_url(f"{server.base}/a.yml?token=SECRET-Q", ssl_context=context)
+    told = capsys.readouterr().out + "".join(
+        o.get("text", "") for o in form.widgets["output"].outputs
+    )
+    print(told)
+    assert "a.yml" in told and "SECRET" not in told

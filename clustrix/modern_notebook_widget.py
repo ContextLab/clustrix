@@ -51,6 +51,7 @@ from .config import (
     config_source_for_discovered_path,
     configure,
     default_cores_were_given,
+    display_url,
     get_config,
     get_config_dir,
     split_config_kwargs,
@@ -489,6 +490,9 @@ class ModernClustrixWidget:
         # The settings with no control that the last Apply took from its
         # profile, so the next Apply of another profile can take them back.
         self._carried_by_last_apply: Dict[str, Any] = {}
+        # Whether the profile on screen set no hf_flavor; see
+        # _config_data_from_widgets.
+        self._flavor_unset = True
         self.widgets: Dict[str, Any] = {}
 
         self._create_controls()
@@ -1676,7 +1680,7 @@ class ModernClustrixWidget:
         # A draft of an earlier load under this name is not what was fetched.
         self._drafts.pop(name, None)
         self._show_profile(name)
-        self._report("ok", "loaded", f"Loaded profile '{name}' from {url}")
+        self._report("ok", "loaded", f"Loaded profile '{name}' from {display_url(url)}")
         return name
 
     def apply(self) -> ClusterConfig:
@@ -2303,7 +2307,13 @@ class ModernClustrixWidget:
             "remote_work_dir": text("home_dir") or ClusterConfig().remote_work_dir,
             # HuggingFace
             "hf_namespace": text("hf_namespace") or None,
-            "hf_flavor": w["hf_flavor"].value,
+            # The menu shows its first entry for a profile that chose no
+            # flavor; saving that entry would add a setting nobody made.
+            "hf_flavor": (
+                None
+                if self._flavor_unset and w["hf_flavor"].value == HF_FLAVORS[0]
+                else w["hf_flavor"].value
+            ),
             "hf_job_timeout": text("hf_timeout") or None,
             "hf_token": self.secret("hf_token") or None,
             "hf_allow_gpu_flavors": bool(w["hf_allow_gpu"].value),
@@ -2373,6 +2383,7 @@ class ModernClustrixWidget:
         # validated, so a saved value newer than this menu must widen it
         # rather than make the widget unopenable.
         w["hf_namespace"].value = data.get("hf_namespace") or ""
+        self._flavor_unset = not data.get("hf_flavor")
         set_choice(w["hf_flavor"], data.get("hf_flavor") or HF_FLAVORS[0])
         w["hf_timeout"].value = data.get("hf_job_timeout") or ""
         self._set_secret("hf_token", data.get("hf_token") or "")

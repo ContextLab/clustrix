@@ -30,6 +30,7 @@ from .config import (
     config_source_for_discovered_path,
     get_config_dir,
     get_config_source,
+    display_url,
     is_config_url,
     normalize_hostname,
     read_config_url,
@@ -1129,18 +1130,19 @@ class ProfileManager:
         so that it stays untrusted after a restart.
 
         The name defaults to the file's (or the URL path's) stem. A profile
-        of that name from the same source that already holds every setting
-        the file makes is replaced by the import -- so importing the same
-        file again, as re-running a notebook does, does not add a copy each
-        time, even after Apply has saved the form's values for the settings
-        the file leaves out. Otherwise a free name is made by adding
-        `` (1)``, `` (2)``...
+        of that name is replaced by the import only when it came from the
+        same source, holds every setting the file makes, and holds nothing
+        else but defaults -- so importing the same file again, as re-running
+        a notebook does, does not add a copy each time, and an import never
+        overwrites a setting somebody made. Otherwise a free name is made by
+        adding `` (1)``, `` (2)``...
         """
         config_dict: Any
         if is_config_url(filepath):
             config_dict = read_config_url(filepath, ssl_context=ssl_context)
             source = CONFIG_SOURCE_URL
             stem = Path(urllib.parse.urlsplit(filepath).path).stem
+            origin = display_url(filepath)
         else:
             filepath_obj = Path(filepath)
             if not filepath_obj.exists():
@@ -1155,10 +1157,21 @@ class ProfileManager:
             # to ``__post_init__``'s ``runtime`` default.
             source = CONFIG_SOURCE_EXPLICIT_FILE
             stem = filepath_obj.stem
+            origin = filepath
 
+        # Where the existing profiles came from, read *before* the import:
+        # it records the hostname it names as the import's, and from then on
+        # get_config_source() of an existing profile naming the same host
+        # answers with the import's source -- which would make a trusted
+        # profile look like one the import may replace.
+        sources_before = {
+            name: get_config_source(profile) for name, profile in self.profiles.items()
+        }
         # A record the file carries may lower the source: from_file_content
         # handles CONFIG_SOURCES_KEY itself.
-        config = ClusterConfig.from_file_content(config_dict, source, origin=filepath)
+        config = ClusterConfig.from_file_content(config_dict, source, origin=origin)
+        # The source stamped on the object, not the hostname-adjusted answer.
+        incoming = getattr(config, "_clustrix_config_source", None)
 
         if profile_name is None:
             profile_name = stem or "Imported"
@@ -1166,8 +1179,9 @@ class ProfileManager:
 
         original_name = profile_name
         counter = 1
-        while profile_name in self.profiles and not self._holds_the_same(
-            self.profiles[profile_name], config, config_dict
+        while profile_name in self.profiles and not (
+            sources_before[profile_name] == incoming
+            and self._holds_the_same(self.profiles[profile_name], config, config_dict)
         ):
             profile_name = f"{original_name} ({counter})"
             counter += 1
@@ -1181,12 +1195,13 @@ class ProfileManager:
     def _holds_the_same(
         self, existing: ClusterConfig, config: ClusterConfig, document: Any
     ) -> bool:
-        """Whether ``existing`` agrees with ``config`` on every setting
-        ``document`` makes (as saved, so secrets are not compared), and came
-        from the same source. The source is compared so that an import can
-        never put an untrusted profile in the place of a trusted one, or the
-        reverse."""
-        if get_config_source(existing) != get_config_source(config):
-            return False
+        """Whether replacing ``existing`` with ``config`` loses nothing:
+        they agree on every setting ``document`` makes, and every other
+        setting of ``existing`` is its default. Compared as saved, so
+        secrets are not compared."""
         old, new = self._persisted_form(existing), self._persisted_form(config)
-        return all(old.get(key) == new.get(key) for key in document if key in new)
+        defaults = self._persisted_form(ClusterConfig())
+        return all(
+            old.get(key) == (new.get(key) if key in document else defaults.get(key))
+            for key in old
+        )

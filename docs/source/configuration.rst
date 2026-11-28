@@ -270,6 +270,68 @@ keyword is refused:
 ``<config dir>/config.yml``, item 1 of the search above, so the next process
 starts from it. See :doc:`cli`.
 
+.. _config-from-a-url:
+
+**From a URL.** ``load_config`` also takes an ``https://`` URL, and so do
+``ProfileManager.import_profile`` and the notebook widget's
+:meth:`~clustrix.ModernClustrixWidget.load_url`:
+
+.. code-block:: python
+
+   # cluster-required: fetches a file from the network
+   from clustrix.config import load_config
+
+   load_config("https://example.org/lab/clustrix.yml")
+
+How it is fetched:
+
+- Only ``https://``. ``http://`` and every other scheme are refused before
+  anything is sent, a redirect is followed only to another ``https://`` URL,
+  and a URL holding a user name or password is refused. The server's
+  certificate is checked against the system's trusted certificates, or
+  against the ``ssl.SSLContext`` passed as ``ssl_context=``.
+- The whole fetch, redirects included, must finish within 10 seconds
+  (``clustrix.config.URL_CONFIG_TIMEOUT_SECONDS``), and a response larger
+  than 256,000 bytes (``URL_CONFIG_MAX_BYTES``) is refused unread.
+- A path ending in ``.json`` is parsed as JSON; anything else as YAML, with
+  anchors and aliases refused, because an alias repeats a node without
+  repeating its bytes and so slips past the size limit.
+- Messages show the URL without its query or fragment, so a
+  ``?token=...`` does not end up in a traceback.
+
+**A URL configuration is never trusted**, although you named it. A path
+names bytes you hold; a URL names bytes whoever controls the server can
+change between one run and the next, unseen. Its source is ``url``, one of
+``clustrix.config.UNTRUSTED_CONFIG_SOURCES``, and a ``config_sources``
+record in the document cannot change that. So, when it is read, these are
+reset to their defaults, each named in a ``UserWarning``:
+
+- ``hf_token``, ``hf_username``, ``hf_namespace``, ``hf_data_repo``,
+  ``hf_allow_gpu_flavors`` -- they choose whose Hugging Face account and
+  repository your jobs and data go to and what hardware you are billed for;
+- ``cluster_packages``, ``venv_post_install_commands``, ``module_loads``,
+  ``pre_execution_commands``, ``environment_variables``,
+  ``plain_environment_variables`` -- they become commands, or the
+  environment of commands, run on the cluster under your account;
+- ``remote_work_dir`` -- it holds the job scripts and environments that run
+  as you;
+- ``ssh_host_key_policy`` and ``hf_image`` -- they turn off host key
+  verification and choose the container that receives your Hugging Face
+  token. Every untrusted source has them ignored where they are used (see
+  :ref:`untrusted-security-settings`); a URL loses them when it is read, so
+  that a later ``configure(cluster_host=...)`` naming a host of your own,
+  which makes the configuration yours, cannot carry them along.
+
+Everything else in it is used as written -- the backend, host, port, user
+name, key file, partition and resources among them. But the ``cluster_host``
+it names is recorded, for the rest of the process, as named by an untrusted
+source, exactly as for a ``./clustrix.yml`` from a cloned repository (see the
+warning at the top of this page): no stored credential is released to it,
+the ``key_file`` from the configuration is not offered to it, and
+``configure(cluster_host=...)`` naming the same host does not lift that. A
+URL configuration naming an ``ssh`` or ``slurm`` host therefore describes
+the connection but cannot, by itself, log in to it.
+
 ``load_config`` goes further and suggests the field you probably meant:
 
 .. code-block:: text
@@ -502,6 +564,9 @@ directly, so they follow the same rule:
    and no check of the path's text sees symlinks or a shared directory
    under your home. From an untrusted configuration it is always reset to
    ``~/.clustrix/jobs``, with a warning, and the job runs there.
+
+A configuration fetched from a URL loses ``ssh_host_key_policy`` and
+``hf_image`` when it is read as well; see :ref:`configuration from a URL <config-from-a-url>`.
 
 A setting not named in this section is used as an untrusted configuration
 wrote it -- the backend, partitions and resources, timeouts,

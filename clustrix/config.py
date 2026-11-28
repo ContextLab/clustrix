@@ -8,6 +8,7 @@ import secrets as _secrets
 import stat
 import ssl
 import threading
+import time
 import urllib.parse
 import urllib.request
 import warnings
@@ -1711,7 +1712,11 @@ def config_source_for_saved_entry(file_source: str, recorded: Any) -> str:
     moves a configuration, and a user who moves one themselves records
     nothing and is believed.
     """
-    if recorded is None:
+    if recorded is None or file_source in UNTRUSTED_CONFIG_SOURCES:
+        # An untrusted location is already the answer. Letting the record
+        # replace it would let a document choose *which* untrusted source it
+        # is -- and the sources are not all treated alike (a URL loses
+        # settings a working-directory file keeps).
         return file_source
     if not isinstance(recorded, str) or recorded not in CONFIG_SOURCES:
         return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
@@ -1992,6 +1997,16 @@ CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
 #: the job still runs.
 WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = ("remote_work_dir",)
 
+#: Settings that weaken a check, removed from a URL configuration when it is
+#: read. Every untrusted source has them refused where they are used
+#: (``ssh_security.host_key_policy_name``, ``HFJobsManager._image``); a URL
+#: loses them at load as well, so that no later rebuild of the configuration
+#: into a trusted one -- ``configure(cluster_host=...)`` naming a host of the
+#: user's own makes the live configuration ``runtime`` -- can carry them
+#: forward. The other untrusted sources keep them in the object, as they
+#: always have, for the refusal at use to name.
+URL_SETTINGS_REMOVED_AT_LOAD = ("ssh_host_key_policy", "hf_image")
+
 #: Each group of settings an untrusted source may not set, with why, for the
 #: warning that names what was removed.
 _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
@@ -2084,7 +2099,16 @@ def _drop_settings_an_untrusted_source_named(
     """
     if source not in UNTRUSTED_CONFIG_SOURCES:
         return
-    for names, why in _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET:
+    groups = list(_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET)
+    if source == CONFIG_SOURCE_URL:
+        groups.append(
+            (
+                URL_SETTINGS_REMOVED_AT_LOAD,
+                "these turn off host key verification or choose the container "
+                "that receives your HuggingFace token",
+            )
+        )
+    for names, why in groups:
         named = []
         for name in names:
             # ``__post_init__`` turns ``None`` into an empty collection for
@@ -2460,10 +2484,11 @@ def load_config(
     """
     Load configuration from a file (JSON or YAML), or from an ``https://`` URL.
 
-    A URL is fetched by :func:`read_config_url` (``ssl_context`` is passed to
-    it) and read as :data:`CONFIG_SOURCE_URL`, an *untrusted* source: the
+    A URL is fetched by ``read_config_url`` (``ssl_context`` is passed to
+    it) and read as ``CONFIG_SOURCE_URL``, an *untrusted* source: the
     settings only a trusted source may set are removed with a warning, and
-    no stored credential is released to the host it names.
+    no credential is offered to the host it names. See
+    :ref:`configuration from a URL <config-from-a-url>`.
 
     Runs under ``_DEFAULT_CONFIG_LOCK``, which is not decoration. The lazy
     search of the standard locations (see :doc:`/configuration`) also rebinds
@@ -2499,7 +2524,9 @@ def load_config(
         # lock serialises every reader of the live configuration.
         document = read_config_url(config_path, ssl_context=ssl_context)
         with _DEFAULT_CONFIG_LOCK:
-            _adopt_config_document(document, CONFIG_SOURCE_URL, config_path)
+            _adopt_config_document(
+                document, CONFIG_SOURCE_URL, display_url(config_path)
+            )
         return
     with _DEFAULT_CONFIG_LOCK:
         _load_config_locked(config_path)
@@ -2511,8 +2538,12 @@ def load_config(
 #: not sending one.
 URL_CONFIG_MAX_BYTES = 256_000
 
-#: How long :func:`read_config_url` waits for the server, in seconds.
+#: How long :func:`read_config_url` may take in all -- every redirect and
+#: every byte -- in seconds.
 URL_CONFIG_TIMEOUT_SECONDS = 10.0
+
+#: How much :func:`read_config_url` asks the socket for at a time.
+_URL_READ_CHUNK = 16_384
 
 
 def is_config_url(location: object) -> bool:
@@ -2525,20 +2556,81 @@ def is_config_url(location: object) -> bool:
     return isinstance(location, str) and "://" in location
 
 
+def display_url(url: str) -> str:
+    """``url`` as it may be shown: ``scheme://host[:port]/path`` only.
+
+    A user name and password, a query (``?token=...``) and a fragment are
+    left out, because what is shown ends up in tracebacks, notebook outputs
+    and the profile store's error messages. The one helper every message
+    about a configuration URL goes through.
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port else host
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+class _NoAliasesLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` without anchors and aliases.
+
+    An alias repeats a node without repeating its bytes, so ten short lines
+    can stand for a million values: the size cap on the fetched bytes says
+    nothing about the document they build. A configuration has no use for
+    either, so one fetched from a URL may not contain them.
+    """
+
+    def compose_node(self, parent, index):
+        event = self.peek_event()
+        if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
+            raise yaml.composer.ComposerError(
+                None,
+                None,
+                "anchors and aliases are not accepted in a configuration "
+                "fetched from a URL",
+                event.start_mark,
+            )
+        return super().compose_node(parent, index)
+
+
 class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
-    """Follow a redirect only to another ``https://`` URL.
+    """Follow a redirect only to another ``https://`` URL, before ``deadline``.
 
     urllib follows ``https`` to ``http`` without comment, which would undo
-    the scheme check on the first request.
+    the scheme check on the first request. It also gives each hop the whole
+    timeout again, so the time left is handed on instead: urllib opens the
+    next hop with ``req.timeout``.
     """
+
+    def __init__(self, deadline: float):
+        super().__init__()
+        self.deadline = deadline
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
             raise ValueError(
-                f"{req.full_url} redirected to {newurl}, which is not https; "
-                "a configuration is only fetched over https."
+                f"{display_url(req.full_url)} redirected to "
+                f"{display_url(newurl)}, which is not https; a configuration "
+                "is only fetched over https."
             )
+        req.timeout = _time_left(self.deadline, req.full_url)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _time_left(deadline: float, url: str) -> float:
+    """Seconds until ``deadline``; ``TimeoutError`` when there are none."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError(
+            f"Fetching {display_url(url)} took longer than "
+            f"{URL_CONFIG_TIMEOUT_SECONDS} s in all."
+        )
+    return left
 
 
 def read_config_url(url: str, *, ssl_context: Optional[ssl.SSLContext] = None) -> Any:
@@ -2546,47 +2638,73 @@ def read_config_url(url: str, *, ssl_context: Optional[ssl.SSLContext] = None) -
 
     Only ``https``, so the server is authenticated and the bytes cannot be
     changed on the way; a redirect is followed only to another ``https``
-    URL. The fetch times out after :data:`URL_CONFIG_TIMEOUT_SECONDS` and a
-    response larger than :data:`URL_CONFIG_MAX_BYTES` is refused without
-    being read further. A path ending in ``.json`` is parsed as JSON,
-    anything else as YAML.
+    URL. A URL carrying a user name or password is refused. The whole fetch,
+    redirects included, must finish within
+    :data:`URL_CONFIG_TIMEOUT_SECONDS`, and a response larger than
+    :data:`URL_CONFIG_MAX_BYTES` is refused without being read further. A
+    path ending in ``.json`` is parsed as JSON, anything else as YAML
+    without anchors or aliases. Messages show the URL through
+    :func:`display_url`.
 
     This only fetches and parses. What the document may set is decided by
     whoever builds a configuration from it, under
     :data:`CONFIG_SOURCE_URL`.
 
-    Raises ``ValueError`` for another scheme, an oversized response, text
-    that is not UTF-8, or a document that does not parse; ``OSError``
-    (``urllib.error.URLError``) when the server cannot be reached or
-    answers with an error.
+    Raises ``ValueError`` for another scheme, credentials in the URL, an
+    oversized response, text that is not UTF-8, or a document that does not
+    parse; ``OSError`` (``urllib.error.URLError``, ``TimeoutError``) when the
+    server cannot be reached, answers with an error, or is too slow.
     """
+    shown = display_url(url)
     parts = urllib.parse.urlsplit(url)
     if parts.scheme.lower() != "https":
         raise ValueError(
-            f"Refusing to fetch a configuration from {url}: only https:// "
+            f"Refusing to fetch a configuration from {shown}: only https:// "
             "URLs are accepted, because over any other scheme the content "
             "can be changed between the server and you."
         )
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(
+            f"Refusing to fetch a configuration from {shown}: the URL "
+            "carries a user name or password, which would be shown wherever "
+            "the URL is."
+        )
+    deadline = time.monotonic() + URL_CONFIG_TIMEOUT_SECONDS
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(
             context=ssl_context or ssl.create_default_context()
         ),
-        _HttpsOnlyRedirects(),
+        _HttpsOnlyRedirects(deadline),
     )
-    with opener.open(url, timeout=URL_CONFIG_TIMEOUT_SECONDS) as response:
-        body = response.read(URL_CONFIG_MAX_BYTES + 1)
-    if len(body) > URL_CONFIG_MAX_BYTES:
+    chunks: List[bytes] = []
+    received = 0
+    with opener.open(fullurl=url, timeout=_time_left(deadline, url)) as response:
+        # A socket timeout bounds one wait, and a server sending a byte at a
+        # time never trips it; so the deadline is checked between reads and
+        # each wait is given only the time that is left.
+        sock = getattr(getattr(response.fp, "raw", None), "_sock", None)
+        # http.client closes the connection once the body is complete.
+        while received <= URL_CONFIG_MAX_BYTES and not response.isclosed():
+            left = _time_left(deadline, url)
+            if sock is not None:
+                sock.settimeout(left)
+            chunk = response.read1(_URL_READ_CHUNK)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            received += len(chunk)
+    if received > URL_CONFIG_MAX_BYTES:
         raise ValueError(
-            f"{url} is larger than {URL_CONFIG_MAX_BYTES} bytes, which no "
+            f"{shown} is larger than {URL_CONFIG_MAX_BYTES} bytes, which no "
             "clustrix configuration is; it was not read."
         )
     try:
-        text = body.decode("utf-8")
+        text = b"".join(chunks).decode("utf-8")
         if parts.path.lower().endswith(".json"):
             return json.loads(text)
-        return yaml.safe_load(text)
+        return yaml.load(text, Loader=_NoAliasesLoader)
     except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{url} is not a YAML or JSON document: {e}") from e
+        raise ValueError(f"{shown} is not a YAML or JSON document: {e}") from e
 
 
 def _load_config_locked(
