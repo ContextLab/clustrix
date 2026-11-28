@@ -367,6 +367,9 @@ API
    :members: path, read_bytes, materialize, delete, exists, filenames,
              is_inline, total_bytes
 
+.. autoclass:: clustrix.PackagedFile
+   :no-undoc-members:
+
 .. autofunction:: clustrix.materialize_packages
 
 .. autofunction:: clustrix.list_data_packages

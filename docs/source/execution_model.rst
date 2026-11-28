@@ -55,7 +55,7 @@ every invocation, so the configuration in force is the one present when you
 *call* the function, not when you defined it.
 
 Unrecognised keyword arguments are accepted by the decorator (they are stored
-in ``_cluster_config``) but warned about on the first call, because a silently
+in ``_cluster_config``) but warned about on every call, because a silently
 ignored option is worse than a rejected one:
 
 .. code-block:: text
@@ -125,8 +125,7 @@ written in ``configure()``, a constructor or a file is still a 4.
 
 ``queue`` is not a decorator parameter. ``@cluster(queue=...)`` lands in
 ``**kwargs`` and is reported as an unrecognized option. ``ClusterConfig``
-still carries ``default_queue`` so that older configuration files and saved
-widget profiles keep loading, but no backend reads it; a non-empty value
+has a ``default_queue`` field, but no backend reads it; a non-empty value
 warns on every call. Use ``default_partition`` or ``@cluster(partition=...)``
 on SLURM.
 
@@ -676,7 +675,12 @@ therefore returns within a second or two of finishing.
 
 * **SLURM** -- ``squeue -j <id> -h -o %T``, with a file-based fallback because
   completed jobs leave the queue.
-* **SSH** -- purely file-based: does ``result.pkl`` exist, or an error file.
+* **SSH** -- the job script runs under a wrapper that writes its exit status
+  to ``job.exit`` after everything else. One remote command reads
+  ``job.exit``, or else asks whether the wrapper process is still alive. Exit
+  status 0 with a ``result.pkl`` is ``completed``; any other exit status, exit
+  status 0 without ``result.pkl``, or a process that is gone without writing
+  ``job.exit`` is ``failed``.
 
 On ``completed``, the result path is downloaded, and then -- **before** any
 deserialization -- ``_verify_result_signature`` reads ``result.pkl.hmac`` from
@@ -778,11 +782,14 @@ Backend              How the flow differs
                      script, no venvs, no HMAC.
                      ``ClusterExecutor.submit_job`` refuses ``cluster_type="local"``
                      with ``ValueError``.
-``ssh``              Full flow. ``nohup bash job.sh > job.out 2> job.err &``. Job id
-                     is ``ssh_<unix-time>``; completion is detected by the presence
-                     of ``result.pkl``.
-``slurm``            Full flow. ``sbatch job.sh``; job id is the last whitespace
-                     token of sbatch's output.
+``ssh``              Full flow. ``job.sh`` runs under ``nohup`` with its output in
+                     ``job.out`` and ``job.err``, and its exit status is written to
+                     ``job.exit`` when it ends. Job id is
+                     ``ssh_<unix-time>_<8 hex digits>``, after the job directory;
+                     completion is detected from ``job.exit`` (see above).
+``slurm``            Full flow. ``sbatch --parsable job.sh``; the job id is what
+                     sbatch prints, without any ``;<cluster>`` suffix. Output that
+                     is not a job id raises, quoting sbatch.
 ``huggingface``      No SSH. One ``python -c`` bootstrap runs in a container whose
                      image defaults to ``python:<your minor version>-slim``. It pops
                      ``CLUSTRIX_HMAC_KEY`` from the environment *before* pip runs,

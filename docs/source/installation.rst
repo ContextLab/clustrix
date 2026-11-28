@@ -143,8 +143,8 @@ the extension displays nothing; ``%%remote`` shows the widget
 
    %%remote
 
-Setting ``CLUSTRIX_AUTO_WIDGET=1`` before the import restores the older
-display-on-import behaviour.
+Setting ``CLUSTRIX_AUTO_WIDGET=1`` before the import displays the widget
+when clustrix is imported.
 
 Next
 ----

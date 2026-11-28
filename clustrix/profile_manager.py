@@ -280,10 +280,10 @@ def _restored_profile_source(file_source: str, recorded: Any) -> str:
 def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
     """Say, once, that the profiles in a store are yours. Returns their names.
 
-    The way back from :data:`~clustrix.config.CONFIG_SOURCE_UNRECORDED_PROVENANCE`.
-    A store written before clustrix recorded provenance says nothing about
-    where its profiles came from, and silence fails closed -- see
-    :func:`_restored_profile_source`. This is the user supplying the answer
+    The way back from the ``unrecorded-provenance`` source. A store written
+    before clustrix recorded provenance says nothing about where its profiles
+    came from, and silence fails closed: such a profile loads as untrusted.
+    This is the user supplying the answer
     that is missing, for a file they name, after looking at what is in it.
 
     It works on the **file**, not on a loaded ``ProfileManager``, and that is
@@ -301,11 +301,11 @@ def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
     redirected configuration directory still loads untrusted, because the
     directory it sits in is what decides that. The most this can say is
     ``explicit-file``, which is what naming a path to
-    :meth:`ProfileManager.load_from_file` already means.
+    ``ProfileManager.load_from_file`` already means.
 
     Args:
         store_path: the store to adopt. Defaults to the one
-            :class:`ProfileManager` uses, under the clustrix configuration
+            ``ProfileManager`` uses, under the clustrix configuration
             directory.
 
     Returns:

@@ -136,7 +136,7 @@ automatically, at first use. Changing directory afterwards does not reload it.
    itself is ignored.
 
    **Every writer of a configuration file does this.**
-   ``ClusterConfig.save_to_file(path)``, ``clustrix.save_config(path)``,
+   ``ClusterConfig.save_to_file(path)``, ``clustrix.config.save_config(path)``,
    ``clustrix config --config-file <path>`` and
    ``ProfileManager.export_profile(name, path)`` all write the same key, for
    the same reason: any of them can be pointed at ``~/.clustrix/config.yml``
@@ -265,8 +265,6 @@ keyword is refused:
    default_cores=0 is not valid: use a positive number of cores, or -1 for every core available.
    True
 
-Not every range is checked: ``configure(job_poll_interval=-1)`` is accepted.
-
 **From the command line.** ``clustrix config --option value`` and
 ``clustrix load file`` change the configuration and save it to
 ``<config dir>/config.yml``, item 1 of the search above, so the next process
@@ -334,9 +332,8 @@ these hand a credential to the authentication path; none of them writes to
 *Variables clustrix sets for its own remote code.* ``CLUSTRIX_PACKAGES``,
 ``CLUSTRIX_PAYLOAD``, ``CLUSTRIX_PAYLOAD_REPO``, ``CLUSTRIX_PAYLOAD_FILE`` and
 ``CLUSTRIX_HMAC_KEY`` are written into the HuggingFace container by the
-submitter and read back by the program running inside it;
-``CLUSTRIX_ORIGINAL_CWD`` plays the same role for a packaged remote job. In
-other words, these are an internal channel between the two halves of one
+submitter and read back by the program running inside it. In other words,
+these are an internal channel between the two halves of one
 submission, and you do not set them yourself.
 
 Reading and saving
@@ -383,8 +380,7 @@ Choosing a backend
        that names the supported set. The default runs on this machine. A
        ``cluster_host`` given without a ``cluster_type`` -- in
        ``configure()``, a ``ClusterConfig`` or a file -- is refused, because
-       the host would be ignored: say ``ssh`` or ``slurm``. (Before 0.2.0
-       the default was ``slurm``.) An ``ssh`` or ``slurm`` configuration
+       the host would be ignored: say ``ssh`` or ``slurm``. An ``ssh`` or ``slurm`` configuration
        with no host still runs locally -- see :ref:`execution-model`. PBS,
        SGE, Kubernetes and the cloud VM providers are not supported; see :ref:`removed-backends`. This is a
        *configuration* setting and not a ``@cluster`` keyword: passing
@@ -440,8 +436,8 @@ Connection and authentication
        turns an unreachable host into a hang rather than an error.
 
 ``ssh_port`` is not a field. ``configure(ssh_port=N)``,
-``ClusterConfig(ssh_port=N)`` and an ``ssh_port`` key in an old configuration
-file are accepted as a deprecated alias for ``cluster_port``, with a
+``ClusterConfig(ssh_port=N)`` and an ``ssh_port`` key in a configuration
+file are accepted as an alias for ``cluster_port``, with a
 ``DeprecationWarning``.
 
 .. code-block:: python
@@ -521,7 +517,9 @@ Resources
    * - ``max_parallel_jobs``
      - ``100``
      - The largest number of jobs a divided loop is submitted as on ``ssh``,
-       ``slurm`` and ``huggingface``. See :doc:`parallel_loops`.
+       ``slurm`` and ``huggingface``. A divided loop has never been run on
+       ``huggingface``: it is not among the cases run on HuggingFace Jobs
+       for ``docs/evidence/usecase-matrix.txt``. See :doc:`parallel_loops`.
 
 Paths and the remote environment
 --------------------------------
@@ -805,12 +803,10 @@ Field                         Status
 ``auto_gpu_parallel``         Not read. There is no automatic
                               cross-GPU parallelization; parallelize across
                               GPUs inside your own function. The field is
-                              accepted so that existing config files keep
-                              loading, and passing it to ``@cluster`` warns.
+                              accepted, and passing it to ``@cluster`` warns.
 ``cache_credentials``         Not read; warns when set.
 ``credential_cache_ttl``      Not read; warns when set.
-``default_queue``             Retained so older configuration files and widget
-                              profiles keep loading, but read by no backend.
+``default_queue``             Accepted, but read by no backend.
                               A non-empty value produces a warning when a
                               decorated function runs. Use
                               ``default_partition`` on SLURM.

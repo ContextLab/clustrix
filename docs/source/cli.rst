@@ -23,7 +23,7 @@ is shown as ``/home/researcher``.
      credentials  Manage Clustrix credentials.
      load         Load configuration from a file and make it the default.
      ssh-setup    Set up SSH keys for cluster authentication.
-     status       Show cluster status; exits non-zero when the cluster is...
+     status       Show where @cluster runs; exits non-zero when the cluster is...
 
 ``clustrix config``
 -------------------
