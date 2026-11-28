@@ -294,12 +294,19 @@ class TestTheExecutorItself:
                 release.set()
 
     def test_leaving_the_with_block_stops_the_worker_threads(self):
-        before = threading.active_count()
+        # Compared as sets of threads, not counts: an executor an earlier test
+        # left behind is garbage-collected at some point, and its idle
+        # threads then exit -- during this test, sometimes, which lowered
+        # the count and failed it with nothing wrong here.
+        before = set(threading.enumerate())
         with SimpleAsyncClusterExecutor(ClusterConfig(cluster_type="local")) as pool:
             handles = [pool.submit_job_async(lambda: 1, (), {}, {}) for _ in range(4)]
             assert [h.get_result(timeout=STUCK) for h in handles] == [1, 1, 1, 1]
+            started_here = set(threading.enumerate()) - before
+            assert started_here, "the jobs ran without worker threads"
 
-        assert threading.active_count() == before
+        assert not [t for t in started_here if t.is_alive()]
+        assert set(threading.enumerate()) - before == set()
         with pytest.raises(RuntimeError):
             pool.submit_job_async(lambda: 1, (), {}, {})
 

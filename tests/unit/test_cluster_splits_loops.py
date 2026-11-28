@@ -265,16 +265,23 @@ def test_the_decision_follows_the_cost_as_it_changes_between_calls():
 
 
 @needs_two_cpus
-def test_the_threshold_is_about_the_whole_loop_not_one_iteration(rounds, caplog):
-    """Each iteration is well under the threshold; forty of them are not."""
-    per_iteration = rounds // 10  # about 12 ms
-    decorated = cluster(cores=2)(squares_and_pids)
-    decorated(list(range(40)), per_iteration)  # measured here
+def test_the_threshold_is_about_the_whole_loop_not_one_iteration(caplog):
+    """Each iteration is well under the threshold; forty of them are not.
+
+    An iteration sleeps rather than spins. What a second call decides comes
+    from what the first one measured, and spin rounds calibrated at the
+    start of the module measured 0.17 s here instead of 0.48 s once the
+    machine's load had changed in between. A sleep is never shorter than
+    asked, whatever else the machine is doing.
+    """
+    per_iteration = 0.012
+    decorated = cluster(cores=2)(labelled)
+    decorated(list(range(40)), per_iteration)  # measured in the workers
 
     with caplog.at_level(logging.INFO, logger="clustrix.decorator"):
         result = decorated(list(range(40)), per_iteration)
 
-    assert 0.012 * 40 > MIN_SECONDS_WORTH_DIVIDING
+    assert per_iteration < MIN_SECONDS_WORTH_DIVIDING < per_iteration * 40
     assert values_of(result) == [v * v for v in range(40)]
     assert not records(caplog, logging.INFO, "too short"), caplog.text
     assert len(pids_of(result)) == 2 and os.getpid() not in pids_of(result)
@@ -840,9 +847,13 @@ def test_a_global_rebound_between_calls_is_seen_by_the_workers(monkeypatch):
 
 
 @needs_two_cpus
-def test_four_threads_calling_at_once_each_get_their_own_answer(rounds):
-    decorated = cluster(cores=4)(squares_and_pids)
-    work = rounds // 4  # twelve of these are worth dividing
+def test_four_threads_calling_at_once_each_get_their_own_answer():
+    # Slept, not spun, for the reason test_the_threshold_is_about_the_whole_
+    # loop_not_one_iteration gives: the calls in the race are divided only
+    # if the first call measured them as worth it.
+    decorated = cluster(cores=4)(labelled)
+    work = 0.03  # twelve of these are worth dividing
+    assert 12 * work > MIN_SECONDS_WORTH_DIVIDING
     decorated([0, 1], work)  # the pool exists before the race starts
     answers, errors = {}, []
 
