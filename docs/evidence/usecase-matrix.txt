@@ -1030,11 +1030,11 @@ configuration used (secrets redacted):
       cluster_type='huggingface',
       hf_flavor='cpu-basic',
       hf_job_timeout='20m',
-      hf_namespace='contextlab',
+      hf_namespace='<hf namespace>',
       hf_token='<redacted>',
   )
 
-submitting to huggingface-jobs (contextlab, cpu-basic)
+submitting to huggingface-jobs (<hf namespace>, cpu-basic)
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -1053,7 +1053,7 @@ def whoami(_):
 
 call: whoami(0)
   caller: local pid=58196 macOS-26.6.2-arm64-arm-64bit
-  worker: j-contextlab-6b0a1d0954072e8b716b4679-hucf9kag-14e89-79fhf pid=1 Linux-6.12.110-135.201.amzn2023.x86_64-x86_64-with-glibc2.41
+  worker: j-<hf namespace>-6b0a1d0954072e8b716b4679-hucf9kag-14e89-79fhf pid=1 Linux-6.12.110-135.201.amzn2023.x86_64-x86_64-with-glibc2.41
           python 3.12.16 at /usr/local/bin/python
   OK — ran on a different machine
 
@@ -1287,11 +1287,11 @@ configuration used (secrets redacted):
       hf_allow_gpu_flavors=True,
       hf_flavor='t4-small',
       hf_job_timeout='20m',
-      hf_namespace='contextlab',
+      hf_namespace='<hf namespace>',
       hf_token='<redacted>',
   )
 
-submitting to huggingface-jobs (contextlab, t4-small)
+submitting to huggingface-jobs (<hf namespace>, t4-small)
 
 --- case: provenance ------------------------------------------------
 def whoami(_):
@@ -1310,7 +1310,7 @@ def whoami(_):
 
 call: whoami(0)
   caller: local pid=5849 macOS-26.6.2-arm64-arm-64bit
-  worker: j-contextlab-6b0a349054072e8b716bae39-lqzsepo7-6c483-chtnq pid=1 Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.41
+  worker: j-<hf namespace>-6b0a349054072e8b716bae39-lqzsepo7-6c483-chtnq pid=1 Linux-6.12.115-140.210.amzn2023.x86_64-x86_64-with-glibc2.41
           python 3.12.16 at /usr/local/bin/python
   OK — ran on a different machine
 

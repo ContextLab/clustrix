@@ -71,7 +71,13 @@ from clustrix.config import (  # noqa: E402
     SECRET_FIELDS,
     get_config,
 )
-from evidence_redaction import Redactor, install  # noqa: E402
+from evidence_redaction import (  # noqa: E402
+    WRITTEN,
+    Redactor,
+    fail_on_leaks,
+    install,
+    learn_hf_account,
+)
 from mypkg.mathutils import SCALE, Widget, triple  # noqa: E402
 
 CRED_DIR = Path.home() / ".clustrix-dev-credentials"
@@ -191,7 +197,7 @@ class NotApplicable(Exception):
 
 #: What the target being run is: "ssh", "slurm", "hf" or "local", and how many GPUs
 #: one job may ask it for (0: it was not said to have any).
-TARGET: Dict[str, Any] = {"kind": None, "gpus": 0}
+TARGET: Dict[str, Any] = {"kind": None, "gpus": 0, "label": "target"}
 
 
 def _only_on(*kinds: str) -> None:
@@ -932,12 +938,20 @@ def _configure_remote(
     target: str, cluster_type: str, password: Optional[str], work_dir: str
 ) -> str:
     """Point clustrix at the host ``CLUSTRIX_TEST_<TARGET>_HOST`` names."""
+    label = TARGET_LABELS[target]
     host = _setting(target, "HOST")
+    username = _setting(target, "USER") or os.environ.get("CLUSTRIX_TEST_USERNAME")
+    remote_work_dir = _setting(target, "REMOTE_DIR", work_dir)
+    # Learned before anything below can fail and print one of them.
+    REDACT.target(label, host=host, username=username, remote_work_dir=remote_work_dir)
+    TARGET.update(label=label)
     if not host:
         raise RuntimeError(f"{_variable(target, 'HOST')} is not set")
     if not resolves(host):
-        raise RuntimeError(f"{host} does not resolve (check VPN/network access)")
-    username = _setting(target, "USER") or os.environ.get("CLUSTRIX_TEST_USERNAME")
+        raise RuntimeError(
+            f"the host {_variable(target, 'HOST')} names does not resolve "
+            "(check VPN/network access)"
+        )
     if not username:
         raise RuntimeError(
             f"neither {_variable(target, 'USER')} nor CLUSTRIX_TEST_USERNAME is set"
@@ -945,7 +959,7 @@ def _configure_remote(
     key = _setting(target, "KEY")
     if key and not Path(key).expanduser().exists():
         raise RuntimeError(
-            f"{_variable(target, 'KEY')} names {key}, which is not there"
+            f"the key file {_variable(target, 'KEY')} names is not there"
         )
     if not key and target == "SSH":
         # Where `clustrix ssh-setup --alias test_gpu` leaves the key it made.
@@ -960,7 +974,7 @@ def _configure_remote(
         # neither, and paramiko tries the ssh-agent and the default keys.
         key_file=str(Path(key).expanduser()) if key else None,
         password=None if key else password,
-        remote_work_dir=_setting(target, "REMOTE_DIR", work_dir),
+        remote_work_dir=remote_work_dir,
         job_poll_interval=5,
         venv_setup_timeout=1800,
         # The older cases are about one job each; the loop cases ask for
@@ -973,12 +987,6 @@ def _configure_remote(
     )
     if _setting(target, "PARTITION"):
         settings["default_partition"] = _setting(target, "PARTITION")
-    REDACT.target(
-        TARGET_LABELS[target],
-        host=host,
-        username=username,
-        remote_work_dir=settings["remote_work_dir"],
-    )
     configure(**settings)
     return host
 
@@ -1019,6 +1027,9 @@ def _configure_hf(flavor: str, rents_gpu: bool = False) -> str:
     if not token:
         raise RuntimeError("no HuggingFace token available (HF_TOKEN)")
     namespace = os.environ.get("CLUSTRIX_HF_NAMESPACE")
+    REDACT.user(namespace, "<hf namespace>")
+    TARGET.update(label="HF Jobs")
+    learn_hf_account(REDACT, token)
     configure(
         cluster_type="huggingface",
         hf_token=token,
@@ -1058,6 +1069,7 @@ def configure_local() -> str:
     that machine's devices among its own worker processes.
     """
     configure(cluster_type="local", auto_parallel=False)
+    TARGET.update(label="local")
     TARGET.update(
         kind="local", gpus=int(os.environ.get("CLUSTRIX_TEST_LOCAL_GPUS", "0"))
     )
@@ -1113,7 +1125,6 @@ def check_target(key: str) -> Dict[str, Any]:
             from huggingface_hub import whoami
 
             me = whoami(token=get_config().hf_token)
-            REDACT.target("HF Jobs", username=me["name"])
             orgs = ", ".join(org["name"] for org in me.get("orgs", [])) or "none"
             print(f"  token belongs to {me['name']}; organisations: {orgs}")
             print(f"  jobs would run as {where}; nothing was submitted")
@@ -1151,7 +1162,9 @@ def _said(error: BaseException, limit: int = 500) -> str:
     says what was refused -- "missing permissions: job.write" -- three lines
     further down.
     """
-    return " | ".join(line.strip() for line in str(error).splitlines() if line.strip())[
+    # Redacted before it is cut, or a cut could leave half a hostname.
+    said = REDACT(str(error))
+    return " | ".join(line.strip() for line in said.splitlines() if line.strip())[
         :limit
     ]
 
@@ -1171,6 +1184,7 @@ def _run_provenance(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
         print(f"  FAIL  {type(e).__name__}: {_said(e)}")
         return {"case": "provenance", "ok": False, "detail": type(e).__name__}
 
+    REDACT.node(actual["host"], TARGET["label"])
     print(f"  caller: {local['host']} pid={local['pid']} {local['platform']}")
     print(f"  worker: {actual['host']} pid={actual['pid']} {actual['platform']}")
     print(f"          python {actual['python']} at {actual['executable']}")
@@ -1202,7 +1216,8 @@ def _run_raises(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
         message_kept = str(local_error) in str(e)
         type_kept = type(e) is type(local_error)
         print(f"  local raised : {type(local_error).__name__}: {local_error}")
-        print(f"  remote raised: {type(e).__name__}: {str(e).splitlines()[0][:100]}")
+        first = (REDACT(str(e)).splitlines() or [""])[0]
+        print(f"  remote raised: {type(e).__name__}: {first[:100]}")
         if message_kept and type_kept:
             print("  OK — original type and message both preserved")
         elif message_kept:
@@ -1213,6 +1228,16 @@ def _run_raises(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
 
     print(f"  FAIL  no exception raised; returned {_abbrev(got)}")
     return {"case": "raises", "ok": False, "detail": "exception not propagated"}
+
+
+#: Where each case's answer carries the hostnames its workers reported, so
+#: they are learned -- as nodes of the target -- before the answer is printed.
+#: A short node name outside the target's domain is caught only this way.
+HOSTS_REPORTED_BY: Dict[str, Callable[[Any], List[str]]] = {
+    "loop_divided": lambda actual: [row[0] for row in actual[1]],
+    "gpu_loop": lambda actual: [row[1] for row in actual],
+    "gpu_pair_loop": lambda actual: [row[1] for row in actual],
+}
 
 
 def run_case(name: str, builder, decorate) -> Dict[str, Any]:
@@ -1239,6 +1264,8 @@ def run_case(name: str, builder, decorate) -> Dict[str, Any]:
         print(f"  FAIL  {type(e).__name__}: {_said(e)}")
         return {"case": name, "ok": False, "detail": type(e).__name__}
 
+    for host in HOSTS_REPORTED_BY.get(name, lambda _: [])(actual):
+        REDACT.node(host, TARGET["label"])
     print(f"  actual  : {_abbrev(actual, 400)}")
     if check is not None:
         # The answer is not what a call on this machine returns -- a process
@@ -1348,6 +1375,14 @@ def run_target(key: str, case_names: List[str]) -> Dict[str, Any]:
     }
 
 
+def _finish(output: Optional[str]) -> int:
+    """Write ``--output`` and check it, and everything printed, for raw names."""
+    sys.stdout.flush()
+    if output:
+        Path(output).write_text("".join(WRITTEN), encoding="utf-8")
+    return fail_on_leaks(REDACT, output)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="*", choices=list(TARGETS), default=None)
@@ -1363,6 +1398,10 @@ def main() -> int:
         "--allow-skip",
         action="store_true",
         help="exit 0 even when a target was unreachable",
+    )
+    parser.add_argument(
+        "--output",
+        help="also write the (redacted) output to this file, and check it",
     )
     args = parser.parse_args()
     install(REDACT)
@@ -1403,6 +1442,9 @@ def main() -> int:
 
     failed = [s for s in summaries if s["status"] == "failed"]
     skipped = [s for s in summaries if s["status"] == "skipped"]
+    leaked = _finish(args.output)
+    if leaked:
+        return leaked
     if failed:
         return 1
     if skipped and not args.allow_skip:

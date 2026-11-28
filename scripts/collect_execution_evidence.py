@@ -46,12 +46,21 @@ from dataclasses import asdict  # noqa: E402
 
 from clustrix import cluster, configure  # noqa: E402
 from clustrix.config import ClusterConfig  # noqa: E402
-from evidence_redaction import Redactor, install  # noqa: E402
+from evidence_redaction import (  # noqa: E402
+    WRITTEN,
+    Redactor,
+    fail_on_leaks,
+    install,
+    learn_hf_account,
+)
 
 CRED_DIR = Path.home() / ".clustrix-dev-credentials"
 
 #: Rewrites every printed line so it names no host and no account.
 REDACT = Redactor()
+
+#: The label of the target being run, for the hosts its jobs report.
+LABEL = {"now": "target"}
 
 
 def slurm_password() -> Optional[str]:
@@ -114,7 +123,6 @@ def probe(n: int) -> Dict[str, Any]:
         "machine": platform.machine(),
         "system": platform.system(),
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
-        "slurm_nodelist": os.environ.get("SLURM_JOB_NODELIST"),
         "gpus": gpus,
     }
 
@@ -131,22 +139,30 @@ def _test_username() -> str:
 
 def configure_slurm() -> str:
     host = os.environ.get("CLUSTRIX_TEST_SLURM_HOST")
+    remote_work_dir = os.environ.get(
+        "CLUSTRIX_TEST_SLURM_REMOTE_DIR", "~/clustrix_evidence"
+    )
+    # Learned before anything below can fail and print one of them.
+    REDACT.target(
+        "SLURM cluster",
+        host=host,
+        username=os.environ.get("CLUSTRIX_TEST_USERNAME"),
+        remote_work_dir=remote_work_dir,
+    )
+    LABEL["now"] = "SLURM cluster"
     if not host:
         raise RuntimeError(
             "CLUSTRIX_TEST_SLURM_HOST is not set; export it to a reachable SLURM host"
         )
     if not host_resolves(host):
-        raise RuntimeError(f"{host} does not resolve (check VPN/network access)")
+        raise RuntimeError(
+            "the host CLUSTRIX_TEST_SLURM_HOST names does not resolve "
+            "(check VPN/network access)"
+        )
     username = _test_username()
     password = slurm_password()
     if not password:
         raise RuntimeError("no SLURM password available")
-    remote_work_dir = os.environ.get(
-        "CLUSTRIX_TEST_SLURM_REMOTE_DIR", "~/clustrix_evidence"
-    )
-    REDACT.target(
-        "SLURM cluster", host=host, username=username, remote_work_dir=remote_work_dir
-    )
     configure(
         cluster_type="slurm",
         cluster_host=host,
@@ -165,18 +181,24 @@ def configure_slurm() -> str:
 
 def configure_gpu() -> str:
     host = os.environ.get("CLUSTRIX_TEST_SSH_HOST")
+    REDACT.target(
+        "ssh GPU host", host=host, username=os.environ.get("CLUSTRIX_TEST_USERNAME")
+    )
+    LABEL["now"] = "ssh GPU host"
     if not host:
         raise RuntimeError(
             "CLUSTRIX_TEST_SSH_HOST is not set; export it to a reachable SSH+GPU host"
         )
     if not host_resolves(host):
-        raise RuntimeError(f"{host} does not resolve (check VPN/network access)")
+        raise RuntimeError(
+            "the host CLUSTRIX_TEST_SSH_HOST names does not resolve "
+            "(check VPN/network access)"
+        )
     username = _test_username()
     key = Path.home() / ".ssh" / f"id_ed25519_clustrix_{username}_test_gpu"
     password = gpu_password()
     if not key.exists() and not password:
         raise RuntimeError("no SSH key or password available for the GPU host")
-    REDACT.target("ssh GPU host", host=host, username=username)
     configure(
         cluster_type="ssh",
         cluster_host=host,
@@ -195,10 +217,14 @@ def configure_hf() -> str:
     token = hf_token()
     if not token:
         raise RuntimeError("no HuggingFace token available")
+    namespace = os.environ.get("CLUSTRIX_HF_NAMESPACE", "contextlab")
+    REDACT.user(namespace, "<hf namespace>")
+    LABEL["now"] = "HF Jobs"
+    learn_hf_account(REDACT, token)
     configure(
         cluster_type="huggingface",
         hf_token=token,
-        hf_namespace=os.environ.get("CLUSTRIX_HF_NAMESPACE", "contextlab"),
+        hf_namespace=namespace,
         hf_flavor="cpu-basic",
         hf_job_timeout="15m",
         auto_parallel=False,
@@ -237,6 +263,7 @@ def run_target(key: str) -> Dict[str, Any]:
         return {"target": key, "status": "failed", "error": f"{type(e).__name__}: {e}"}
 
     elapsed = time.time() - started
+    REDACT.node(result["host"], LABEL["now"])
     print(f"RESULT ({elapsed:.0f}s): {json.dumps(result, indent=2, sort_keys=True)}")
 
     if result["host"] == platform.node():
@@ -255,6 +282,10 @@ def run_target(key: str) -> Dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="*", choices=list(TARGETS) + [], default=None)
+    parser.add_argument(
+        "--output",
+        help="also write the (redacted) output to this file, and check it",
+    )
     args = parser.parse_args()
     chosen = args.targets or list(TARGETS)
     install(REDACT)
@@ -279,6 +310,12 @@ def main() -> int:
         print(line)
 
     failed = [e for e in results if e["status"] == "failed"]
+    sys.stdout.flush()
+    if args.output:
+        Path(args.output).write_text("".join(WRITTEN), encoding="utf-8")
+    leaked = fail_on_leaks(REDACT, args.output)
+    if leaked:
+        return leaked
     return 1 if failed else 0
 
 

@@ -14,7 +14,7 @@ RESULT (822s): {
   "machine": "x86_64",
   "python": "3.11.15",
   "slurm_job_id": "9248669",
-  "slurm_nodelist": "s12",
+  "slurm_nodelist": "SLURM cluster node 1",
   "sum": 499500,
   "system": "Linux"
 }
@@ -44,7 +44,7 @@ hf: HuggingFace Jobs (container)
 submitting to huggingface-jobs ...
 RESULT (52s): {
   "gpus": "",
-  "host": "j-contextlab-6a8a46637c5c7dd379235757-aofyukpx-3abd7-62tpq",
+  "host": "j-<hf namespace>-6a8a46637c5c7dd379235757-aofyukpx-3abd7-62tpq",
   "machine": "x86_64",
   "python": "3.11.16",
   "slurm_job_id": null,
@@ -58,4 +58,4 @@ SUMMARY
 ========================================================================
 slurm  PASSED  SLURM cluster node 1  python 3.11.15  822.4s
 gpu    PASSED  ssh GPU host  python 3.11.15  58.5s
-hf     PASSED  j-contextlab-6a8a46637c5c7dd379235757-aofyukpx-3abd7-62tpq  python 3.11.16  51.9s
+hf     PASSED  j-<hf namespace>-6a8a46637c5c7dd379235757-aofyukpx-3abd7-62tpq  python 3.11.16  51.9s

@@ -2,21 +2,25 @@
 
 The output of ``verify_cluster_usecases.py`` and ``collect_execution_evidence.py``
 is committed under ``docs/evidence/``, so it must not name the hosts or the
-accounts it ran on. A :class:`Redactor` learns those names as each target is
-configured and rewrites every line before it is printed:
+accounts it ran on. A :class:`Redactor` learns those names -- as soon as each
+is read, before anything that can fail and print it -- and rewrites every line
+before it is printed:
 
-* a target's host becomes its label ("SLURM cluster", "ssh GPU host"), and any
-  other machine in the same domain -- a compute node the scheduler chose --
-  becomes "<label> node <n>", numbered in the order they appear;
-* this machine's hostname becomes "local", and its username, like each
-  target's, ``<user>``;
+* a target's host, and every address it resolves to, becomes its label
+  ("SLURM cluster", "ssh GPU host"); any other machine in the same domain, or
+  a worker hostname the script registers with :meth:`Redactor.node`, becomes
+  "<label> node <n>", numbered in the order they appear;
+* this machine's hostname becomes "local";
 * a ``remote_work_dir`` given as an absolute path becomes ``<remote_work_dir>``;
-* a path ending in the username (a home directory) becomes ``~``, and any
-  other occurrence of the username ``<user>``.
+* a path ending in a username (a home directory) becomes ``~``, and any other
+  occurrence of the username -- this machine's, a target's, a HuggingFace
+  token owner's -- ``<user>``; a HuggingFace namespace or organisation
+  becomes ``<hf namespace>``.
 
-:func:`install` puts one in front of ``sys.stdout`` and ``sys.stderr``, so a
-traceback is rewritten too. A name the redactor was never told about, and that
-is not in a target's domain, is printed as it is.
+Matching ignores case. :func:`install` puts one in front of ``sys.stdout`` and
+``sys.stderr``, so a traceback is rewritten too, and keeps what was written so
+:meth:`Redactor.leaks` can check it afterwards: the last line of defence is to
+look for every raw name the run learned in what it actually printed.
 """
 
 import getpass
@@ -29,13 +33,22 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Pattern, Tuple
 
-#: A character that may continue a hostname or username on either side.
+#: A character that may continue a hostname on either side.
 _NAME_CHAR = r"A-Za-z0-9-"
 
 
-def _isolated(text: str) -> str:
-    """A pattern for ``text`` not glued to a longer name on either side."""
-    return rf"(?<![{_NAME_CHAR}]){re.escape(text)}(?![{_NAME_CHAR}])"
+def _isolated(text: str) -> Pattern[str]:
+    """``text``, any case, not glued to a longer hostname on either side."""
+    return re.compile(
+        rf"(?<![{_NAME_CHAR}]){re.escape(text)}(?![{_NAME_CHAR}])", re.IGNORECASE
+    )
+
+
+def _word(text: str) -> Pattern[str]:
+    """``text``, any case, between non-alphanumerics (``_`` and ``-`` count)."""
+    return re.compile(
+        rf"(?<![A-Za-z0-9]){re.escape(text)}(?![A-Za-z0-9])", re.IGNORECASE
+    )
 
 
 def _is_address(host: str) -> bool:
@@ -46,31 +59,61 @@ def _is_address(host: str) -> bool:
         return False
 
 
+def addresses_of(host: str) -> List[str]:
+    """Every address ``host`` resolves to here; none if it does not resolve."""
+    try:
+        found = socket.getaddrinfo(host, None)
+    except OSError:
+        return []
+    return sorted({str(entry[4][0]) for entry in found})
+
+
 class Redactor:
     """Rewrites text so it names no host and no account."""
 
     def __init__(self) -> None:
         # Applied in this order: work directories, exact names, domains, homes,
-        # usernames. An exact name comes before its domain so that this
-        # machine, in the same domain as a cluster, is "local".
+        # words. An exact name comes before its domain so that this machine,
+        # in the same domain as a cluster, is "local".
         self._work_dirs: List[Tuple[str, str]] = []
         self._names: Dict[str, str] = {}
         self._domains: List[Tuple[Pattern[str], str]] = []
         self._nodes: Dict[str, str] = {}
-        self._users: List[str] = []
+        self._words: Dict[str, str] = {}
+        #: Every raw value learned, for :meth:`leaks`.
+        self.raw: set = set()
         for name in {socket.gethostname(), platform.node()}:
             if name:
                 self.name(name, "local")
         home = str(Path.home())
         if home not in ("", "/"):
             self._work_dirs.append((home, "~"))
-        self._users.append(getpass.getuser())
+            self.raw.add(home)
+        self.user(getpass.getuser())
 
     def name(self, host: str, label: str) -> None:
         """Print ``host``, and its first label when it has a domain, as ``label``."""
-        self._names[host] = label
+        key = host.lower()
+        self._names.setdefault(key, label)
+        self.raw.add(key)
         if "." in host and not _is_address(host):
-            self._names.setdefault(host.split(".", 1)[0], label)
+            short = key.split(".", 1)[0]
+            self._names.setdefault(short, label)
+            self.raw.add(short)
+
+    def node(self, host: str, label: str) -> None:
+        """A machine a target's job reported running on, printed as a node."""
+        if not host or host.lower() in self._names:
+            return
+        count = sum(1 for v in self._nodes.values() if v.startswith(label + " "))
+        self._nodes[host.lower()] = f"{label} node {count + 1}"
+        self.name(host, self._nodes[host.lower()])
+
+    def user(self, username: Optional[str], replacement: str = "<user>") -> None:
+        """A username (or namespace) to print as ``replacement``."""
+        if username:
+            self._words.setdefault(username.lower(), replacement)
+            self.raw.add(username.lower())
 
     def target(
         self,
@@ -82,60 +125,111 @@ class Redactor:
         """Learn what one target is called and what it must not be called."""
         if host:
             self.name(host, label)
+            for address in addresses_of(host):
+                self.name(address, label)
             if "." in host and not _is_address(host):
                 domain = host.split(".", 1)[1]
                 if "." in domain:
                     pattern = re.compile(
                         rf"(?<![{_NAME_CHAR}.])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
-                        rf"\.{re.escape(domain)}(?![{_NAME_CHAR}])"
+                        rf"\.{re.escape(domain)}(?![{_NAME_CHAR}])",
+                        re.IGNORECASE,
                     )
                     self._domains.append((pattern, label))
         if remote_work_dir and remote_work_dir.startswith("/"):
-            self._work_dirs.append((remote_work_dir.rstrip("/"), "<remote_work_dir>"))
-        if username and username not in self._users:
-            self._users.append(username)
+            path = remote_work_dir.rstrip("/")
+            self._work_dirs.append((path, "<remote_work_dir>"))
+            self.raw.add(path.lower())
+        self.user(username)
 
-    def _node(self, match: "re.Match[str]", label: str) -> str:
+    def _domain_node(self, match: "re.Match[str]", label: str) -> str:
         found = match.group(0)
-        if found in self._names:
-            return self._names[found]
-        if found not in self._nodes:
-            count = sum(1 for v in self._nodes.values() if v.startswith(label + " "))
-            self._nodes[found] = f"{label} node {count + 1}"
-        return self._nodes[found]
+        if found.lower() not in self._names:
+            self.node(found, label)
+        return self._names[found.lower()]
 
     def __call__(self, text: str) -> str:
         for path, replacement in sorted(self._work_dirs, key=lambda p: -len(p[0])):
-            text = text.replace(path, replacement)
+            text = re.sub(re.escape(path), replacement, text, flags=re.IGNORECASE)
         for name in sorted(self._names, key=len, reverse=True):
-            text = re.sub(_isolated(name), self._names[name], text)
+            text = _isolated(name).sub(self._names[name], text)
         for pattern, label in self._domains:
-            text = pattern.sub(lambda m, label=label: self._node(m, label), text)
-        for user in self._users:
-            home = rf"(?<![\w~/])/(?:[\w.-]+/)*{re.escape(user)}(?![\w.-])"
-            text = re.sub(home, "~", text)
-            text = re.sub(
-                rf"(?<![A-Za-z0-9]){re.escape(user)}(?![A-Za-z0-9])", "<user>", text
-            )
+            text = pattern.sub(lambda m, label=label: self._domain_node(m, label), text)
+        for word, replacement in self._words.items():
+            if replacement == "<user>":
+                home = rf"(?<![\w~/])/(?:[\w.-]+/)*{re.escape(word)}(?![\w.-])"
+                text = re.sub(home, "~", text, flags=re.IGNORECASE)
+            text = _word(word).sub(replacement, text)
         return text
+
+    def leaks(self, text: str) -> List[str]:
+        """The raw names learned during the run that ``text`` still contains."""
+        return sorted(raw for raw in self.raw if raw and _word(raw).search(text))
 
 
 class _RedactingStream(io.TextIOBase):
-    """A text stream that redacts what is written before passing it on."""
+    """A text stream that redacts what is written, keeping a copy."""
 
-    def __init__(self, stream, redact: Redactor) -> None:
+    def __init__(self, stream, redact: Redactor, written: List[str]) -> None:
         self._stream = stream
         self._redact = redact
+        self._written = written
 
     def write(self, text: str) -> int:
-        self._stream.write(self._redact(text))
+        redacted = self._redact(text)
+        self._written.append(redacted)
+        self._stream.write(redacted)
         return len(text)
 
     def flush(self) -> None:
         self._stream.flush()
 
 
+#: Everything the installed streams have written, redacted.
+WRITTEN: List[str] = []
+
+
 def install(redact: Redactor) -> None:
     """Redact everything printed from now on, errors included."""
-    sys.stdout = _RedactingStream(sys.stdout, redact)
-    sys.stderr = _RedactingStream(sys.stderr, redact)
+    sys.stdout = _RedactingStream(sys.stdout, redact, WRITTEN)
+    sys.stderr = _RedactingStream(sys.stderr, redact, WRITTEN)
+
+
+def fail_on_leaks(redact: Redactor, output: Optional[str] = None) -> int:
+    """Check what was printed, and ``output`` if named, for any raw name.
+
+    Returns 3 -- after saying loudly which names leaked, without printing
+    them -- when one did, else 0. Call it last: it is the backstop for a
+    name some code path printed before it was learned.
+    """
+    texts = ["".join(WRITTEN)]
+    if output:
+        texts.append(Path(output).read_text(encoding="utf-8"))
+    leaked = sorted({raw for text in texts for raw in redact.leaks(text)})
+    if not leaked:
+        return 0
+    sys.__stderr__.write(
+        f"\nREDACTION FAILED: {len(leaked)} raw host or account name(s) appear "
+        "in the output. Do not commit it. (The names are not printed here.)\n"
+    )
+    return 3
+
+
+def learn_hf_account(redact: Redactor, token: str) -> None:
+    """Learn the HuggingFace token owner and their organisations.
+
+    Raises when the account cannot be looked up: a run that cannot learn the
+    names it would print does not start.
+    """
+    from huggingface_hub import whoami
+
+    try:
+        me = whoami(token=token)
+    except Exception as error:  # noqa: BLE001 -- any failure stops the target
+        raise RuntimeError(
+            "could not look up the HuggingFace account, so its names could not "
+            f"be redacted ({type(error).__name__})"
+        ) from None
+    redact.user(me.get("name"))
+    for org in me.get("orgs") or []:
+        redact.user(org.get("name"), "<hf namespace>")
