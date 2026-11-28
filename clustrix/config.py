@@ -1838,12 +1838,15 @@ def config_built_from_file(source: str) -> Iterator[None]:
 #: its older spelling), and the repo staged data is uploaded to. A file
 #: nobody chose that sets them sends the user's jobs and data to whoever wrote
 #: the file, so a config read from an untrusted source loses them -- see
-#: :func:`set_config_source`. So do the settings that choose *billed*
-#: hardware: the flavor (``hf_hardware`` is its older spelling) and the
-#: ``hf_allow_gpu_flavors`` opt-in, which only the person paying may give.
-#: The flavor goes too, not only the opt-in, because CPU upgrade flavors bill
-#: as well. ``@cluster(hf_flavor=...)`` is per call and so still chooses.
-#: Each is reset to its field default. ``hf_image`` and ``cluster_packages``
+#: :func:`set_config_source`. So does ``hf_allow_gpu_flavors``, the opt-in to
+#: GPU flavors that bill by the second, which only the person paying may give.
+#: The flavor itself (``hf_flavor``, older spelling ``hf_hardware``) is kept:
+#: without the opt-in a GPU flavor is refused by ``HFJobsManager._flavor``
+#: with a message naming it, so an untrusted flavor can choose only among
+#: CPU flavors; and stripping it reset the built-in "HuggingFace Jobs (GPU)"
+#: template to CPU, with a warning, in every profile store outside
+#: ``~/.clustrix``. Each is reset to its field default. ``hf_image`` and
+#: ``cluster_packages``
 #: are the same class and are refused where they are used, by
 #: ``HFJobsManager._image`` and ``HFJobsManager._extra_packages``.
 HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
@@ -1851,8 +1854,6 @@ HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
     "hf_username",
     "hf_namespace",
     "hf_data_repo",
-    "hf_flavor",
-    "hf_hardware",
     "hf_allow_gpu_flavors",
 )
 

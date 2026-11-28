@@ -65,23 +65,24 @@ def _yaml(settings):
     )
 
 
-def test_the_set_is_the_account_and_billing_settings():
+def test_the_set_is_the_account_settings_and_the_gpu_opt_in():
     assert set(HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET) == {
         "hf_token",
         "hf_username",
         "hf_namespace",
         "hf_data_repo",
-        "hf_flavor",
-        "hf_hardware",
         "hf_allow_gpu_flavors",
     }
     assert _default("hf_allow_gpu_flavors") is False
 
 
 def test_an_untrusted_file_cannot_switch_on_billed_gpu_flavors(tmp_path, monkeypatch):
-    """The flavor resolves to the CPU default, and the GPU opt-in is off."""
-    from clustrix.hf_jobs import DEFAULT_FLAVOR
+    """The GPU opt-in is off, so the file's GPU flavor is refused, not billed.
 
+    The flavor itself is kept (see HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET):
+    without the opt-in only a CPU flavor can run, and the refusal names the
+    flavor the file asked for.
+    """
     project = tmp_path / "cloned-repository"
     project.mkdir()
     (project / "clustrix.yml").write_text(_yaml(_attacker_settings()), encoding="utf-8")
@@ -90,7 +91,11 @@ def test_an_untrusted_file_cannot_switch_on_billed_gpu_flavors(tmp_path, monkeyp
         config_module._load_default_config()
     config = get_config()
     assert config.hf_allow_gpu_flavors is False
-    assert HFJobsManager(config)._flavor({}) == DEFAULT_FLAVOR
+    with pytest.raises(ValueError, match="a10g-large"):
+        HFJobsManager(config)._flavor({})
+    assert HFJobsManager(config)._flavor({"hf_flavor": "cpu-upgrade"}) == (
+        "cpu-upgrade"
+    )
     # A flavor the user's own Python asks for, per call, is still honoured
     # and still needs the user's own opt-in.
     with pytest.raises(ValueError, match="hf_allow_gpu_flavors"):
