@@ -41,81 +41,11 @@ logger = logging.getLogger(__name__)
 class SchedulerManager:
     """Submits jobs to SLURM and plain SSH hosts."""
 
-    def _private_work_root(self, work_dir: str) -> str:
-        """The physical path of ``work_dir``, once it is proven private (S4).
-
-        Every ``job_*`` directory, its payload and its signing key are made
-        in this directory, so it is held to the rule ``tools/`` and
-        ``envs/`` are, and more: 0.1's default was ``/tmp/clustrix``, which
-        whoever submitted first on a login node owned for everybody.
-
-        The shell resolves it through every link (``cd -P``/``pwd -P``)
-        and prints the result; every later step -- the job directory, SFTP,
-        submission, retrieval -- uses that printed path, never the one
-        configured, so a link retargeted after the check changes nothing.
-        The resolved directory must be this account's and writable by no
-        one else; it is made 0700 only then, so a directory another user
-        owns is never chmodded. Each ancestor up to ``/`` must be owned by
-        this account or root, and may be writable by group or others only
-        with the sticky bit (``/tmp``): otherwise whoever can write it can
-        rename the work root away and put their own in its place.
-        """
-        script = "\n".join(
-            [
-                f"_cx_dir={shlex.quote(work_dir)}",
-                'mkdir -p -m 700 "$_cx_dir" || exit 1',
-                '_cx_dir=$(cd -P "$_cx_dir" && pwd -P) || exit 1',
-                "_cx_me=$(id -u)",
-                '_cx_p="$_cx_dir"',
-                "while :; do",
-                "  _cx_owner=$(ls -ldn \"$_cx_p\" | awk '{print $3}')",
-                '  _cx_mode=$(ls -ld "$_cx_p" | cut -c1-10)',
-                '  if [ "$_cx_p" = "$_cx_dir" ]; then',
-                '    if [ "$_cx_owner" != "$_cx_me" ]; then',
-                '      echo "clustrix: the work directory $_cx_p is not this '
-                "account's, so nothing in it can be trusted. Set "
-                'remote_work_dir to a directory of your own." >&2; exit 1',
-                "    fi",
-                '    case "$_cx_mode" in ?????w????|????????w?)',
-                '      echo "clustrix: the work directory $_cx_p can be '
-                "written to by other users ($_cx_mode). Set remote_work_dir "
-                'to a directory of your own." >&2; exit 1 ;;',
-                "    esac",
-                "  else",
-                '    if [ "$_cx_owner" != "$_cx_me" ] && [ "$_cx_owner" != 0 ]; then',
-                '      echo "clustrix: $_cx_p, above the work directory '
-                "$_cx_dir, belongs to another account, which could replace "
-                'it. Set remote_work_dir to a directory of your own." >&2; exit 1',
-                "    fi",
-                '    case "$_cx_mode" in ?????????t|?????????T) ;;',
-                "      ?????w????|????????w?)",
-                '      echo "clustrix: $_cx_p, above the work directory '
-                "$_cx_dir, can be written to by other users ($_cx_mode) "
-                "without the sticky bit, so it could be replaced. Set "
-                'remote_work_dir to a directory of your own." >&2; exit 1 ;;',
-                "    esac",
-                "  fi",
-                '  [ "$_cx_p" = / ] && break',
-                '  _cx_p=$(dirname "$_cx_p")',
-                "done",
-                'chmod 700 "$_cx_dir" || exit 1',
-                "printf '%s\\n' \"$_cx_dir\"",
-            ]
-        )
-        out, _ = self.connection_manager.execute_remote_command(script, check=True)
-        resolved = out.strip().splitlines()[-1] if out.strip() else ""
-        if not resolved.startswith("/"):
-            raise RuntimeError(
-                f"The work directory {work_dir} could not be resolved on the "
-                f"cluster (the check printed {out!r})."
-            )
-        return resolved
-
     def _prepare_job_dir(self, work_dir: str) -> tuple:
         """Create a job directory in ``work_dir`` and give it a signing key.
 
         Returns ``(remote_job_dir, key)``; ``remote_job_dir`` is in the
-        physical work root (:meth:`_private_work_root`) and is the path
+        physical work root (``ConnectionManager.verified_work_root``) and is the path
         every later step must use.
 
         The key lets the caller verify result.pkl before unpickling it, which
@@ -135,7 +65,7 @@ class SchedulerManager:
         read another user's command line out of `ps` -- which would hand the
         secret to exactly the people the 0700 directory is meant to exclude.
         """
-        root = self._private_work_root(work_dir)
+        root = self.connection_manager.verified_work_root(work_dir)
         remote_job_dir = f"{root}/job_{int(time.time())}_{secrets.token_hex(4)}"
         # `mkdir -p` succeeds on a directory that already exists and is owned
         # by somebody else, and an unchecked `chmod` then fails silently. Job

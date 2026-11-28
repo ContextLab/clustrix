@@ -1304,6 +1304,10 @@ def _private_store(connection, store: str) -> None:
     quoted = shlex.quote(store)
     connection.execute_remote_command(
         f"umask 077; mkdir -p {quoted} && "
+        # Under a verified root nobody else can create it, but one made
+        # before the root was checked may be somebody else's: never chmod it.
+        f"{{ [ -O {quoted} ] || {{ echo clustrix: the input store {quoted} "
+        f"belongs to another account, remove it >&2; exit 1; }}; }} && "
         f'{{ [ "$(stat -c %a {quoted} 2>/dev/null)" = 700 ] '
         f"|| chmod -R go-rwx {quoted}; }} && chmod 700 {quoted}",
         check=True,
@@ -1694,7 +1698,9 @@ def prepare(
     complete: Dict[str, Optional[int]] = {}
     if to_upload:
         store = (
-            connection.resolve_remote_path(config.remote_work_dir).rstrip("/")
+            # The verified physical work root (S4): the store, every
+            # upload, link and rewritten argument below is built from it.
+            connection.verified_work_root(config.remote_work_dir).rstrip("/")
             + f"/{STORE_DIRECTORY}"
         )
         _private_store(connection, store)
