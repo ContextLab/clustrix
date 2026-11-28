@@ -465,3 +465,93 @@ class TestTheSharedExecutorFollowsTheConfiguration:
 
             assert first.get_result(timeout=STUCK) == "first"
             assert queued.get_result(timeout=STUCK) == os.getpid()
+
+
+class TestWhatASubmissionKeeps:
+    """C5, C9, L10: the configuration a queued job runs under, where a
+    HuggingFace job runs, and what the executor holds on to afterwards."""
+
+    def test_a_queued_job_is_not_moved_by_a_change_made_in_place(self):
+        """C5. ``configure()`` changes the live configuration object in
+        place, and a queued job held that very object, so it ran under
+        whatever was configured when a worker reached it."""
+        started, release = threading.Event(), threading.Event()
+
+        def held_open():
+            started.set()
+            assert release.wait(STUCK)
+            return "first"
+
+        def where_am_i():
+            return os.getpid()
+
+        config = ClusterConfig(cluster_type="local")
+        with SimpleAsyncClusterExecutor(config, max_workers=1) as pool:
+            first = pool.submit_job_async(held_open, (), {}, {})
+            assert started.wait(STUCK)
+            queued = pool.submit_job_async(where_am_i, (), {}, {})
+
+            # What configure(cluster_type="ssh", ...) does to the live object.
+            config.cluster_type = "ssh"
+            config.cluster_host = "127.0.0.1"
+            config.cluster_port = 1
+            release.set()
+
+            assert first.get_result(timeout=STUCK) == "first"
+            assert queued.get_result(timeout=STUCK) == os.getpid()
+
+    def test_a_huggingface_job_is_not_run_here(self, monkeypatch, tmp_path):
+        """C9. A HuggingFace configuration has no ``cluster_host``, and "no
+        host" was read as "run it here", so the function ran on this machine
+        and its answer came back as if from HuggingFace. With no token
+        anywhere the job is refused before anything is sent."""
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HF_HOME", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        # A file, not an Event: the function is serialized for the remote
+        # route, and a lock cannot be.
+        ran_here = tmp_path / "ran-here"
+
+        def must_not_run_here():
+            ran_here.touch()
+            return "ran on this machine"
+
+        with SimpleAsyncClusterExecutor(
+            ClusterConfig(cluster_type="huggingface")
+        ) as pool:
+            handle = pool.submit_job_async(must_not_run_here, (), {}, {})
+            with pytest.raises(RuntimeError) as raised:
+                handle.get_result(timeout=STUCK)
+
+        print(raised.value)
+        assert not ran_here.exists()
+        assert "HF_TOKEN" in str(raised.value)
+
+    def test_finished_jobs_are_not_held_by_the_executor(self):
+        """L10. The process-wide executor kept every handle -- and with it
+        every result -- for the life of the process, unless someone happened
+        to call get_active_jobs()."""
+        import gc
+        import weakref
+
+        class Big:
+            pass
+
+        made = []
+
+        def produce():
+            value = Big()
+            made.append(weakref.ref(value))
+            return value
+
+        config = ClusterConfig(cluster_type="local", cleanup_on_success=True)
+        with SimpleAsyncClusterExecutor(config) as pool:
+            handles = [pool.submit_job_async(produce, (), {}, {}) for _ in range(3)]
+            for handle in handles:
+                assert isinstance(handle.get_result(timeout=STUCK), Big)
+            del handle, handles
+            gc.collect()
+
+            assert pool._active_jobs == {}
+            assert [ref() for ref in made] == [None, None, None]

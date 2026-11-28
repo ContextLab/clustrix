@@ -1,5 +1,6 @@
 """Simplified asynchronous cluster executor using threading for non-blocking submission."""
 
+import copy
 import threading
 import time
 import logging
@@ -134,9 +135,13 @@ class SimpleAsyncClusterExecutor:
             job_id = f"async_{int(time.time())}_{self._job_counter}"
 
         # The configuration is read now, not when a worker thread picks the
-        # job up: ``self.config`` may be replaced meanwhile (the shared
-        # executor follows ``load_config``), and a job runs where it was
-        # decided when it was submitted.
+        # job up, and it is a copy: ``self.config`` may be replaced meanwhile
+        # (the shared executor follows ``load_config``), and ``configure()``
+        # changes the live object in place, so holding the object itself
+        # left a queued job to run wherever was configured when a worker
+        # reached it. A deep copy keeps the instance's own attributes,
+        # including the record of where its host came from.
+        config = copy.deepcopy(self.config)
         future = self._thread_pool.submit(
             self._execute_job_sync,
             func,
@@ -145,14 +150,24 @@ class SimpleAsyncClusterExecutor:
             job_config,
             job_id,
             run_here,
-            self.config,
+            config,
         )
 
         # Create result object
         result = AsyncJobResult(future, job_id, None)
 
-        # Track the job
-        self._active_jobs[job_id] = result
+        # Track the job. With cleanup_on_success, which is the default, a
+        # job that ran is forgotten as soon as it finishes: this executor is
+        # shared by the whole process, and a handle kept here keeps its
+        # result alive for as long as the process runs. The caller's own
+        # handle is what the result is collected through. A cancelled job
+        # holds no result and stays countable until get_active_jobs().
+        with self._lock:
+            self._active_jobs[job_id] = result
+        if config.cleanup_on_success:
+            future.add_done_callback(
+                lambda done: None if done.cancelled() else self._forget(job_id)
+            )
 
         logger.info(f"Submitted async job {job_id}")
         return result
@@ -179,8 +194,11 @@ class SimpleAsyncClusterExecutor:
         try:
             logger.debug(f"Starting execution of job {job_id} in thread")
 
-            # Check if this should be local execution
-            if run_here or config.cluster_type == "local" or not config.cluster_host:
+            # Here only when asked for, or configured. "No cluster_host" is
+            # not "local": a HuggingFace configuration has none, and was run
+            # on this machine; an ssh or slurm one without a host is refused
+            # by ClusterExecutor rather than quietly run here.
+            if run_here or config.cluster_type == "local":
                 # Local execution in background thread
                 logger.debug(f"Executing job {job_id} locally in background thread")
                 result = func(*args, **kwargs)
@@ -214,20 +232,23 @@ class SimpleAsyncClusterExecutor:
             if "executor" in locals():
                 executor.disconnect()
 
+    def _forget(self, job_id: str) -> None:
+        with self._lock:
+            self._active_jobs.pop(job_id, None)
+
+    def _tracked(self) -> Dict[str, AsyncJobResult]:
+        """A copy to iterate: jobs finishing on worker threads remove
+        themselves from the original."""
+        with self._lock:
+            return dict(self._active_jobs)
+
     def get_active_jobs(self) -> Dict[str, AsyncJobResult]:
         """Get dictionary of active job IDs and their results."""
-        # Clean up completed jobs
-        completed_jobs = [
-            job_id
-            for job_id, result in self._active_jobs.items()
-            if result.is_complete()
-        ]
-
-        for job_id in completed_jobs:
-            if self.config.cleanup_on_success:
-                del self._active_jobs[job_id]
-
-        return self._active_jobs.copy()
+        if self.config.cleanup_on_success:
+            for job_id, result in self._tracked().items():
+                if result.is_complete():
+                    self._forget(job_id)
+        return self._tracked()
 
     def wait_for_all(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         """
@@ -242,7 +263,7 @@ class SimpleAsyncClusterExecutor:
         results = {}
         start_time = time.time()
 
-        for job_id, result in self._active_jobs.items():
+        for job_id, result in self._tracked().items():
             remaining_timeout = None
             if timeout:
                 elapsed = time.time() - start_time
@@ -258,7 +279,7 @@ class SimpleAsyncClusterExecutor:
     def cancel_all(self) -> int:
         """Cancel all active jobs."""
         cancelled_count = 0
-        for result in self._active_jobs.values():
+        for result in self._tracked().values():
             if result.cancel():
                 cancelled_count += 1
 
@@ -268,7 +289,7 @@ class SimpleAsyncClusterExecutor:
         """Get summary of job statuses."""
         summary = {"running": 0, "completed": 0, "failed": 0, "cancelled": 0}
 
-        for result in self._active_jobs.values():
+        for result in self._tracked().values():
             status = result.get_status()
             if status in summary:
                 summary[status] += 1
