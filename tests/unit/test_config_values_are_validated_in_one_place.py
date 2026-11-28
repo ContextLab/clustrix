@@ -47,6 +47,14 @@ REFUSED = [
     ({"environment_variables": ["A=1"]}, "environment_variables=['A=1']"),
     ({"cluster_type": "pbs"}, "cluster_type='pbs'"),
     ({"cluster_host": 2130706433}, "cluster_host=2130706433"),
+    # The notebook widget refused these and nothing else did, so a typo
+    # typed at the command line reached sbatch as --mem=lots.
+    ({"default_memory": "lots"}, "default_memory='lots'"),
+    ({"default_memory": "0GB"}, "default_memory='0GB'"),
+    ({"default_memory": ""}, "default_memory=''"),
+    ({"default_time": "forever"}, "default_time='forever'"),
+    ({"default_time": "01:75:00"}, "default_time='01:75:00'"),
+    ({"default_time": ""}, "default_time=''"),
 ]
 IDS = [next(iter(kw)) + "=" + repr(next(iter(kw.values()))) for kw, _ in REFUSED]
 
@@ -91,6 +99,60 @@ def test_minus_one_cores_means_every_core_and_is_accepted():
     configure(default_cores=-1)
     assert get_config().default_cores == -1
     assert ClusterConfig(default_cores=-1).default_cores == -1
+
+
+#: Memory and time limits, each with the answer the notebook widget gives.
+SIZES_AND_LIMITS = [
+    ("default_memory", "16GB", True),
+    ("default_memory", "512MB", True),
+    ("default_memory", "8", True),  # a bare number is gigabytes
+    ("default_memory", 8, True),  # YAML reads an unquoted 8 as an int
+    ("default_memory", "1.5GiB", True),
+    ("default_memory", "lots", False),
+    ("default_memory", "0GB", False),
+    ("default_memory", "-4GB", False),
+    ("default_memory", "", False),
+    ("default_time", "04:00:00", True),
+    ("default_time", "1-00:00:00", True),
+    ("default_time", "30", True),
+    ("default_time", "30:00", True),
+    ("default_time", "forever", False),
+    ("default_time", "01:75:00", False),
+    ("default_time", "", False),
+]
+
+
+@pytest.mark.parametrize("name,value,accepted", SIZES_AND_LIMITS)
+def test_memory_and_time_are_judged_as_the_widget_judges_them(name, value, accepted):
+    """One rule, not two: the widget's form and the configuration agree."""
+    from clustrix.modern_notebook_widget import ModernClustrixWidget
+
+    control = "ram" if name == "default_memory" else "time"
+    form = ModernClustrixWidget()
+    form.widgets["cluster_type"].value = "slurm"
+    form.widgets[control].value = str(value)
+    widget_refuses = any(key == control for key, _ in form._validation_problems())
+
+    try:
+        ClusterConfig(**{name: value})
+        config_refuses = False
+    except ValueError as refusal:
+        print(refusal)
+        config_refuses = True
+
+    assert widget_refuses is (not accepted)
+    assert config_refuses is (not accepted)
+
+
+def test_the_defaults_pass_the_memory_and_time_rule():
+    """The rule is not run on the defaults (``_config = ClusterConfig()``
+    runs while ``clustrix.config`` is still being imported, before the
+    widget's parser can be), so they are checked here instead."""
+    from clustrix.config import resource_limit_problem
+
+    defaults = ClusterConfig()
+    for name in ("default_memory", "default_time"):
+        assert resource_limit_problem(name, getattr(defaults, name)) is None
 
 
 def test_none_means_empty_through_configure_as_it_does_at_construction():

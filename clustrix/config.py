@@ -452,13 +452,8 @@ class ClusterConfig:
         every level clustrix makes -- the same rule, and the same function,
         as the configuration directory itself.
         """
-        # Imported here: profile_manager imports this module.
-        from .profile_manager import _mkdir_private
-
-        destination = Path(config_path).expanduser()
-        _mkdir_private(destination.parent)
-        write_config_file_securely(
-            destination,
+        save_config_document(
+            Path(config_path).expanduser(),
             config_document(self, include_secrets=include_secrets),
         )
 
@@ -475,11 +470,7 @@ class ClusterConfig:
         if not config_path_obj.exists():
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
-        with open(config_path_obj, "r") as f:
-            if config_path_obj.suffix.lower() in [".yml", ".yaml"]:
-                config_data = yaml.safe_load(f)
-            else:
-                config_data = json.load(f)
+        config_data = parse_config_file(config_path_obj)
 
         return cls.from_file_content(
             config_data, CONFIG_SOURCE_EXPLICIT_FILE, origin=str(config_path_obj)
@@ -877,6 +868,18 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
             "not valid: a divided loop needs at least one job."
         )
 
+    for name, default in _RESOURCE_LIMIT_DEFAULTS.items():
+        # The defaults are skipped, not trusted: ``_config = ClusterConfig()``
+        # is built while this module is still being imported, before the
+        # widget's parser can be, and the defaults are checked against it in
+        # the tests instead.
+        if name in values and values[name] != default:
+            problem = resource_limit_problem(name, values[name])
+            if problem:
+                raise ValueError(
+                    f"{label(name)}={values[name]!r} is not valid: {problem}."
+                )
+
     if "cluster_type" in values:
         validate_cluster_type(values["cluster_type"], source=label("cluster_type"))
 
@@ -913,6 +916,41 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
             f"unquoted 0x7f000001 or 1e5 as a number, so quote a hostname "
             f"that could be read as one."
         )
+
+
+def resource_limit_problem(name: str, value: Any) -> Optional[str]:
+    """What is wrong with ``default_memory`` or ``default_time``, if anything.
+
+    The notebook widget's rule, not a second copy of it: the size is read by
+    ``utils.MEMORY_PATTERN`` (a bare number is gigabytes, as everywhere
+    else) and must be above zero, and the limit by the widget's
+    ``_is_walltime``. Imported here rather than at the top because both
+    modules import this one.
+    """
+    text = str(value).strip()
+    if name == "default_memory":
+        from .utils import MEMORY_PATTERN
+
+        matched = MEMORY_PATTERN.match(text)
+        if not matched or float(matched.group(1)) <= 0:
+            return "expected a size such as '16GB' or '512MB', above zero"
+        return None
+    from .modern_notebook_widget import _is_walltime
+
+    if not _is_walltime(text):
+        return (
+            "expected a duration such as '04:00:00' (HH:MM:SS, or D-HH:MM:SS) "
+            "with minutes and seconds below 60"
+        )
+    return None
+
+
+#: The two settings :func:`resource_limit_problem` judges, with their defaults.
+_RESOURCE_LIMIT_DEFAULTS: Dict[str, Any] = {
+    f.name: f.default
+    for f in fields(ClusterConfig)
+    if f.name in ("default_memory", "default_time")
+}
 
 
 #: Defaults for :data:`DEAD_BUT_ACCEPTED_FIELDS`, read from the dataclass
@@ -1199,6 +1237,39 @@ def without_cores_nobody_gave(config_data: Mapping[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in config_data.items() if type(v) is not _CoresNotGiven}
 
 
+def without_defaults(config_data: Mapping[str, Any]) -> Dict[str, Any]:
+    """``config_data`` less every setting that holds its ``ClusterConfig`` default.
+
+    What a file holds is read back as somebody's choice, so a default written
+    into it stays that value even after the default changes. Only
+    ``default_cores`` is judged by who set it rather than by its value: a 4
+    somebody chose is kept, and the 4 nobody chose is dropped (see
+    :func:`without_cores_nobody_gave`).
+    """
+    defaults = asdict(ClusterConfig())
+    return {
+        k: v
+        for k, v in without_cores_nobody_gave(config_data).items()
+        if k == "default_cores" or k not in defaults or v != defaults[k]
+    }
+
+
+def withheld_settings(config_data: Mapping[str, Any]) -> Dict[str, Any]:
+    """The settings in ``config_data`` that a save leaves out of the file.
+
+    Credentials (``SECRET_FIELDS``) and mappings nobody can classify
+    (``UNCLASSIFIABLE_FIELDS``), when they hold something other than their
+    default. A writer replacing an existing file compares this for the file
+    and for the configuration it is about to write, because the difference
+    is what the save would silently lose.
+    """
+    return {
+        k: v
+        for k, v in without_defaults(config_data).items()
+        if k in SECRET_FIELDS or k in UNCLASSIFIABLE_FIELDS
+    }
+
+
 def config_document(config: "ClusterConfig", include_secrets: bool = False) -> dict:
     """The document ``config`` is written to disk as.
 
@@ -1224,8 +1295,12 @@ def config_document(config: "ClusterConfig", include_secrets: bool = False) -> d
     :func:`config_source_for_saved_entry`, which ignores one. Absence
     therefore keeps meaning "a human wrote this file", which is what keeps a
     hand-written ``~/.clustrix/config.yml`` trusted.
+
+    Only settings that differ from their defaults are written
+    (:func:`without_defaults`), so a later change to a default reaches a
+    file that never chose otherwise.
     """
-    config_data = without_cores_nobody_gave(asdict(config))
+    config_data = without_defaults(asdict(config))
     if not include_secrets:
         config_data = strip_secret_fields(config_data)
     source = get_config_source(config)
@@ -1347,6 +1422,15 @@ def _discard(path: Path) -> None:
         os.unlink(path)
     except OSError:
         pass
+
+
+def save_config_document(destination: Path, document: dict) -> None:
+    """Write ``document`` to ``destination``, making a private directory for it."""
+    # Imported here: profile_manager imports this module.
+    from .profile_manager import _mkdir_private
+
+    _mkdir_private(destination.parent)
+    write_config_file_securely(destination, document)
 
 
 def write_config_file_securely(config_path_obj: Path, config_data: dict) -> None:
@@ -2277,6 +2361,14 @@ def _load_config_locked(
     return _load_config_file(config_path, file_source)
 
 
+def parse_config_file(path: Path) -> Any:
+    """The parsed content of a YAML (``.yml``/``.yaml``) or JSON file."""
+    with open(path, "r") as f:
+        if path.suffix.lower() in [".yml", ".yaml"]:
+            return yaml.safe_load(f)
+        return json.load(f)
+
+
 def _load_config_file(config_path: str, file_source: str) -> str:
     """Read ``config_path`` into the live config and return its source.
 
@@ -2298,11 +2390,7 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     if not config_path_obj.exists():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
-    with open(config_path_obj, "r") as f:
-        if config_path_obj.suffix.lower() in [".yml", ".yaml"]:
-            config_data = yaml.safe_load(f)
-        else:
-            config_data = json.load(f)
+    config_data = parse_config_file(config_path_obj)
 
     if not isinstance(config_data, dict):
         raise ValueError(
@@ -2560,11 +2648,7 @@ def _read_config_bundle(path: Path) -> Optional[Tuple[int, List[str]]]:
     except OSError:
         return None
     try:
-        with open(path) as handle:
-            if path.suffix.lower() in (".yml", ".yaml"):
-                parsed = yaml.safe_load(handle)
-            else:
-                parsed = json.load(handle)
+        parsed = parse_config_file(path)
     except Exception:
         return None
     if not isinstance(parsed, dict) or not parsed:

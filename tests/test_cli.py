@@ -27,6 +27,7 @@ import pytest
 import yaml
 
 from clustrix.config import (
+    DEFAULT_CLUSTER_TYPE,
     REMOVED_CLUSTER_TYPES,
     SUPPORTED_CLUSTER_TYPES,
     default_config_file,
@@ -135,8 +136,12 @@ class TestArguments:
         result = clustrix("config", "--cluster-type", supported)
 
         assert result.returncode == 0, result.stderr
-        saved = yaml.safe_load(default_config_file().read_text())
-        assert saved["cluster_type"] == supported
+        # A save writes only what differs from a default, so "local" -- the
+        # default -- is saved by leaving it out. What matters is what the
+        # next process reads, so that is what is checked.
+        saved = yaml.safe_load(default_config_file().read_text()) or {}
+        assert saved.get("cluster_type", DEFAULT_CLUSTER_TYPE) == supported
+        assert f"cluster_type: {supported}\n" in clustrix("config").stdout
 
     @pytest.mark.parametrize("refused", sorted(REMOVED_CLUSTER_TYPES) + ["invalid"])
     def test_a_backend_that_is_not_shipped_cannot_be_selected(self, refused):

@@ -15,7 +15,7 @@ authors = [
 description = "Seamless distributed computing for Python functions"
 readme = "README.md"
 license = {text = "MIT"}
-# Four hard dependencies -- click, requests, huggingface_hub and python-dotenv
+# Three hard dependencies -- click, huggingface_hub and python-dotenv
 # -- require >=3.10 at their current versions, and paramiko and dill require
 # >=3.9. A ">=3.8" floor was therefore never true: installing on 3.8 or 3.9
 # either fails or silently pins years-old releases. 3.8 has also been
@@ -45,7 +45,6 @@ dependencies = [
     # the function's globals (KeyError '__module__' on load)
     "dill>=0.3.4",
     "click>=8.0.0",
-    "requests>=2.25.0",
     # run_job / inspect_job / fetch_job_logs -- the whole Jobs API the
     # huggingface backend is built on -- arrived well after 0.16.
     "huggingface_hub>=0.34.0",
@@ -83,7 +82,6 @@ dev = [
     "flake8>=3.8", 
     "mypy>=0.812",
     "types-PyYAML",
-    "types-requests", 
     "types-paramiko",
     # The notebook widget suite (tests/test_notebook_magic*.py,
     # tests/test_modern_widget*.py, tests/test_widget_fixes.py) imports these at
