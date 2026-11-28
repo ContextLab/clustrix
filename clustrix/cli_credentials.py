@@ -512,18 +512,3 @@ def reset_credentials_command():
 
     except Exception as e:
         print(f"❌ Failed to reset credentials: {e}")
-
-
-def migrate_credentials_command():
-    """Legacy migration command - 1Password support has been removed."""
-    print("🔄 1Password Migration")
-    print("=" * 50)
-    print("❌ 1Password support has been removed from Clustrix.")
-    print("")
-    print("Please use one of these methods to set up credentials:")
-    print("  • 'clustrix credentials setup' - Interactive credential setup")
-    print("  • Edit ~/.clustrix/.env manually")
-    print("  • Use environment variables")
-    print("  • Use GitHub Actions secrets")
-    print("")
-    print("For more information, run 'clustrix credentials --help'")

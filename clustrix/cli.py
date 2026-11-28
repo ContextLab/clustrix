@@ -22,7 +22,6 @@ from .cli_credentials import (
     test_credentials_command,
     edit_credentials_command,
     reset_credentials_command,
-    migrate_credentials_command,
 )
 
 
@@ -354,12 +353,6 @@ def credentials_edit():
 def credentials_reset():
     """Reset credential file to template."""
     reset_credentials_command()
-
-
-@credentials.command("migrate")
-def credentials_migrate():
-    """Legacy migration command - 1Password support removed."""
-    migrate_credentials_command()
 
 
 if __name__ == "__main__":

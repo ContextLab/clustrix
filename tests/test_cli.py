@@ -510,10 +510,3 @@ class TestCredentials:
         assert parse_env_file(env_file) == {}
         assert SSH_PASSWORD not in env_file.read_text()
         assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-
-    def test_migrate_says_1password_support_is_gone(self):
-        result = clustrix("credentials", "migrate")
-
-        assert result.returncode == 0
-        assert "1Password support has been removed" in result.stdout
-        assert "clustrix credentials setup" in result.stdout

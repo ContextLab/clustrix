@@ -96,7 +96,7 @@ Values are validated, and nothing is saved when one is refused:
    $ echo $?
    1
 
-There is no ``--api-key`` option; it was removed. Secrets are never written
+There is no ``--api-key`` option. Secrets are never written
 to the configuration file: passwords, tokens and environment-variable
 mappings are left out of what is saved. The file is created with mode
 ``0600`` in a directory with mode ``0700``.
@@ -237,12 +237,11 @@ Manages the credential file ``<config dir>/.env``.
      --help  Show this message and exit.
 
    Commands:
-     edit     Open credential file in editor.
-     list     List available credentials (values masked).
-     migrate  Legacy migration command - 1Password support removed.
-     reset    Reset credential file to template.
-     setup    Interactive credential setup wizard.
-     test     Test all configured credentials.
+     edit   Open credential file in editor.
+     list   List available credentials (values masked).
+     reset  Reset credential file to template.
+     setup  Interactive credential setup wizard.
+     test   Test all configured credentials; exit 1 unless every one works.
 
 .. code-block:: console
 
