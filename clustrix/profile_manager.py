@@ -4,7 +4,9 @@ import contextlib
 import json
 import os
 import stat
+import ssl
 import time
+import urllib.parse
 import warnings
 import yaml
 from pathlib import Path
@@ -20,6 +22,7 @@ from .config import (
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
+    CONFIG_SOURCE_URL,
     CONFIG_SOURCES,
     UNTRUSTED_CONFIG_SOURCES,
     ClusterConfig,
@@ -27,7 +30,9 @@ from .config import (
     config_source_for_discovered_path,
     get_config_dir,
     get_config_source,
+    is_config_url,
     normalize_hostname,
+    read_config_url,
     set_config_source,
     strip_secret_fields,
     without_defaults,
@@ -1108,46 +1113,80 @@ class ProfileManager:
         self._announce_dropped_secrets({profile_name: config_data})
         write_config_file_securely(Path(filepath), config_data)
 
-    def import_profile(self, filepath: str, profile_name: Optional[str] = None) -> str:
-        """Import a single profile from a file."""
-        filepath_obj = Path(filepath)
+    def import_profile(
+        self,
+        filepath: str,
+        profile_name: Optional[str] = None,
+        *,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> str:
+        """Import a single profile from a file or an ``https://`` URL.
 
-        if not filepath_obj.exists():
-            raise FileNotFoundError(f"Configuration file '{filepath}' not found")
+        A URL is fetched by :func:`clustrix.config.read_config_url`
+        (``ssl_context`` is passed to it) and the profile is
+        ``CONFIG_SOURCE_URL``, untrusted: the settings only a trusted source
+        may set are removed with a warning, and the store records the source
+        so that it stays untrusted after a restart.
 
-        # Load configuration
+        The name defaults to the file's (or the URL path's) stem. A profile
+        of that name from the same source that already holds every setting
+        the file makes is replaced by the import -- so importing the same
+        file again, as re-running a notebook does, does not add a copy each
+        time, even after Apply has saved the form's values for the settings
+        the file leaves out. Otherwise a free name is made by adding
+        `` (1)``, `` (2)``...
+        """
         config_dict: Any
-        if filepath_obj.suffix.lower() == ".json":
+        if is_config_url(filepath):
+            config_dict = read_config_url(filepath, ssl_context=ssl_context)
+            source = CONFIG_SOURCE_URL
+            stem = Path(urllib.parse.urlsplit(filepath).path).stem
+        else:
+            filepath_obj = Path(filepath)
+            if not filepath_obj.exists():
+                raise FileNotFoundError(f"Configuration file '{filepath}' not found")
             with open(filepath_obj, "r", encoding="utf-8") as f:
-                config_dict = json.load(f)
-        else:  # Assume YAML
-            with open(filepath_obj, "r", encoding="utf-8") as f:
-                config_dict = yaml.safe_load(f)
+                if filepath_obj.suffix.lower() == ".json":
+                    config_dict = json.load(f)
+                else:  # Assume YAML
+                    config_dict = yaml.safe_load(f)
+            # The caller named this path, so it is ``explicit-file`` -- but
+            # it is still a file, so the source is passed rather than left
+            # to ``__post_init__``'s ``runtime`` default.
+            source = CONFIG_SOURCE_EXPLICIT_FILE
+            stem = filepath_obj.stem
 
-        # Create config object. The caller named this path, so it is
-        # ``explicit-file`` -- but it is still a file, so the source is
-        # passed rather than left to ``__post_init__``'s ``runtime`` default.
-        # A record the file carries may lower it: from_file_content handles
-        # CONFIG_SOURCES_KEY itself.
-        config = ClusterConfig.from_file_content(
-            config_dict, CONFIG_SOURCE_EXPLICIT_FILE, origin=str(filepath_obj)
-        )
+        # A record the file carries may lower the source: from_file_content
+        # handles CONFIG_SOURCES_KEY itself.
+        config = ClusterConfig.from_file_content(config_dict, source, origin=filepath)
 
-        # Generate profile name if not provided
         if profile_name is None:
-            profile_name = filepath_obj.stem
+            profile_name = stem or "Imported"
         self._check_new_profile(profile_name)
 
-        # Ensure unique name
         original_name = profile_name
         counter = 1
-        while profile_name in self.profiles:
+        while profile_name in self.profiles and not self._holds_the_same(
+            self.profiles[profile_name], config, config_dict
+        ):
             profile_name = f"{original_name} ({counter})"
             counter += 1
 
-        # Add profile
         self.profiles[profile_name] = config
         self.active_profile = profile_name
 
         self._persist()
         return profile_name
+
+    def _holds_the_same(
+        self, existing: ClusterConfig, config: ClusterConfig, document: Any
+    ) -> bool:
+        """Whether ``existing`` agrees with ``config`` on every setting
+        ``document`` makes (as saved, so secrets are not compared), and came
+        from the same source. The source is compared so that an import can
+        never put an untrusted profile in the place of a trusted one, or the
+        reverse."""
+        if get_config_source(existing) != get_config_source(config):
+            return False
+        old, new = self._persisted_form(existing), self._persisted_form(config)
+        return all(old.get(key) == new.get(key) for key in document if key in new)

@@ -137,7 +137,7 @@ new way to get it wrong. The recipient belongs on the *obtainer*, not on the
 *carrier*.
 
 *It does not make trust a registry or a plugin point.*
-``clustrix.config.CONFIG_SOURCES`` is a five-element frozenset and should
+``clustrix.config.CONFIG_SOURCES`` is a seven-element frozenset and should
 stay one.
 """
 

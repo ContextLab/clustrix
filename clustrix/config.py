@@ -6,7 +6,10 @@ import logging
 import re
 import secrets as _secrets
 import stat
+import ssl
 import threading
+import urllib.parse
+import urllib.request
 import warnings
 import yaml
 import os
@@ -1556,6 +1559,17 @@ CONFIG_SOURCE_REDIRECTED_CONFIG_DIR = "redirected-config-dir"
 #: than saying so.
 CONFIG_SOURCE_UNRECORDED_PROVENANCE = "unrecorded-provenance"
 
+#: Fetched from an ``https://`` URL by :func:`load_config` or
+#: ``ProfileManager.import_profile``. **Not trusted**, although the caller
+#: named it, and that is the difference from ``explicit-file``: a path names
+#: bytes the user holds, a URL names bytes whoever controls the server (the
+#: repository, the account, the branch) may change between one run and the
+#: next, unseen. So a URL configuration loses every setting only a trusted
+#: source may set, its hostname is recorded as named by an untrusted source,
+#: and no stored credential is released to it -- exactly as for a
+#: ``./clustrix.yml`` found in a cloned repository.
+CONFIG_SOURCE_URL = "url"
+
 #: The sources that count as "the user configured this". Everything not
 #: listed is untrusted, so a source nobody has thought of yet fails closed.
 TRUSTED_CONFIG_SOURCES = frozenset(
@@ -1574,6 +1588,7 @@ UNTRUSTED_CONFIG_SOURCES = frozenset(
         CONFIG_SOURCE_WORKING_DIRECTORY,
         CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
         CONFIG_SOURCE_UNRECORDED_PROVENANCE,
+        CONFIG_SOURCE_URL,
     }
 )
 
@@ -2439,9 +2454,16 @@ def split_config_kwargs(
     return kwargs, unrecognised
 
 
-def load_config(config_path: str) -> None:
+def load_config(
+    config_path: str, *, ssl_context: Optional[ssl.SSLContext] = None
+) -> None:
     """
-    Load configuration from a file (JSON or YAML).
+    Load configuration from a file (JSON or YAML), or from an ``https://`` URL.
+
+    A URL is fetched by :func:`read_config_url` (``ssl_context`` is passed to
+    it) and read as :data:`CONFIG_SOURCE_URL`, an *untrusted* source: the
+    settings only a trusted source may set are removed with a warning, and
+    no stored credential is released to the host it names.
 
     Runs under ``_DEFAULT_CONFIG_LOCK``, which is not decoration. The lazy
     search of the standard locations (see :doc:`/configuration`) also rebinds
@@ -2467,10 +2489,104 @@ def load_config(config_path: str) -> None:
     file itself can only lower that, never raise it.
 
     Args:
-        config_path: Path to configuration file
+        config_path: Path to configuration file, or an ``https://`` URL
+        ssl_context: For a URL only: the ``ssl.SSLContext`` to verify the
+            server with, e.g. one trusting a private CA. Default: the
+            system's trusted certificates.
     """
+    if is_config_url(config_path):
+        # Fetched before the lock is taken: the network is slow, and the
+        # lock serialises every reader of the live configuration.
+        document = read_config_url(config_path, ssl_context=ssl_context)
+        with _DEFAULT_CONFIG_LOCK:
+            _adopt_config_document(document, CONFIG_SOURCE_URL, config_path)
+        return
     with _DEFAULT_CONFIG_LOCK:
         _load_config_locked(config_path)
+
+
+#: The largest configuration :func:`read_config_url` accepts, in bytes. The
+#: widget's limit for a profile file on disk, for the same reason: a
+#: configuration is a few hundred bytes, and a server that sends more is
+#: not sending one.
+URL_CONFIG_MAX_BYTES = 256_000
+
+#: How long :func:`read_config_url` waits for the server, in seconds.
+URL_CONFIG_TIMEOUT_SECONDS = 10.0
+
+
+def is_config_url(location: object) -> bool:
+    """Whether ``location`` is a URL rather than a path.
+
+    Any ``scheme://`` counts, so that ``http://`` reaches
+    :func:`read_config_url` and is refused there with a reason, rather than
+    being looked up as a file named ``http:``.
+    """
+    return isinstance(location, str) and "://" in location
+
+
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to another ``https://`` URL.
+
+    urllib follows ``https`` to ``http`` without comment, which would undo
+    the scheme check on the first request.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            raise ValueError(
+                f"{req.full_url} redirected to {newurl}, which is not https; "
+                "a configuration is only fetched over https."
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def read_config_url(url: str, *, ssl_context: Optional[ssl.SSLContext] = None) -> Any:
+    """The parsed configuration document at an ``https://`` URL.
+
+    Only ``https``, so the server is authenticated and the bytes cannot be
+    changed on the way; a redirect is followed only to another ``https``
+    URL. The fetch times out after :data:`URL_CONFIG_TIMEOUT_SECONDS` and a
+    response larger than :data:`URL_CONFIG_MAX_BYTES` is refused without
+    being read further. A path ending in ``.json`` is parsed as JSON,
+    anything else as YAML.
+
+    This only fetches and parses. What the document may set is decided by
+    whoever builds a configuration from it, under
+    :data:`CONFIG_SOURCE_URL`.
+
+    Raises ``ValueError`` for another scheme, an oversized response, text
+    that is not UTF-8, or a document that does not parse; ``OSError``
+    (``urllib.error.URLError``) when the server cannot be reached or
+    answers with an error.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "https":
+        raise ValueError(
+            f"Refusing to fetch a configuration from {url}: only https:// "
+            "URLs are accepted, because over any other scheme the content "
+            "can be changed between the server and you."
+        )
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(
+            context=ssl_context or ssl.create_default_context()
+        ),
+        _HttpsOnlyRedirects(),
+    )
+    with opener.open(url, timeout=URL_CONFIG_TIMEOUT_SECONDS) as response:
+        body = response.read(URL_CONFIG_MAX_BYTES + 1)
+    if len(body) > URL_CONFIG_MAX_BYTES:
+        raise ValueError(
+            f"{url} is larger than {URL_CONFIG_MAX_BYTES} bytes, which no "
+            "clustrix configuration is; it was not read."
+        )
+    try:
+        text = body.decode("utf-8")
+        if parts.path.lower().endswith(".json"):
+            return json.loads(text)
+        return yaml.safe_load(text)
+    except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
+        raise ValueError(f"{url} is not a YAML or JSON document: {e}") from e
 
 
 def _load_config_locked(
@@ -2509,17 +2625,27 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     :meth:`ClusterConfig.from_file_content` (and by ``__post_init__`` under
     it), naming this file either way.
     """
-    global _config, _default_config_loaded
-
     config_path_obj = Path(config_path).expanduser()
     if not config_path_obj.exists():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
-    config_data = parse_config_file(config_path_obj)
+    return _adopt_config_document(
+        parse_config_file(config_path_obj), file_source, str(config_path)
+    )
+
+
+def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:
+    """Make parsed ``config_data`` the live config and return its source.
+
+    The part of :func:`_load_config_file` after the bytes are parsed, shared
+    with a URL load so that both apply the same provenance rules. Callers
+    must hold ``_DEFAULT_CONFIG_LOCK``.
+    """
+    global _config, _default_config_loaded
 
     if not isinstance(config_data, dict):
         raise ValueError(
-            f"{config_path} does not contain a configuration mapping "
+            f"{origin} does not contain a configuration mapping "
             f"(parsed as {type(config_data).__name__})."
         )
 
@@ -2530,9 +2656,7 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     effective = config_source_for_saved_entry(
         file_source, config_data.get(CONFIG_SOURCES_KEY)
     )
-    _config = ClusterConfig.from_file_content(
-        config_data, effective, origin=str(config_path)
-    )
+    _config = ClusterConfig.from_file_content(config_data, effective, origin=origin)
     # An explicit load replaces the configuration wholesale, so the search of
     # the standard locations has nothing left to contribute. Marking it done
     # stops a later get_config() from discarding what was just loaded.

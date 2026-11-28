@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import re
+import ssl
 import warnings
 from contextlib import contextmanager
 from typing import (
@@ -1564,10 +1565,16 @@ class ModernClustrixWidget:
         return True
 
     def _on_apply_config(self, button) -> None:
-        """Save the form to its profile and make ``@cluster`` use it."""
+        self._apply_form()
+
+    def _apply_form(self) -> bool:
+        """Save the form to its profile and make ``@cluster`` use it.
+
+        What **Apply** does, and :meth:`apply`. True when it was applied.
+        """
         with self._action("apply_btn", "Applying…", "applying…"):
             if self._refuse_if_invalid("apply"):
-                return
+                return False
             name = self.widgets["profile_dropdown"].value
             try:
                 if name:
@@ -1611,7 +1618,7 @@ class ModernClustrixWidget:
             except (ValueError, TypeError, OSError) as e:
                 print(f"Not applied: {e}")
                 self.set_status("error", "not applied")
-                return
+                return False
             if name:
                 self._drafts.pop(name, None)
                 self._baseline = self._config_data_from_widgets()
@@ -1644,6 +1651,49 @@ class ModernClustrixWidget:
             if unrecognised:
                 print("Ignored, not a clustrix setting: " + ", ".join(unrecognised))
             self.set_status("ok", "applied")
+        return True
+
+    # -- from code ---------------------------------------------------------
+
+    def load_url(
+        self,
+        url: str,
+        name: Optional[str] = None,
+        *,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> str:
+        """Fetch the configuration at an ``https://`` URL into a profile and
+        show it in the form. Returns the profile's name.
+
+        Through ``ProfileManager.import_profile``, so the profile is
+        untrusted (``CONFIG_SOURCE_URL``): what only a trusted source may set
+        is removed with a warning, and no stored credential is released to
+        the host it names. Nothing is applied; :meth:`apply`, or the Apply
+        button, does that. Raises what the fetch or the configuration
+        raises.
+        """
+        name = self.profile_manager.import_profile(url, name, ssl_context=ssl_context)
+        # A draft of an earlier load under this name is not what was fetched.
+        self._drafts.pop(name, None)
+        self._show_profile(name)
+        self._report("ok", "loaded", f"Loaded profile '{name}' from {url}")
+        return name
+
+    def apply(self) -> ClusterConfig:
+        """Press **Apply** from code: validate the form, save it to its
+        profile and make it the live configuration. Returns that
+        configuration.
+
+        Exactly what the button does, so a notebook can apply what it shows
+        without anyone clicking. Raises ``RuntimeError`` when the form was
+        not applied; the widget's Result box says why.
+        """
+        if not self._apply_form():
+            raise RuntimeError(
+                "The widget did not apply this configuration; its Result box "
+                "says why."
+            )
+        return get_config()
 
     @staticmethod
     def _check_connection(config: ClusterConfig) -> List[str]:
