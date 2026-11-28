@@ -165,52 +165,72 @@ class TestQuotedSites:
 
         assert result.stdout == "a b c"
 
-    def test_requirement_strings_reach_the_installer_as_single_words(self, tmp_path):
+    @pytest.mark.parametrize("site", ["serializer", "cluster_package", "pin"])
+    def test_requirement_strings_reach_the_installer_as_single_words(
+        self, tmp_path, cluster_tools, site
+    ):
         """A requirement string is a shell word, so it is quoted.
 
-        This executes the real environment build script in a real bash. Only
-        ``uv`` is a stand-in: a script, already at the place the build keeps
-        its own uv, that records each argument it is given -- the question
-        here is what the shell hands the installer, not what the installer
-        does with it.
+        This executes the real environment build script in a real bash with
+        the real, verified uv (the session's shared download). The build no
+        longer runs a uv it did not verify (S4/C2), so the installer cannot
+        be a stand-in that records its arguments; instead the evidence is
+        uv's own refusal, which quotes the whole hostile string as the one
+        requirement it could not parse -- it arrived as a single word.
         """
         import sys
+        from importlib import metadata
 
-        from clustrix.utils import UV_VERSION, environment_build_script
+        from clustrix.utils import environment_build_script
 
         marker = tmp_path / "pwn_req"
-        work = tmp_path / "work"
+        work = Path(cluster_tools(tmp_path / "work"))
         job = work / "job_1"
-        job.mkdir(parents=True)
-        tools = work / "tools" / f"uv-{UV_VERSION}"
-        tools.mkdir(parents=True)
-        recorded = tmp_path / "uv_args.txt"
-        (tools / "uv").write_text(
-            "#!/bin/sh\n"
-            f'printf "%s\\n" "$@" >> {recorded}\n'
-            f'if [ "$1 $2" = "python find" ]; then echo {sys.executable}; fi\n'
-        )
-        (tools / "uv").chmod(0o755)
+        job.mkdir()
+        here = f"{sys.version_info.major}.{sys.version_info.minor}"
+        requirements = {
+            "dill": metadata.version("dill"),
+            "cloudpickle": metadata.version("cloudpickle"),
+        }
+        config = ClusterConfig(replicate_local_environment=False)
+        hostile = f"; touch {marker}"
+        if site == "serializer":
+            requirements["dill"] += hostile
+        elif site == "pin":
+            requirements["six"] = "1.17.0" + hostile
+            config = ClusterConfig(replicate_local_environment=True)
+        else:
+            config = ClusterConfig(
+                replicate_local_environment=False,
+                cluster_packages=["six==1.17.0" + hostile],
+            )
 
-        serializer = f"0.3.8; touch {marker}"
-        pinned = f"1.17.0; touch {marker}"
-        extra = f"extra==1; touch {marker}"
-        script = environment_build_script(
-            str(job),
-            "3.12",
-            {"dill": serializer, "six": pinned},
-            ClusterConfig(cluster_packages=[extra]),
+        script = environment_build_script(str(job), here, requirements, config)
+        result = subprocess.run(
+            ["bash", "-c", script],
+            cwd=tmp_path,
+            env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+            capture_output=True,
+            text=True,
         )
-        result = _bash(script, tmp_path)
+        output = result.stdout + result.stderr
+        print(output)
 
-        assert result.returncode == 0, result.stdout + result.stderr
         assert not marker.exists(), f"injection ran:\n{script}"
-        arguments = recorded.read_text().splitlines()
-        assert f"dill=={serializer}" in arguments
-        assert extra in arguments
-        # A pin is never a shell word at all: it is a line of a file.
-        requirements = next((work / "envs").glob("*/requirements.txt"))
-        assert requirements.read_text() == f"six=={pinned}\n"
+        if site == "pin":
+            # A pin is never a shell word at all: it is a line of a file,
+            # and the one that cannot be installed is skipped by name.
+            pins = next((work / "envs").glob("*/requirements.txt")).read_text()
+            assert f"six==1.17.0{hostile}\n" in pins
+            assert f"clustrix-skipped-package six==1.17.0{hostile}" in output
+        else:
+            whole = (
+                f"dill=={requirements['dill']}"
+                if site == "serializer"
+                else f"six==1.17.0{hostile}"
+            )
+            assert result.returncode != 0
+            assert f"Failed to parse: `{whole}`" in output
 
 
 # --------------------------------------------------------------------------
