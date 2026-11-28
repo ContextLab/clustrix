@@ -42,6 +42,23 @@ Backends and configuration:
   local job. A notebook widget profile set to local no longer keeps a host
   (the form still shows it). *Migration:* `cluster_host=None` for local, or
   name `ssh`/`slurm`.
+- **A `@cluster` call with `cluster_type="ssh"` or `"slurm"` and no
+  `cluster_host` raises `ValueError`.** It used to run on this machine and
+  report success; a 0.1 file that named a backend and left the host out did
+  the same. *Migration:* set `cluster_host`, or `configure(cluster_type="local")`.
+- **An `SSH_HOST` exported in the shell no longer authorises a host.** The
+  host a stored credential names now comes only from the credential file
+  (`.env`), and only when the secret it vouches for came from that file too.
+  *Migration:* put `SSH_HOST` in the credential file, or name the host from
+  a trusted source (`configure()`, `~/.clustrix/config.yml`,
+  `load_config(path)`).
+- **`<HOST>_PASSWORD` is no longer read** by the key-setup password lookup:
+  a suffix template could not tell a host from any other `*_PASSWORD`
+  variable (a file naming host `db` received `DB_PASSWORD`). A host name
+  outside `[a-z0-9.-]` names no variable. *Migration:*
+  `CLUSTRIX_PASSWORD_<HOST>` or `CLUSTER_PASSWORD_<HOST>`.
+- **A configuration from an untrusted source loses the settings that choose
+  an account or run commands**; see "Security".
 - **`ssh` and `slurm` jobs always run in an environment clustrix builds
   itself, from a Python of the submitting interpreter's minor version that
   it downloads; the settings that chose another are removed.** No Python,
@@ -186,12 +203,14 @@ Remote jobs:
   decorator, a method using `super()` or a class-private name, a function
   whose file changed after import. Run-time checks catch a value the loop
   reads that can reach what it collects into, a modified shared value, moved
-  global random state, a collected value that cannot be copied, and a
+  global random state (`random`, NumPy, and torch's CPU generator), a collected value that cannot be copied, and a
   function created in the loop that outlives its iteration; each falls back
   to the sequential loop. A loop over a generator, `map`, a file or another
   one-shot iterator runs in order (wrap it in `list(...)` to have it
-  divided), and a write the loop's own `try`/`with` depends on
-  (`counts[k] += 1` under `except KeyError`) is refused. No check sees module
+  divided). Inside the loop's own `try`/`with`, only `acc.append(v)`,
+  `acc.appendleft(v)` and `acc[k] = v` are postponed, and only on an exact
+  `list`/`deque` or `dict`; any other write there (`counts[k] += 1` under
+  `except KeyError`, `extend`, `add`, `total += v`) is refused. No check sees module
   caches, files, databases, GPU random state, process-wide settings such as
   the `decimal` context, or an object whose pickle omits its state. The
   checks cost time proportional to the data the loop reads (about 2 s per
@@ -407,6 +426,21 @@ Remote jobs:
   when the field is left and on Apply; the job gets the secret value. A plain
   line that is not `NAME=value` is outlined and quoted, and Apply is refused;
   the secret field never echoes a line.
+- **A save writes only the settings that differ from their defaults**
+  (`config.without_defaults`), so a default that changes later is not kept
+  in the file as somebody's choice. `default_cores` is judged by whether it
+  was set, not by its value.
+- **Remote commands and SFTP transfers give up after 300 s with no data
+  from the host** (`TimeoutError` naming the command), and SSH connections
+  send a keepalive every 30 s. A host that went silent used to block a
+  status poll for ever, so `job_wait_timeout` never fired.
+- **`scripts/pre_push_check.py` repeats only black** (at most five passes,
+  and the run fails if black changed a file); flake8, mypy and pytest run
+  once, so a flaky test is no longer hidden by a retry.
+  `scripts/check_quality.py` runs the same checks
+  (`pre_push_check --check --coverage`). `scripts/check_claude_md.py` checks
+  that the claims `CLAUDE.md` makes about the tree still hold; it runs in
+  `pre_push_check` and in CI's docs job.
 - Version strings in `pyproject.toml`, `clustrix/__init__.py` and
   `docs/source/conf.py` agree. They had drifted to two different values.
 - Documentation builds with zero sphinx warnings, down from 60.
@@ -424,7 +458,11 @@ Remote jobs:
   `import torch` (which imports NumPy) had no NumPy state before the piece
   and one after, and was run in order for "changing the global random
   number generator". NumPy is now imported, when installed, before the
-  state is taken; a helper that seeds it is still caught.
+  state is taken; a helper that seeds it is still caught. torch, now part of
+  the check, is imported the same way.
+- **On Python 3.10 a nested function containing a comprehension, lambda or
+  inner `def` was never divided**: its source check compared qualified-name
+  constants that differ before 3.11, and refused it as "not its source".
 - **A shadowed copy of a package set the remote pin.** When one distribution
   was installed twice on `sys.path` (Colab ships numpy 2.4.6 and a Debian
   numpy 1.26.4), the last copy found was pinned, and uv compiled the older one
@@ -486,10 +524,39 @@ Execution returned a wrong or fabricated answer:
 - `async_submit=True` kept the configuration that was live at the first
   async call of the process: after `load_config`, a job for the `ssh` host
   the file named ran in the calling process instead. The shared executor now
-  follows the live configuration; a job already submitted keeps the one it
-  was submitted under.
+  follows the live configuration, and each job keeps a copy of the one it was
+  submitted under (a queued job used to hold the live object, which
+  `configure()` changes in place). An async `huggingface` job runs on
+  HuggingFace Jobs; it used to run on this machine, because it has no
+  `cluster_host`. With `cleanup_on_success` (the default) a finished async
+  job, and its result, are no longer held for the life of the process.
 - A local worker pool could exceed its size, and a decorated function called
   from inside a divided loop divided again in every worker.
+- **A divided loop could return something a direct call does not.** Each
+  of these passed every check: `out.extend(row)` followed by
+  `row.append(99)` collected the changed row (each logged write is now
+  fingerprinted, and a change runs the loop in order); `out[row.pop()] =
+  row.pop()` evaluated the key before the value; `out[i] = i` under
+  `except IndexError` raised after the loop (see the `try`/`with` rule in
+  "Added"); torch's CPU generator was not checked (it is now, and
+  `torch.rand`/`randn`/`manual_seed`/... without `generator=` in the body
+  are refused); identity was lost through `__slots__`; a NumPy view of an
+  array the loop was handed came back as a copy (such a loop now runs in
+  order); an iterable with its own Python `__iter__` was listed before the
+  loop (it is asked for its iterator once, and a generator runs in order);
+  on `ssh`/`slurm` a postponed write that raised gave a different exception
+  from a direct call; and `del big` or `scale += 1` after the loop raised
+  `UnboundLocalError`.
+- When an iteration of a divided local loop raised and the loop was run
+  again in order, the workers' printed output was shown as well as the
+  rerun's.
+- **Kept local workers used stale code.** A worker now adopts the caller's
+  `sys.path` with each task, and one whose imported project module changed
+  on disk hands the task to a fresh worker, so a module edited and reloaded
+  is the one the loop uses. Idle workers whose BLAS/OpenMP thread share no
+  longer matches the call's worker count are replaced, and asking for other
+  GPU device groups retires the previous pinned pool instead of keeping
+  every pool for the session.
 
 Backends and jobs:
 
@@ -507,6 +574,36 @@ Backends and jobs:
 - Idle local loop workers died with a traceback each on Ctrl-C and at
   notebook kernel shutdown. They now ignore the interrupt; a running task
   still receives it.
+- **A SLURM job that had left the queue was judged from `result.pkl` and
+  from its own output.** `result.pkl` exists a moment before its signature,
+  and a function that printed "error bars computed" was reported failed.
+  The job script now writes `job.exit` last, from an `EXIT` trap, as the
+  `ssh` wrapper does, and the verdict comes from that record; a job that
+  never wrote it is looked up in `sacct`, else its status is `unknown`.
+  Each status check used to open a new SSH connection; it uses the
+  executor's.
+- With `replicate_local_environment=False`, dill and cloudpickle were not
+  pinned, so the worker could unpickle with a different dill from the one
+  that wrote the payload. Both are now pinned to the caller's versions, on
+  HuggingFace Jobs too.
+- Two async submissions at once could write a job script from each other's
+  environment: the environment was stored on the shared configuration. It
+  is now passed to the script generator.
+- A failed synchronous remote call kept its SSH connection open for as long
+  as its traceback lived.
+- A HuggingFace job whose cancel failed was forgotten, so it could not be
+  cancelled again and its result could not be verified.
+- HuggingFace jobs did not receive the project modules a function imports
+  inside its body (`local_modules`); they are registered as on `ssh`/`slurm`.
+- `connect()` kept a session the host had dropped instead of reconnecting,
+  and after a failed connect the next command raised `AttributeError`
+  instead of "not connected".
+- A `TimeoutError` while waiting for a divided loop's jobs cancelled the
+  other jobs.
+- Input-file staging sent every remote probe as one command, and Linux
+  refuses a single shell argument over 128 KiB: a call naming many files
+  failed with exit 1 and no output. Probes are sent in batches of at most
+  64 KiB.
 
 Configuration, CLI and widget:
 
@@ -551,6 +648,22 @@ Configuration, CLI and widget:
 - Saving a configuration into a directory that did not exist failed; the
   directory is now created, mode 0700.
 - `import clustrix` failed without `ipywidgets` installed.
+- `default_memory` and `default_time` were checked only by the notebook
+  widget. `ClusterConfig(...)`, `configure()`, a configuration file and
+  `clustrix config --memory/--time` now refuse a value such as `"lots"`
+  with the widget's rule.
+- **`clustrix config` and `clustrix load` dropped a hand-written password,
+  token or `environment_variables`** from the file they replaced. They now
+  write those back when they match what is in use, and otherwise change
+  nothing and name each setting that would be lost.
+- `clustrix config --cluster-type local` could not leave an `ssh` or
+  `slurm` host behind; it now clears the host (naming one as well is still
+  refused).
+- Notebook widget: Apply left the previous profile's settings that have no
+  control live; opening the widget saved a new "Current configuration (N)"
+  profile each time.
+- In a notebook kernel on a machine with no display, the password dialog
+  raised `TclError`; it now falls back to the ipywidgets prompt.
 - The tutorials were listed out of order in the table of contents, and the
   documentation workflow ran `nbconvert` on a deleted notebook.
 
@@ -581,6 +694,20 @@ The test suite and CI:
   never ran for docs-only changes. The status-check job now reports success
   without running the suite for such PRs, and three more ways to silence a
   required check are closed.
+- The Tests and Fast CI workflows triggered on a `develop` branch that does
+  not exist, so nothing on `dev` was tested and Python 3.13 never ran. The
+  integration job's `-k` selected one test; it now runs 58. `--timeout` is
+  passed.
+- Tests that tested nothing were rewritten: the performance benchmarks
+  collected no tests; four `assert True` tests; failure-recovery tests whose
+  function caught its own simulated failure. Hand-written stand-ins for SSH
+  and HuggingFace were replaced by the in-process SSH server and real
+  HuggingFace jobs (`tests/real_world/test_hf_jobs_submission_real.py`, which
+  skips without `HF_TOKEN` and has not yet been run against HuggingFace), and `tests/unit/test_no_stand_ins_in_tests.py` catches new
+  ones (not `monkeypatch.setattr`). Timing bounds now separate the claim from
+  its failure; network-dependent tests fail naming the host they cannot reach.
+- The `real-world-tests` workflow's `local-cluster` job ran on GitHub for the
+  first time and passed (run 46167494951: 137 passed, 10 skipped).
 
 ### Security
 
@@ -594,10 +721,40 @@ The test suite and CI:
   deserialized with no signature at all.)
 - Verification **failed open**: a job with no recorded key, or an empty key,
   logged a warning and loaded the payload anyway. It now refuses.
-- The result-signing key stayed in the job's environment while user code
-  ran, so anything in the container could forge a validly-tagged result. It
-  is now removed before user code — and, on HuggingFace, before `pip install`
-  runs third-party install hooks.
+- **The user's function could read the result-signing key** and sign a
+  forged result, which the submitting machine then unpickles. On `ssh` and
+  `slurm` the key was exported to every stage and its file stayed in the job
+  directory; now the job script reads the file into an unexported shell
+  variable and deletes it before module loads, pre-execution commands or any
+  stage run, and only the stage-3 signer is handed the key, on file
+  descriptor 3, after the function's process has exited. Stage 3 also signs
+  the `error.pkl` an earlier stage left. On HuggingFace the function ran in
+  the process holding the key; it now runs in a child process started after
+  the key left the environment (and after `pip install`), with the parent
+  marked not dumpable on Linux. What this does not cover is under
+  "Limitations" in the documentation.
+- **An untrusted configuration source can no longer choose an account or
+  run commands.** A `./clustrix.yml` in a cloned repository, a directory
+  `CLUSTRIX_CONFIG_DIR` names, or a profile store with no recorded source
+  loses, when it is read and with a warning: `hf_token`, `hf_username`,
+  `hf_namespace`, `hf_data_repo`, `hf_allow_gpu_flavors`,
+  `cluster_packages`, `venv_post_install_commands`, `module_loads`,
+  `pre_execution_commands`, `environment_variables` and
+  `plain_environment_variables`; `remote_work_dir` is reset to
+  `~/.clustrix/jobs`. `hf_image` and `ssh_host_key_policy="auto_add"` from
+  such a source are still refused where they are used. The notebook widget's
+  Test connection, Run test job, Save and Apply, and `%clustrix config
+  <profile>`, used to rebuild an untrusted profile into a trusted
+  configuration, which honoured both; they now keep where it came from.
+- **The environment build ran whatever was at `tools/uv-<version>/uv`**
+  under a `remote_work_dir` that may be shared. It now runs under
+  `umask 077`, creates its directories with mode 0700, refuses a `tools/` or
+  `envs/` that this account does not own or that its group or others can
+  write, and verifies uv's archive SHA-256 on every run.
+- Input-file staging used a cluster copy in place when another account owned
+  it or could write to it; such a copy is now uploaded to the private store
+  instead. A copy that changed on the cluster after it was compared is
+  compared again rather than trusted for the rest of the session.
 - **SSH host keys were never verified.** `paramiko.AutoAddPolicy()` was used
   unconditionally at 12 sites. Host keys are now checked against
   `known_hosts` by default, and an unknown host is refused with its
@@ -768,6 +925,11 @@ The test suite and CI:
   `store_credential` raised. `ValidationCredentials` is now in
   `clustrix.credential_release`. *Migration:* `from clustrix.credential_release
   import ValidationCredentials`.
+- **`clustrix/auth_manager.py` and `clustrix/auth_methods.py`**, which
+  nothing imported. The helpers `auth_methods` re-exported
+  (`hostname_matches`, `stored_credential_is_for_config`, ...) are in
+  `clustrix.credential_release`; `clustrix/auth_fallbacks.py` stays.
+- **The `requests` dependency**, which nothing in clustrix imports.
 - **The "Local all cores" built-in widget profile.** It did the same as
   "Local (all CPUs)", the default. A saved profile of that name is kept.
 
