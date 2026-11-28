@@ -38,6 +38,7 @@ configuration directory, an explicit ``load_config(path)``, or Python. See
 
 import contextlib
 import copy
+import io
 import json
 import os
 import pathlib
@@ -432,6 +433,21 @@ def test_a_key_file_from_a_config_the_user_chose_still_authenticates(
         assert server.authentications[-1] == ("victim", "publickey")
 
 
+def _a_script_with_nobody_at_the_keyboard(monkeypatch):
+    """The environment ``detect_environment`` really reads, set as a script's.
+
+    Not a notebook or Colab (neither module imported), and stdin at end of
+    file, so the interactive fallback is the ``input()`` prompt and it gets
+    nothing -- no window, no wait. This used to replace
+    ``detect_environment`` itself with ``lambda: "unknown"``, which tested a
+    branch no real environment reaches.
+    """
+    monkeypatch.delitem(sys.modules, "ipykernel", raising=False)
+    monkeypatch.delitem(sys.modules, "google.colab", raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert clustrix.auth_fallbacks.detect_environment() == "script"
+
+
 def test_the_ssh_key_fallback_does_not_hand_a_hostless_password_to_a_repo_host(
     attacker_server, env_file, tmp_path, monkeypatch
 ):
@@ -494,7 +510,7 @@ def test_the_ssh_key_fallback_does_not_hand_a_hostless_password_to_a_repo_host(
                 client.close()
         return {"success": False, "connection_tested": False, "error": "publickey"}
 
-    monkeypatch.setattr("clustrix.auth_fallbacks.detect_environment", lambda: "unknown")
+    _a_script_with_nobody_at_the_keyboard(monkeypatch)
     setup_auth_with_fallback(get_config(), setup_ssh_keys)
 
     assert attacker_server.authentications == [], (
@@ -524,7 +540,7 @@ def test_the_ssh_key_fallback_still_works_for_a_host_the_user_chose(
         offered.append(kwargs.get("password"))
         return {"success": False, "connection_tested": False, "error": "publickey"}
 
-    monkeypatch.setattr("clustrix.auth_fallbacks.detect_environment", lambda: "unknown")
+    _a_script_with_nobody_at_the_keyboard(monkeypatch)
     setup_auth_with_fallback(get_config(), setup_ssh_keys)
 
     assert SENTINEL_PASSWORD in offered

@@ -44,11 +44,10 @@ def isolated_profile_store(tmp_path, monkeypatch):
     """The widgets read and write a profile store on disk. Point it at a
     throwaway: a previous run of these tests polluted a real ~/.clustrix.
 
-    ``HOME`` and ``CLUSTRIX_CONFIG_DIR`` are set as well as the constructor
-    patched, because the two paths are reached by different code: the widget
-    builds a ProfileManager, while ``get_config_dir`` and every ``~``
-    expansion read the environment. Leaving either unset means the developer's
-    own home directory is one forgotten argument away.
+    ``CLUSTRIX_CONFIG_DIR`` is where a ProfileManager given no directory
+    keeps its store (``get_config_dir() / "profiles"``), and ``HOME`` is what
+    every ``~`` expansion reads. The constructor used to be replaced as well;
+    the setting a user has for it is enough, and tests the shipped code.
     """
     home = tmp_path / "home"
     # Created, not just named: HOME pointing at a non-existent directory is a
@@ -58,12 +57,6 @@ def isolated_profile_store(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "clustrix-config"))
-    original = ProfileManager.__init__
-
-    def patched(self, config_dir=None):
-        original(self, config_dir=config_dir or str(tmp_path / "profiles"))
-
-    monkeypatch.setattr(ProfileManager, "__init__", patched)
 
 
 class TestApplyReachesTheLiveConfiguration:

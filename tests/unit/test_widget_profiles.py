@@ -29,10 +29,19 @@ from clustrix.profile_manager import ProfileManager  # noqa: E402
 @pytest.fixture(autouse=True)
 def isolated_profile_store(tmp_path, monkeypatch):
     """Profiles persist to ~/.clustrix now, so tests must not read the
-    developer's own store -- or write to it."""
-    monkeypatch.setattr(
-        ProfileManager, "__init__", _profile_manager_init(tmp_path / "profiles")
-    )
+    developer's own store -- or write to it.
+
+    Through ``HOME``, as for a user: a ProfileManager given no directory
+    uses ``get_config_dir() / "profiles"``, which is ``~/.clustrix`` -- the
+    trusted location, which ``CLUSTRIX_CONFIG_DIR`` would not be. This used
+    to replace ``ProfileManager.__init__``, which tested a constructor
+    clustrix does not ship.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("CLUSTRIX_CONFIG_DIR", raising=False)
     # get_config(), not `from clustrix.config import _config`. Binding the
     # singleton by name is the one thing that would make deferring the
     # standard-location search to first use unsafe: a by-name importer can
@@ -43,20 +52,6 @@ def isolated_profile_store(tmp_path, monkeypatch):
     from clustrix.config import get_config
 
     configure(**asdict(ClusterConfig()))
-
-
-def _profile_manager_init(directory):
-    """Default to a throwaway directory, but honour an explicit one.
-
-    Tests that construct a store deliberately -- to corrupt it, or to check it
-    survives a restart -- must reach their own directory, not this default.
-    """
-    original = ProfileManager.__init__
-
-    def patched(self, config_dir=None):
-        original(self, config_dir=config_dir or str(directory))
-
-    return patched
 
 
 @pytest.fixture
