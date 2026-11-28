@@ -7,7 +7,6 @@ one of them: ``@cluster`` runs it on this machine (``clustrix.loop_workers``).
 
 import shlex
 import time
-import tempfile
 import logging
 from typing import Any, Dict, Optional
 
@@ -203,39 +202,26 @@ class ClusterExecutor:
 
             if status == "completed":
                 # SSH-based job result collection
-                result_path = f"{remote_dir}/result.pkl"
+                payload = self.connection_manager.read_remote_file(
+                    f"{remote_dir}/result.pkl",
+                    self.config.max_result_bytes,
+                    f"Job {job_id}'s result.pkl",
+                )
 
-                with tempfile.NamedTemporaryFile(mode="wb", delete=False) as f:
-                    local_result_path = f.name
+                self._verify_result_signature(job_id, remote_dir, payload)
+                # dill, not stdlib pickle, because the worker wrote
+                # this with dill -- through a loader that hands back the
+                # caller's own classes rather than fresh copies of them.
+                result = loads_remote_payload(payload)
 
-                try:
-                    self.connection_manager.download_file(
-                        result_path, local_result_path
+                # Cleanup
+                if self.config.cleanup_on_success:
+                    self.connection_manager.execute_remote_command(
+                        f"rm -rf {shlex.quote(remote_dir)}"
                     )
 
-                    with open(local_result_path, "rb") as f:
-                        payload = f.read()
-
-                    self._verify_result_signature(job_id, remote_dir, payload)
-                    # dill, not stdlib pickle, because the worker wrote
-                    # this with dill -- through a loader that hands back the
-                    # caller's own classes rather than fresh copies of them.
-                    result = loads_remote_payload(payload)
-
-                    # Cleanup
-                    if self.config.cleanup_on_success:
-                        self.connection_manager.execute_remote_command(
-                            f"rm -rf {shlex.quote(remote_dir)}"
-                        )
-
-                    del self.scheduler_manager.active_jobs[job_id]
-                    return result
-
-                finally:
-                    import os
-
-                    if os.path.exists(local_result_path):
-                        os.unlink(local_result_path)
+                del self.scheduler_manager.active_jobs[job_id]
+                return result
 
             elif status == "failed":
                 # SSH-based error handling

@@ -4,11 +4,9 @@ This module handles status checking and error retrieval for SLURM jobs and
 for jobs run directly over SSH.
 """
 
-import os
 import shlex
 import signal
 import time
-import tempfile
 
 import logging
 from typing import Dict, Any, List, Optional
@@ -668,15 +666,11 @@ class SchedulerStatusManager:
         if not self.connection_manager.remote_file_exists(error_pkl_path):
             return None
 
-        with tempfile.NamedTemporaryFile(mode="wb", delete=False) as handle:
-            local_error_path = handle.name
-        try:
-            self.connection_manager.download_file(error_pkl_path, local_error_path)
-            with open(local_error_path, "rb") as handle:
-                payload = handle.read()
-        finally:
-            if os.path.exists(local_error_path):
-                os.unlink(local_error_path)
+        payload = self.connection_manager.read_remote_file(
+            error_pkl_path,
+            self.config.max_result_bytes,
+            f"Job {job_id}'s error.pkl",
+        )
 
         key = job_info.get("result_key")
         tag = ""

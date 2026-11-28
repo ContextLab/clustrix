@@ -41,8 +41,12 @@ logger = logging.getLogger(__name__)
 class SchedulerManager:
     """Submits jobs to SLURM and plain SSH hosts."""
 
-    def _prepare_job_dir(self, remote_job_dir: str) -> str:
-        """Create the job directory and give the job a result-signing key.
+    def _prepare_job_dir(self, work_dir: str) -> tuple:
+        """Create a job directory in ``work_dir`` and give it a signing key.
+
+        Returns ``(remote_job_dir, key)``; ``remote_job_dir`` is in the
+        physical work root (``ConnectionManager.verified_work_root``) and is the path
+        every later step must use.
 
         The key lets the caller verify result.pkl before unpickling it, which
         matters because unpickling executes code (#121). It is written inside
@@ -61,6 +65,8 @@ class SchedulerManager:
         read another user's command line out of `ps` -- which would hand the
         secret to exactly the people the 0700 directory is meant to exclude.
         """
+        root = self.connection_manager.verified_work_root(work_dir)
+        remote_job_dir = f"{root}/job_{int(time.time())}_{secrets.token_hex(4)}"
         # `mkdir -p` succeeds on a directory that already exists and is owned
         # by somebody else, and an unchecked `chmod` then fails silently. Job
         # directory names were fully predictable, so on a world-writable
@@ -69,16 +75,13 @@ class SchedulerManager:
         # into a code-execution path on the *submitting* machine. Create it
         # exclusively, and refuse to continue if that fails.
         self.connection_manager.execute_remote_command(
-            f"mkdir -p {shlex.quote(os.path.dirname(remote_job_dir))}", check=True
-        )
-        self.connection_manager.execute_remote_command(
             f"mkdir -m 700 {shlex.quote(remote_job_dir)}", check=True
         )
         key = secrets.token_hex(32)
         self.connection_manager.create_remote_file(
             f"{remote_job_dir}/{JOB_RESULT_KEY_NAME}", key, mode=0o600
         )
-        return key
+        return remote_job_dir, key
 
     def __init__(self, config, connection_manager):
         """Initialize scheduler manager.
@@ -108,8 +111,7 @@ class SchedulerManager:
         work_dir = self.connection_manager.resolve_remote_path(
             self.config.remote_work_dir
         )
-        remote_job_dir = f"{work_dir}/job_{int(time.time())}_{secrets.token_hex(4)}"
-        result_key = self._prepare_job_dir(remote_job_dir)
+        remote_job_dir, result_key = self._prepare_job_dir(work_dir)
 
         with tempfile.NamedTemporaryFile(mode="wb", delete=False) as f:
             pickle.dump(func_data, f, protocol=4)

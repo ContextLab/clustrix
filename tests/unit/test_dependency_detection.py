@@ -19,6 +19,7 @@ to be importable here".
 import base64
 import importlib.metadata
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -403,11 +404,11 @@ class TestADataPackageWorksWhereClustrixIsNotInstalled:
         workdir = tmp_path / "jobdir"
         workdir.mkdir()
         program = textwrap.dedent("""
-            import base64, sys
+            import sys
             sys.modules['clustrix'] = None
             import dill
-            func = dill.loads(base64.b64decode(sys.argv[1]))
-            text, names, binary = func(*dill.loads(base64.b64decode(sys.argv[2])))
+            func = dill.loads(open(sys.argv[1], 'rb').read())
+            text, names, binary = func(*dill.loads(open(sys.argv[2], 'rb').read()))
             print(text.strip()); print(names); print(binary)
             print(open(binary, 'rb').read() == bytes(range(256)) * 64)
             """)
@@ -417,13 +418,24 @@ class TestADataPackageWorksWhereClustrixIsNotInstalled:
         import shutil
 
         shutil.rmtree(source)
+        # The payloads go in files, as they do to a worker. On the command
+        # line, base64 of an inline package passed Windows' 32,767-character
+        # limit (WinError 206).
+        payloads = []
+        for key in ("function", "args"):
+            payload = tmp_path / f"{key}.pkl"
+            payload.write_bytes(data[key])
+            payloads.append(str(payload))
+        environment = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")}
+        if "SYSTEMROOT" in os.environ:
+            # Python on Windows cannot start without it.
+            environment["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         result = subprocess.run(
-            [sys.executable, "-c", program]
-            + [base64.b64encode(data[key]).decode() for key in ("function", "args")],
+            [sys.executable, "-c", program, *payloads],
             capture_output=True,
             text=True,
             cwd=str(workdir),
-            env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")},
+            env=environment,
         )
         assert result.returncode == 0, result.stderr
         text, names, binary, intact = result.stdout.strip().splitlines()

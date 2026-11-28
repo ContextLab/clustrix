@@ -118,6 +118,11 @@ class _CoresNotGiven(int):
     """
 
 
+#: The number of cores an ssh or slurm job asks for when nobody said. 0.1
+#: had the same default and wrote it into every file it saved.
+_SHIPPED_DEFAULT_CORES = 4
+
+
 def default_cores_were_given(config: "ClusterConfig") -> bool:
     """Whether ``config.default_cores`` is a number somebody chose.
 
@@ -213,7 +218,7 @@ class ClusterConfig:
     # Cores each ssh or slurm job asks for. On this machine it is the number
     # of worker processes a loop is divided among, and the value nobody set
     # means every CPU this process may use (see _CoresNotGiven).
-    default_cores: int = _CoresNotGiven(4)
+    default_cores: int = _CoresNotGiven(_SHIPPED_DEFAULT_CORES)
     default_memory: str = "8GB"
     default_time: str = "01:00:00"
     default_partition: Optional[str] = None
@@ -256,6 +261,12 @@ class ClusterConfig:
     # asked. Above it the call stops and lists the sizes: the right answer
     # for a large dataset is to find it on the cluster, not to copy it.
     auto_stage_max_bytes: int = 1_000_000_000
+    # The largest result (result.pkl, error.pkl, or the result block in a
+    # HuggingFace Job's log) this side will read. A result is read whole
+    # into memory to be verified and unpickled, so without a bound a job
+    # that returned too much -- or a hostile host -- exhausted this
+    # machine's memory. Raise it for a function that really returns more.
+    max_result_bytes: int = 1_000_000_000
     # What to do when an input exists on the cluster at the same path and
     # is not the same data. "error" (default) stops the call and says what
     # differs. "use_cluster" warns, says what differs, and runs the job on
@@ -525,6 +536,8 @@ class ClusterConfig:
         # bookkeeping key from the caller's dict would make a second load of
         # the same content validate differently than the first.
         content = without_removed_saved_settings(mapping, where)
+        if _written_by_0_1(mapping):
+            _without_0_1_defaults(content, where)
         recorded = content.pop(CONFIG_SOURCES_KEY, None)
         effective = config_source_for_saved_entry(source, recorded)
         _validate_config_mapping(content, where)
@@ -658,6 +671,67 @@ REMOVED_SAVED_SETTINGS: Dict[str, Tuple[str, Any, str]] = {
 }
 
 
+#: Removed settings that 0.1.1's ``save_config`` (``asdict`` of the whole
+#: config) wrote into every file at ``None``. Left at ``None`` one says
+#: nothing and is dropped; any value is still refused by
+#: :func:`_removed_setting_reason`. Without this no file 0.1.1 saved loaded.
+_SAVED_AT_NONE_BY_0_1 = ("api_key",)
+
+
+def _written_by_0_1(mapping: Mapping[str, Any]) -> bool:
+    """Whether ``mapping`` is what 0.1's save wrote: every field, defaults too.
+
+    0.1.1's ``save_config`` wrote ``asdict`` of the configuration, so every
+    file it saved carries the settings of ``REMOVED_SAVED_SETTINGS``; no
+    save since writes them, because they are not fields. Their presence is
+    the evidence, not the version: a file without them that says
+    ``default_cores: 4`` cannot be told from somebody's 4, and is read as 4.
+    """
+    return any(name in mapping for name in REMOVED_SAVED_SETTINGS)
+
+
+#: 0.1.1's ``remote_work_dir`` default: one directory in ``/tmp`` for every
+#: user of a login node, owned by whoever submitted first.
+_REMOTE_WORK_DIR_0_1_DEFAULT = "/tmp/clustrix"
+
+
+def _without_0_1_defaults(content: Dict[str, Any], where: str) -> None:
+    """Read the 0.1.1 defaults a 0.1 file carries as what they were: unset.
+
+    Every 0.1.1 default was compared with today's; three differ in effect:
+
+    * ``default_cores: 4`` -- the same number, but today a 4 somebody wrote
+      caps a local loop. Kept as the default nobody set.
+    * ``remote_work_dir: /tmp/clustrix`` -- dropped, so today's private
+      ``~/.clustrix/jobs`` applies, with a warning: jobs and their results
+      move, and the old directory was shared with every user of the host.
+    * ``cluster_type: slurm`` with no ``cluster_host`` -- 0.1 ran such a
+      call on this machine; today it raises "nowhere to send the job".
+      Dropped, so the backend is today's default, ``local``. With a host it
+      is somebody's slurm and is kept.
+
+    ``api_key: null`` is handled with the removed settings; every other
+    0.1.1 default equals today's.
+    """
+    cores = content.get("default_cores")
+    # ``True == 1``; a bool is never a core count (see is_worker_count).
+    if type(cores) is int and cores == _SHIPPED_DEFAULT_CORES:
+        content["default_cores"] = _CoresNotGiven(_SHIPPED_DEFAULT_CORES)
+    if content.get("remote_work_dir") == _REMOTE_WORK_DIR_0_1_DEFAULT:
+        del content["remote_work_dir"]
+        logger.warning(
+            "%s was saved by clustrix 0.1 and carries its default "
+            "remote_work_dir %s, a directory every user of a host shares. It "
+            "has been ignored: jobs go to %s. To keep a work directory, set "
+            "remote_work_dir to one of your own.",
+            where,
+            _REMOTE_WORK_DIR_0_1_DEFAULT,
+            ClusterConfig.__dataclass_fields__["remote_work_dir"].default,
+        )
+    if content.get("cluster_type") == "slurm" and not content.get("cluster_host"):
+        del content["cluster_type"]
+
+
 def without_removed_saved_settings(
     mapping: Mapping[str, Any], origin: str = ""
 ) -> Dict[str, Any]:
@@ -671,6 +745,9 @@ def without_removed_saved_settings(
         ValueError: when one is set to anything but its old default.
     """
     kept = dict(mapping)
+    for name in _SAVED_AT_NONE_BY_0_1:
+        if name in kept and kept[name] is None:
+            del kept[name]
     for name, (what, old_default, instead) in REMOVED_SAVED_SETTINGS.items():
         if name not in kept:
             continue
@@ -850,7 +927,12 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
 
     # Waits and limits measured in seconds or bytes: zero or less is never
     # what anyone means, and a negative poll interval is a busy loop.
-    for name in ("job_poll_interval", "venv_setup_timeout", "auto_stage_max_bytes"):
+    for name in (
+        "job_poll_interval",
+        "venv_setup_timeout",
+        "auto_stage_max_bytes",
+        "max_result_bytes",
+    ):
         if name in values and values[name] is not None and values[name] <= 0:
             raise ValueError(
                 f"{label(name)}={values[name]!r} is not valid: it must be "

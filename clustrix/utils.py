@@ -20,12 +20,16 @@ import importlib.util
 import io
 import json
 import functools
+import itertools
+import operator
 import subprocess
 from importlib import metadata as importlib_metadata
 from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
+    Iterator,
     List,
     NamedTuple,
     Optional,
@@ -51,6 +55,27 @@ class PayloadAuthenticationError(RuntimeError):
     of the check is that the caller is told, loudly, that something it was
     about to unpickle is not what the job wrote.
     """
+
+
+class ResultTooLargeError(RuntimeError):
+    """A job's result is larger than ``max_result_bytes`` allows (#126).
+
+    A result is read whole into memory to be verified and unpickled, so the
+    bound is checked before the bytes are fetched where the size is known,
+    and while they are read everywhere.
+    """
+
+    def __init__(self, what: str, size: Optional[int], limit: int):
+        self.size = size
+        self.limit = limit
+        amount = "more than" if size is None else f"{size:,} bytes, more than"
+        super().__init__(
+            f"{what} is {amount} max_result_bytes={limit:,} allows, so it was "
+            "not read: a result is held whole in memory to be verified and "
+            "unpickled. Return less (write large output to a file on the "
+            "cluster and return its path), or raise the limit with "
+            "configure(max_result_bytes=...)."
+        )
 
 
 def _resolve_local_class(dill_create_type: Callable) -> Callable:
@@ -333,6 +358,24 @@ def _is_scalar(value: Any) -> bool:
     return type(value) in _SCALAR_TYPES
 
 
+_IS_SCALAR_TYPE = frozenset(_SCALAR_TYPES).__contains__
+
+
+def _non_scalars(values: Iterable[Any]) -> Iterator[Any]:
+    """The items of a builtin container that are not scalars, filtered in C.
+
+    ``values`` is iterated twice, so it must be a container, not an
+    iterator. A generator with ``if not _is_scalar(v)`` ran one Python frame
+    per element: under a tracer such as coverage that is a traced call per
+    element, and a million-element list took 3.6 times as long as a plain
+    loop over it on GitHub's Windows runners. ``compress`` over ``map`` runs
+    no Python code per element at all.
+    """
+    return itertools.compress(
+        values, map(operator.not_, map(_IS_SCALAR_TYPE, map(type, values)))
+    )
+
+
 def _attribute_values(current: Any) -> List[Any]:
     """Values held on an instance, through ``__dict__`` and through ``__slots__``.
 
@@ -470,10 +513,10 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
         # never enqueued: a million-element list of ints would otherwise cost a
         # million entries in `seen`, on every submission, for nothing.
         if isinstance(current, (tuple, list, set, frozenset)):
-            queue.extend(v for v in current if not _is_scalar(v))
+            queue.extend(_non_scalars(current))
         elif isinstance(current, dict):
-            queue.extend(v for v in current.keys() if not _is_scalar(v))
-            queue.extend(v for v in current.values() if not _is_scalar(v))
+            queue.extend(_non_scalars(current.keys()))
+            queue.extend(_non_scalars(current.values()))
 
         if namespace:
             for value in list(namespace.values()):

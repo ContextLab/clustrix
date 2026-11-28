@@ -34,6 +34,7 @@ to get an "unknown opcode" failure out of this backend.
 
 import base64
 import binascii
+import collections
 import hashlib
 import hmac
 import logging
@@ -42,11 +43,15 @@ import secrets
 import sys
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .config import config_source_is_trusted, get_config_source
 from .credential_release import HUGGINGFACE_ENDPOINT, huggingface_client_kwargs
-from .utils import local_module_registration_lines, serializer_requirements
+from .utils import (
+    ResultTooLargeError,
+    local_module_registration_lines,
+    serializer_requirements,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +75,11 @@ except ImportError:
 #: A function that legitimately returns None must not look like a missing
 #: result, or every such call fails with "produced no clustrix result marker".
 _MISSING = object()
+
+#: Lines of a job's log outside its marker blocks kept for an error message.
+_LOG_TAIL_LINES = 30
+#: How much of each of those lines is kept.
+_LOG_TAIL_LINE_CHARS = 2000
 
 RESULT_BEGIN = "---CLUSTRIX-RESULT-BEGIN---"
 RESULT_END = "---CLUSTRIX-RESULT-END---"
@@ -239,7 +249,9 @@ def _bootstrap_source() -> str:
         "def emit(begin,end,b):\n"
         "    print(begin)\n"
         "    print(hmac.new(k,b,hashlib.sha256).hexdigest())\n"
-        "    print(base64.b64encode(b).decode())\n"
+        # 76-character lines (encodebytes), never one line of the whole
+        # result: the reader refuses what it cannot bound line by line.
+        "    print(base64.encodebytes(b).decode(),end='')\n"
         "    print(end)\n"
         # A payload too big for an environment variable is staged in a private
         # dataset repo and named here instead. CLUSTRIX_HF_TOKEN is delivered
@@ -718,13 +730,24 @@ class HFJobsManager:
             return _MISSING
 
         decode_error: Optional[Exception] = None
+        too_large: Optional[ResultTooLargeError] = None
         verified: Optional[bytes] = None
+        limit = self.config.max_result_bytes
         for block in blocks:
             if len(block) < 2:
                 continue
             tag, chunks = block[0], block[1:]
+            encoded = "".join(chunks)
+            # Refused before decoding: base64 is 4 characters for 3 bytes.
+            # Recorded, not raised: log lines are not authenticated, so an
+            # oversized decoy must not stand in for a block that verifies.
+            if len(encoded) // 4 * 3 > limit:
+                too_large = ResultTooLargeError(
+                    "The HuggingFace Job's result", len(encoded) // 4 * 3, limit
+                )
+                continue
             try:
-                raw = base64.b64decode("".join(chunks), validate=True)
+                raw = base64.b64decode(encoded, validate=True)
             except (ValueError, binascii.Error) as e:
                 decode_error = e
                 continue
@@ -734,6 +757,8 @@ class HFJobsManager:
 
         if verified is not None:
             return dill.loads(verified)
+        if too_large is not None:
+            raise too_large
 
         if decode_error is not None:
             # Truncated or interleaved logs, not an attack. Saying "integrity
@@ -750,6 +775,64 @@ class HFJobsManager:
             "the log carries an HMAC matching the per-job key. Refusing to "
             "deserialize it."
         )
+
+    def _decode_or_failure(self, lines, begin: str, end: str, hmac_key: str):
+        """:meth:`_decode_between`, with its RuntimeError returned, not raised."""
+        try:
+            return self._decode_between(lines, begin, end, hmac_key), None
+        except RuntimeError as failure:
+            return _MISSING, failure
+
+    def _bounded_logs(self, lines, job_id: str) -> Tuple[List[str], List[str]]:
+        """The job's marker blocks, and the last lines outside them (#126).
+
+        The result arrives base64-encoded in the log among whatever the
+        function printed. Only the lines of a marker block (markers
+        included) are kept, which is all :meth:`_decode_between` reads, and
+        the last :data:`_LOG_TAIL_LINES` other lines, each cut to
+        :data:`_LOG_TAIL_LINE_CHARS` characters, for the message when
+        no result is found; everything else is dropped as it streams by.
+        What is kept is counted at its real size in memory
+        (``sys.getsizeof``) and refused above four times the base64 size of
+        a ``max_result_bytes`` result: an encoded line costs about 1.65
+        times its length, and a function may print decoy blocks.
+
+        Not bounded here: the HTTP stream inside ``huggingface_hub``, which
+        assembles each line before it is handed over, so one enormous line
+        is held once before it is refused. The bootstrap prints the result
+        in 76-character lines, so a genuine result never makes one.
+        """
+        limit = self.config.max_result_bytes
+        bound = 4 * (limit // 3 + 1) * 4
+        ends = {RESULT_BEGIN: RESULT_END, ERROR_BEGIN: ERROR_END}
+        kept: List[str] = []
+        tail: Deque[str] = collections.deque(maxlen=_LOG_TAIL_LINES)
+        held = 0
+        inside: Optional[str] = None
+        for line in lines:
+            if len(line) > bound:
+                # Already assembled by the HTTP client, but not kept.
+                raise ResultTooLargeError(
+                    f"A line of HuggingFace Job {job_id}'s log", len(line), limit
+                )
+            marker = line.strip()
+            if inside is None and marker not in ends:
+                # Bounded in bytes as well as lines: a printed line is cut.
+                tail.append(line[:_LOG_TAIL_LINE_CHARS])
+                continue
+            if inside is None:
+                inside = ends[marker]
+            elif marker == inside:
+                inside = None
+            held += sys.getsizeof(line)
+            if held > bound:
+                raise ResultTooLargeError(
+                    f"HuggingFace Job {job_id}'s log (its result blocks)",
+                    None,
+                    limit,
+                )
+            kept.append(line)
+        return kept, list(tail)
 
     def wait_for_result(self, job_id: str) -> Any:
         """Block until the job finishes, then return its result.
@@ -774,6 +857,39 @@ class HFJobsManager:
             # staged payload again.
             self._unstage_payload(tracked.get("staged"))
 
+    def _read_blocks(self, job_id: str, logs: List[str], hmac_key: str):
+        """``(result, exception to raise, failure worth a re-read)`` of a log.
+
+        Both kinds of block are looked at before any failure counts: log
+        lines are not authenticated, so a decoy RESULT block that is
+        oversized, garbled or unsigned must not hide the genuine ERROR block
+        of a function that raised, nor a decoy ERROR block the genuine
+        result. ``result`` is ``_MISSING`` unless a RESULT block verified.
+        The exception is the remote one when the container shipped it (the
+        real object, raised as is), else a :class:`RemoteExecutionError`.
+        """
+        result, result_failure = self._decode_or_failure(
+            logs, RESULT_BEGIN, RESULT_END, hmac_key
+        )
+        if result is not _MISSING:
+            return result, None, None
+        error, error_failure = self._decode_or_failure(
+            logs, ERROR_BEGIN, ERROR_END, hmac_key
+        )
+        if error is _MISSING:
+            return _MISSING, None, result_failure or error_failure
+        original = error.get("exception") if isinstance(error, dict) else None
+        if isinstance(original, BaseException):
+            return _MISSING, original, None
+        return (
+            _MISSING,
+            RemoteExecutionError(
+                f"HuggingFace Job {job_id} raised {error['error']}\n"
+                f"Remote traceback:\n{error['traceback']}"
+            ),
+            None,
+        )
+
     def _wait_for_result(self, job_id: str, hmac_key: str) -> Any:
         self.api.wait_for_job(job_id, namespace=self._namespace())
 
@@ -782,46 +898,26 @@ class HFJobsManager:
         # exactly like a missing result, so give it a couple of chances before
         # concluding the job produced nothing.
         last_error: Optional[Exception] = None
-        logs: list = []
+        tail_lines: List[str] = []
         for attempt in range(LOG_FETCH_ATTEMPTS):
             if attempt:
                 time.sleep(LOG_FETCH_DELAY_SECONDS)
-            logs = list(
-                self.api.fetch_job_logs(job_id=job_id, namespace=self._namespace())
+            logs, tail_lines = self._bounded_logs(
+                self.api.fetch_job_logs(job_id=job_id, namespace=self._namespace()),
+                job_id,
             )
-            # Raised outside the try below: the container ships the real
-            # exception object, and re-raising a remote RuntimeError inside
-            # would be caught by the garbled-log handler and retried.
-            remote_exception = None
-            try:
-                result = self._decode_between(logs, RESULT_BEGIN, RESULT_END, hmac_key)
-                if result is not _MISSING:
-                    return result
-
-                error = self._decode_between(logs, ERROR_BEGIN, ERROR_END, hmac_key)
-                if error is not _MISSING:
-                    original = (
-                        error.get("exception") if isinstance(error, dict) else None
-                    )
-                    if isinstance(original, BaseException):
-                        remote_exception = original
-                    else:
-                        raise RemoteExecutionError(
-                            f"HuggingFace Job {job_id} raised {error['error']}\n"
-                            f"Remote traceback:\n{error['traceback']}"
-                        )
-            except RemoteExecutionError:
-                raise
-            except RuntimeError as e:
-                last_error = e  # truncated/garbled: worth one more read
-
-            if remote_exception is not None:
-                raise remote_exception
+            result, raised, failure = self._read_blocks(job_id, logs, hmac_key)
+            if result is not _MISSING:
+                return result
+            if raised is not None:
+                raise raised
+            if failure is not None:
+                last_error = failure  # truncated/garbled: worth one more read
 
         if last_error is not None:
             raise last_error
 
-        tail = "\n".join(logs[-30:]) if logs else "<no logs returned>"
+        tail = "\n".join(tail_lines) if tail_lines else "<no logs returned>"
         raise RuntimeError(
             f"HuggingFace Job {job_id} produced no clustrix result marker. "
             f"Last log lines:\n{tail}"

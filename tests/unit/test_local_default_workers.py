@@ -95,6 +95,129 @@ def test_a_saved_default_cores_caps_it(tmp_path):
     assert distinct_workers(cluster()(processes_used)) == 4
 
 
+#: What clustrix 0.1.1's ``save_config`` wrote for a configuration nobody
+#: changed: ``yaml.dump(asdict(_config))``, every field at its default. It
+#: was produced by running 0.1.1's own ``config.py`` (``git show
+#: v0.1.1:clustrix/config.py``), not typed from memory. Only
+#: ``cluster_type`` differs, set to ``local`` as a user must to run here.
+SAVED_BY_0_1_1 = """\
+api_key: null
+auto_parallel: true
+cleanup_on_success: true
+cluster_host: null
+cluster_port: 22
+cluster_type: local
+conda_env_name: null
+default_cores: 4
+default_memory: 8GB
+default_partition: null
+default_queue: null
+default_time: 01:00:00
+environment_variables: {}
+job_poll_interval: 30
+key_file: null
+local_cache_dir: ~/.clustrix/cache
+local_parallel_threshold: 1000
+max_parallel_jobs: 100
+module_loads: []
+password: null
+pre_execution_commands: []
+prefer_local_parallel: false
+python_executable: python
+remote_work_dir: /tmp/clustrix
+username: null
+"""
+
+
+@needs_cpus
+def test_a_file_saved_by_0_1_does_not_cap_a_local_loop_at_its_old_default(tmp_path):
+    """0.1 wrote ``default_cores: 4`` into every file: a default, not a claim.
+
+    The same rule as ``REMOVED_SAVED_SETTINGS``. What marks the file as
+    0.1's is that it carries those removed settings, which 0.1.1's save
+    wrote every time and nothing since writes; a file without them saying 4
+    is somebody's 4 (``test_a_saved_default_cores_caps_it``).
+    """
+    if available_cpus() <= 4:
+        pytest.skip("Needs more than 4 CPUs to tell 4 from all.")
+    path = tmp_path / "clustrix.yml"
+    path.write_text(SAVED_BY_0_1_1)
+
+    load_config(str(path))
+
+    assert not default_cores_were_given(get_config())
+    assert get_config().default_cores == 4, "ssh/slurm jobs still ask for 4"
+    assert distinct_workers(cluster()(processes_used)) == available_cpus()
+
+
+def test_a_file_saved_by_0_1_does_not_send_jobs_to_its_shared_tmp_directory(
+    tmp_path, caplog
+):
+    """0.1's ``remote_work_dir`` default was ``/tmp/clustrix``, shared by all."""
+    path = tmp_path / "clustrix.yml"
+    path.write_text(SAVED_BY_0_1_1.replace("cluster_type: local", "cluster_type: ssh"))
+
+    with caplog.at_level("WARNING", logger="clustrix.config"):
+        load_config(str(path))
+
+    assert get_config().remote_work_dir == "~/.clustrix/jobs"
+    assert any(
+        "/tmp/clustrix" in r.getMessage() and "ignored" in r.getMessage()
+        for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]
+
+
+def test_a_0_1_file_with_a_work_directory_somebody_chose_keeps_it(tmp_path):
+    path = tmp_path / "clustrix.yml"
+    path.write_text(SAVED_BY_0_1_1.replace("/tmp/clustrix", "/scratch/me/clustrix"))
+
+    load_config(str(path))
+
+    assert get_config().remote_work_dir == "/scratch/me/clustrix"
+
+
+def test_a_file_saved_by_0_1_untouched_runs_here_as_it_did_in_0_1(tmp_path):
+    """0.1.1's default ``cluster_type: slurm`` with no host ran on this machine.
+
+    Read as a choice it now raises "nowhere to send the job".
+    """
+    path = tmp_path / "clustrix.yml"
+    path.write_text(
+        SAVED_BY_0_1_1.replace("cluster_type: local", "cluster_type: slurm")
+    )
+
+    load_config(str(path))
+
+    assert get_config().cluster_type == "local"
+    assert cluster()(lambda: 6 * 7)() == 42
+
+
+def test_a_0_1_file_naming_a_slurm_host_keeps_slurm(tmp_path):
+    path = tmp_path / "clustrix.yml"
+    path.write_text(
+        SAVED_BY_0_1_1.replace("cluster_type: local", "cluster_type: slurm").replace(
+            "cluster_host: null", "cluster_host: hpc.example.edu"
+        )
+    )
+
+    load_config(str(path))
+
+    assert get_config().cluster_type == "slurm"
+    assert get_config().cluster_host == "hpc.example.edu"
+
+
+@needs_cpus
+def test_a_file_saved_by_0_1_with_another_count_caps_it(tmp_path):
+    """A 0.1 file whose ``default_cores`` is not 4 was edited: that is a choice."""
+    path = tmp_path / "clustrix.yml"
+    path.write_text(SAVED_BY_0_1_1.replace("default_cores: 4", "default_cores: 2"))
+
+    load_config(str(path))
+
+    assert default_cores_were_given(get_config())
+    assert distinct_workers(cluster()(processes_used)) == 2
+
+
 @needs_cpus
 def test_saving_a_default_nobody_set_keeps_it_unset(tmp_path):
     path = tmp_path / "saved.yml"

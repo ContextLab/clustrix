@@ -176,12 +176,15 @@ class TestEnvironmentCredentialSource:
         that was the bug rather than the specification: ``SSH_PORT`` was
         looked up with a ``"22"`` default, so the filtered dictionary was
         never empty and ``ensure_credential("ssh")`` could never be
-        ``None``. Every caller that tests for ``None`` to mean "not
-        configured" -- ``auth_methods.FlexibleCredentialAuth``,
-        ``executor_connections`` -- therefore never saw it, and matched a
-        blank host against the host it was asked to connect to. The default
-        port now applies only to a credential set that already holds
-        something real.
+        ``None``. A caller that tests for an empty answer to mean "not
+        configured" therefore never saw one; at the time those were
+        ``auth_methods.FlexibleCredentialAuth`` (deleted in #122) and
+        ``executor_connections``, which matched a blank host against the
+        host it was asked to connect to. Today the callers are
+        ``credential_release._release_stored`` and
+        ``credential_release.describe_credential``, both through
+        ``_stored_credential``. The default port now applies only to a
+        credential set that already holds something real.
         """
         source = EnvironmentCredentialSource()
 

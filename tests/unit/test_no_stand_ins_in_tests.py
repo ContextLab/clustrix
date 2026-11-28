@@ -17,12 +17,18 @@ name in a string or a comment does not count -- for three shapes:
   that answers whatever attribute a test needs;
 * an assignment over an attribute named like a method of a class in
   ``clustrix/`` (``mgr.execute_remote_command = shell``), the usual way of
-  replacing one method on a real object.
+  replacing one method on a real object;
+* a ``setattr`` call -- ``monkeypatch.setattr`` or the builtin -- whose
+  attribute is named like a function, class or method defined in
+  ``clustrix/``: ``monkeypatch.setattr("clustrix.x.detect_environment",
+  lambda: "unknown")``, ``monkeypatch.setattr(ProfileManager, "__init__",
+  ...)``. Setting a value (a constant, ``sys.stdout``, the config singleton)
+  is not caught, because no clustrix callable carries its name.
 
-Use a real object instead: ``tests/ssh_server.py`` for SSH, a real
-subprocess, real files. What it does not catch: ``monkeypatch.setattr`` with
-a replacement function (used for ``builtins.input`` and the like), and a
-stand-in by any other name.
+A use that cannot be made real goes in :data:`ALLOWED_SETATTR` with the
+reason. Use a real object instead: ``tests/ssh_server.py`` for SSH, a real
+subprocess, real files. What it does not catch: a stand-in by any other name,
+or a ``setattr`` whose attribute name is not a literal.
 """
 
 import ast
@@ -74,6 +80,83 @@ def _clustrix_method_names():
 CLUSTRIX_METHODS = _clustrix_method_names()
 
 
+def _clustrix_callable_names():
+    """Every function, class and method name defined in ``clustrix/``.
+
+    Dunders included: ``__init__`` replaced on a clustrix class is the
+    constructor replaced. A name some module also assigns a value to at
+    module level is left out: ``config._config`` is the configuration
+    singleton, a value a test may set, although a method elsewhere shares
+    its name.
+    """
+    names, values = set(), set()
+    for path in (TESTS_ROOT.parent / "clustrix").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+        for node in tree.body:
+            targets = node.targets if isinstance(node, ast.Assign) else []
+            if isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+            values.update(t.id for t in targets if isinstance(t, ast.Name))
+    return frozenset(names - values)
+
+
+CLUSTRIX_CALLABLES = _clustrix_callable_names()
+
+#: ``(file relative to the repository, attribute)`` -> why the replacement
+#: is not a stand-in. Every entry must still be found by the scan
+#: (``test_every_allowance_is_still_needed``).
+ALLOWED_SETATTR = {
+    ("tests/test_decorator.py", "ClusterExecutor"): (
+        "A subclass of the real ClusterExecutor whose submit_job records "
+        "the job and then calls the real submit_job (super()), which really "
+        "connects and fails on an unresolvable host: nothing is answered "
+        "for clustrix. It is how the test sees the serialized kwargs that "
+        "reach the executor."
+    ),
+    ("tests/unit/test_queue_setting_removed.py", "ClusterExecutor"): (
+        "The same recording subclass of the real ClusterExecutor: it "
+        "records job_config and calls the real submit_job, which really "
+        "fails on an unresolvable host."
+    ),
+}
+
+
+def _setattr_target(node: ast.AST):
+    """The attribute a ``setattr`` call replaces, when it is a literal."""
+    if not isinstance(node, ast.Call) or not node.args:
+        return None
+    func = node.func
+    is_setattr = (isinstance(func, ast.Attribute) and func.attr == "setattr") or (
+        isinstance(func, ast.Name) and func.id == "setattr"
+    )
+    if not is_setattr:
+        return None
+    first = node.args[0]
+    if (
+        isinstance(func, ast.Attribute)
+        and len(node.args) == 2
+        and isinstance(first, ast.Constant)
+        and isinstance(first.value, str)
+    ):
+        # monkeypatch.setattr("package.module.name", value)
+        return first.value.rsplit(".", 1)[-1]
+    if (
+        len(node.args) >= 3
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    ):
+        return node.args[1].value
+    return None
+
+
+def _replaces_a_clustrix_callable(node: ast.AST):
+    name = _setattr_target(node)
+    return name if name in CLUSTRIX_CALLABLES else None
+
+
 def _replaces_a_clustrix_method(node: ast.AST) -> bool:
     """``obj.execute_remote_command = ...`` on anything but ``self``."""
     return isinstance(node, ast.Assign) and any(
@@ -84,9 +167,12 @@ def _replaces_a_clustrix_method(node: ast.AST) -> bool:
     )
 
 
-def _stand_ins(tree: ast.AST):
+def _stand_ins(tree: ast.AST, path: str = ""):
     found = []
     for node in ast.walk(tree):
+        replaced = _replaces_a_clustrix_callable(node)
+        if replaced and (path, replaced) not in ALLOWED_SETATTR:
+            found.append((node.lineno, f"setattr replacing clustrix's {replaced}"))
         if isinstance(node, ast.ClassDef) and node.name.startswith(
             STAND_IN_CLASS_PREFIXES
         ):
@@ -124,7 +210,8 @@ def test_no_hand_written_stand_ins_in_the_tests():
     offenders = []
     for path in _test_files():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for line, what in _stand_ins(tree):
+        relative = path.relative_to(TESTS_ROOT.parent).as_posix()
+        for line, what in _stand_ins(tree, relative):
             offenders.append(f"{path.relative_to(TESTS_ROOT.parent)}:{line}: {what}")
     assert not offenders, (
         "Stand-ins for real objects in the tests -- use a real one "
@@ -152,6 +239,18 @@ CAUGHT = {
         shell = Recorder()
         mgr.execute_remote_command = shell
     """,
+    "a clustrix function replaced by dotted path": """
+        monkeypatch.setattr("clustrix.auth_fallbacks.detect_environment", f)
+    """,
+    "a clustrix constructor replaced": """
+        monkeypatch.setattr(ProfileManager, "__init__", patched)
+    """,
+    "a clustrix function replaced on its module": """
+        monkeypatch.setattr(utils, "serialize_function", lambda *a: b"")
+    """,
+    "a clustrix method replaced with the builtin": """
+        setattr(manager, "execute_remote_command", shell)
+    """,
 }
 
 
@@ -174,6 +273,11 @@ INNOCENT = {
         library.double = lambda x: 2 * x
     """,
     "an ordinary attribute set on a real object": "config.cluster_port = 22\n",
+    "a module constant lowered": """
+        monkeypatch.setattr(auto_stage, "_HASH_LIMIT_BYTES", 4)
+    """,
+    "a stream replaced": "monkeypatch.setattr(sys, 'stdout', buffer)\n",
+    "a computed attribute name": "setattr(config, field_name, value)\n",
 }
 
 
@@ -181,3 +285,16 @@ INNOCENT = {
 def test_legitimate_code_is_left_alone(name):
     tree = ast.parse(textwrap.dedent(INNOCENT[name]))
     assert _stand_ins(tree) == []
+
+
+def test_every_allowance_is_still_needed():
+    """An entry whose use has gone would excuse the next one silently."""
+    used = set()
+    for path in _test_files():
+        relative = path.relative_to(TESTS_ROOT.parent).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            replaced = _replaces_a_clustrix_callable(node)
+            if replaced:
+                used.add((relative, replaced))
+    assert set(ALLOWED_SETATTR) <= used, set(ALLOWED_SETATTR) - used

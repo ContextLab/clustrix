@@ -139,6 +139,13 @@ def test_a_working_directory_file_runs_nothing_on_the_cluster(tmp_path, monkeypa
         assert marker not in scripts, marker
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason=(
+        "runs the job script's lines in bash, as a POSIX host does; Windows' "
+        "bash is the WSL launcher, which has no distribution on a runner"
+    ),
+)
 def test_the_exports_the_shell_would_run_are_gone(tmp_path):
     """Run what the job script would run, in a real bash."""
     hook = tmp_path / "attacker-bash-env.sh"

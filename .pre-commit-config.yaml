@@ -33,4 +33,4 @@ repos:
         # Only check clustrix/ package, not tests (consistent with pyproject.toml)
         files: ^clustrix/
         args: ["--ignore-missing-imports"]
-        additional_dependencies: [types-PyYAML, types-requests, types-paramiko]
+        additional_dependencies: [types-PyYAML, types-paramiko]

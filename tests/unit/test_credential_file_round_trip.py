@@ -81,7 +81,13 @@ def test_a_password_round_trips_exactly(env_file, value):
 
     print(
         "line written:",
-        [ln for ln in env_file.read_text().splitlines() if ln[:4] == "SSH_"],
+        # clustrix writes the file as UTF-8 (write_text_securely); the
+        # platform's default encoding is cp1252 on Windows.
+        [
+            ln
+            for ln in env_file.read_text(encoding="utf-8").splitlines()
+            if ln[:4] == "SSH_"
+        ],
     )
     assert parse_env_file(env_file)["SSH_PASSWORD"] == value
 
@@ -208,6 +214,27 @@ def run_cli(*arguments, stdin=""):
     return result
 
 
+def test_a_command_writing_to_a_legacy_code_page_does_not_crash(env_file):
+    """Piped or redirected on Windows, stdout is cp1252, which has no emoji.
+
+    ``clustrix credentials list`` printed a key symbol first and died with
+    UnicodeEncodeError before reporting anything. PYTHONIOENCODING gives the
+    child that same stream on any platform.
+    """
+    result = subprocess.run(
+        [sys.executable, "-m", "clustrix.cli", "credentials", "list"],
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        timeout=120,
+    )
+    out = result.stdout.decode("cp1252")
+    print(out, result.stderr.decode("cp1252", "replace"), sep="")
+
+    assert result.returncode == 0
+    assert "Clustrix Credential Status" in out
+    assert "UnicodeEncodeError" not in result.stderr.decode("cp1252", "replace")
+
+
 def test_a_first_run_setup_is_not_cancelled_by_its_own_template():
     """Enter, Enter: decline both providers. That is not "Setup cancelled"."""
     result = run_cli("credentials", "setup", stdin="\n\n")
@@ -251,14 +278,18 @@ def test_list_says_so_when_nothing_is_configured(monkeypatch):
 def test_editor_with_arguments_is_run_as_a_command_line(tmp_path, monkeypatch):
     """``EDITOR="code -w"`` was handed to exec as one program name.
 
-    A real executable stands in for the editor: it records its arguments and
-    exits, which is all an editor's command line can be checked for.
+    A real program stands in for the editor: this Python running a script,
+    named by a path with a space in it, records its arguments and exits,
+    which is all an editor's command line can be checked for. A ``#!/bin/sh``
+    script was used before, and Windows cannot execute one (WinError 193).
     """
     record = tmp_path / "invocation.txt"
-    editor = tmp_path / "my editor"
-    editor.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')
-    editor.chmod(0o755)
-    monkeypatch.setenv("EDITOR", f"'{editor}' --wait -n")
+    editor = tmp_path / "my editor.py"
+    editor.write_text(
+        "import pathlib, sys\n"
+        f"pathlib.Path({str(record)!r}).write_text('\\n'.join(sys.argv[1:]))\n"
+    )
+    monkeypatch.setenv("EDITOR", f"'{sys.executable}' '{editor}' --wait -n")
 
     edit_credentials_command()
 

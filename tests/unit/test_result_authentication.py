@@ -66,6 +66,10 @@ class LocalTransport:
     def download_file(self, remote, local):
         shutil.copy(remote, local)
 
+    def read_remote_file(self, remote, max_bytes, what):
+        """The size bound is tested over real SFTP in test_result_size_is_bounded."""
+        return Path(remote).read_bytes()
+
     def execute_remote_command(self, command, check=False):
         self.commands.append(command)
         # Mirrors `cat <file> 2>/dev/null`: the shell prints nothing and
@@ -296,6 +300,12 @@ def _virtualenv(path: Path, *, with_this_environments_packages: bool) -> Path:
 @pytest.fixture(scope="module")
 def environments(tmp_path_factory):
     """The two environments a job runs through, as real virtualenvs."""
+    if sys.platform == "win32":
+        pytest.skip(
+            "the job body is bash for a POSIX host (it runs <venv>/bin/python); "
+            "Windows' bash is the WSL launcher, which has no distribution on a "
+            "GitHub runner, and a Windows venv has Scripts\\python.exe"
+        )
     root = tmp_path_factory.mktemp("envs")
     return (
         _virtualenv(root / "venv1_serialization", with_this_environments_packages=True),

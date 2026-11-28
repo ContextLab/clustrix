@@ -350,6 +350,20 @@ class TestRemovedBackendsAreExplained:
         with pytest.raises(ValueError, match="api_key configured a key"):
             configure(api_key="k")
 
+    def test_api_key_left_at_none_as_0_1_saved_it_is_dropped(self, tmp_path):
+        """0.1.1's save wrote ``api_key: null`` into every file it saved.
+
+        Refusing that refused every such file. ``None`` says nothing; any
+        value is still refused (the parametrized test above).
+        """
+        config_path = tmp_path / "clustrix.yml"
+        config_path.write_text(yaml.safe_dump({"api_key": None, "default_cores": 3}))
+
+        load_config(str(config_path))
+
+        assert get_config().default_cores == 3
+        assert not hasattr(get_config(), "api_key")
+
     def test_a_genuine_typo_still_gets_the_did_you_mean_hint(self, tmp_path):
         """The removed-setting path must not have swallowed the typo hint."""
         config_path = tmp_path / "clustrix.yml"
