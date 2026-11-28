@@ -34,7 +34,6 @@ is the reference for the functions and the class.
    default_cores=0 is not valid: use a positive number of cores, or -1 for every core available.
 
 .. autofunction:: clustrix.configure
-   :no-index:
 
 .. autofunction:: clustrix.get_config
 

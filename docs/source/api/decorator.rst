@@ -50,11 +50,10 @@ Parameters
    * - ``hf_flavor``, ``hf_timeout``
      - Per-function hardware flavor and time limit for HuggingFace Jobs.
    * - ``auto_gpu_parallel``
-     - No effect. Accepted so that old call sites keep working; passing it
-       logs a warning.
+     - No effect. Accepted; passing it logs a warning.
 
-``environment=`` raises ``ValueError``: it named an existing conda
-environment, and clustrix now always builds the environment itself. Any other
+``environment=`` raises ``ValueError``: clustrix always builds the job's
+environment itself. Any other
 keyword is ignored, with a warning that names it. In particular
 ``cluster_type`` is **not** a decorator keyword: the backend is chosen with
 :func:`clustrix.configure`. Nor are ``hf_namespace``, ``hf_token``,

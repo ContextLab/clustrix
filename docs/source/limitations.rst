@@ -294,7 +294,7 @@ however, and Windows users should know about it.
 On Linux and macOS, files that can hold credentials are created with mode
 ``0600`` -- readable and writable by the owner only:
 
-* the config file written by :meth:`ClusterConfig.save_to_file` and
+* the config file written by :meth:`clustrix.ClusterConfig.save_to_file` and
   ``clustrix.config.save_config`` (with ``include_secrets=True`` this file
   contains plaintext credentials);
 * ``~/.clustrix/.env``, the credential template and store;

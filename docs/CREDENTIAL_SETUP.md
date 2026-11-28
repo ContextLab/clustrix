@@ -72,8 +72,7 @@ python scripts/run_real_world_tests.py --check-creds
 ```
 
 This prints one line per service (SSH, SLURM, HuggingFace) saying whether
-usable credentials were found. 1Password support was removed from clustrix;
-credentials come from the environment, from `<config dir>/.env`, or from
+usable credentials were found. Credentials come from the environment, from `<config dir>/.env`, or from
 GitHub Actions secrets.
 
 ## GitHub Actions

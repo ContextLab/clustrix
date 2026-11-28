@@ -65,8 +65,12 @@ Arguments
    Every ``pathlib.Path`` and every string that is written like a path (it
    contains a separator, starts with ``~`` or has a file extension), at any
    depth inside lists, tuples, sets and dicts. A bare word such as
-   ``"train"`` is treated as a path only when the parameter it was passed to
-   has a name like ``path``, ``file``, ``dir``, ``data`` or ``checkpoint``.
+   ``"train"`` is treated as a path only when the name of the parameter it
+   was passed to contains, as a whole underscore-separated word (trailing
+   digits ignored), one of ``path``, ``paths``, ``file``, ``files``,
+   ``filename``, ``filepath``, ``dir``, ``dirs``, ``directory``, ``folder``,
+   ``csv``, ``checkpoint``, ``ckpt`` or ``weights``: ``input_dir`` and
+   ``file2`` qualify, ``data``, ``direction`` and ``profile`` do not.
    URLs (``s3://...``, ``https://...``) are ignored.
 
 The function's code

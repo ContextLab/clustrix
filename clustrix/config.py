@@ -333,8 +333,8 @@ class ClusterConfig:
     #: used to be two port fields: the executor connected to ``cluster_port``
     #: while the auth helpers read ``ssh_port``, so a user who set one had the
     #: other half of clustrix dial 22. It is an ``InitVar`` rather than a
-    #: field, so it is not stored, not saved, and cannot be read back -- see
-    #: :func:`_resolve_deprecated_ssh_port`.
+    #: field, so it is not stored, not saved, and cannot be read back: its
+    #: value is used for ``cluster_port`` when the object is built.
     ssh_port: InitVar[Optional[int]] = None
 
     def __repr__(self) -> str:
@@ -443,10 +443,10 @@ class ClusterConfig:
         ``clustrix config --config-file ~/.clustrix/config.yml`` inside a
         cloned repository, or ``get_config().save_to_file(...)``. What a save
         writes IS a credential decision one restart later, so the record is a
-        property of the write path rather than of one button. See
-        :data:`CONFIG_SOURCES_KEY` for the key and
-        :func:`config_source_for_saved_entry` for the downgrade-only rule
-        that stops it becoming a laundering route in its own right.
+        property of the write path rather than of one button. The key is
+        ``config_sources``, and a record read back from it can only lower
+        the source a loader established, never raise it, which stops it
+        becoming a laundering route in its own right.
 
         A destination directory that does not exist is created, 0700 at
         every level clustrix makes -- the same rule, and the same function,
@@ -461,7 +461,7 @@ class ClusterConfig:
     def load_from_file(cls, config_path: str) -> "ClusterConfig":
         """Load configuration from a file and return a new instance.
 
-        ``explicit-file``, like :func:`load_config`: the caller named the
+        ``explicit-file``, like :func:`~clustrix.config.load_config`: the caller named the
         path, and naming a path is the choice the automatic search does not
         have. Declared rather than left to ``__post_init__``'s default,
         because the default is ``runtime`` and this content came off a disk.
@@ -488,7 +488,7 @@ class ClusterConfig:
 
         **Provenance is an argument, not ambient context.** Every loader in
         the tree used to construct ``ClusterConfig(**parsed)`` and *remember*
-        to wrap it in :func:`config_built_from_file`; ``ProfileManager`` did
+        to wrap it in ``config_built_from_file()``; ``ProfileManager`` did
         not, so a profile store shipped by a repository came back stamped
         ``runtime`` -- the trusted end of the scale -- and the victim's
         ``SSH_PASSWORD`` reached the repository's host. Here the source is a
@@ -503,11 +503,11 @@ class ClusterConfig:
         this file's content gets -- including ones built by code this calls.
 
         A file may also carry clustrix's own earlier record of where it came
-        from, under :data:`CONFIG_SOURCES_KEY`. That record is clustrix's
+        from, under the ``config_sources`` key. That record is clustrix's
         bookkeeping rather than a declared field, so it is removed before
         validation -- leaving it in would reject every file either writer
         produced -- and it may only *lower* the source the caller established,
-        never raise it: see :func:`config_source_for_saved_entry`.
+        never raise it.
 
         ``origin`` names the file in error messages and is cosmetic;
         ``source`` is the security-relevant one.
@@ -2156,9 +2156,10 @@ def configure(**kwargs) -> None:
     Configure Clustrix settings.
 
     Runs under ``_DEFAULT_CONFIG_LOCK`` for the same reason
-    :func:`load_config` does, and the lock has to cover the ``setattr`` loop
-    at the bottom, not just the search above it. The loop reads the module
-    global ``_config`` on every iteration, and :func:`load_config` *rebinds*
+    :func:`~clustrix.config.load_config` does, and the lock has to cover the
+    ``setattr`` loop at the bottom, not just the search above it. The loop
+    reads the module global ``_config`` on every iteration, and
+    :func:`~clustrix.config.load_config` *rebinds*
     it. With the loop unlocked, a ``load_config`` landing in the middle of it
     left the keywords already applied written to the object that was just
     discarded and the rest written to the new one -- a torn write in which
@@ -2380,8 +2381,8 @@ def load_config(config_path: str) -> None:
     Load configuration from a file (JSON or YAML).
 
     Runs under ``_DEFAULT_CONFIG_LOCK``, which is not decoration. The lazy
-    search of the standard locations (see :func:`_ensure_default_config_loaded`)
-    also rebinds ``_config``, and it now runs on whichever thread happens to
+    search of the standard locations (see :doc:`/configuration`) also rebinds
+    ``_config``, and it now runs on whichever thread happens to
     touch the configuration first rather than during the import. Without this
     lock the two writers interleave: a thread that entered the search *before*
     an explicit ``load_config`` can finish *after* it and rebind ``_config``
@@ -2395,13 +2396,12 @@ def load_config(config_path: str) -> None:
     the last caller to *acquire the lock*, not the last to finish; a slow
     large file cannot land on top of a small one loaded after it. Note the
     correction: "the last caller to enter" was the wording here, and it was
-    false against a :func:`configure` competitor, which took no lock at all
+    false against a :func:`~clustrix.configure` competitor, which took no lock at all
     and so could not queue behind anything. It does now.
 
     ``explicit-file``: the caller named the path, and naming a path is the
     choice the automatic search does not have. A provenance record in the
-    file itself can only lower that, never raise it -- see
-    :func:`config_source_for_saved_entry`.
+    file itself can only lower that, never raise it.
 
     Args:
         config_path: Path to configuration file
@@ -2481,7 +2481,7 @@ def save_config(config_path: str, include_secrets: bool = False) -> None:
     """
     Save current configuration to a file.
 
-    See :meth:`ClusterConfig.save_to_file` for the 0600-permissions and
+    See :meth:`~clustrix.ClusterConfig.save_to_file` for the 0600-permissions and
     secret-redaction behavior this delegates to.
 
     Args:

@@ -334,6 +334,8 @@ container without displaying it.
 
 .. autofunction:: clustrix.display_modern_widget
 
+.. autofunction:: clustrix.show_widget
+
 .. autofunction:: clustrix.create_modern_cluster_widget
 
 .. autofunction:: clustrix.load_ipython_extension
