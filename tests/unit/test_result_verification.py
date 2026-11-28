@@ -5,8 +5,11 @@ from a remote host -- must not be opened on trust (#121). At submission the job
 directory is created 0700 with a random key inside it; the job tags its result
 with an HMAC over the exact bytes it wrote; the caller checks the tag first.
 
-These drive the real verification method against real bytes. The end-to-end
-behaviour is exercised against a live cluster too -- see the commit for
+These drive the real verification method against real bytes, with the tag
+read over a real SSH session: the in-process server in ``tests/ssh_server.py``
+runs the ``cat`` of ``result.pkl.hmac`` in a real shell against a file on
+disk, and records the command it was sent. The end-to-end behaviour is
+exercised against a live cluster too -- see the commit for
 ``_verify_result_signature`` -- but that needs a cluster, and these do not.
 """
 
@@ -20,35 +23,60 @@ from clustrix.config import ClusterConfig
 from clustrix.executor_core import ClusterExecutor
 
 KEY = "0123456789abcdef" * 4
-REMOTE_DIR = "/scratch/jobs/job_1"
+PASSWORD = "pw"
 
 
-class FakeConnection:
-    """Returns a canned `cat result.pkl.hmac`, and records what was asked."""
+@pytest.fixture
+def host(tmp_path):
+    # Imported here, not at module level: on Windows the import skips, and
+    # only the tests that need a server should go with it.
+    from tests.ssh_server import LocalSSHServer
 
-    def __init__(self, tag):
-        self.tag = tag
-        self.commands = []
-
-    def execute_remote_command(self, command):
-        self.commands.append(command)
-        if "result.pkl.hmac" in command:
-            return self.tag, ""
-        return "", ""
-
-    def disconnect(self):
-        """ClusterExecutor.__del__ calls this on teardown."""
+    with LocalSSHServer(root=tmp_path, password=PASSWORD) as server:
+        yield server
 
 
-def _executor(tag, *, key=KEY, track=True):
-    executor = ClusterExecutor(ClusterConfig(cluster_type="ssh"))
-    executor.connection_manager = FakeConnection(tag)  # type: ignore[assignment]
-    if track:
-        entry = {"remote_dir": REMOTE_DIR}
-        if key is not None:
-            entry["result_key"] = key
-        executor.scheduler_manager.active_jobs["job-1"] = entry
-    return executor
+@pytest.fixture
+def remote_dir(tmp_path):
+    job_dir = tmp_path / "jobs" / "job_1"
+    job_dir.mkdir(parents=True)
+    return str(job_dir)
+
+
+@pytest.fixture
+def executor_for(host, remote_dir):
+    """An executor connected to ``host`` whose job directory holds ``tag``.
+
+    ``tag=None`` writes no signature file at all.
+    """
+    made = []
+
+    def _executor(tag, *, key=KEY, track=True):
+        if tag is not None:
+            with open(f"{remote_dir}/result.pkl.hmac", "w") as f:
+                f.write(tag)
+        executor = ClusterExecutor(
+            ClusterConfig(
+                cluster_type="ssh",
+                cluster_host=host.host,
+                cluster_port=host.port,
+                username="tester",
+                password=PASSWORD,
+                ssh_host_key_policy="auto_add",
+            )
+        )
+        executor.connect()
+        made.append(executor)
+        if track:
+            entry = {"remote_dir": remote_dir}
+            if key is not None:
+                entry["result_key"] = key
+            executor.scheduler_manager.active_jobs["job-1"] = entry
+        return executor
+
+    yield _executor
+    for executor in made:
+        executor.disconnect()
 
 
 def _sign(payload: bytes, key: str = KEY) -> str:
@@ -59,52 +87,59 @@ PAYLOAD = pickle.dumps({"answer": 42}, protocol=4)
 
 
 class TestSignatureVerification:
-    def test_correctly_signed_result_is_accepted(self):
-        executor = _executor(_sign(PAYLOAD))
+    def test_correctly_signed_result_is_accepted(self, executor_for, remote_dir):
+        executor = executor_for(_sign(PAYLOAD))
         # No exception means accepted.
-        executor._verify_result_signature("job-1", REMOTE_DIR, PAYLOAD)
+        executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
 
-    def test_tampered_payload_is_refused(self):
+    def test_tampered_payload_is_refused(self, executor_for, remote_dir):
         """The attack this exists to stop: swap the bytes, keep the tag."""
-        executor = _executor(_sign(PAYLOAD))
+        executor = executor_for(_sign(PAYLOAD))
         evil = pickle.dumps({"answer": "owned"}, protocol=4)
 
         with pytest.raises(RuntimeError, match="integrity check"):
-            executor._verify_result_signature("job-1", REMOTE_DIR, evil)
+            executor._verify_result_signature("job-1", remote_dir, evil)
 
-    def test_result_signed_with_another_jobs_key_is_refused(self):
-        executor = _executor(_sign(PAYLOAD, key="f" * 64))
+    def test_result_signed_with_another_jobs_key_is_refused(
+        self, executor_for, remote_dir
+    ):
+        executor = executor_for(_sign(PAYLOAD, key="f" * 64))
 
         with pytest.raises(RuntimeError, match="integrity check"):
-            executor._verify_result_signature("job-1", REMOTE_DIR, PAYLOAD)
+            executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
 
-    def test_unsigned_result_is_refused(self):
+    def test_unsigned_result_is_refused(self, executor_for, remote_dir):
         """An absent signature must not be read as 'nothing to check'."""
-        executor = _executor("")
+        executor = executor_for(None)
 
         with pytest.raises(RuntimeError, match="no signature"):
-            executor._verify_result_signature("job-1", REMOTE_DIR, PAYLOAD)
+            executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
 
-    def test_whitespace_only_signature_is_refused(self):
-        executor = _executor("   \n  ")
+    def test_empty_signature_file_is_refused(self, executor_for, remote_dir):
+        executor = executor_for("")
 
         with pytest.raises(RuntimeError, match="no signature"):
-            executor._verify_result_signature("job-1", REMOTE_DIR, PAYLOAD)
+            executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
 
-    def test_truncated_signature_is_refused(self):
-        executor = _executor(_sign(PAYLOAD)[:32])
+    def test_whitespace_only_signature_is_refused(self, executor_for, remote_dir):
+        executor = executor_for("   \n  ")
+
+        with pytest.raises(RuntimeError, match="no signature"):
+            executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
+
+    def test_truncated_signature_is_refused(self, executor_for, remote_dir):
+        executor = executor_for(_sign(PAYLOAD)[:32])
 
         with pytest.raises(RuntimeError, match="integrity check"):
-            executor._verify_result_signature("job-1", REMOTE_DIR, PAYLOAD)
+            executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
 
-    def test_signature_is_read_from_the_job_directory(self):
-        executor = _executor(_sign(PAYLOAD))
-        executor._verify_result_signature("job-1", REMOTE_DIR, PAYLOAD)
+    def test_signature_is_read_from_the_job_directory(
+        self, executor_for, remote_dir, host
+    ):
+        executor = executor_for(_sign(PAYLOAD))
+        executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
 
-        assert any(
-            f"{REMOTE_DIR}/result.pkl.hmac" in command
-            for command in executor.connection_manager.commands
-        )
+        assert host.commands == [f"cat {remote_dir}/result.pkl.hmac 2>/dev/null"]
 
 
 class TestUntrackedJobs:
@@ -115,23 +150,23 @@ class TestUntrackedJobs:
     table -- a complete bypass of the check. Verification fails closed.
     """
 
-    def test_job_without_a_key_is_refused(self):
-        executor = _executor(_sign(PAYLOAD), key=None)
+    def test_job_without_a_key_is_refused(self, executor_for, remote_dir):
+        executor = executor_for(_sign(PAYLOAD), key=None)
 
         with pytest.raises(RuntimeError, match="No result-signing key"):
-            executor._verify_result_signature("job-1", REMOTE_DIR, PAYLOAD)
+            executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
 
-    def test_job_with_an_empty_key_is_refused(self):
-        executor = _executor(_sign(PAYLOAD), key="")
-
-        with pytest.raises(RuntimeError, match="No result-signing key"):
-            executor._verify_result_signature("job-1", REMOTE_DIR, PAYLOAD)
-
-    def test_completely_unknown_job_is_refused(self):
-        executor = _executor(_sign(PAYLOAD), track=False)
+    def test_job_with_an_empty_key_is_refused(self, executor_for, remote_dir):
+        executor = executor_for(_sign(PAYLOAD), key="")
 
         with pytest.raises(RuntimeError, match="No result-signing key"):
-            executor._verify_result_signature("nope", REMOTE_DIR, PAYLOAD)
+            executor._verify_result_signature("job-1", remote_dir, PAYLOAD)
+
+    def test_completely_unknown_job_is_refused(self, executor_for, remote_dir):
+        executor = executor_for(_sign(PAYLOAD), track=False)
+
+        with pytest.raises(RuntimeError, match="No result-signing key"):
+            executor._verify_result_signature("nope", remote_dir, PAYLOAD)
 
 
 class TestJobScriptEmitsTheSignature:
