@@ -334,11 +334,17 @@ class TestClusterExecutor:
                 "remote_dir": str(job_dir)
             }
 
+            # What the job script's EXIT trap leaves (R3): its exit status in
+            # job.exit, written last. result.pkl alone is not completion --
+            # it can exist before its signature does
+            # (tests/unit/test_slurm_completion_marker.py).
             (job_dir / "result.pkl").write_bytes(b"a real result file")
+            (job_dir / "job.exit").write_text("0\n")
             assert executor._check_slurm_status("12345") == "completed"
 
             (job_dir / "result.pkl").unlink()
             (job_dir / "error.pkl").write_bytes(b"a real error file")
+            (job_dir / "job.exit").write_text("1\n")
             assert executor._check_slurm_status("12345") == "failed"
 
             # `squeue` really was asked first, and really crossed the wire.
