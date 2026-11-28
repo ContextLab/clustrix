@@ -68,7 +68,9 @@ async function open(browser, notebook, scheme) {
     async type(label, text) {
       const input = page.locator(`${OUT} .widget-text`, { hasText: label }).first().locator('input');
       await input.fill(text);
-      await input.press('Tab');
+      // Leave the field without focusing the next one, which would be
+      // photographed with its text selected.
+      await input.blur();
       await page.waitForTimeout(500);
     },
     async status(pattern, timeout) {
@@ -90,7 +92,7 @@ async function open(browser, notebook, scheme) {
 
 async function firstRun(browser) {
   // A profile store that has never been written: the built-in templates.
-  const w = await open(browser, 'first_run.ipynb', 'light');
+  let w = await open(browser, 'first_run.ipynb', 'light');
   await w.snap('first-run');
   await w.tile('Hugging Face');
   await w.snap('huggingface');
@@ -100,6 +102,13 @@ async function firstRun(browser) {
   await w.snap('validation');
   await w.press(/Advanced/);
   await w.snap('advanced');
+  await w.close();
+
+  // The same first-run form in the dark theme with SLURM chosen; the README
+  // and the API page show it under this name.
+  w = await open(browser, 'first_run.ipynb', 'dark');
+  await w.tile('SLURM');
+  await w.snap('widget-slurm');
   await w.close();
 }
 

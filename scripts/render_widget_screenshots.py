@@ -26,7 +26,8 @@ cluster of ``scripts/setup_local_slurm.sh`` is named in the environment::
            CLUSTRIX_TEST_SSH_KEY=/tmp/clustrix-local-cluster/id_ed25519
 
 Without those variables only the pictures that need no connection are taken
-(first-run, huggingface, validation, advanced) and the script says so.
+(first-run, huggingface, validation, advanced, and widget-slurm in the dark
+theme) and the script says so.
 """
 
 import json
@@ -63,7 +64,7 @@ fields["port"].value = {port}
 fields["username"].value = {user!r}
 fields["ssh_key_file"].value = {key!r}
 fields["home_dir"].value = "~/clustrix-widget-demo"
-fields["cpus"].value = 1
+fields["cpus"].value = "1"
 fields["ram"].value = "1GB"
 fields["time"].value = "00:10:00"
 fields["clone_env"].value = False
@@ -164,8 +165,19 @@ def main() -> int:
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     environment = dict(
-        os.environ, HOME=str(home), CLUSTRIX_CONFIG_DIR=str(home / ".clustrix")
+        os.environ,
+        HOME=str(home),
+        CLUSTRIX_CONFIG_DIR=str(home / ".clustrix"),
+        # The kernel starts in the notebooks directory, so without this it
+        # imports whichever clustrix is installed, not this checkout.
+        PYTHONPATH=os.pathsep.join(
+            filter(None, [str(REPO), os.environ.get("PYTHONPATH")])
+        ),
     )
+    # A token in the environment would let the Hugging Face section look up
+    # and show the developer's account.
+    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HOME"):
+        environment.pop(name, None)
     command = [
         sys.executable,
         "-m",
