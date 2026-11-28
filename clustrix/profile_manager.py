@@ -29,7 +29,7 @@ from .config import (
     get_config_source,
     set_config_source,
     strip_secret_fields,
-    without_cores_nobody_gave,
+    without_defaults,
     write_config_file_securely,
     write_text_securely,
 )
@@ -787,7 +787,7 @@ class ProfileManager:
             # other profile's settings were reported as dropped from it.
             for name, config in self.profiles.items()
             if name in persisted
-            for field, value in without_cores_nobody_gave(asdict(config)).items()
+            for field, value in without_defaults(asdict(config)).items()
             if value and field not in persisted[name]
         }
         if not dropped:

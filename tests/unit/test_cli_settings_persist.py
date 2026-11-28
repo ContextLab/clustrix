@@ -389,6 +389,28 @@ def test_a_named_file_that_cannot_hold_the_variables_is_refused(tmp_path):
     assert not target.exists()
 
 
+def test_a_save_writes_only_what_differs_from_the_defaults():
+    """G7: every default was written, so a default that changes later --
+    ``default_cores`` became "every CPU" locally -- stayed frozen at the old
+    value in every file ever saved."""
+    path = _write_default_config("default_time: '04:00:00'\n")
+
+    assert clustrix("config", "--username", "researcher").returncode == 0
+
+    saved = yaml.safe_load(path.read_text())
+    print(saved)
+    assert saved == {"default_time": "04:00:00", "username": "researcher"}
+
+
+def test_a_core_count_somebody_chose_is_saved_even_when_it_is_four():
+    assert clustrix("config", "--cores", "4").returncode == 0
+    assert clustrix("config", "--memory", "16GB").returncode == 0
+
+    saved = yaml.safe_load(default_config_file().read_text())
+    assert saved == {"default_cores": 4, "default_memory": "16GB"}
+    assert "default_cores: 4" in clustrix("config").stdout
+
+
 @pytest.mark.parametrize(
     "option,value,named",
     [

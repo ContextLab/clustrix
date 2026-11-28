@@ -1295,8 +1295,12 @@ def config_document(config: "ClusterConfig", include_secrets: bool = False) -> d
     :func:`config_source_for_saved_entry`, which ignores one. Absence
     therefore keeps meaning "a human wrote this file", which is what keeps a
     hand-written ``~/.clustrix/config.yml`` trusted.
+
+    Only settings that differ from their defaults are written
+    (:func:`without_defaults`), so a later change to a default reaches a
+    file that never chose otherwise.
     """
-    config_data = without_cores_nobody_gave(asdict(config))
+    config_data = without_defaults(asdict(config))
     if not include_secrets:
         config_data = strip_secret_fields(config_data)
     source = get_config_source(config)
