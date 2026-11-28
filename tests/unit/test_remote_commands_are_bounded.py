@@ -146,3 +146,18 @@ def test_sftp_channels_are_bounded_too(connection):
         )
     finally:
         sftp.close()
+
+
+def test_a_failed_long_command_is_quoted_short(connection):
+    """A probe naming thousands of paths is megabytes long; the error said
+    all of it before the reason."""
+    command = "true " + "x" * 50_000 + "; echo the-reason >&2; exit 3"
+
+    with pytest.raises(RuntimeError) as raised:
+        connection.execute_remote_command(command, check=True)
+
+    message = str(raised.value)
+    assert len(message) < 1000
+    assert "exit 3" in message
+    assert f"({len(command)} characters in all)" in message
+    assert "the-reason" in message

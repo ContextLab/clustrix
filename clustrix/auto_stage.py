@@ -710,13 +710,59 @@ def _identity(path: Path, files: List[Tuple[str, Path]]) -> Tuple[str, bool]:
 # --------------------------------------------------------------------------
 
 
+#: The most a command sent to the cluster may hold, in bytes. sshd hands the
+#: command to the login shell as one argument (``sh -c <command>``), and
+#: Linux refuses a single argument over 128 KiB (``MAX_ARG_STRLEN``): the
+#: shell is never started and the command fails with no output. Every probe
+#: below names each path it asks about, so a call with a few hundred inputs
+#: went over that. Half the limit leaves room for the shell's own expansion.
+_COMMAND_BYTES = 64 * 1024
+
+
+def _run_in_batches(
+    connection,
+    pieces: Sequence[str],
+    prefix: str = "",
+    joiner: str = "; ",
+    check: bool = False,
+) -> str:
+    """Run ``prefix`` + ``pieces`` as few commands as fit :data:`_COMMAND_BYTES`.
+
+    Each command is ``prefix``, then as many pieces as fit, joined by
+    ``joiner``; the outputs are concatenated in order. A piece is never
+    split, so one longer than the limit is sent alone. With ``check`` the
+    first command that fails raises, as one command would have.
+    """
+    outputs: List[str] = []
+    batch: List[str] = []
+    size = len(prefix.encode())
+
+    def send() -> None:
+        command = joiner.join(([prefix] if prefix else []) + batch)
+        outputs.append(connection.execute_remote_command(command, check=check)[0])
+
+    for piece in pieces:
+        length = len(piece.encode()) + len(joiner)
+        if batch and size + length > _COMMAND_BYTES:
+            send()
+            batch, size = [], len(prefix.encode())
+        batch.append(piece)
+        size += length
+    if batch:
+        send()
+    return "".join(
+        output if output.endswith("\n") or not output else output + "\n"
+        for output in outputs
+    )
+
+
 def _remote_sizes(connection, paths: Sequence[str]) -> Dict[str, Optional[int]]:
     """Size in bytes of each remote path that is a file; ``None`` otherwise.
 
     A directory reports ``-1``: present, size not comparable. A file or
     directory the remote account cannot read is ``None``, like one that is
-    not there -- a job could not read it either. One round trip for the
-    whole list.
+    not there -- a job could not read it either. One round trip for each
+    :data:`_COMMAND_BYTES` of paths.
 
     Each path is answered on a line of its own that carries the path's
     index, so an error message, a login banner or a missing answer cannot
@@ -724,14 +770,17 @@ def _remote_sizes(connection, paths: Sequence[str]) -> Dict[str, Optional[int]]:
     """
     if not paths:
         return {}
-    script = "; ".join(
-        f"if [ -d {quoted} ] && [ -r {quoted} ] && [ -x {quoted} ]; then s=-1; "
-        f"elif [ -f {quoted} ] && [ -r {quoted} ]; "
-        f"then s=$(wc -c < {quoted}) || s=missing; "
-        f"else s=missing; fi; echo {_SIZE_MARK} {index} $s"
-        for index, quoted in enumerate(shlex.quote(path) for path in paths)
+    output = _run_in_batches(
+        connection,
+        [
+            f"if [ -d {quoted} ] && [ -r {quoted} ] && [ -x {quoted} ]; then s=-1; "
+            f"elif [ -f {quoted} ] && [ -r {quoted} ]; "
+            f"then s=$(wc -c < {quoted}) || s=missing; "
+            f"else s=missing; fi; echo {_SIZE_MARK} {index} $s"
+            for index, quoted in enumerate(shlex.quote(path) for path in paths)
+        ],
+        check=True,
     )
-    output, _ = connection.execute_remote_command(script, check=True)
     answers: Dict[int, Optional[int]] = {}
     for line in output.splitlines():
         words = line.split()
@@ -788,14 +837,16 @@ def _remote_listing(
     """
     if not directories:
         return {}
-    script = "; ".join(
-        f"echo {_ANSWER_MARK} {index} BEGIN; "
-        f"(cd {shlex.quote(directory)} && find . {_prune_never_staged()} "
-        "-exec wc -c {} +) 2>/dev/null; "
-        f"echo {_ANSWER_MARK} {index} END $?"
-        for index, directory in enumerate(directories)
+    output = _run_in_batches(
+        connection,
+        [
+            f"echo {_ANSWER_MARK} {index} BEGIN; "
+            f"(cd {shlex.quote(directory)} && find . {_prune_never_staged()} "
+            "-exec wc -c {} +) 2>/dev/null; "
+            f"echo {_ANSWER_MARK} {index} END $?"
+            for index, directory in enumerate(directories)
+        ],
     )
-    output, _ = connection.execute_remote_command(script)
     answers = _answers(output)
     listings: Dict[str, Optional[Dict[str, int]]] = {}
     for index, directory in enumerate(directories):
@@ -840,22 +891,24 @@ def _remote_states(
     other data of the same size went on being used. The objection is what
     keeps a path other users can write from being used in place at all
     (S5): it could be replaced between the comparison and the job's read.
-    One round trip.
+    One round trip for each :data:`_COMMAND_BYTES` of paths.
     """
     if not paths:
         return {}
     names = " -o ".join(
         f"-name {shlex.quote(name)}" for name in sorted(_NEVER_STAGED_DIRECTORIES)
     )
-    commands = [f"echo {_ANSWER_MARK} me $(id -u)"]
-    for index, path in enumerate(paths):
-        commands.append(
+    output = _run_in_batches(
+        connection,
+        [
             f"echo {_ANSWER_MARK} {index} BEGIN; "
             f"find -H {shlex.quote(path)} -type d \\( {names} \\) -prune -o "
             f"\\( -type f -o -type d \\) -exec {_STAT_EACH} 2>/dev/null; "
             f"echo {_ANSWER_MARK} {index} END $?"
-        )
-    output, _ = connection.execute_remote_command("; ".join(commands))
+            for index, path in enumerate(paths)
+        ],
+        prefix=f"echo {_ANSWER_MARK} me $(id -u)",
+    )
     me = re.search(rf"^{_ANSWER_MARK} me (\d+)$", output, re.MULTILINE)
     answers = _answers(output)
     states: Dict[str, Optional[Tuple[str, Optional[str]]]] = {}
@@ -895,11 +948,12 @@ def _remote_hashes(
 
     ``{"": digest}`` for a file, ``{relative path: digest}`` for the files
     under a directory, and ``None`` when the cluster has no SHA-256 command
-    or the answer could not be read back whole. One round trip.
+    or the answer could not be read back whole. One round trip for each
+    :data:`_COMMAND_BYTES` of paths.
     """
     if not paths:
         return {}
-    commands = [_FIND_REMOTE_HASHER]
+    commands = []
     for index, (path, is_directory) in enumerate(paths):
         quoted = shlex.quote(path)
         hashing = (
@@ -912,7 +966,7 @@ def _remote_hashes(
             f'if [ -n "$H" ]; then {hashing} 2>/dev/null; else false; fi; '
             f"echo {_ANSWER_MARK} {index} END $?"
         )
-    output, _ = connection.execute_remote_command("; ".join(commands))
+    output = _run_in_batches(connection, commands, prefix=_FIND_REMOTE_HASHER)
     answers = _answers(output)
     hashes: Dict[str, Optional[Dict[str, str]]] = {}
     for index, (path, is_directory) in enumerate(paths):
@@ -986,11 +1040,12 @@ def _remote_sample_digests(
 
     ``dd`` reads each block and the cluster's own SHA-256 command hashes
     them in order, so nothing but a shell is needed there. ``None`` for a
-    file whose answer could not be had. One round trip.
+    file whose answer could not be had. One round trip for each
+    :data:`_COMMAND_BYTES` of reads.
     """
     if not samples:
         return []
-    commands = [_FIND_REMOTE_HASHER]
+    commands = []
     for index, (path, blocks) in enumerate(samples):
         reads = "; ".join(
             f"dd if={shlex.quote(path)} bs={_SAMPLE_BLOCK_BYTES} "
@@ -1003,7 +1058,7 @@ def _remote_sample_digests(
             f"then ({reads}) | $H; else false; fi; "
             f"echo {_ANSWER_MARK} {index} END $?"
         )
-    output, _ = connection.execute_remote_command("; ".join(commands))
+    output = _run_in_batches(connection, commands, prefix=_FIND_REMOTE_HASHER)
     answers = _answers(output)
     digests: List[Optional[str]] = []
     for index in range(len(samples)):
@@ -1417,9 +1472,11 @@ def _upload(
     )
     created = False
     try:
-        connection.execute_remote_command(
-            "umask 077; mkdir -p "
-            + " ".join(shlex.quote(d) for d in sorted(directories)),
+        _run_in_batches(
+            connection,
+            [shlex.quote(d) for d in sorted(directories)],
+            prefix="umask 077; mkdir -p",
+            joiner=" ",
             check=True,
         )
         created = True
@@ -1741,10 +1798,15 @@ def link_into_job_directory(
     """Create each ``(relative path, target)`` link inside a job directory."""
     if not links:
         return
-    commands = [f"cd {shlex.quote(remote_job_dir)}"]
+    commands = []
     for relative, target in links:
         parent = str(PurePosixPath(relative).parent)
-        if parent not in ("", "."):
-            commands.append(f"mkdir -p {shlex.quote(parent)}")
-        commands.append(f"ln -sfn {shlex.quote(target)} {shlex.quote(relative)}")
-    connection.execute_remote_command(" && ".join(commands), check=True)
+        made = f"mkdir -p {shlex.quote(parent)} && " if parent not in ("", ".") else ""
+        commands.append(made + f"ln -sfn {shlex.quote(target)} {shlex.quote(relative)}")
+    _run_in_batches(
+        connection,
+        commands,
+        prefix=f"cd {shlex.quote(remote_job_dir)}",
+        joiner=" && ",
+        check=True,
+    )

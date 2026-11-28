@@ -26,6 +26,16 @@ REMOTE_COMMAND_TIMEOUT = 300
 #: NAT or firewall in between does not silently drop it while a job runs.
 KEEPALIVE_INTERVAL = 30
 
+#: How much of a command an error message quotes. A probe naming thousands
+#: of paths is megabytes long, and quoting it whole buried the reason.
+_QUOTED_COMMAND_CHARS = 400
+
+
+def _shortened(command: str) -> str:
+    if len(command) <= _QUOTED_COMMAND_CHARS:
+        return command
+    return command[:_QUOTED_COMMAND_CHARS] + f"... ({len(command)} characters in all)"
+
 
 def is_home_relative(path: str) -> bool:
     """Whether ``path`` is ``~`` or starts with ``~/``.
@@ -306,13 +316,14 @@ class ConnectionManager:
             raise TimeoutError(
                 f"{self.config.cluster_host} sent nothing for "
                 f"{REMOTE_COMMAND_TIMEOUT}s in reply to a remote command, so "
-                f"it was abandoned: {command}"
+                f"it was abandoned: {_shortened(command)}"
             ) from exc
         if check:
             status = stdout.channel.recv_exit_status()
             if status != 0:
                 raise RuntimeError(
-                    f"Remote command failed (exit {status}): {command}\n{err.strip()}"
+                    f"Remote command failed (exit {status}): "
+                    f"{_shortened(command)}\n{err.strip()}"
                 )
         return out, err
 
