@@ -57,14 +57,19 @@ def _mode(path):
     return stat.S_IMODE(os.stat(path).st_mode)
 
 
+def _job_dirs(directory):
+    return [p for p in directory.iterdir() if p.name.startswith("job_")]
+
+
 def test_a_new_job_root_is_created_private(scheduler, tmp_path):
     work = tmp_path / "served" / "new-work"
 
-    key = scheduler._prepare_job_dir(f"{work}/job_1")
+    job_dir, key = scheduler._prepare_job_dir(str(work))
 
     assert _mode(work) == 0o700
-    assert _mode(work / "job_1") == 0o700
-    assert (work / "job_1" / JOB_RESULT_KEY_NAME).read_text() == key
+    assert os.path.dirname(job_dir) == str(work.resolve())
+    assert _mode(job_dir) == 0o700
+    assert (work / os.path.basename(job_dir) / JOB_RESULT_KEY_NAME).read_text() == key
 
 
 def test_an_existing_job_root_of_ones_own_is_made_private(scheduler, tmp_path):
@@ -72,7 +77,7 @@ def test_an_existing_job_root_of_ones_own_is_made_private(scheduler, tmp_path):
     work.mkdir()
     work.chmod(0o755)
 
-    scheduler._prepare_job_dir(f"{work}/job_1")
+    scheduler._prepare_job_dir(str(work))
 
     assert _mode(work) == 0o700
 
@@ -84,11 +89,11 @@ def test_a_job_root_others_can_write_to_is_refused(scheduler, tmp_path, mode):
     work.chmod(mode)
 
     with pytest.raises(RuntimeError) as refused:
-        scheduler._prepare_job_dir(f"{work}/job_1")
+        scheduler._prepare_job_dir(str(work))
 
     print(refused.value)
     assert "can be written to by other users" in str(refused.value)
-    assert not (work / "job_1").exists(), "the job directory was made anyway"
+    assert not _job_dirs(work), "a job directory was made anyway"
     assert _mode(work) == mode, "the refused root was changed"
 
 
@@ -100,6 +105,54 @@ def test_a_link_to_a_shared_job_root_is_judged_by_where_it_leads(scheduler, tmp_
     work.symlink_to(elsewhere)
 
     with pytest.raises(RuntimeError, match="can be written to by other users"):
-        scheduler._prepare_job_dir(f"{work}/job_1")
+        scheduler._prepare_job_dir(str(work))
 
-    assert not (elsewhere / "job_1").exists()
+    assert not _job_dirs(elsewhere)
+
+
+def test_a_private_root_inside_a_directory_others_can_write_is_refused(
+    scheduler, tmp_path
+):
+    """The root is 0700 and this account's, but its parent is 0777 without
+    the sticky bit: whoever can write the parent can rename the root away
+    and put their own in its place. Reached here through a link, as a work
+    root on a shared filesystem often is."""
+    shared = tmp_path / "shared-parent"
+    shared.mkdir()
+    shared.chmod(0o777)
+    real_root = shared / "mine"
+    real_root.mkdir(mode=0o700)
+    work = tmp_path / "served" / "linked"
+    work.symlink_to(real_root)
+
+    with pytest.raises(RuntimeError) as refused:
+        scheduler._prepare_job_dir(str(work))
+
+    print(refused.value)
+    assert "above the work directory" in str(refused.value)
+    assert "without the sticky bit" in str(refused.value)
+    assert not _job_dirs(real_root)
+
+
+def test_a_sticky_shared_ancestor_such_as_tmp_is_accepted(scheduler, tmp_path):
+    # Under the served root: the server's SFTP cannot reach outside it.
+    shared = tmp_path / "served" / "sticky-parent"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    work = shared / "mine"
+
+    job_dir, _ = scheduler._prepare_job_dir(str(work))
+
+    assert _mode(work) == 0o700 and os.path.isdir(job_dir)
+
+
+def test_every_later_step_uses_the_resolved_path(scheduler, tmp_path):
+    """Retargeting the link after the check moves nothing that follows."""
+    real_root = tmp_path / "served" / "real-root"
+    real_root.mkdir(mode=0o700)
+    work = tmp_path / "served" / "linked"
+    work.symlink_to(real_root)
+
+    job_dir, _ = scheduler._prepare_job_dir(str(work))
+
+    assert job_dir.startswith(str(real_root.resolve()) + "/"), job_dir
