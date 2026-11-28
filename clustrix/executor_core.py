@@ -8,7 +8,7 @@ one of them: ``@cluster`` runs it on this machine (``clustrix.loop_workers``).
 import shlex
 import time
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 import cloudpickle
 
@@ -66,6 +66,9 @@ class ClusterExecutor:
         self.active_jobs: Dict[str, Any] = {}
         # The job record of each job submitted or adopted with one (#183).
         self.records: Dict[str, JobRecord] = {}
+        # Jobs whose delivery waits for ``deliver``: job id -> the remote
+        # directory once the result is loaded, "" until then.
+        self.held: Dict[str, str] = {}
 
         # Connection will be established on-demand
 
@@ -227,6 +230,37 @@ class ClusterExecutor:
         # This handles backward compatibility
         return self._wait_for_scheduler_result(job_id)
 
+    def hold_delivery(self, job_id: str) -> None:
+        """Keep ``job_id``'s record undelivered and its files until ``deliver``.
+
+        For the pieces of a divided loop (#183): a piece whose result this
+        process has loaded has still not reached the caller, who gets the
+        whole loop or nothing. Marked delivered, it would be run again by
+        the next call after an interruption; cleaned up, it could not be
+        taken back.
+        """
+        self.held[job_id] = ""
+
+    def deliver(self, job_ids: Sequence[str]) -> None:
+        """The held results of ``job_ids`` have reached the caller."""
+        for job_id in job_ids:
+            remote_dir = self.held.pop(job_id, "")
+            if remote_dir:
+                self._deliver(job_id, remote_dir)
+
+    def _deliver(self, job_id: str, remote_dir: str) -> None:
+        # Delivered from here on, so the record says so *before*
+        # cleanup_on_success may delete the only copy (#183): a client that
+        # dies in between finds a delivered record, not a submitted one
+        # pointing at nothing.
+        record = self.records.pop(job_id, None)
+        if record is not None:
+            record.save(state=DELIVERED)
+        if self.config.cleanup_on_success:
+            self.connection_manager.execute_remote_command(
+                f"rm -rf {shlex.quote(remote_dir)}"
+            )
+
     def _verify_result_signature(
         self, job_id: str, remote_dir: str, payload: bytes
     ) -> None:
@@ -304,21 +338,13 @@ class ClusterExecutor:
                 # caller's own classes rather than fresh copies of them.
                 result = loads_remote_payload(payload)
 
-                # Delivered from here on, so the record says so *before*
-                # cleanup_on_success may delete the only copy (#183): a
-                # client that dies in between finds a delivered record, not
-                # a submitted one pointing at nothing.
-                record = self.records.pop(job_id, None)
-                if record is not None:
-                    record.save(state=DELIVERED)
-
-                # Cleanup
-                if self.config.cleanup_on_success:
-                    self.connection_manager.execute_remote_command(
-                        f"rm -rf {shlex.quote(remote_dir)}"
-                    )
-
                 del self.scheduler_manager.active_jobs[job_id]
+                if job_id in self.held:
+                    # A piece of a divided loop: its result reaches the
+                    # caller only when every piece has (``deliver``).
+                    self.held[job_id] = remote_dir
+                else:
+                    self._deliver(job_id, remote_dir)
                 return result
 
             elif status == "failed":

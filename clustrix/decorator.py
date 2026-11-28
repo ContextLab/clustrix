@@ -636,6 +636,36 @@ def _execute_single(
     ``serialize_function`` already covers every case they were meant to
     rescue, so there was nothing left to keep.
     """
+    job_id, record = _submit_or_adopt(executor, func, args, kwargs, job_config)
+
+    # Wait for completion and get result
+    try:
+        return executor.wait_for_result(job_id)
+    except (KeyboardInterrupt, SystemExit):
+        # The caller stopped waiting -- Ctrl-C, or SIGTERM (see
+        # ``_sigterm_stops_the_call``). Nobody will collect this job's
+        # result, so it is not left running. A job that *failed*, or one
+        # that outlasted job_wait_timeout, is a different matter and is
+        # not touched.
+        _cancel_abandoned(executor, [job_id])
+        if record is not None:
+            record.save(state=job_records.CANCELLED)
+        raise
+
+
+def _submit_or_adopt(
+    executor: ClusterExecutor,
+    func: Callable,
+    args: tuple,
+    kwargs: dict,
+    job_config: dict,
+) -> Tuple[str, Optional[job_records.JobRecord]]:
+    """Submit ``func(*args, **kwargs)``, or take back the job already running it.
+
+    Returns the job id to wait on and the call's job record (``None`` when
+    the call keeps none). Every job a call submits comes through here, a
+    whole function or one piece of a divided loop, so each has its own key.
+    """
     # Serialize function and dependencies
     func_data = serialize_function(func, args, kwargs)
 
@@ -676,20 +706,7 @@ def _execute_single(
     # Submit job
     if job_id is None:
         job_id = executor.submit_job(func_data, job_config, record)
-
-    # Wait for completion and get result
-    try:
-        return executor.wait_for_result(job_id)
-    except (KeyboardInterrupt, SystemExit):
-        # The caller stopped waiting -- Ctrl-C, or SIGTERM (see
-        # ``_sigterm_stops_the_call``). Nobody will collect this job's
-        # result, so it is not left running. A job that *failed*, or one
-        # that outlasted job_wait_timeout, is a different matter and is
-        # not touched.
-        _cancel_abandoned(executor, [job_id])
-        if record is not None:
-            record.save(state=job_records.CANCELLED)
-        raise
+    return job_id, record
 
 
 def resume(key: str) -> Any:
@@ -918,13 +935,17 @@ def _run_split_remotely(
                         **job_config,
                         "cuda_visible_devices": device_groups[position],
                     }
-                job_ids.append(
-                    executor.submit_job(
-                        serialize_function(body, (env, chunk), {}), chunk_config
-                    )
+                # Each piece has its own key (#183): after an interruption
+                # the next call takes back the pieces that finished or are
+                # still running and submits only the rest.
+                job_id, _ = _submit_or_adopt(
+                    executor, body, (env, chunk), {}, chunk_config
                 )
+                executor.hold_delivery(job_id)
+                job_ids.append(job_id)
             for job_id in job_ids:
                 results.append(executor.wait_for_result(job_id))
+            executor.deliver(job_ids)
         except TimeoutError:
             # A job outlasted job_wait_timeout. As for a single job, nothing
             # is cancelled for that (``ClusterExecutor.wait_for_result``):

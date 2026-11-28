@@ -189,3 +189,121 @@ def test_killed_client_result_is_taken_back_without_resubmitting(
             if mine:
                 _remote("scancel " + " ".join(mine))
         _remote(f"rm -rf ~/{work}")
+
+
+LOOP_DRIVER = """
+import logging, sys
+from clustrix import cluster, configure
+
+logging.basicConfig(level=logging.INFO)
+
+kind, work = sys.argv[1:3]
+configure(cluster_type=kind, cluster_host={host!r}, cluster_port={port!r},
+          username={user!r}, key_file={key!r}, ssh_host_key_policy="auto_add",
+          remote_work_dir=work, replicate_local_environment=False,
+          job_poll_interval=1, cleanup_on_success=True, max_parallel_jobs=4)
+
+def step(i, work):
+    # Logs each execution, then is slow while the test's flag file exists:
+    # a file no argument names, so it is not part of any key.
+    import os, time
+    root = os.path.expanduser(work)
+    with open(os.path.join(root, "runs.log"), "a") as log:
+        log.write(f"{{i}}\\n")
+    if i >= 2:
+        while os.path.exists(os.path.join(root, "slow")):
+            time.sleep(1)
+    return i * i
+
+@cluster(cores=1, memory="200MB", time="00:10:00")
+def squares(n, work):
+    out = []
+    for i in range(n):
+        out.append(step(i, work))
+    return out
+
+print("RESULT", squares(4, work), flush=True)
+"""
+
+
+def _loop_runs(work: str) -> dict:
+    out = _remote(f"cat ~/{work}/runs.log 2>/dev/null; true").stdout.split()
+    return {i: out.count(str(i)) for i in range(4)}
+
+
+def test_interrupted_divided_loop_reruns_only_the_missing_pieces(host_facts, tmp_path):
+    if not host_facts["slurm"]:
+        pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
+    work = f"clustrix-resume-loop-{uuid.uuid4().hex[:10]}"
+    _remote(f"mkdir -p ~/{work} && touch ~/{work}/slow")
+    script = tmp_path / "loop.py"
+    script.write_text(
+        textwrap.dedent(LOOP_DRIVER).format(host=HOST, port=PORT, user=USER, key=KEY)
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        **os.environ,
+        "PYTHONPATH": PACKAGE_ROOT,
+        "HOME": str(home),
+        "CLUSTRIX_CONFIG_DIR": str(home / ".clustrix"),
+    }
+    command = [sys.executable, str(script), "slurm", f"~/{work}"]
+    try:
+        first = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+        )
+        # Pieces 0 and 1 finish; pieces 2 and 3 are held by the flag.
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline and first.poll() is None:
+            done = _remote(
+                f"ls ~/{work}/job_*/result.pkl.hmac 2>/dev/null | wc -l"
+            ).stdout.strip()
+            if done == "2" and _loop_runs(work) == {0: 1, 1: 1, 2: 1, 3: 1}:
+                break
+            time.sleep(1)
+        assert first.poll() is None, first.communicate()
+        assert len(_job_dirs(work)) == 4
+        records = _records(home)
+        assert len(records) == 4
+        assert all(r["state"] == "submitted" for r in records), records
+
+        # Ctrl-C: the two unfinished pieces are cancelled; the two finished
+        # ones were loaded by nobody who returned, and are kept.
+        first.send_signal(signal.SIGINT)
+        out, err = first.communicate(timeout=90)
+        print(err[-2000:])
+        assert first.returncode != 0
+        assert len(_job_dirs(work)) == 4
+        _remote(f"rm -f ~/{work}/slow")
+
+        second = subprocess.run(
+            command, capture_output=True, text=True, env=env, timeout=400
+        )
+        print(second.stdout, second.stderr[-3000:])
+        assert second.returncode == 0, second.stderr
+        assert "RESULT [0, 1, 4, 9]" in second.stdout
+        # Pieces 0 and 1 were taken back; 2 and 3 ran again.
+        assert second.stderr.count("Resuming job") == 2
+        assert _loop_runs(work) == {0: 1, 1: 1, 2: 2, 3: 2}
+        records = _records(home)
+        delivered = [r for r in records if r["state"] == "delivered"]
+        assert len(delivered) == 4, records
+        # Every delivered piece was cleaned up (cleanup_on_success). What is
+        # left is the two cancelled pieces' first directories, with no
+        # result: cleanup_on_success does not touch a job that did not
+        # succeed.
+        left = _job_dirs(work)
+        assert len(left) == 2, left
+        assert {r["remote_dir"] for r in records}.isdisjoint(left)
+        assert not _remote(
+            "ls " + " ".join(f"{d}/result.pkl" for d in left) + " 2>/dev/null; true"
+        ).stdout.strip()
+    finally:
+        listed = _remote("squeue -h -u $(id -un) -o '%i %Z'").stdout
+        mine = [
+            line.split()[0] for line in listed.splitlines() if f"/{work}/" in line + "/"
+        ]
+        if mine:
+            _remote("scancel " + " ".join(mine))
+        _remote(f"rm -rf ~/{work}")
