@@ -1,108 +1,131 @@
 #!/usr/bin/env python3
 """
-Quick pre-push verification script.
-Run this before pushing to ensure GitHub Actions won't fail.
+Pre-push verification: the checks GitHub Actions runs, run here first.
+
+1. black -- formats ``clustrix/ tests/ scripts/`` (or, with ``--check``, only
+   checks them). Formatting is the one step worth repeating: a pass can leave
+   something a further pass changes, so it is re-run until ``black --check``
+   is clean, at most ``BLACK_PASSES`` times. If black changed anything, the
+   run fails at the end: CI checks the commit, and the commit is not what
+   black just wrote.
+2. flake8, mypy and pytest -- each run once. Re-running them could only turn
+   a failure into a pass by luck: a test that passes on a retry is a flaky
+   test, and the retry is what hid it.
+
+``--coverage`` makes the pytest run write ``coverage.json`` and prints the
+total, for ``scripts/check_quality.py``.
 """
 
+import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import List, Optional
 
-#: Tools that must come from the environment running this script, not from
-#: whatever is first on PATH. Anaconda's mypy 1.19 sat ahead of the project's
-#: 2.3 here and reported 27 "Library stubs not installed" errors for stubs
-#: pyproject does declare -- so this script failed while CI, which installs
-#: the dev extra, passed.
-PYTHON_TOOLS = ("black", "flake8", "mypy", "pytest")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+#: What CI lints and formats (.github/workflows/tests.yml).
+SOURCE_DIRS = ["clustrix/", "tests/", "scripts/"]
+
+#: Bound on formatting passes.
+BLACK_PASSES = 5
+
+#: The selection CI runs. Real-world tests open live SSH and cloud
+#: connections and are run deliberately through
+#: scripts/run_real_world_tests.py, not from this gate.
+PYTEST_ARGS = ["tests/", "-m", "not real_world", "--ignore=tests/real_world"]
 
 
-def _use_this_interpreter(cmd):
-    """Rewrite `black ...` as `<this python> -m black ...`."""
-    tool = cmd.split(None, 1)[0]
-    if tool in PYTHON_TOOLS:
-        return f"{sys.executable} -m {cmd}"
-    return cmd
+def _tool(name: str, *args: str) -> List[str]:
+    """``<this python> -m <tool> ...``.
+
+    The tool must come from the environment running this script, not from
+    whatever is first on PATH. Anaconda's mypy 1.19 sat ahead of the
+    project's 2.3 and reported 27 "Library stubs not installed" errors for
+    stubs pyproject does declare -- so a check failed here while CI passed.
+    """
+    return [sys.executable, "-m", name, *args]
 
 
-def run_command(cmd, description):
-    """Run a command and return success status."""
-    print(f"Running {description}...")
-    try:
-        result = subprocess.run(
-            _use_this_interpreter(cmd),
-            shell=True,
-            capture_output=True,
-            text=True,
-            cwd=Path(__file__).parent.parent,
-        )
-        if result.returncode != 0:
-            print(f"❌ {description} failed:")
-            print(result.stdout)
-            print(result.stderr)
-            return False
-        else:
-            print(f"✅ {description} passed")
-            return True
-    except Exception as e:
-        print(f"❌ {description} error: {e}")
+def run(command: List[str], description: str) -> bool:
+    print(f"Running {description}...", flush=True)
+    result = subprocess.run(command, capture_output=True, text=True, cwd=REPO_ROOT)
+    if result.returncode != 0:
+        print(f"❌ {description} failed:")
+        print(result.stdout)
+        print(result.stderr)
         return False
+    print(f"✅ {description} passed")
+    return True
 
 
-def main():
-    """Run all pre-push checks repeatedly until they all pass."""
-    max_attempts = 5
-    attempt = 1
+def black_step(fix: bool) -> Optional[bool]:
+    """True if clean, False if not; None if clean only after reformatting."""
+    check = _tool("black", "--check", *SOURCE_DIRS)
+    if not fix:
+        return run(check, "Black formatting check")
+    reformatted = False
+    for attempt in range(1, BLACK_PASSES + 1):
+        result = subprocess.run(check, capture_output=True, text=True, cwd=REPO_ROOT)
+        if result.returncode == 0:
+            print(f"✅ Black formatting clean (pass {attempt})")
+            return None if reformatted else True
+        print(f"Black: reformatting (pass {attempt}/{BLACK_PASSES})...")
+        print(result.stderr.strip())
+        subprocess.run(_tool("black", *SOURCE_DIRS), cwd=REPO_ROOT)
+        reformatted = True
+    print(f"❌ Black still reports changes after {BLACK_PASSES} passes")
+    return False
 
-    while attempt <= max_attempts:
-        print(f"🔍 Pre-push quality checks (attempt {attempt}/{max_attempts})...")
 
-        checks = [
-            (
-                "black clustrix/ tests/ scripts/",
-                "Black formatting",
-            ),  # Format, don't just check
-            # No inline flags. These duplicated .flake8's policy with a
-            # different, drifted list and skipped scripts/ entirely, so this
-            # gate could pass while CI -- which runs `flake8 clustrix/ tests/
-            # scripts/` against .flake8 -- failed. A gate that disagrees with
-            # the thing it is gating is worse than no gate.
-            ("flake8 clustrix/ tests/ scripts/", "Flake8 linting"),
-            ("mypy clustrix/", "MyPy type checking"),
-            # Must mirror what GitHub Actions actually runs (see
-            # .github/workflows/tests.yml), or this script cannot deliver on
-            # the promise in its own docstring.
-            #
-            # This was a bare `pytest`, which gated nothing: on master it
-            # aborted in seconds with "Interrupted: 1 error during collection"
-            # (an f-string SyntaxError under Python < 3.12) and ran zero tests.
-            # Fixing that error is what made the problem visible -- collection
-            # then succeeded and a bare `pytest` ran all 1670 tests, including
-            # the 388 in tests/real_world/, which open live SSH and cloud
-            # connections. Real-world tests are run deliberately through
-            # scripts/run_real_world_tests.py, not from this gate.
-            (
-                'pytest tests/ -m "not real_world" --ignore=tests/real_world',
-                "Tests",
-            ),
-        ]
+def _report_coverage() -> None:
+    coverage_file = REPO_ROOT / "coverage.json"
+    with open(coverage_file) as f:
+        total = json.load(f)["totals"]["percent_covered"]
+    print(f"📊 Coverage: {total:.1f}% (written to {coverage_file.name})")
 
-        all_passed = True
-        for cmd, desc in checks:
-            if not run_command(cmd, desc):
-                all_passed = False
 
-        if all_passed:
-            print(f"\n🎉 All checks passed on attempt {attempt}! Safe to push.")
-            return 0
-        else:
-            print(f"\n⚠️  Some checks failed on attempt {attempt}.")
-            if attempt < max_attempts:
-                print("Fixes may have been auto-applied. Retrying...\n")
-                attempt += 1
-            else:
-                print("💥 Maximum attempts reached. Manual fixes required.")
-                return 1
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="only check formatting; do not run black over the files",
+    )
+    parser.add_argument(
+        "--coverage",
+        action="store_true",
+        help="have pytest write coverage.json and print the total",
+    )
+    options = parser.parse_args(argv)
 
+    print("🔍 Pre-push quality checks...")
+    formatted = black_step(fix=not options.check)
+
+    pytest_args = list(PYTEST_ARGS)
+    if options.coverage:
+        pytest_args += ["--cov=clustrix", "--cov-report=json"]
+    results = [
+        # No inline flags: .flake8 is the single source of the lint policy,
+        # as it is for CI.
+        run(_tool("flake8", *SOURCE_DIRS), "Flake8 linting"),
+        run(_tool("mypy", "clustrix/"), "MyPy type checking"),
+        run(_tool("pytest", *pytest_args), "Tests"),
+    ]
+    if options.coverage and results[-1]:
+        _report_coverage()
+
+    if formatted is None:
+        print(
+            "\n⚠️  Black reformatted files. Review and commit them, then run "
+            "this again: CI checks the commit, not the working tree."
+        )
+        return 1
+    if formatted and all(results):
+        print("\n🎉 All checks passed. Safe to push.")
+        return 0
+    print("\n💥 Some checks failed; see above.")
     return 1
 
 
