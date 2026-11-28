@@ -15,12 +15,15 @@ on:
   # This repository is public, so Actions minutes are free and the cost of
   # running the four jobs on a docs-only pull request is wall-clock time,
   # not money.
+  #
+  # The integration branch is `dev`; these triggers named `develop`, which
+  # does not exist, so this workflow never ran for dev at all.
   pull_request:
-    branches: [main, master, develop]
+    branches: [master, dev]
   push:
-    # The filter stays here. `CI Status` is not a required check for pushes
-    # to develop, so a run that never happens blocks nothing.
-    branches: [develop]  # Only run on develop pushes to avoid duplication with main Tests workflow
+    # The filter stays here. `CI Status` is not a required check for pushes,
+    # so a run that never happens blocks nothing.
+    branches: [master, dev]
     paths:
       - 'clustrix/**'
       - 'tests/**'

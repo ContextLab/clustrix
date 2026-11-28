@@ -1,10 +1,13 @@
 name: Tests
 
 on:
+  # The integration branch is `dev`. This listed `develop`, a branch that does
+  # not exist, so nothing pushed to or proposed against dev was ever tested
+  # here -- and neither was Python 3.13, which only this matrix runs.
   push:
-    branches: [ master, main, develop ]
+    branches: [ master, dev ]
   pull_request:
-    branches: [ master, main, develop ]
+    branches: [ master, dev ]
 
 permissions:
   contents: write
