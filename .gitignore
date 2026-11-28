@@ -96,3 +96,7 @@ tests/real_world/temp/
 tests/real_world/screenshots/
 .omc/
 .omo/run-continuation/
+
+# Local agent tooling (worktrees, compound lessons)
+.claude/worktrees/
+.claude/compound/
