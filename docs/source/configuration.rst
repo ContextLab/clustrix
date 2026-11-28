@@ -381,6 +381,48 @@ not kept in the file as somebody's choice. ``default_cores`` is the exception
 in one direction: it is written when it was set, even to ``4``, and left out
 when it was not, whatever it holds.
 
+.. _config-files-from-0-1:
+
+Files saved by clustrix 0.1
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+0.1.1's ``save_config`` wrote every field, defaults included, so a file it
+saved carries the settings that have since been removed
+(``conda_env_name``, ``python_executable``, ``local_parallel_threshold`` and
+the rest of ``config.REMOVED_SAVED_SETTINGS``). No later save writes them.
+A file holding any of them is read as 0.1's (``config._written_by_0_1``),
+and three of 0.1.1's defaults in it are read as unset
+(``config._without_0_1_defaults``):
+
+``default_cores: 4``
+   Read as not given. An ``ssh`` or ``slurm`` job still asks for 4 CPUs; a
+   divided loop on this machine uses every CPU. Any other count in the file
+   is used as written.
+
+``remote_work_dir: /tmp/clustrix``
+   Dropped, so the default ``~/.clustrix/jobs`` applies: jobs and their
+   results go there instead. A warning names both directories:
+
+   .. code-block:: text
+
+      <file> was saved by clustrix 0.1 and carries its default remote_work_dir
+      /tmp/clustrix, a directory every user of a host shares. It has been
+      ignored: jobs go to ~/.clustrix/jobs. To keep a work directory, set
+      remote_work_dir to one of your own.
+
+   Any other ``remote_work_dir`` in the file is kept.
+
+``cluster_type: slurm`` with no ``cluster_host``
+   Dropped, so the backend is ``local``, and a call runs on this machine, as
+   it did under 0.1. Without this a call would raise, because a ``slurm``
+   configuration with no host has nowhere to send the job. With a
+   ``cluster_host`` the ``slurm`` is kept. No warning is logged.
+
+``api_key: null``, which every 0.1.1 file carries, is dropped; ``api_key``
+set to anything else raises, as the other removed settings do. A file
+without any removed setting is not read as 0.1's: ``default_cores: 4`` there
+is a 4 somebody chose and caps a local loop.
+
 
 Choosing a backend
 ------------------
@@ -522,10 +564,9 @@ removed ones are listed in ``config.HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
 ``remote_work_dir``
    Job directories, the downloaded uv and Python (``tools/``) and both
    environments (``envs/``) live under it. The build refuses a ``tools/`` or
-   ``envs/`` that is not your own and private, but under a directory other
-   users can write to they could still replace a job script before it runs,
-   and no check of the path's text sees symlinks or a shared directory
-   under your home. From an untrusted configuration it is always reset to
+   ``envs/`` that is not your own and private, and the work directory itself
+   is checked (:ref:`work-root-check`), but that check trusts an ACL it
+   could not read. From an untrusted configuration it is always reset to
    ``~/.clustrix/jobs``, with a warning, and the job runs there.
 
 A setting not named in this section is used as an untrusted configuration
@@ -594,11 +635,17 @@ Paths and the remote environment
      - Effect
    * - ``remote_work_dir``
      - ``"~/.clustrix/jobs"``
-     - Parent of every job directory. A leading ``~/`` is expanded against the
+     - Parent of every job directory, and of the ``auto_stage`` input store
+       (``data/``). A leading ``~/`` is expanded against the
        remote ``$HOME`` before SFTP touches it. Home-relative rather than
        ``/tmp`` on purpose: on SLURM a compute node has its own
        ``/tmp``, so an environment built on the login node is simply absent at
        run time and the job dies with exit 127 before writing diagnostics.
+       Before a job directory or the input store is made, the directory is
+       checked on the cluster and must be private; the rules are in
+       :ref:`work-root-check`. A directory other members of a group can
+       write to -- a lab's shared project directory -- is refused: use a
+       directory of your own, such as ``/scratch/<you>/clustrix``.
    * - ``local_work_dir``
      - ``None``
      - Base directory for the *filesystem utilities* when operating locally.
@@ -716,6 +763,15 @@ Execution behaviour
      - ``rm -rf`` the remote job directory after a successful collection. A
        **failed** job's directory is always kept. Staged input data is not
        touched.
+   * - ``max_result_bytes``
+     - ``1000000000``
+     - The largest result this machine will read: ``result.pkl`` or
+       ``error.pkl`` on ``ssh`` and ``slurm``, the result or error block in
+       a HuggingFace Job's log. A result is read whole into memory to be
+       verified and unpickled, so a larger one is refused with
+       ``ResultTooLargeError`` (a ``RuntimeError``) and not read; on ``ssh``
+       and ``slurm`` the job directory is not removed. See :ref:`result-size-limit`. Zero or less
+       is refused.
 
 .. _decorator-extras:
 

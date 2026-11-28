@@ -201,6 +201,46 @@ The call would upload more than ``auto_stage_max_bytes``. Put the data on the
 cluster and pass that path, raise the limit, or exclude a path with
 ``@cluster(no_data=[...])``.
 
+**"clustrix: the work directory ... can be written to by other users (...)"**
+
+``remote_work_dir`` on the cluster is group- or world-writable, and the job
+was not submitted. The same check refuses a work directory another account
+owns, an ancestor of it that another account owns or that others can write
+to without the sticky bit, and an ACL that lets another account write; each
+message names the directory and ends ``Set remote_work_dir to a directory of
+your own.`` A group-shared project directory is refused this way. Set
+``remote_work_dir`` to a directory only you can write to (for example
+``configure(remote_work_dir="/scratch/<you>/clustrix")``) or leave the
+default, ``~/.clustrix/jobs``. See :ref:`work-root-check`.
+
+**"clustrix: the input store ... belongs to another account, remove it"**
+
+``<remote_work_dir>/data/`` exists and another account owns it. Remove it
+(or have its owner remove it), or use another ``remote_work_dir``.
+
+**"... has an ACL that could not be read (no getfacl or nfs4_getfacl there) ..."**
+
+A WARNING, not an error: the directory named carries an ACL and the host has
+no tool to read it, so whether another account can write to it was not
+checked, and the job ran. Installing ``getfacl`` (the ``acl`` package) or
+``nfs4_getfacl`` on the host makes the check read it.
+
+**"... is ... more than max_result_bytes=... allows, so it was not read"**
+
+The job finished, but its result (or error report) is larger than
+``max_result_bytes`` (one gigabyte by default), so it was not downloaded. On
+``ssh`` and ``slurm`` the job directory is left on the cluster. Return less
+-- write large output to a file on the cluster and return its path -- or
+raise the limit with ``configure(max_result_bytes=...)``. See
+:ref:`result-size-limit`.
+
+**"... was saved by clustrix 0.1 and carries its default remote_work_dir /tmp/clustrix ..."**
+
+A configuration file written by 0.1 was loaded. Its ``/tmp/clustrix`` is
+ignored and jobs go to ``~/.clustrix/jobs``. To use another directory, set
+``remote_work_dir`` in the file to one of your own. See
+:ref:`config-files-from-0-1`.
+
 **A file the job wrote is not on my machine**
 
 Only the return value comes back. See :doc:`input_files`.

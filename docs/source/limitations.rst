@@ -300,6 +300,24 @@ to the stage-3 signer after the function's process has exited (see
   cluster's default.
 
 
+A shared work directory is refused, and an unreadable ACL is trusted
+--------------------------------------------------------------------
+
+On ``ssh`` and ``slurm``, ``remote_work_dir`` must be private: owned by
+this account, writable by neither group nor others, under ancestors owned by
+this account or root that are writable by others only with the sticky bit
+(:ref:`work-root-check`). Two consequences:
+
+* **A group-shared work directory is refused**, a lab's shared project
+  directory included, with ``Set remote_work_dir to a directory of your
+  own.`` There is no setting that allows one. *Workaround:* set
+  ``remote_work_dir`` to a private directory, for example
+  ``/scratch/<you>/clustrix`` or the default ``~/.clustrix/jobs``.
+* **An ACL is trusted when it cannot be read.** A directory with an ACL is
+  checked with ``getfacl`` or ``nfs4_getfacl``. On a host with neither, the
+  ACL is not read, a WARNING names the path, and the job runs.
+
+
 Backends that are not supported
 -------------------------------
 

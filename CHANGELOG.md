@@ -44,8 +44,9 @@ Backends and configuration:
   name `ssh`/`slurm`.
 - **A `@cluster` call with `cluster_type="ssh"` or `"slurm"` and no
   `cluster_host` raises `ValueError`.** It used to run on this machine and
-  report success; a 0.1 file that named a backend and left the host out did
-  the same. *Migration:* set `cluster_host`, or `configure(cluster_type="local")`.
+  report success. A file 0.1 saved with its default `cluster_type: slurm`
+  and no host is the exception: it loads as `local` (see below).
+  *Migration:* set `cluster_host`, or `configure(cluster_type="local")`.
 - **An `SSH_HOST` exported in the shell no longer authorises a host.** The
   host a stored credential names now comes only from the credential file
   (`.env`), and only when the secret it vouches for came from that file too.
@@ -78,7 +79,8 @@ Backends and configuration:
   raise `ValueError`, and a file saved earlier with 1000 still loads.
 - **`ClusterConfig.api_key` is removed.** Nothing read it.
   `configure(api_key=...)` and an `api_key` key in a configuration file are
-  refused with that explanation. *Migration:* delete it.
+  refused with that explanation; `api_key: null`, which every file 0.1.1
+  saved carries, is dropped. *Migration:* delete it.
 - **`ssh_port` is no longer a field.** It is accepted as a deprecated alias
   for `cluster_port` and warns. *Migration:* rename it to `cluster_port`.
 - **`configure()` validates every keyword, type and range before applying
@@ -114,7 +116,7 @@ Loop division and local execution:
   among every CPU the process may use (`SLURM_CPUS_PER_TASK`, then the
   affinity mask), not four. A `default_cores` that was set — by
   `configure()`, `ClusterConfig(...)` or a file, a saved `default_cores: 4`
-  included — still caps it. `ssh` and `slurm` jobs still ask for 4 cores when
+  included — still caps it, except in a file 0.1 saved (see below). `ssh` and `slurm` jobs still ask for 4 cores when
   nothing is given. `save_to_file` no longer writes a `default_cores` nobody
   set. *Migration:* pass `cores=4` or `configure(default_cores=4)` to keep
   four workers.
@@ -178,6 +180,32 @@ Remote jobs:
 - **A SLURM job is named after its function**, not `clustrix`; a chunk of a
   divided loop is `<function>.body`. *Migration:* anything that selects jobs
   with `squeue --name=clustrix` needs another selector, such as `--user`.
+- **A result larger than `max_result_bytes` (default 1,000,000,000) is
+  refused, not read.** On `ssh` and `slurm` the size of `result.pkl` or
+  `error.pkl` is checked before it is downloaded and again while it is read;
+  on HuggingFace Jobs the log is held only up to a bound derived from the
+  limit, and a result block over it is not decoded. The call raises
+  `ResultTooLargeError` (a `RuntimeError`), and on `ssh`/`slurm` the job
+  directory is kept. *Migration:* return less, or
+  `configure(max_result_bytes=...)`.
+- **A `remote_work_dir` that is group- or world-writable, or under an
+  ancestor that another account owns or that others can write to without
+  the sticky bit, is refused** before a job is submitted. The physical path
+  (symbolic links resolved) is checked and used for every job directory and
+  the `auto_stage` store; an ACL is read with `getfacl` or `nfs4_getfacl`
+  and refused if it lets another account write, and where neither tool
+  exists a WARNING names the path and the check goes on. A group-shared
+  project directory used as a work directory is refused with it.
+  *Migration:* set `remote_work_dir` to a directory of your own, such as
+  `/scratch/<you>/clustrix`, or leave the default `~/.clustrix/jobs`.
+- **A file 0.1 saved no longer caps local loops or uses `/tmp/clustrix`.**
+  A file carrying the removed settings 0.1.1 wrote into every file is read
+  as 0.1's: its `default_cores: 4` is read as not given (a local loop uses
+  every CPU; `ssh`/`slurm` jobs still ask for 4), its `remote_work_dir:
+  /tmp/clustrix` is dropped with a warning so `~/.clustrix/jobs` applies,
+  and its `cluster_type: slurm` with no `cluster_host` is dropped so the
+  backend is `local`. *Migration:* to keep a work directory, set `remote_work_dir` to one of
+  your own.
 - **A job that was stopped rather than raising reports in a few lines.** The
   exception is `JobFailedError`, still a `RuntimeError`; the text `Error
   log:` followed by the entire log is gone from the message, and the log is

@@ -568,8 +568,11 @@ For every SSH-reachable backend, ``_stage_job_directory`` does this:
 
 1. Resolve ``remote_work_dir`` (expanding a leading ``~/`` via ``echo $HOME``,
    because SFTP does not expand ``~`` and would create a directory literally
-   named ``~``).
-2. ``mkdir -p`` the parent, then ``mkdir -m 700`` the job directory itself.
+   named ``~``), then check it on the cluster and take its physical path
+   (``ConnectionManager.verified_work_root``; see :ref:`work-root-check`).
+   The job directory is made in that physical path, and every later step
+   uses it.
+2. ``mkdir -m 700`` the job directory itself.
    The exclusive create is deliberate. ``mkdir -p`` succeeds on a directory
    somebody else already owns, so on a world-writable work directory an
    attacker who could predict the name would pre-create the directory and
@@ -582,6 +585,68 @@ For every SSH-reachable backend, ``_stage_job_directory`` does this:
 4. ``pickle.dump`` the ``func_data`` dict (the outer dict only; its inner
    values are already dill/cloudpickle bytes) and upload it as
    ``function_data.pkl``.
+
+.. _work-root-check:
+
+The work-root check
+~~~~~~~~~~~~~~~~~~~
+
+Every ``job_*`` directory, its payload and signing key, and the
+``auto_stage`` input store (``<remote_work_dir>/data/``) are made in
+``remote_work_dir``. ``verified_work_root`` runs one shell program on the
+cluster (``executor_connections.work_root_check_script``) that, in order:
+
+1. creates the directory with ``mkdir -p -m 700`` if it is absent;
+2. resolves it through every symbolic link (``cd -P`` and ``pwd -P``) and
+   uses the result from then on, so a link changed after the check changes
+   nothing that follows;
+3. refuses the resolved directory unless this account owns it and neither
+   group nor others can write to it;
+4. walks every ancestor up to ``/`` and refuses one owned by an account
+   other than this one or root, or one that group or others can write to
+   without the sticky bit (``/tmp`` has it, and passes);
+5. for any directory whose ``ls -ldn`` mode ends in ``+`` (it carries an
+   ACL the mode bits do not show), reads the ACL with ``getfacl`` (POSIX
+   ACLs, the rights left after the mask) or, where ``getfacl`` is not
+   installed, ``nfs4_getfacl``, and refuses it if an entry grants write -- for NFSv4,
+   write, append or delete-child -- to anyone but this account or root.
+   An ancestor with the sticky bit is not judged by its ACL;
+6. only then ``chmod 700`` the directory, so a directory another account
+   owns is never changed, and prints the physical path.
+
+Where neither ``getfacl`` nor ``nfs4_getfacl`` is installed, the ACL is not
+read. The check goes on, and a WARNING names the path and the host:
+
+.. code-block:: text
+
+   <path> on <host> has an ACL that could not be read (no getfacl or
+   nfs4_getfacl there), so whether another account can write to it was not
+   checked.
+
+A refusal raises ``RuntimeError`` carrying the program's message, for
+example:
+
+.. code-block:: text
+
+   clustrix: the work directory /proj/lab/clustrix can be written to by other
+   users (drwxrwx---). Set remote_work_dir to a directory of your own.
+
+The other refusals name the directory and end the same way: one that is
+not this account's (``... is not this account's, so nothing in it can be
+trusted.``), an ancestor another account owns (``..., above the work
+directory ..., belongs to another account, which could replace it.``), a
+writable ancestor without the sticky bit (``... can be written to by other
+users (<mode>) without the sticky bit, so it could be replaced.``), and an
+ACL granting write (``... has an ACL that lets another account write to it
+(<entries>), so it could be replaced.``).
+
+The input store is made inside the physical path the check printed. Before
+its mode is changed, ``auto_stage`` checks that this account owns it
+(``[ -O ... ]``); one that belongs to another account is refused with
+``clustrix: the input store <path> belongs to another account, remove it``.
+
+The ``tools/`` and ``envs/`` directories under ``remote_work_dir`` are held
+to the same ownership and mode rule by the environment build.
 
 
 The job script
@@ -762,6 +827,44 @@ result is unreachable through clustrix.
 it is also passed to ``dill.loads`` on your machine, so a failing job must not
 be a cheaper way onto the submitting host than a succeeding one.
 
+.. _result-size-limit:
+
+How large a result may be
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A result is read whole into memory to be verified and unpickled, so it is
+bounded by ``max_result_bytes`` (default ``1000000000``, one gigabyte).
+
+* **ssh and slurm.** ``result.pkl`` and ``error.pkl`` are read over SFTP by
+  ``ConnectionManager.read_remote_file``. The size SFTP reports is checked
+  before anything is transferred; the file is then read in pieces of at most
+  1 MiB, counted as they arrive, and the read stops one byte past the limit,
+  for a file that grew after it was measured or reports no size. Nothing is
+  written to local disk.
+* **huggingface.** The result arrives base64-encoded in the job's log.
+  Only the lines of the result and error blocks are kept, with the last 30
+  other lines (each cut to 2,000 characters) for the message when no result
+  is found. What is kept is refused once it exceeds four times the base64
+  size of a ``max_result_bytes`` result, as is any single line longer than
+  that. A block whose decoded size would exceed the limit is skipped before
+  decoding and refused only if no other block verifies. The HTTP stream
+  inside ``huggingface_hub`` is not bounded: it assembles each line before
+  clustrix sees it.
+
+Either way ``ResultTooLargeError`` is raised, a ``RuntimeError``
+subclass in ``clustrix.utils``:
+
+.. code-block:: text
+
+   Job 123's result.pkl is 2,000,000,000 bytes, more than
+   max_result_bytes=1,000,000,000 allows, so it was not read: a result is held
+   whole in memory to be verified and unpickled. Return less (write large
+   output to a file on the cluster and return its path), or raise the limit
+   with configure(max_result_bytes=...).
+
+When the size is not known (the read went past the limit) the message says
+``is more than max_result_bytes=... allows``.
+
 What verification is and is not
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -864,7 +967,9 @@ SSH connection             ``ValueError: cluster_host must be specified for
                            SSH-based clusters``; paramiko errors; an unknown host
                            key is rejected unless
                            ``ssh_host_key_policy="auto_add"``.
-Job directory              ``mkdir -m 700`` failing is fatal and is not retried.
+Job directory              ``RuntimeError`` from the work-root check
+                           (:ref:`work-root-check`); ``mkdir -m 700`` failing
+                           is fatal and is not retried.
 Environment build          ``RuntimeError: Failed to setup two-venv environment.
                            The build script (...) ended with: <output>``, a
                            ``RuntimeError`` naming a package the job imports
@@ -876,6 +981,8 @@ Execution                  The remote exception, re-raised locally with its
                            original type.
 Result collection          ``PayloadAuthenticationError`` (missing key, missing
                            signature, or mismatch). Never downgraded to a warning.
+                           ``ResultTooLargeError`` for a result over
+                           ``max_result_bytes``.
 Cleanup                    ``rm -rf <job dir>`` only runs on success and only when
                            ``cleanup_on_success`` is true, so a failed job's
                            directory is left for inspection.
