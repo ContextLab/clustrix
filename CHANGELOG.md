@@ -405,6 +405,12 @@ Remote jobs:
 
 ### Fixed
 
+- **A shadowed copy of a package set the remote pin.** When one distribution
+  was installed twice on `sys.path` (Colab ships numpy 2.4.6 and a Debian
+  numpy 1.26.4), the last copy found was pinned, and uv compiled the older one
+  from source until the environment build timed out. The copy `import`
+  actually loads is now the one pinned (`utils._distribution_records`).
+
 Execution returned a wrong or fabricated answer:
 
 - **`@cluster` returned a fabricated GPU result instead of your answer.**
