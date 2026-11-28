@@ -1,0 +1,145 @@
+"""Call keys and job records (#183, stage 1).
+
+The key has to be the same for the same call in a *different process* --
+that is the whole point of it: the process that submitted the job is the
+one that is gone. Each stability case therefore runs a real script in fresh
+interpreters with different ``PYTHONHASHSEED`` values, which is what makes
+set iteration order (and cloudpickle output) differ between processes.
+"""
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from clustrix import job_records
+from clustrix.config import ClusterConfig
+
+SCRIPT = textwrap.dedent("""
+    import sys
+    import numpy as np
+    from clustrix import job_records
+    from clustrix.config import ClusterConfig
+
+    SCALE = {"a": 1, "b": 2}
+    TAGS = {"x", "y", "z", "w"}
+
+    def helper(v):
+        return v * OFFSET
+
+    def f(n, data):
+        s = 0
+        for i in range(n):
+            s += helper(i) * SCALE["a"] + len(TAGS)
+        return s + float(np.sum(data))
+
+    OFFSET = int(sys.argv[2])
+    config = ClusterConfig(cluster_type="slurm", cluster_host="h", username="u")
+    print(job_records.call_key(
+        f, (int(sys.argv[1]), np.arange(4)), {"k": {"p", "q", "r"}},
+        config=config, job_config={"cores": 2, "memory": "1GB"},
+        requirements={"numpy": "2.0"},
+    ))
+    """)
+
+
+def _key_in_new_process(tmp_path: Path, seed: str, n: int = 3, offset: int = 2):
+    script = tmp_path / "call.py"
+    script.write_text(SCRIPT)
+    env = dict(os.environ, PYTHONHASHSEED=seed)
+    out = subprocess.run(
+        [sys.executable, str(script), str(n), str(offset)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    return out.stdout.strip().splitlines()[-1]
+
+
+def test_same_call_same_key_in_different_processes(tmp_path):
+    keys = {_key_in_new_process(tmp_path, seed) for seed in ("0", "1", "12345")}
+    print("keys from three processes:", keys)
+    assert len(keys) == 1
+    (key,) = keys
+    assert len(key) == 64
+
+
+def test_changed_argument_or_code_gives_a_new_key(tmp_path):
+    base = _key_in_new_process(tmp_path, "1")
+    other_arg = _key_in_new_process(tmp_path, "1", n=4)
+    other_global = _key_in_new_process(tmp_path, "1", offset=3)
+    print(base, other_arg, other_global)
+    assert len({base, other_arg, other_global}) == 3
+
+
+def _key(func, config=None, job_config=None, **extra):
+    return job_records.call_key(
+        func,
+        (1,),
+        {},
+        config=config
+        or ClusterConfig(cluster_type="slurm", cluster_host="h", username="u"),
+        job_config=job_config or {"cores": 1},
+        requirements={},
+        **extra,
+    )
+
+
+def _plain(x):
+    return x + 1
+
+
+def test_code_target_resources_and_inputs_all_change_the_key(tmp_path):
+    def edited(x):
+        return x + 2
+
+    base = _key(_plain)
+    assert _key(_plain) == base
+    assert _key(edited) != base
+    other_host = ClusterConfig(cluster_type="slurm", cluster_host="h2", username="u")
+    assert _key(_plain, config=other_host) != base
+    assert _key(_plain, job_config={"cores": 2}) != base
+
+    data = tmp_path / "in.csv"
+    data.write_text("1,2\n")
+    with_input = _key(_plain, inputs=[data])
+    assert with_input != base
+    data.write_text("1,3\n")
+    assert _key(_plain, inputs=[data]) != with_input
+    with pytest.raises(FileNotFoundError):
+        _key(_plain, inputs=[tmp_path / "missing"])
+
+
+def test_record_is_0600_holds_what_resume_needs(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "cfg"))
+    config = ClusterConfig(cluster_type="slurm", cluster_host="h", username="u")
+    key = _key(_plain)
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_ab", "k" * 64)
+    path = tmp_path / "cfg" / "jobs" / f"{key}.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    data = json.loads(path.read_text())
+    assert data["state"] == "staged" and data["job_id"] is None
+    record.submitted("4242")
+    data = json.loads(path.read_text())
+    print(json.dumps({k: v for k, v in data.items() if k != "result_key"}))
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert data["backend"] == "slurm"
+    assert data["target"]["cluster_host"] == "h"
+    assert data["job_id"] == "4242"
+    assert data["remote_dir"] == "/remote/job_1_ab"
+    assert data["result_key"] == "k" * 64
+    assert data["state"] == "submitted"
+    loaded = job_records.JobRecord.load(key)
+    assert loaded.job_info()["result_key"] == "k" * 64
+    assert "k" * 64 not in repr(loaded)
+    assert job_records.JobRecord.load("0" * 64) is None
+    with pytest.raises(ValueError):
+        job_records.record_path("../../etc/passwd")
