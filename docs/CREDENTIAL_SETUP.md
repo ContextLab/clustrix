@@ -110,11 +110,13 @@ python scripts/run_real_world_tests.py --all
 
 ### In GitHub Actions
 
-Real-world tests do **not** run on push or pull request. The `Real-World
-Tests` workflow deliberately has no `push:` or `pull_request:` trigger,
-because the HuggingFace job uses a real token — a pull request from a fork
-must never be able to start it. That job also runs on a weekly `schedule`
-(default branch only); the cluster job runs only when you start the workflow
+The `Real-World Tests` workflow's HuggingFace job uses a real token and
+submits a real job. It runs on a pull request whose branch is in this
+repository, and on a manual start, and every run waits for a maintainer
+named in the `hf-jobs` environment to approve it in the Actions tab. A pull
+request from a fork never runs it: the trigger is `pull_request` (no secrets
+for forks) and the job's `if:` requires the branch to be in this repository.
+There is no schedule. The cluster job runs only when you start the workflow
 by hand:
 
 1. Open the `Actions` tab

@@ -350,7 +350,7 @@ There are three workflows in `.github/workflows/`:
 |-|-|-|
 | `fast_ci.yml` | push, pull request | the quick format/lint/type gate |
 | `tests.yml` | push, pull request | the credential-free test suite |
-| `real-world-tests.yml` | `workflow_dispatch`, weekly `schedule` | the real SSH, SLURM and HF Jobs jobs |
+| `real-world-tests.yml` | `workflow_dispatch`; `pull_request` (HF job only, after approval) | the real SSH, SLURM and HF Jobs jobs |
 
 The split matters. Nothing that needs a credential runs on `push` or
 `pull_request`, so a pull request from a fork cannot reach a real cluster or

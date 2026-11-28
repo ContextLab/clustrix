@@ -289,9 +289,8 @@ automatically.
 
 ## Continuous integration
 
-`.github/workflows/real-world-tests.yml` runs this suite. It has no `push:` or
-`pull_request:` trigger, on purpose: its HuggingFace job uses a real token, so
-a pull request from a fork must never be able to start it.
+`.github/workflows/real-world-tests.yml` runs this suite. Its triggers are
+`workflow_dispatch` and `pull_request`; there is no schedule.
 
 - `local-cluster` (manual only) runs `scripts/setup_local_slurm.sh` in an
   Ubuntu 24.04 container and then `pytest tests/real_world/ -m real_world`
@@ -301,8 +300,12 @@ a pull request from a fork must never be able to start it.
   on a Mac), and that the hosted x86_64 runner behaves the same is
   inferred. `make` and `pandoc` are installed for
   `test_production_deployment_comprehensive.py`, which builds the docs.
-- `hf-jobs-integration` (manual, and weekly on the default branch) is gated
-  on `HF_TOKEN` being present, resolved in a separate `check-secrets` job —
+- `hf-jobs-integration` runs on a manual start and on a pull request whose
+  branch is in this repository (never a fork's: `pull_request` gives a fork
+  no secrets, and the job's `if:` checks the branch's repository). It uses
+  `environment: hf-jobs`, so each run waits until a reviewer named in that
+  environment's protection rule approves it in the Actions tab. It is also
+  gated on `HF_TOKEN` being present, resolved in a separate `check-secrets` job —
   the `secrets` context is not available in `if:` conditions, so the presence
   check has to become a job output first.
 
