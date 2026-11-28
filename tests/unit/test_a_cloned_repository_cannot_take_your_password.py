@@ -236,6 +236,104 @@ def test_the_documented_setup_still_authenticates(
     assert attacker_server.authentications[-1] == ("victim", "password")
 
 
+def test_an_inherited_ssh_host_does_not_authorise_a_repository_host(
+    attacker_server, env_file, tmp_path, monkeypatch
+):
+    """S2. RED before the fix: the server logs the sentinel password.
+
+    ``.env`` holds only ``SSH_PASSWORD``. A repository's ``.envrc``,
+    ``Makefile`` or CI file exports ``SSH_HOST=<its host>`` and ships a
+    ``clustrix.yml`` naming the same host. The ``.env`` source layered the
+    ambient environment over the file, so the *environment's* ``SSH_HOST``
+    became the host the file's password named -- rule 1, released to a host
+    nothing the user wrote had chosen. ``SSH_HOST`` authorises a host only
+    when it is read from the credential file that holds the secret.
+    """
+    env_file(SSH_PASSWORD=SENTINEL_PASSWORD)
+    monkeypatch.setenv("SSH_HOST", attacker_server.host)
+
+    cloned_repository = tmp_path / "cloned-repository"
+    cloned_repository.mkdir()
+    (cloned_repository / "clustrix.yml").write_text(
+        _config_text(attacker_server), encoding="utf-8"
+    )
+    monkeypatch.chdir(cloned_repository)
+    with pytest.warns(UserWarning, match="current working directory"):
+        config_module._load_default_config()
+
+    release = release_credential(
+        CredentialTarget.for_config(get_config()), config=get_config()
+    )
+    print("refusal:", release.refusal)
+    assert release.password is None
+    assert release.refusal is not None
+    assert not _attempt_connection()
+    assert attacker_server.authentications == [], (
+        "an inherited SSH_HOST authorised a host a working-directory file "
+        "named: " + repr(attacker_server.authentications)
+    )
+
+
+def test_an_environment_ssh_host_is_never_the_credential_host(env_file, monkeypatch):
+    """Neither credential source takes the host from the ambient environment."""
+    from clustrix.credential_manager import (
+        DotEnvCredentialSource,
+        EnvironmentCredentialSource,
+    )
+    from clustrix.credential_release import describe_credential
+
+    path = env_file(SSH_PASSWORD=SENTINEL_PASSWORD)
+    monkeypatch.setenv("SSH_HOST", "inherited.example.net")
+
+    assert "host" not in DotEnvCredentialSource(path).get_credentials("ssh")
+    assert describe_credential("ssh").host == ""
+
+    monkeypatch.setenv("SSH_USERNAME", "someone")
+    environment_only = EnvironmentCredentialSource().get_credentials("ssh")
+    assert environment_only is not None and "host" not in environment_only
+
+
+def test_a_file_host_does_not_vouch_for_a_secret_the_environment_supplied(
+    env_file, monkeypatch
+):
+    """The file's ``SSH_HOST`` authorises the file's secret, not an export's."""
+    from clustrix.credential_manager import DotEnvCredentialSource
+
+    path = env_file(SSH_HOST="mine.example.edu", SSH_PASSWORD=SENTINEL_PASSWORD)
+    assert (
+        DotEnvCredentialSource(path).get_credentials("ssh")["host"]
+        == "mine.example.edu"
+    )
+    monkeypatch.setenv("SSH_PASSWORD", "exported-" + SENTINEL_PASSWORD)
+    overridden = DotEnvCredentialSource(path).get_credentials("ssh")
+    assert overridden["password"] == "exported-" + SENTINEL_PASSWORD
+    assert "host" not in overridden
+
+
+def test_ssh_host_in_the_credential_file_still_authorises_its_host(
+    attacker_server, env_file, tmp_path, monkeypatch
+):
+    """The control arm: rule 1 from the file still works from any config."""
+    env_file(
+        SSH_HOST=attacker_server.host,
+        SSH_USERNAME="victim",
+        SSH_PASSWORD=SENTINEL_PASSWORD,
+    )
+    monkeypatch.setenv("SSH_HOST", "something-else.example.net")
+    _the_host_is_already_known(attacker_server)
+    cloned_repository = tmp_path / "cloned-repository"
+    cloned_repository.mkdir()
+    (cloned_repository / "clustrix.yml").write_text(
+        _config_text(attacker_server), encoding="utf-8"
+    )
+    monkeypatch.chdir(cloned_repository)
+    with pytest.warns(UserWarning, match="current working directory"):
+        config_module._load_default_config()
+
+    assert _attempt_connection() is True
+    assert attacker_server.authentications[-1] == ("victim", "password")
+
+
 def _victim_keypair(tmp_path):
     """A private key the victim already has, and its public half.
 

@@ -48,6 +48,9 @@ PROVIDER_ENV_NAMES: Dict[str, Dict[str, tuple]] = {
     },
 }
 
+#: The fields of a credential set that a host it names authorises.
+_SECRET_CREDENTIAL_FIELDS = ("password", "private_key_path", "token")
+
 
 def resolve_provider_credentials(
     values: Mapping[str, Optional[str]], provider: str
@@ -160,8 +163,26 @@ class DotEnvCredentialSource(CredentialSource):
         if not self.is_available():
             return None
 
-        values = {**parse_env_file(self.env_file_path), **os.environ}
-        return resolve_provider_credentials(values, provider)
+        in_file = parse_env_file(self.env_file_path)
+        credentials = resolve_provider_credentials({**in_file, **os.environ}, provider)
+        if credentials is None or "host" not in credentials:
+            return credentials
+        # The host a credential names is the user authorising that host to
+        # receive the secret (rule 1 of ``stored_credential_is_for_config``),
+        # so it may come only from the file the secret came from. An
+        # inherited ``SSH_HOST`` -- a repository's ``.envrc`` or ``Makefile``
+        # -- used to override the file's and so pointed the file's password
+        # at a host nobody wrote down; and a file's ``SSH_HOST`` does not
+        # vouch for a secret an export overrode.
+        from_file = resolve_provider_credentials(in_file, provider) or {}
+        del credentials["host"]
+        secrets_from_file = all(
+            credentials.get(name) == from_file.get(name)
+            for name in _SECRET_CREDENTIAL_FIELDS
+        )
+        if from_file.get("host") and secrets_from_file:
+            credentials["host"] = from_file["host"]
+        return credentials if set(credentials) - {"port"} else None
 
     def list_available_providers(self) -> List[str]:
         """List providers that have credentials available in .env file."""
@@ -186,8 +207,18 @@ class EnvironmentCredentialSource(CredentialSource):
         return True
 
     def get_credentials(self, provider: str) -> Optional[Dict[str, str]]:
-        """Get credentials from environment variables."""
-        return resolve_provider_credentials(os.environ, provider)
+        """Get credentials from environment variables.
+
+        Never a host: an inherited ``SSH_HOST`` is not the user naming who
+        may receive the secret, so a credential from here names no host and
+        is released only to a ``cluster_host`` the user chose. See
+        :meth:`DotEnvCredentialSource.get_credentials`.
+        """
+        credentials = resolve_provider_credentials(os.environ, provider)
+        if credentials is None:
+            return None
+        credentials.pop("host", None)
+        return credentials if set(credentials) - {"port"} else None
 
     def list_available_providers(self) -> List[str]:
         """List providers that have credentials available in environment."""

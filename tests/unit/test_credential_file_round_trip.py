@@ -175,6 +175,10 @@ def test_the_template_states_the_precedence_the_code_implements(env_file, monkey
     _write_credentials_to_env_file(
         env_file, {"SSH_HOST": "file.example.edu", "SSH_USERNAME": "from-file"}
     )
+    monkeypatch.setenv("SSH_USERNAME", "from-environment")
+    # The one exception to the precedence, and this test used to assert the
+    # opposite: an inherited SSH_HOST does not replace the file's, because
+    # the host is what authorises a secret to go somewhere (finding S2).
     monkeypatch.setenv("SSH_HOST", "environment.example.edu")
 
     status = FlexibleCredentialManager().get_credential_status()
@@ -183,8 +187,8 @@ def test_the_template_states_the_precedence_the_code_implements(env_file, monkey
     described = describe_credential("ssh")
 
     assert status["providers"]["ssh"]["available"]
-    assert described.host == "environment.example.edu"
-    assert described.username == "from-file"
+    assert described.username == "from-environment"
+    assert described.host == "file.example.edu"
     template = FlexibleCredentialManager()._generate_env_template()
     assert "environment overrides the same name in" in template
     assert ".env file → environment variables" not in template
