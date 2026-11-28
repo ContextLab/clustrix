@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stand up a real single-node SLURM cluster, reachable over a real sshd, on
-# one Ubuntu 24.04 machine or container. Run as root.
+# one Ubuntu machine or container. Run as root. It has been run in Ubuntu
+# 24.04 and 22.04 containers, the second without permission to mknod.
 #
 # This is what tests/real_world/test_local_sshd_slurm.py runs against. Every
 # command below is one that worked; nothing here is aspirational.
@@ -39,6 +40,11 @@ stop_all() {
     pkill -x mariadbd || true
 }
 
+if [ "$(id -u)" != 0 ]; then
+    echo "setup_local_slurm.sh must be run as root" >&2
+    exit 1
+fi
+
 if [ "${1:-}" = "stop" ]; then
     stop_all
     exit 0
@@ -57,7 +63,7 @@ id "$RUN_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$RUN_USER"
 # A locked password makes sshd refuse the account even for key auth.
 usermod -p '*' "$RUN_USER"
 install -d -m 700 -o "$RUN_USER" -g "$RUN_USER" "/home/$RUN_USER/.ssh"
-mkdir -p "$(dirname "$KEY")"
+[ -d "$(dirname "$KEY")" ] || install -d -m 700 "$(dirname "$KEY")"
 if [ ! -f "$KEY" ]; then
     ssh-keygen -q -t ed25519 -N "" -f "$KEY"
 fi
@@ -120,6 +126,37 @@ chown slurm:slurm /etc/slurm/slurmdbd.conf
 chmod 600 /etc/slurm/slurmdbd.conf
 
 # --- slurm -------------------------------------------------------------------
+# Two resources of type "gpu" for the scheduler to hand out. There is no GPU
+# in a container: the "devices" are two more names for /dev/null. That is enough for what
+# this is for -- sbatch accepting --gres=gpu:N, the scheduler refusing to run
+# more such jobs at once than there are devices, and each job being told
+# which one is its own through CUDA_VISIBLE_DEVICES. It says nothing about
+# computing on a GPU.
+#
+# slurmd insists on a character device; 1,3 is the null device. Where mknod
+# is not permitted (a container without CAP_MKNOD) the node is configured
+# without them: everything else works, and a job asking for --gres=gpu:N is
+# refused by sbatch.
+mkdir -p /etc/slurm/placeholder-gpus
+PLACEHOLDER_GPUS=yes
+for n in 0 1; do
+    [ -c /etc/slurm/placeholder-gpus/gpu$n ] \
+        || mknod /etc/slurm/placeholder-gpus/gpu$n c 1 3 \
+        || PLACEHOLDER_GPUS=no
+done
+if [ "$PLACEHOLDER_GPUS" = yes ]; then
+    GRES_SETTINGS="GresTypes=gpu
+AccountingStorageTRES=gres/gpu"
+    NODE_GRES=" Gres=gpu:2"
+    echo "NodeName=$NODE Name=gpu File=/etc/slurm/placeholder-gpus/gpu[0-1]" \
+        > /etc/slurm/gres.conf
+else
+    echo "mknod is not permitted here: no placeholder gpu resources" >&2
+    GRES_SETTINGS=""
+    NODE_GRES=""
+    rm -f /etc/slurm/gres.conf
+fi
+
 # proctrack/linuxproc and task/none: no cgroup hierarchy is needed, which is
 # what lets this run inside a container. select/cons_tres with CR_Core_Memory
 # so --mem and --cpus-per-task are really enforced as allocations.
@@ -152,26 +189,10 @@ JobCompType=jobcomp/none
 KillWait=5
 OverTimeLimit=0
 MinJobAge=30
-GresTypes=gpu
-AccountingStorageTRES=gres/gpu
-NodeName=$NODE CPUs=$CPUS RealMemory=$MEM_MB Gres=gpu:2 State=UNKNOWN
+$GRES_SETTINGS
+NodeName=$NODE CPUs=$CPUS RealMemory=$MEM_MB$NODE_GRES State=UNKNOWN
 PartitionName=debug Nodes=$NODE Default=YES MaxTime=INFINITE State=UP
 EOF
-
-# Two resources of type "gpu" for the scheduler to hand out. There is no GPU
-# in a container: the "devices" are two more names for /dev/null. That is enough for what
-# this is for -- sbatch accepting --gres=gpu:N, the scheduler refusing to run
-# more such jobs at once than there are devices, and each job being told
-# which one is its own through CUDA_VISIBLE_DEVICES. It says nothing about
-# computing on a GPU.
-mkdir -p /etc/slurm/placeholder-gpus
-for n in 0 1; do
-    # slurmd insists on a character device; 1,3 is the null device.
-    [ -c /etc/slurm/placeholder-gpus/gpu$n ] \
-        || mknod /etc/slurm/placeholder-gpus/gpu$n c 1 3
-done
-echo "NodeName=$NODE Name=gpu File=/etc/slurm/placeholder-gpus/gpu[0-1]" \
-    > /etc/slurm/gres.conf
 
 # slurmd loads a cgroup plugin at startup even though nothing above uses one.
 # Left to autodetect on a cgroup-v2 host it picks cgroup/v2, which asks

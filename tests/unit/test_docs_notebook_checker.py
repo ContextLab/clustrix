@@ -30,9 +30,6 @@ from pathlib import Path
 
 import pytest
 
-import sys
-import sys
-
 if sys.platform == "win32":
     pytest.skip(
         "executes notebooks in real kernels; Windows kernel launches hang",
@@ -537,6 +534,60 @@ def test_a_commented_out_shell_escape_is_left_alone():
     source, note = checker._cell_to_python("# !pip install clustrix\nx = 1\n")
     assert "# !pip install clustrix" in source
     assert note == ""
+
+
+COLAB_INSTALL = (
+    "import sys\n"
+    'if "google.colab" in sys.modules:\n'
+    '    %pip install -q "clustrix>=0.2.0"\n'
+    "    !echo installing\n"
+    "    installed_in_colab = True\n"
+)
+
+
+def test_a_colab_only_install_does_not_stop_the_notebook_being_run(tmp_path):
+    """The kernel is not Colab, so the guarded block runs nothing here."""
+    path = write_notebook(
+        tmp_path / "colab.ipynb",
+        [
+            code_cell(COLAB_INSTALL),
+            code_cell('assert "installed_in_colab" not in globals()\nprint("ok")\n'),
+        ],
+    )
+    results = check(path)
+    print(details(results))
+    assert not failures(results), details(results)
+    assert any("executed end to end" in r.detail for r in results), details(results)
+
+
+def test_a_shell_escape_after_the_colab_block_still_stops_the_notebook(tmp_path):
+    """Only the indented block is exempt; a line after it runs everywhere."""
+    path = write_notebook(
+        tmp_path / "after.ipynb",
+        [
+            code_cell(COLAB_INSTALL + "!pip install clustrix\n"),
+            code_cell("print('ran')\n"),
+        ],
+    )
+    results = check(path)
+    print(details(results))
+    assert any("not executed" in r.detail for r in results), details(results)
+    assert any("!pip install clustrix" in r.detail for r in results), details(results)
+
+
+def test_an_else_branch_of_the_colab_guard_is_not_exempt():
+    """``else:`` runs everywhere except Colab, so its install is refused."""
+    source = (
+        "import sys\n"
+        'if "google.colab" in sys.modules:\n'
+        "    %pip install -q clustrix\n"
+        "else:\n"
+        "    %pip install -q clustrix\n"
+    )
+    reason = checker._unsafe_magic_reason(source)
+    print(reason)
+    assert reason is not None and "installs packages" in reason
+    assert checker._unsafe_magic_reason(source.split("else:")[0]) is None
 
 
 # ---------------------------------------------------------------------------

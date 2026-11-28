@@ -697,11 +697,43 @@ def _cell_to_python(source: str) -> tuple[str, str]:
 SHELL_ESCAPE_RE = re.compile(r"^\s*!")
 INSTALLER_MAGIC_RE = re.compile(r"^\s*%(pip|conda)\b")
 
+#: The opening line of a block that runs only in Google Colab. The kernel the
+#: checker starts is not Colab, so nothing inside such a block runs there:
+#: the notebooks install clustrix this way, and a ``%pip`` or ``!`` line in
+#: that block cannot change this machine.
+COLAB_GUARD_RE = re.compile(
+    r"""^(\s*)if\s+(["'])google\.colab\2\s+in\s+sys\.modules\s*:\s*$"""
+)
+
+
+def _colab_only_lines(lines: List[str]) -> set[int]:
+    """Indices of the lines inside an ``if "google.colab" in sys.modules:`` block.
+
+    The block is everything indented deeper than its ``if`` line, up to the
+    first non-blank line that is not; an ``else:`` ends it, as it should, since
+    an ``else`` branch runs everywhere except Colab.
+    """
+    guarded: set[int] = set()
+    guard_indent: Optional[int] = None
+    for index, line in enumerate(lines):
+        if guard_indent is not None:
+            if not line.strip() or len(line) - len(line.lstrip()) > guard_indent:
+                guarded.add(index)
+                continue
+            guard_indent = None
+        match = COLAB_GUARD_RE.match(line)
+        if match:
+            guard_indent = len(match.group(1))
+    return guarded
+
 
 def _unsafe_magic_reason(source: str) -> Optional[str]:
     """Why this cell must not be handed to a kernel, or None."""
     lines = source.split("\n")
-    for line in lines:
+    colab_only = _colab_only_lines(lines)
+    for index, line in enumerate(lines):
+        if index in colab_only:
+            continue
         if SHELL_ESCAPE_RE.match(line):
             return f"runs a shell command ({line.strip()[:40]!r})"
         if INSTALLER_MAGIC_RE.match(line):
