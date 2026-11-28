@@ -35,7 +35,11 @@ before running it. The variables a pool gives its own workers
 (``environments``, ``PYTHONPATH``, ``CLUSTRIX_LOOP_WORKER``) are the
 exception -- see :meth:`_Worker.environment_for`. A variable read once at
 import (a thread count, ``CUDA_VISIBLE_DEVICES``) is not re-read by a
-library a worker has already imported.
+library a worker has already imported. The caller's ``sys.path`` travels
+with every task too. And a worker whose imported modules have changed on
+disk since it imported them (the caller edited and reloaded one) hands the
+task back and ends, and the task runs on a worker started then; modules of
+the standard library and of installed packages are not watched.
 
 Output
 ------
@@ -58,6 +62,7 @@ task however many iterations raised it.
 
 import atexit
 import contextlib
+import importlib
 import io
 import os
 import pickle
@@ -65,6 +70,7 @@ import select
 import signal
 import struct
 import subprocess
+import sysconfig
 import sys
 import threading
 import time
@@ -96,6 +102,10 @@ THREAD_COUNT_VARIABLES = (
     "NUMEXPR_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
 )
+
+
+class _OutOfDate(Exception):
+    """A worker declined a task: a module it imported was edited since."""
 
 
 class WorkerDied(RuntimeError):
@@ -317,6 +327,8 @@ def worker_main() -> None:
     #: The environment the parent last sent. Enforced before every task, so
     #: a variable one task set is not still there for the next.
     environment: Optional[Dict[str, str]] = None
+    loaded: Dict[str, Tuple[int, int]] = {}
+    _note_loaded_modules(loaded)
     while True:
         # Ctrl-C in a terminal, and a notebook kernel shutting down, signal
         # every process of the group. An interrupt belongs to the task that
@@ -339,10 +351,18 @@ def worker_main() -> None:
                 assert recording is not None
                 caught = recording
                 warnings.simplefilter("always")
-                directory, sent_environment, task = pickle.loads(request)
+                directory, sent_environment, path, task = pickle.loads(request)
                 if sent_environment is not None:
                     environment = sent_environment
+                if _out_of_date(loaded):
+                    # A module this worker imported has changed on disk
+                    # since: the caller may have reloaded it, and a fresh
+                    # worker would import the new one. This one cannot
+                    # unload the old, so it hands the task back and ends.
+                    _send(replies, cloudpickle.dumps(("out of date", None, None)))
+                    return
                 _adopt(directory, environment)
+                _adopt_path(path)
                 function, arguments = cloudpickle.loads(task)
                 outcome: Tuple[str, Any] = ("ok", function(*arguments))
             reply = cloudpickle.dumps((*outcome, _output(out, err, caught)))
@@ -355,7 +375,55 @@ def worker_main() -> None:
                 error, traceback.format_exc(), _output(out, err, caught)
             )
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        _note_loaded_modules(loaded)
         _send(replies, reply)
+
+
+#: Where installed packages and the standard library live: modules from
+#: there are not watched for edits, which would cost a ``stat`` per module of
+#: a scientific stack on every task.
+_INSTALLED = tuple(
+    os.path.realpath(directory) + os.sep
+    for directory in {
+        sysconfig.get_paths().get(name)
+        for name in ("stdlib", "platstdlib", "purelib", "platlib")
+    }
+    if directory
+)
+
+
+def _file_stamp(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_mtime_ns, status.st_size
+
+
+def _note_loaded_modules(loaded: Dict[str, Tuple[int, int]]) -> None:
+    """Record the source file of each module imported since the last call,
+    as it is now: what this worker has loaded."""
+    for module in list(sys.modules.values()):
+        path = getattr(module, "__file__", None)
+        if not isinstance(path, str) or path in loaded:
+            continue
+        if os.path.realpath(path).startswith(_INSTALLED):
+            continue
+        stamp = _file_stamp(path)
+        if stamp is not None:
+            loaded[path] = stamp
+
+
+def _out_of_date(loaded: Dict[str, Tuple[int, int]]) -> bool:
+    """Whether a module this worker loaded has been changed on disk since."""
+    return any(_file_stamp(path) != stamp for path, stamp in loaded.items())
+
+
+def _adopt_path(path: List[str]) -> None:
+    """Make this worker's module search path the caller's, as it is now."""
+    if sys.path != path:
+        sys.path[:] = path
+        importlib.invalidate_caches()
 
 
 def _failure_reply(error: BaseException, trace: str, output: TaskOutput) -> bytes:
@@ -435,12 +503,20 @@ class _Worker:
         return environment
 
     def run(
-        self, payload: bytes, directory: Optional[str], callers: Dict[str, str]
+        self,
+        payload: bytes,
+        directory: Optional[str],
+        callers: Dict[str, str],
+        path: List[str],
     ) -> Tuple[str, Any, TaskOutput]:
+        """Run one task. Raises :class:`_OutOfDate`, and the process ends,
+        when a module the worker imported has changed on disk since."""
         assert self.process.stdin is not None and self.process.stdout is not None
         environment = self.environment_for(callers)
         changed = environment != self._sent_environment
-        request = pickle.dumps((directory, environment if changed else None, payload))
+        request = pickle.dumps(
+            (directory, environment if changed else None, path, payload)
+        )
         try:
             _send(self.process.stdin, request)
             self._sent_environment = environment
@@ -454,7 +530,11 @@ class _Worker:
                 f"(exit status {code}); it was killed, ran out of memory, or "
                 "crashed outside Python"
             )
-        return cloudpickle.loads(reply)
+        outcome = cloudpickle.loads(reply)
+        if outcome[0] == "out of date":
+            self.process.wait()
+            raise _OutOfDate
+        return outcome
 
     def alive(self) -> bool:
         return self.process.poll() is None
@@ -481,6 +561,9 @@ class _Batch:
 
     directory: Optional[str]
     environment: Dict[str, str]
+    #: The caller's ``sys.path``: a worker started earlier adopts it, so a
+    #: directory added since is searched there too.
+    path: List[str] = field(default_factory=list)
     #: Workers running one of this call's tasks right now.
     busy: Set[_Worker] = field(default_factory=set)
     #: Set when the caller stopped waiting: nothing more is to be started.
@@ -533,6 +616,15 @@ class WorkerPool:
         #: Bumped when ``environments`` is replaced: a worker started under
         #: the old one cannot be given the new one, only retired.
         self._generation = 0
+        #: Calls of :meth:`map` under way, and whether the pool is to be
+        #: closed once there are none (:meth:`retire`).
+        self._active = 0
+        self._retiring = False
+
+    @property
+    def environments(self) -> List[Dict[str, str]]:
+        """The extra variables workers started now are given, by position."""
+        return list(self._environments)
 
     def _start_worker(self) -> _Worker:
         """Start one more worker. The caller holds the lock."""
@@ -614,17 +706,26 @@ class WorkerPool:
             self._available.notify()
 
     def _run_one(self, payload: bytes, batch: _Batch) -> Tuple[str, Any, TaskOutput]:
-        worker = self._acquire()
-        try:
-            with self._lock:
-                if batch.abandoned:
-                    raise WorkerDied("the call this task belonged to was interrupted")
-                batch.busy.add(worker)
-            return worker.run(payload, batch.directory, batch.environment)
-        finally:
-            with self._lock:
-                batch.busy.discard(worker)
-            self._release(worker)
+        while True:
+            worker = self._acquire()
+            try:
+                with self._lock:
+                    if batch.abandoned:
+                        raise WorkerDied(
+                            "the call this task belonged to was interrupted"
+                        )
+                    batch.busy.add(worker)
+                return worker.run(
+                    payload, batch.directory, batch.environment, batch.path
+                )
+            except _OutOfDate:
+                # It has ended; the task goes to a worker started now, which
+                # imports what is on disk, as the caller's reload did.
+                continue
+            finally:
+                with self._lock:
+                    batch.busy.discard(worker)
+                self._release(worker)
 
     def _abandon(self, batch: _Batch, futures: Sequence[Future]) -> None:
         """Stop the tasks of a call nobody is waiting for any more.
@@ -680,11 +781,28 @@ class WorkerPool:
                 ) from error
         if not payloads:
             return []
+        with self._lock:
+            self._active += 1
+        try:
+            return self._map(payloads, emit, limit)
+        finally:
+            with self._lock:
+                self._active -= 1
+                done = self._retiring and self._active == 0
+            if done:
+                self.close()
+
+    def _map(
+        self,
+        payloads: List[bytes],
+        emit: Optional[Callable[[TaskOutput], object]],
+        limit: Optional[int],
+    ) -> List[Any]:
         try:
             directory: Optional[str] = os.getcwd()
         except OSError:  # the working directory has been removed
             directory = None
-        batch = _Batch(directory, dict(os.environ))
+        batch = _Batch(directory, dict(os.environ), list(sys.path))
         width = max(1, min(limit or self.size, self.size, len(payloads)))
         with ThreadPoolExecutor(max_workers=width) as threads:
             futures: List[Future] = []
@@ -717,6 +835,18 @@ class WorkerPool:
                     raised = _rebuilt(*raised)
                 raise raised from RemoteTraceback(trace)
         return results
+
+    def retire(self) -> None:
+        """Close the pool once no call is using it: now, if none is.
+
+        For a pool nobody will ask for again. A call in progress on another
+        thread finishes on it first, starting workers if it must.
+        """
+        with self._lock:
+            self._retiring = True
+            done = self._active == 0
+        if done:
+            self.close()
 
     def close(self) -> None:
         with self._available:
@@ -767,17 +897,24 @@ def shared_pool(workers: int) -> WorkerPool:
     :class:`WorkerPool` built directly sets nothing of the kind.
     """
     global _SHARED
+    threads = [_threads_per_worker(workers)]
     with _SHARED_LOCK:
         if _SHARED is None:
-            _SHARED = WorkerPool(workers, [_threads_per_worker(workers)])
+            _SHARED = WorkerPool(workers, threads)
             _SHARED.prestart()
         elif _SHARED.size < workers:
             # Grown in place: another thread may be in the middle of a loop
             # on this pool, and closing it would kill that loop's workers.
             # More workers means a smaller share of threads for each, so
             # those already started are retired as they finish.
-            _SHARED.grow(workers, [_threads_per_worker(workers)])
+            _SHARED.grow(workers, threads)
             _SHARED.prestart()
+        elif _SHARED.environments != threads:
+            # Fewer workers than last time, or a thread variable set or
+            # unset since: the share the idle workers were started with is
+            # not this call's. They are retired, and the workers this call
+            # uses are started with its share as it needs them.
+            _SHARED.grow(workers, threads)
         return _SHARED
 
 
@@ -793,7 +930,10 @@ def gpu_pool(device_groups: Sequence[str]) -> WorkerPool:
 
     Kept between calls like the shared pool, and for the same reason; a
     framework's start-up on a GPU costs more than an interpreter's. A group
-    may appear more than once, for workers that share a device.
+    may appear more than once, for workers that share a device. One such
+    pool is kept: asking for other groups retires the last one, whose
+    workers would otherwise hold their devices (and the memory a framework
+    took on them) for the rest of the session.
 
     Each worker is also given its share of the CPUs in the threads numerical
     libraries start, as the shared pool's are (:func:`_threads_per_worker`):
@@ -803,6 +943,9 @@ def gpu_pool(device_groups: Sequence[str]) -> WorkerPool:
     with _SHARED_LOCK:
         pool = _PINNED.get(key)
         if pool is None:
+            for previous in _PINNED.values():
+                previous.retire()
+            _PINNED.clear()
             threads = _threads_per_worker(len(key))
             pool = _PINNED[key] = WorkerPool(
                 len(key),

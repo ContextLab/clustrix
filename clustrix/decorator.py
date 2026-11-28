@@ -5,7 +5,17 @@ import os
 import signal
 import threading
 import weakref
-from typing import Any, Callable, Iterator, NamedTuple, Optional, Dict, List, Sequence
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from .config import default_cores_were_given, get_config
 from .executor import ClusterExecutor
@@ -247,6 +257,7 @@ def cluster(
                 )
 
             # Determine execution mode
+            _refuse_a_backend_with_no_host(config)
             execution_mode = _choose_execution_mode(config, func, args, func_kwargs)
 
             # On this machine, a loop nobody gave a worker count is divided
@@ -382,15 +393,20 @@ def cluster(
                         func, args, func_kwargs, job_config
                     )
                 else:
-                    # Synchronous execution (original behavior)
-                    executor = ClusterExecutor(config)
-
+                    # Synchronous execution. The executor's connection is
+                    # closed when the call ends, however it ends: one left
+                    # to the garbage collector stayed open for as long as
+                    # the traceback of a failed call was kept.
+                    #
                     # The local files this call names are put where its jobs
                     # can read them, before anything is serialized: an
                     # argument may come back pointing at the cluster's copy.
                     data_plan = auto_stage.DataPlan()
                     try:
-                        with _sigterm_stops_the_call():
+                        with (
+                            ClusterExecutor(config) as executor,
+                            _sigterm_stops_the_call(),
+                        ):
                             if config.auto_stage and config.cluster_type in (
                                 "ssh",
                                 "slurm",
@@ -818,6 +834,12 @@ def _run_split_remotely(
                 )
             for job_id in job_ids:
                 results.append(executor.wait_for_result(job_id))
+        except TimeoutError:
+            # A job outlasted job_wait_timeout. As for a single job, nothing
+            # is cancelled for that (``ClusterExecutor.wait_for_result``):
+            # it may only be queued, and every job of the loop is left to
+            # finish, its result there to be collected by hand.
+            raise
         except BaseException:
             # One chunk failed, or the caller interrupted. Every job whose
             # result was not collected is doing work nobody will use -- the
@@ -837,6 +859,26 @@ def _run_split_remotely(
         invoke=invoke,
         on_fallback=_abandon(func),
     )
+
+
+def _refuse_a_backend_with_no_host(config) -> None:
+    """Raise for a backend that needs a host when none is configured.
+
+    ``configure(cluster_type="slurm")`` with no ``cluster_host`` -- or a
+    0.1 file that left the host out -- used to run every call on this
+    machine and report success: the opposite of what was asked, and the
+    same mistake as a host given with ``cluster_type="local"``, which is
+    refused.
+    """
+    if config.cluster_type in HOSTLESS_CLUSTER_TYPES or config.cluster_type == "local":
+        return
+    if not config.cluster_host:
+        raise ValueError(
+            f"cluster_type={config.cluster_type!r} is configured with no "
+            "cluster_host, so there is nowhere to send the job. Set "
+            "cluster_host (configure(cluster_host=...)), or "
+            "configure(cluster_type='local') to run on this machine."
+        )
 
 
 def _choose_execution_mode(config, func: Callable, args: tuple, kwargs: dict) -> str:
@@ -1162,10 +1204,12 @@ def _run_split_locally(
             # Something the loop reads cannot leave this process (a lock, an
             # open file). A direct call works, so this one must too.
             raise parallelize.CannotShip(str(error)) from error
-        except BaseException:
+        except BaseException as error:
             # What the iterations up to the failing one printed is part of
-            # what a direct call would have shown before raising.
-            show()
+            # what a direct call would have shown before raising -- if this
+            # error is what the call raises. ``parallelize.run`` may instead
+            # run the loop again in order here, which prints it all itself.
+            failed.append((error, show))
             raise
         # Timed where the work ran, so starting workers and shipping the
         # arguments are not mistaken for work.
@@ -1177,14 +1221,20 @@ def _run_split_locally(
             show()
         return results
 
-    return parallelize.run(
-        plan,
-        func,
-        args,
-        kwargs,
-        map_chunks,
-        jobs=workers,
-        on_fallback=_abandon(func),
-        should_split=should_split,
-        on_unsplit=on_unsplit,
-    )
+    failed: List[Tuple[BaseException, Callable[[], None]]] = []
+    try:
+        return parallelize.run(
+            plan,
+            func,
+            args,
+            kwargs,
+            map_chunks,
+            jobs=workers,
+            on_fallback=_abandon(func),
+            should_split=should_split,
+            on_unsplit=on_unsplit,
+        )
+    except BaseException as error:
+        if failed and failed[0][0] is error:
+            failed[0][1]()
+        raise
