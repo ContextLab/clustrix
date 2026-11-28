@@ -150,8 +150,12 @@ class ConnectionManager:
 
         self.disconnect()
 
-        self.ssh_client = paramiko.SSHClient()
-        configure_host_key_policy(self.ssh_client, self.config)
+        # Held locally until it has connected: a client whose connect failed
+        # has no transport, and left in ``self.ssh_client`` it made the next
+        # command fail with an AttributeError from inside paramiko instead of
+        # "not connected".
+        client = paramiko.SSHClient()
+        configure_host_key_policy(client, self.config)
 
         # Connect using provided credentials
         connect_kwargs = {
@@ -231,8 +235,11 @@ class ConnectionManager:
         connect_kwargs["auth_timeout"] = connect_timeout
 
         try:
-            self.ssh_client.connect(**connect_kwargs)
-        except TimeoutError as exc:
+            client.connect(**connect_kwargs)
+        except BaseException as exc:
+            client.close()
+            if not isinstance(exc, TimeoutError):
+                raise
             # The bare exception says "timed out" and nothing else.
             raise TimeoutError(
                 f"No answer from {self.config.cluster_host} port "
@@ -241,9 +248,19 @@ class ConnectionManager:
                 "or a VPN that is not connected) or too busy to accept the "
                 "connection."
             ) from exc
-        transport = self.ssh_client.get_transport()
+        transport = client.get_transport()
         if transport is not None:
             transport.set_keepalive(KEEPALIVE_INTERVAL)
+        self.ssh_client = client
+
+    def is_connected(self) -> bool:
+        """Whether the held client's transport is still up.
+
+        A client whose session the host dropped is still an object, so
+        ``ssh_client is not None`` said nothing about whether it works.
+        """
+        transport = self.ssh_client.get_transport() if self.ssh_client else None
+        return transport is not None and transport.is_active()
 
     def _open_sftp(self) -> paramiko.SFTPClient:
         """An SFTP channel whose reads give up after ``REMOTE_COMMAND_TIMEOUT``.
@@ -415,9 +432,14 @@ class ConnectionManager:
             sftp.close()
 
     def connect(self):
-        """Establish connection to cluster (for manual connection)."""
+        """Connect to the cluster, or reconnect when the held session is dead.
+
+        A connection the host dropped used to be kept, because only its
+        absence was checked, so ``connect()`` never replaced it and every
+        later command failed. ``setup_ssh_connection`` releases the dead one.
+        """
         if self.config.cluster_type in ["slurm", "ssh"]:
-            if not self.ssh_client:
+            if not self.is_connected():
                 self.setup_ssh_connection()
 
     def disconnect(self):

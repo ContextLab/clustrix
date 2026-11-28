@@ -42,10 +42,58 @@ def connection(tmp_path):
             )
         )
         manager.setup_ssh_connection()
+        manager.server = server
         try:
             yield manager
         finally:
             manager.disconnect()
+
+
+def _config(host, port):
+    return ClusterConfig(
+        cluster_type="ssh",
+        cluster_host=host,
+        cluster_port=port,
+        username="tester",
+        password=PASSWORD,
+        ssh_host_key_policy="auto_add",
+        ssh_connect_timeout=5,
+    )
+
+
+def test_connect_replaces_a_session_the_host_dropped(connection):
+    """connect() checked only that a client object existed, so a session the
+    host had closed was kept and never reconnected."""
+    for transport in list(connection.server._transports):
+        transport.close()
+    dropped = connection.ssh_client.get_transport()
+    deadline = time.monotonic() + 10
+    while dropped.is_active() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not dropped.is_active()
+
+    connection.connect()
+
+    out, _ = connection.execute_remote_command("echo back", check=True)
+    assert out.strip() == "back"
+
+
+def test_a_failed_connect_leaves_the_manager_plainly_not_connected():
+    """The client whose connect failed was kept, so the next command raised
+    an AttributeError from inside paramiko instead of saying why."""
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    manager = ConnectionManager(_config("127.0.0.1", closed_port))
+
+    with pytest.raises(OSError):
+        manager.setup_ssh_connection()
+
+    assert manager.ssh_client is None
+    with pytest.raises(RuntimeError, match="not connected"):
+        manager.execute_remote_command("echo hi")
 
 
 def test_a_command_that_goes_silent_is_abandoned_with_a_reason(connection, monkeypatch):
