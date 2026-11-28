@@ -294,11 +294,9 @@ automatically.
 
 - `local-cluster` (manual only) runs `scripts/setup_local_slurm.sh` in an
   Ubuntu 24.04 container and then `pytest tests/real_world/ -m real_world`
-  with the four `CLUSTRIX_TEST_SSH_*` variables. It needs no secret. **It has
-  not yet been run on GitHub**: the script and the suite were run in such a
-  container elsewhere (most recently on Linux aarch64, under Docker Desktop
-  on a Mac), and that the hosted x86_64 runner behaves the same is
-  inferred. `make` and `pandoc` are installed for
+  with the four `CLUSTRIX_TEST_SSH_*` variables. It needs no secret. It has
+  run on GitHub's hosted runner: run 46167494951 (branch `dev`,
+  2026-11-28) passed, with 137 tests passed and 10 skipped. `make` and `pandoc` are installed for
   `test_production_deployment_comprehensive.py`, which builds the docs.
 - `hf-jobs-integration` runs on a manual start and on a pull request whose
   branch is in this repository (never a fork's: `pull_request` gives a fork

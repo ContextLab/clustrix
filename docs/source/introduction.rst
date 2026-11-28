@@ -67,8 +67,9 @@ How it works, in one paragraph
 ------------------------------
 
 ``@cluster`` wraps your function. When you call the wrapper, Clustrix decides
-between local and remote execution (no ``cluster_host`` configured means it
-runs on this machine). If the function has a top-level loop whose iterations
+between local and remote execution (the default, ``cluster_type="local"``,
+runs it on this machine; ``ssh`` or ``slurm`` without a ``cluster_host``
+raises). If the function has a top-level loop whose iterations
 are independent, the loop is divided among worker processes or jobs
 (:doc:`parallel_loops`); on ``ssh`` and ``slurm`` the local files the call
 names are staged first (:doc:`input_files`). For remote execution it pickles the

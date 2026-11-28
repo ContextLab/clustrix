@@ -268,7 +268,10 @@ keyword is refused:
 **From the command line.** ``clustrix config --option value`` and
 ``clustrix load file`` change the configuration and save it to
 ``<config dir>/config.yml``, item 1 of the search above, so the next process
-starts from it. See :doc:`cli`.
+starts from it. A save never writes a password, a token or
+``environment_variables``, so when the file being replaced holds one, the
+command writes it back if it is the value in use and otherwise refuses,
+changing nothing and naming each setting that would be lost. See :doc:`cli`.
 
 ``load_config`` goes further and suggests the field you probably meant:
 
@@ -320,12 +323,22 @@ password. ``FlexibleCredentialManager`` -- the fallback used when neither
 when ``GITHUB_ACTIONS`` is ``"true"``. A stored SSH credential goes to one
 host and no other: if it sets ``SSH_HOST``, that host must be the one being
 connected to; if it does not, ``cluster_host`` must have come from a source
-you chose (see the warning above). The HuggingFace backend reads
+you chose (see the warning above). ``SSH_HOST`` counts only when it is in the
+``.env`` file, beside the secret it vouches for: an ``SSH_HOST`` exported in
+the shell names no host, so a password from the environment goes only to a
+``cluster_host`` you chose. The HuggingFace backend reads
 ``HF_TOKEN`` directly as well, and honours ``HF_HOME`` when locating the token
 that ``hf auth login`` cached. The key-setup helper in ``auth_fallbacks`` has
-its own list: ``CLUSTRIX_PASSWORD_<HOST>``, ``CLUSTER_PASSWORD_<HOST>``,
-``<HOST>_PASSWORD``, ``CLUSTRIX_DEFAULT_PASSWORD`` and ``CLUSTER_PASSWORD``,
-with the host name upper-cased and its dots turned into underscores. All of
+its own list (``credential_release.HOST_NAMED_PASSWORD_VARIABLES`` and
+``HOSTLESS_PASSWORD_VARIABLES``): ``CLUSTRIX_PASSWORD_<HOST>`` and
+``CLUSTER_PASSWORD_<HOST>``, with the host name upper-cased and its dots
+turned into underscores, for that host only; and ``CLUSTRIX_DEFAULT_PASSWORD``
+and ``CLUSTER_PASSWORD``, which name no host and so are used only for a
+``cluster_host`` you chose. A host name containing anything but letters,
+digits, ``.`` and ``-`` names no variable, since ``hpc_example_edu`` and
+``hpc.example.edu`` would spell the same one. There is no ``<HOST>_PASSWORD``
+form: a suffix cannot tell a host from any other ``*_PASSWORD`` variable, and
+a file naming the host ``db`` would have received ``DB_PASSWORD``. All of
 these hand a credential to the authentication path; none of them writes to
 ``ClusterConfig``.
 
@@ -362,6 +375,12 @@ to write them anyway. Which fields count as secret is derived from field
 credential field is covered automatically. ``environment_variables`` is
 filtered entry by entry with the same test.
 
+A save writes only the settings whose value differs from ``ClusterConfig()``'s
+(``config.without_defaults``), so a default that changes in a later release is
+not kept in the file as somebody's choice. ``default_cores`` is the exception
+in one direction: it is written when it was set, even to ``4``, and left out
+when it was not, whatever it holds.
+
 
 Choosing a backend
 ------------------
@@ -380,15 +399,16 @@ Choosing a backend
        that names the supported set. The default runs on this machine. A
        ``cluster_host`` given without a ``cluster_type`` -- in
        ``configure()``, a ``ClusterConfig`` or a file -- is refused, because
-       the host would be ignored: say ``ssh`` or ``slurm``. An ``ssh`` or ``slurm`` configuration
-       with no host still runs locally -- see :ref:`execution-model`. PBS,
+       the host would be ignored: say ``ssh`` or ``slurm``. An ``ssh`` or
+       ``slurm`` configuration with no host raises ``ValueError`` when a
+       decorated function is called -- see :ref:`execution-model`. PBS,
        SGE, Kubernetes and the cloud VM providers are not supported; see :ref:`removed-backends`. This is a
        *configuration* setting and not a ``@cluster`` keyword: passing
        ``@cluster(cluster_type=...)`` warns and has no effect.
    * - ``cluster_host``
      - ``None``
-     - The SSH host. **Its absence is what makes execution local** for every
-       backend except ``huggingface``.
+     - The SSH host. Required by ``ssh`` and ``slurm``; refused with
+       ``local``; not used by ``huggingface``.
    * - ``cluster_port``
      - ``22``
      - Port passed to paramiko.
@@ -462,9 +482,14 @@ Settings an untrusted configuration may not make
 
 Clustrix already refuses to hand a stored credential to a ``cluster_host``
 that came from somewhere nobody chose -- a ``./clustrix.yml`` that arrived
-with a ``git clone``, or a directory ``$CLUSTRIX_CONFIG_DIR`` was pointed
-at. The settings below aim a secret or choose code that runs just as
-directly, so they follow the same rule:
+with a ``git clone``, a directory ``$CLUSTRIX_CONFIG_DIR`` was pointed at,
+or a notebook-widget profile whose store does not record where it came from
+(``config.UNTRUSTED_CONFIG_SOURCES``). The settings below aim a secret or
+choose code that runs just as directly, so they follow the same rule. The
+removed ones are listed in ``config.HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
+``CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`` and
+``WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``; the warning begins
+``Ignoring <names> from the <source> configuration``.
 
 ``ssh_host_key_policy``
    ``"auto_add"`` turns host key verification off. That is what stops a
@@ -509,6 +534,13 @@ wrote it -- the backend, partitions and resources, timeouts,
 among them (a GPU flavor still needs ``hf_allow_gpu_flavors``) -- while the
 credential rules above still decide whether anything stored is sent to the
 host it names.
+
+``ssh_host_key_policy`` and ``hf_image`` are never applied from a notebook
+profile at all (``profile_manager.NOT_APPLIED_FROM_A_PROFILE``). The widget's
+*Test connection*, *Run test job*, *Save* and *Apply*, and
+``%clustrix config <profile>``, rebuild a configuration from a profile; the
+rebuild keeps an untrusted profile's source, so what it may not set stays
+refused.
 
 In every case the fix is the same as for a refused credential: move the
 setting into ``~/.clustrix/config.yml``, pass it to ``configure()``, or name
@@ -663,6 +695,8 @@ Execution behaviour
      - Return an ``AsyncJobResult`` immediately instead of blocking. Locally
        a loop is divided as in a direct call; on a cluster, loop
        division and automatic input staging do not apply to such a call.
+       The job runs under a copy of the configuration taken at submission,
+       and a ``huggingface`` one runs on HuggingFace Jobs.
    * - ``job_poll_interval``
      - ``30``
      - The **longest** wait, in seconds, between checks for a job's result.
@@ -841,8 +875,9 @@ Field                         Status
                               ``default_partition`` on SLURM.
 ``hf_hardware``               Read only as a fallback for ``hf_flavor``.
                               Set ``hf_flavor``.
-``venv_info``                 Runtime scratch space, written by clustrix
-                              during a submission. Do not set it yourself.
+``venv_info``                 Neither read nor written. A submission passes
+                              the environments it built to the job-script
+                              generator as an argument instead.
 ============================  ===========================================
 
 One field is read by code but is **not** a dataclass field:

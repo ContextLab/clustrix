@@ -10,7 +10,7 @@ This directory contains essential utility scripts for development and maintenanc
 **Purpose**: The checks of `pre_push_check.py`, changing no file  
 **Usage**: `python scripts/check_quality.py`  
 **Features**: 
-- Calls `pre_push_check.py --check --coverage`: black in check-only mode, then flake8, mypy and pytest once each
+- Calls `pre_push_check.py --check --coverage`: black in check-only mode, then flake8, mypy, `check_claude_md.py` and pytest once each
 - Writes `coverage.json` and prints the total
 - Not run by CI
 
@@ -20,9 +20,18 @@ This directory contains essential utility scripts for development and maintenanc
 **Features**:
 - Formats `clustrix/ tests/ scripts/` with black, repeating until `black --check` is clean (at most 5 passes); `--check` only checks
 - Fails if black changed anything, so the reformatted files get committed before the push
-- Runs flake8, mypy and `pytest tests/ -m "not real_world" --ignore=tests/real_world` once each; a failure is not retried
+- Runs flake8, mypy, `check_claude_md.py` and `pytest tests/ -m "not real_world" --ignore=tests/real_world` once each; a failure is not retried
 - `--coverage` writes `coverage.json` and prints the total
 - **CRITICAL**: Run before every push to avoid CI failures
+
+#### `check_claude_md.py`
+**Purpose**: Checks that the claims `CLAUDE.md` makes about the tree still hold (#125)  
+**Usage**: `python scripts/check_claude_md.py [--claude-md PATH] [--root DIR]`  
+**Features**:
+- The backend table matches `SUPPORTED_CLUSTER_TYPES`; no "Not supported" backend is supported
+- Paths and `module.attribute` names in backticks exist; in a sentence saying something is gone ("Deleted, do not document", "There is no", "Also absent") they do not
+- The test-module and mock-pattern counts match the commands `CLAUDE.md` gives, and the matching files are the ones it names
+- Run by `pre_push_check.py` and by CI's `docs-test` job; tested in `tests/unit/test_check_claude_md.py`
 
 #### `auto_format_and_check.py`
 **Purpose**: Automated formatting with Git commit integration  

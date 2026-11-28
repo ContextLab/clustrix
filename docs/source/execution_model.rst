@@ -157,6 +157,17 @@ development behaviour, not a failure. ``cluster_type="local"`` cannot be
 given a ``cluster_host``: ``configure()``, ``ClusterConfig(...)`` and a
 configuration file refuse the pair, so a local call always takes rule 2.
 
+Before these rules, ``_refuse_a_backend_with_no_host`` checks the other
+direction: a call with ``cluster_type="ssh"`` or ``"slurm"`` and no
+``cluster_host`` raises rather than taking rule 2:
+
+.. code-block:: text
+
+   ValueError: cluster_type='slurm' is configured with no cluster_host, so
+   there is nowhere to send the job. Set cluster_host
+   (configure(cluster_host=...)), or configure(cluster_type='local') to run
+   on this machine.
+
 Local execution then splits again:
 
 * ``auto_parallel`` off (or ``parallel=False``) -> ``func(*args, **kwargs)``,
@@ -174,9 +185,15 @@ Local execution then splits again:
 
 With ``async_submit=True`` the same happens on a thread of a shared pool and
 the call returns a handle at once; ``handle.get_result()`` waits for it.
-The pool is shared by the whole process, but each job runs under the
-configuration that was live when it was submitted, so a ``load_config`` or
-``configure`` between two async calls applies to the second.
+The pool is shared by the whole process, but each job runs under a copy of
+the configuration taken when it was submitted (``copy.deepcopy`` in
+``submit_job_async``), so a ``load_config`` or ``configure`` between two
+async calls applies to the second, and one made while a job waits in the
+queue does not change where that job runs. An async ``huggingface`` call
+runs on HuggingFace Jobs, as a direct one does: having no ``cluster_host``
+does not make it local. With ``cleanup_on_success`` (the default) the pool
+forgets a job once it has finished, so its result is not held for the life
+of the process.
 
 Serialization
 -------------
@@ -587,10 +604,12 @@ and ``_create_ssh_script``. Anything else raises
        module_loads=["python/3.9"],
        environment_variables={"OMP_NUM_THREADS": "4"},
    )
-   # A submission records the environments it built before it writes the
-   # script; without them create_job_script raises.
+   # A submission passes the environments it built to the script
+   # generator; without them create_job_script raises. They are an
+   # argument, not a field of the shared configuration, so two submissions
+   # at once cannot write each other's.
    env = "/home/me/.clustrix/jobs/envs/py312_0123456789ab"
-   cfg.venv_info = {
+   venv_info = {
        "venv1_path": env + "/venv1_serialization",
        "venv2_path": env + "/venv2_execution",
    }
@@ -599,6 +618,7 @@ and ``_create_ssh_script``. Anything else raises
        {"cores": 8, "memory": "16GB", "time": "02:00:00"},
        "/home/me/.clustrix/jobs/job_1",
        cfg,
+       venv_info=venv_info,
    )
    print("\n".join(script.splitlines()[:7]))
 
@@ -614,10 +634,11 @@ Real output:
    #SBATCH --mem=16G
    #SBATCH --time=02:00:00
 
-After the directives come, in order: the ``module load`` lines (each stops
-the job if it fails), the ``export`` lines, ``cd`` to the job directory, the
-line that reads the result-signing key, and the three programs of
-:ref:`two-venv`.
+After the directives come, in order: the ``EXIT`` trap that writes
+``job.exit`` when the script ends, the line that takes the result-signing key
+off the disk, the ``module load`` lines (each stops the job if it fails), the
+``export`` lines, the pre-execution commands, ``cd`` to the job directory,
+and the three programs of :ref:`two-venv`.
 
 ``--job-name`` is ``clustrix`` here only because ``create_job_script`` was
 called directly, with no function. A job submitted through ``@cluster`` is
@@ -657,11 +678,19 @@ The refusal reads:
    would run as a command. Allowed characters are letters, digits and
    . _ : / = + , @ % -
 
-The job script also exports ``CLUSTRIX_RESULT_KEY`` from the 0600 key file
-rather than baking it into ``job.sh``, which is world-readable on some shared
-filesystems. The first thing each Python stage does is ``os.environ.pop`` that
-variable, so your function -- and everything it imports -- never sees the
-secret it would need to forge a result.
+The result-signing key is not written into ``job.sh``, which is
+world-readable on some shared filesystems. It arrives as the 0600 file
+``.clustrix_result_key`` in the job directory, and the first line of the
+script that runs the job (``result_key_capture_line``) reads it into a shell
+variable that is not exported and deletes the file; if the file cannot be
+deleted the job stops. The module loads, the pre-execution commands and the
+first two stages therefore run with no key in their environment or on disk.
+Only stage 3 signs: after stage 2's process has exited, the script hands it
+the key on file descriptor 3 (``exec 3<<<"$_clustrix_key"``), and it signs
+``result.pkl`` -- or, when an earlier stage failed, the ``error.pkl`` that
+stage left. Stage 3 runs whether or not the earlier stages succeeded, and the
+script ends with the failed stage's exit status. What this leaves open is in
+:doc:`limitations`.
 
 
 Polling, verification, and the result
@@ -673,8 +702,12 @@ and each later wait is 1.5 times the one before, up to ``job_poll_interval``
 (default 30), which is the ceiling rather than the interval. A short job
 therefore returns within a second or two of finishing.
 
-* **SLURM** -- ``squeue -j <id> -h -o %T``, with a file-based fallback because
-  completed jobs leave the queue.
+* **SLURM** -- ``squeue -j <id> -h -o %T`` while the job is queued or
+  running. Once it has left the queue, the verdict comes from ``job.exit``,
+  which the job script's ``EXIT`` trap writes last, read over the executor's
+  own connection and judged as for SSH below. A job that never wrote
+  ``job.exit`` is looked up with ``sacct``; with no answer there its status
+  is ``unknown``.
 * **SSH** -- the job script runs under a wrapper that writes its exit status
   to ``job.exit`` after everything else. One remote command reads
   ``job.exit``, or else asks whether the wrapper process is still alive. Exit

@@ -275,6 +275,31 @@ write its own output to a durable location -- a file on the cluster, a
 database -- and return only a path or a summary.
 
 
+What keeping the signing key from the function does not cover
+-------------------------------------------------------------
+
+On ``ssh`` and ``slurm`` the job script reads the per-job key into a shell
+variable that is not exported, deletes the key file, and hands the key only
+to the stage-3 signer after the function's process has exited (see
+:ref:`execution-model`). Two cases remain:
+
+* **The key is in the job script's shell while the function runs.** The
+  function runs as a child of that ``bash``, under the same account. On a
+  Linux host where ``/proc/sys/kernel/yama/ptrace_scope`` is ``0``, a process
+  may attach to (or read the memory of) any other process of the same user,
+  its parent included, so code the function runs can read the key out of the
+  parent shell and sign a forged result. With ``ptrace_scope`` ``1`` or
+  higher a process may attach only to its own descendants, which the parent
+  shell is not. Clustrix does not check or change this setting.
+* **A requeued SLURM job has no key.** The first run deleted the key file,
+  so when SLURM runs the script again (after a preemption or a node failure,
+  for example) the second run reads no key, stage 3 writes no
+  ``result.pkl.hmac``, and the submitting machine refuses the result as
+  unsigned (``PayloadAuthenticationError``). Clustrix does not pass
+  ``--requeue`` or ``--no-requeue``, so whether a job can be requeued is the
+  cluster's default.
+
+
 Backends that are not supported
 -------------------------------
 
@@ -358,6 +383,9 @@ Smaller sharp edges
 * ``cluster_type="local"`` **cannot have a** ``cluster_host``. The pair is
   refused by ``configure()``, ``ClusterConfig(...)`` and a configuration
   file; a widget profile set to local does not keep the host.
+* ``cluster_type="ssh"`` **or** ``"slurm"`` **with no** ``cluster_host``
+  **raises** ``ValueError`` when a decorated function is called; it does not
+  run on this machine instead.
 * **Unknown** ``@cluster`` **keywords are warned about, not rejected.** The
   warning goes to the ``clustrix.decorator`` logger on every call, so a typo in
   a keyword name is easy to miss if nothing is watching that logger. This is

@@ -234,6 +234,12 @@ jobs:
     - name: Check documentation for nested inline markup
       run: python scripts/check_docs_markup.py docs/build/html
 
+    # CLAUDE.md is the agents' map of the tree; this fails when a name it
+    # lists is gone, a thing it calls deleted is back, or its test-module
+    # counts no longer match the commands it gives (#125).
+    - name: Check CLAUDE.md's claims against the tree
+      run: python scripts/check_claude_md.py
+
     # The notebooks are the tutorials under docs/source/tutorials/. Their code
     # cells are executed (or, for the ones that need a cluster, statically
     # checked) by scripts/check_docs_examples.py in the `test` job, and their

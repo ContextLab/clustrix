@@ -158,7 +158,9 @@ trigger it.
        change made in a worker would be lost. Create it inside the function
        and return it``
    * - The global ``random`` or ``numpy.random`` generator, **including
-       seeding it** in each iteration
+       seeding it** in each iteration, and torch's process-wide generator
+       (``torch.rand``, ``randn``, ``randint``, ``manual_seed``, ... called
+       without ``generator=``)
      - ``random.seed() uses a random generator shared by the whole process, so
        what it returns and what it leaves behind depend on the order of the
        iterations; create one per iteration instead, e.g. rng =
@@ -167,10 +169,17 @@ trigger it.
        the code after it, assigns
      - ``a function defined before the loop reads total, which is assigned
        again in or after the loop; it would go on seeing the old value``
-   * - A write the loop's own ``try`` or ``with`` depends on:
+   * - Inside the loop's own ``try`` or ``with``, any write to a collector
+       other than ``acc.append(v)``, ``acc.appendleft(v)`` and ``acc[k] = v``:
        ``counts[k] += 1`` under ``except KeyError``, ``seen.remove(x)`` under
-       ``contextlib.suppress``. (``out.append(x)`` and ``out[k] = v`` inside
-       ``try`` or ``with`` are fine.)
+       ``contextlib.suppress``, and ``extend``, ``add``, ``update``,
+       ``insert`` or ``total += v``, each of which can raise for an argument
+       of the wrong kind. The three that are postponed are postponed only on
+       an exact ``list`` or ``collections.deque`` (``append``,
+       ``appendleft``) or ``dict`` (``acc[k] = v``, its key hashed when the
+       write is logged, inside the handler); that is checked before any
+       piece runs, and on any other type, a subclass included, the loop runs
+       in order.
      - ``counts is changed inside try or with by something that can raise,
        and whether it raises decides what the loop does next; a split would
        make the change after the loop``
@@ -212,7 +221,7 @@ Where the pieces run
 
    * - Backend
      - What happens
-   * - No ``cluster_host`` (local)
+   * - ``local`` (no ``cluster_host``)
      - The loop is divided among ``cores`` worker processes on this machine.
        ``cores=-1`` means every CPU available to the process
        (``SLURM_CPUS_PER_TASK`` is honoured, then the CPU affinity mask), and
@@ -372,11 +381,13 @@ Mutation
    own module is not.
 
 Hidden randomness
-   The state of the global ``random`` and NumPy generators is compared around
-   each piece, which catches a helper that draws from them. When NumPy is
-   installed it is imported before the comparison, so a loop that imports it
-   for the first time (``import torch`` does) is not mistaken for one that
-   drew from it.
+   The state of the global ``random`` and NumPy generators, and of torch's
+   CPU generator, is compared around each piece, which catches a helper that
+   draws from them. torch's CUDA generators are not read (that would
+   initialise CUDA); a GPU's random state is listed below. When NumPy or
+   torch is installed it is imported before the comparison, so a loop that
+   imports it for the first time (``import torch`` imports both) is not
+   mistaken for one that drew from it.
 
 Identity
    An object that existed before the loop is not copied into what the loop
@@ -436,8 +447,11 @@ lives anywhere else:
 * a module attribute assigned at run time (``settings.SCALE = 10`` after
   ``import settings``): a worker imports the module afresh and sees the value
   in the file. Pass such values as arguments. Local workers are kept between
-  calls, so they also keep the version of an imported module they first
-  loaded; a module edited and reloaded in the notebook is not reloaded there,
+  calls; each task carries the caller's ``sys.path``, and a worker one of
+  whose imported modules has changed on disk since (a project module, not
+  the standard library or an installed package) hands the task to a freshly
+  started worker, so an edited and reloaded module is the one the loop uses.
+  A change made only in memory is not seen,
 * the iteration order of a set of strings (or of anything else hashed by
   content or address): it depends on the process, as it does between two
   runs of Python. ``list(vocabulary)`` inside the loop and after it can
