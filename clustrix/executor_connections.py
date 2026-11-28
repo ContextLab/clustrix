@@ -69,6 +69,12 @@ def remote_home_directory(run: Callable[[str], str], path: str) -> str:
     return home.rstrip("/")
 
 
+#: How much of a result one pipelined SFTP read may hold at once, and the
+#: size of each request in it (paramiko's own request size).
+_READ_WINDOW_BYTES = 8 * 1024 * 1024
+_SFTP_REQUEST_BYTES = 32768
+
+
 class ConnectionManager:
     """Manages SSH connections for cluster execution."""
 
@@ -402,11 +408,24 @@ class ConnectionManager:
             chunks = []
             received = 0
             with sftp.open(remote_path, "rb") as handle:
-                if size:
-                    # Pipelined reads up to the reported size, already
-                    # checked against the limit: a plain read() is one
-                    # round trip per 32 KB.
-                    handle.prefetch(size)
+                # Up to the reported size (already checked) in pipelined
+                # windows: readv buffers only the window it was asked for,
+                # where prefetch() of the whole file would hold everything
+                # that has arrived and not yet been read.
+                offset = 0
+                while size and offset < size:
+                    span = min(_READ_WINDOW_BYTES, size - offset)
+                    ranges = [
+                        (offset + start, min(_SFTP_REQUEST_BYTES, span - start))
+                        for start in range(0, span, _SFTP_REQUEST_BYTES)
+                    ]
+                    for chunk in handle.readv(ranges):
+                        received += len(chunk)
+                        chunks.append(chunk)
+                    offset += span
+                # Past the reported size: a file that grew, or a size that
+                # was not true (a device reports 0). Read on, counting.
+                handle.seek(offset)
                 while True:
                     chunk = handle.read(min(1 << 20, max_bytes + 1 - received))
                     if not chunk:

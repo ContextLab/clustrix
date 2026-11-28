@@ -58,7 +58,8 @@ def connection(tmp_path):
 
 def test_a_result_within_the_limit_is_read_exactly(connection):
     manager, root = connection
-    payload = os.urandom(3 * 1024 * 1024 + 17)
+    # Two and a half of the 8 MB windows a read holds at once.
+    payload = os.urandom(20 * 1024 * 1024 + 17)
     (root / "result.pkl").write_bytes(payload)
 
     read = manager.read_remote_file(str(root / "result.pkl"), len(payload), "it")
@@ -116,7 +117,8 @@ def test_a_huggingface_result_within_the_limit_is_decoded():
     payload = dill.dumps(list(range(1000)))
     manager = HFJobsManager(ClusterConfig(max_result_bytes=len(payload)))
 
-    lines = manager._bounded_logs(["hello", *_block(payload, key)], "job-1")
+    lines, tail = manager._bounded_logs(["hello", *_block(payload, key)], "job-1")
+    assert tail == ["hello"]
 
     assert manager._decode_between(lines, RESULT_BEGIN, RESULT_END, key) == list(
         range(1000)
@@ -133,17 +135,46 @@ def test_a_huggingface_result_over_the_limit_is_refused_before_decoding():
 
 
 def test_a_huggingface_log_that_never_ends_is_refused_while_it_is_read():
-    """The log is read line by line from the API; an endless one is stopped."""
+    """The log is read line by line from the API; an endless block is stopped."""
     manager = HFJobsManager(ClusterConfig(max_result_bytes=3_000))
     produced = []
 
     def endless():
+        yield RESULT_BEGIN
         while True:
             produced.append(1)
-            yield "A" * 100
+            yield "A" * 76
 
     with pytest.raises(ResultTooLargeError, match="job-2's log"):
         manager._bounded_logs(endless(), "job-2")
 
-    # 2 x the encoded size of a 3,000-byte result is 8,008 characters.
-    assert len(produced) == 81, len(produced)
+    # Four times the base64 size of a 3,000-byte result, counted in memory.
+    bound = 4 * (3_000 // 3 + 1) * 4
+    per_line = sys.getsizeof("A" * 76)
+    assert len(produced) <= bound // per_line + 1, len(produced)
+
+
+def test_printed_output_outside_the_blocks_is_not_held():
+    """A function may print without limit; only the last lines are kept."""
+    manager = HFJobsManager(ClusterConfig(max_result_bytes=3_000))
+    printed = (f"line {i} " + "x" * 200 for i in range(100_000))
+
+    kept, tail = manager._bounded_logs(printed, "job-3")
+
+    assert kept == []
+    assert len(tail) == 30 and tail[-1].startswith("line 99999 ")
+
+
+def test_an_oversized_decoy_block_does_not_hide_the_verified_one():
+    """Log lines are not authenticated: the function can print a block."""
+    key = "k" * 64
+    genuine = dill.dumps("the real result")
+    manager = HFJobsManager(ClusterConfig(max_result_bytes=len(genuine) + 10))
+    decoy = [RESULT_BEGIN, "0" * 64, "A" * 4000, RESULT_END]
+
+    lines = decoy + _block(genuine, key)
+
+    assert (
+        manager._decode_between(lines, RESULT_BEGIN, RESULT_END, key)
+        == "the real result"
+    )
