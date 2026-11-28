@@ -133,8 +133,9 @@ def _colab_password(
         return None
 
     named = [
-        environment_password_variable(template, target.hostname)
+        name
         for template in HOST_NAMED_PASSWORD_VARIABLES
+        if (name := environment_password_variable(template, target.hostname))
     ]
     for key in named:
         try:

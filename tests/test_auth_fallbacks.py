@@ -266,20 +266,33 @@ class TestThePasswordInTheEnvironment:
         assert _read_result(result_path)["password"] == "from-the-environment"
         assert PROMPT not in completed.stdout
 
-    @pytest.mark.parametrize(
-        "variable",
-        ["CLUSTER_PASSWORD_CLUSTER_EXAMPLE_COM", "CLUSTER_EXAMPLE_COM_PASSWORD"],
-    )
-    def test_the_other_host_named_spellings_work_too(self, tmp_path, variable):
+    def test_the_other_host_named_spelling_works_too(self, tmp_path):
         result_path = tmp_path / "result.json"
 
         _run_as_a_script(
             _probe_argv(result_path),
             "",
-            _child_env(**{variable: "from-the-environment"}),
+            _child_env(CLUSTER_PASSWORD_CLUSTER_EXAMPLE_COM="from-the-environment"),
         )
 
         assert _read_result(result_path)["password"] == "from-the-environment"
+
+    def test_the_host_suffix_spelling_is_not_used(self, tmp_path):
+        """``<HOST>_PASSWORD`` was parametrized into the test above as working.
+
+        It was removed (finding S3): a suffix cannot tell a host from any
+        other ``*_PASSWORD`` variable, so ``cluster_host: ssh`` received
+        ``SSH_PASSWORD`` and ``db`` the user's ``DB_PASSWORD``.
+        """
+        result_path = tmp_path / "result.json"
+
+        _run_as_a_script(
+            _probe_argv(result_path),
+            "",
+            _child_env(CLUSTER_EXAMPLE_COM_PASSWORD="from-the-environment"),
+        )
+
+        assert _read_result(result_path)["password"] is None
 
     def test_a_variable_naming_another_host_is_not_used(self, tmp_path):
         result_path = tmp_path / "result.json"

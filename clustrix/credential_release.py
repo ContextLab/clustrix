@@ -154,6 +154,7 @@ there is still exactly one definition of "same host".
 
 import logging
 import os
+import re
 import sys
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Mapping, Optional, Sequence
@@ -185,11 +186,21 @@ RELEASE_SOURCES = (
 #: ``CLUSTRIX_PASSWORD_HPC_EXAMPLE_EDU`` is the user saying which host may
 #: have that password, exactly as ``SSH_HOST`` in the credential file is, so
 #: these are rule 1 and are released to the host they name.
+#:
+#: Only prefixes. ``{host}_PASSWORD`` was here, and a suffix template cannot
+#: tell a host from any other ``*_PASSWORD`` variable: ``cluster_host: ssh``
+#: mapped onto ``SSH_PASSWORD``, ``cluster`` onto the hostless
+#: ``CLUSTER_PASSWORD``, ``clustrix.default`` onto
+#: ``CLUSTRIX_DEFAULT_PASSWORD`` and ``db`` onto the user's ``DB_PASSWORD``,
+#: each released as though the user had named that host (finding S3).
 HOST_NAMED_PASSWORD_VARIABLES = (
     "CLUSTRIX_PASSWORD_{host}",
     "CLUSTER_PASSWORD_{host}",
-    "{host}_PASSWORD",
 )
+
+#: Hostnames whose variable spelling is one-to-one: with ``_`` allowed,
+#: ``hpc_example_edu`` and ``hpc.example.edu`` named the same variable.
+_HOST_WITH_ONE_VARIABLE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
 
 #: The variables that name **no host**, and so are rule 2: only for a
 #: ``cluster_host`` the user chose. These are route 9. ``get_cluster_password``
@@ -1014,8 +1025,15 @@ def environment_password_variable(template: str, hostname: object) -> str:
 
     One definition, because the gate and any caller listing what a user
     might set must agree on the spelling exactly.
+
+    ``""`` -- no variable -- for a hostname whose spelling would not
+    identify it: one containing ``_`` (or anything else outside letters,
+    digits, ``.`` and ``-``) maps onto the same name as a different host.
     """
-    return template.format(host=normalize_hostname(hostname).upper().replace(".", "_"))
+    host = normalize_hostname(hostname)
+    if not _HOST_WITH_ONE_VARIABLE_NAME.fullmatch(host):
+        return ""
+    return template.format(host=host.upper().replace(".", "_"))
 
 
 def _release_fallback_environment(
@@ -1037,7 +1055,7 @@ def _release_fallback_environment(
     """
     for template in HOST_NAMED_PASSWORD_VARIABLES:
         name = environment_password_variable(template, target.hostname)
-        password = os.environ.get(name)
+        password = os.environ.get(name) if name else None
         if password:
             return CredentialRelease(
                 target=target, method="fallback-environment", password=password
@@ -1048,14 +1066,21 @@ def _release_fallback_environment(
             continue
         refusal = hostless_secret_refusal(target, config)
         if refusal:
+            named = environment_password_variable(
+                HOST_NAMED_PASSWORD_VARIABLES[0], target.hostname
+            )
+            remedy = (
+                f"To name this host, set {named} instead."
+                if named
+                else "This hostname has no host-named variable, because its "
+                "spelling would also name another host."
+            )
             return CredentialRelease(
                 target=target,
                 refusal=(
                     f"${name} was not offered: {refusal}. The variable names "
                     f"no host, so it is only used for a cluster_host you "
-                    f"chose. To name this host, set "
-                    f"{environment_password_variable(HOST_NAMED_PASSWORD_VARIABLES[0], target.hostname)}"
-                    f" instead."
+                    f"chose. {remedy}"
                 ),
             )
         return CredentialRelease(
