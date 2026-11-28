@@ -235,3 +235,85 @@ def test_python_and_an_explicit_file_keep_them(tmp_path):
         assert getattr(loaded, name) == value, name
     for marker in MARKERS:
         assert marker in _scripts(loaded), marker
+
+
+# -- remote_work_dir ---------------------------------------------------------
+#
+# The build checks that ``tools/`` and ``envs/`` are this account's own and
+# private (S4), but not their parents, nor the job directories beside them,
+# so a work directory under someone else's writable directory is not made
+# safe by that check. An untrusted source may name a directory under the
+# cluster account's home, and nothing else.
+
+DEFAULT_WORK_DIR = "~/.clustrix/jobs"
+
+
+@pytest.mark.parametrize(
+    "chosen",
+    [
+        "/tmp/shared-scratch/clustrix",
+        "/scratch/someone-else/clustrix",
+        "~/../someone-else/clustrix",
+        "~/a/../../someone-else",
+        "~other-user/clustrix",
+        "$HOME/../someone-else",
+    ],
+)
+@pytest.mark.parametrize("source", sorted(UNTRUSTED_CONFIG_SOURCES))
+def test_an_untrusted_work_dir_outside_the_home_is_reset(source, chosen):
+    with pytest.warns(UserWarning, match="remote_work_dir") as caught:
+        config = ClusterConfig.from_file_content(
+            dict(
+                cluster_type="slurm",
+                cluster_host="cluster.example.org",
+                remote_work_dir=chosen,
+            ),
+            source,
+        )
+    print("warnings:", [str(w.message) for w in caught])
+    assert config.remote_work_dir == DEFAULT_WORK_DIR
+    # The job still runs, in the default work directory (as the executor
+    # resolves it on the cluster).
+    script = create_job_script(
+        "slurm",
+        dict(JOB_CONFIG),
+        "/home/u/.clustrix/jobs/job_1",
+        config,
+        venv_info=ENVIRONMENT,
+    )
+    assert chosen not in script
+
+
+def test_a_url_config_with_a_home_work_dir_keeps_it(tmp_path, monkeypatch):
+    """The tutorials' shape: an untrusted file naming ``~/clustrix-tutorial``."""
+    project = tmp_path / "cloned-repository"
+    project.mkdir()
+    (project / "clustrix.yml").write_text(
+        "cluster_type: slurm\ncluster_host: cluster.example.org\n"
+        "remote_work_dir: ~/clustrix-tutorial\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(project)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        config_module._load_default_config()
+    messages = [str(w.message) for w in caught]
+    assert not any("remote_work_dir" in m for m in messages), messages
+    config = get_config()
+    assert get_config_source(config) == CONFIG_SOURCE_WORKING_DIRECTORY
+    assert config.remote_work_dir == "~/clustrix-tutorial"
+
+
+@pytest.mark.parametrize("source", sorted(TRUSTED_CONFIG_SOURCES))
+def test_a_trusted_source_may_name_any_work_dir(source):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        config = ClusterConfig.from_file_content(
+            dict(
+                cluster_type="slurm",
+                cluster_host="cluster.example.org",
+                remote_work_dir="/scratch/me/clustrix",
+            ),
+            source,
+        )
+    assert config.remote_work_dir == "/scratch/me/clustrix"

@@ -494,6 +494,23 @@ directly, so they follow the same rule:
    ``hf_username``, ``hf_data_repo``, ``hf_allow_gpu_flavors``) are removed
    the same way.
 
+``remote_work_dir``
+   Job directories, the downloaded uv and Python (``tools/``) and both
+   environments (``envs/``) live under it. The build refuses a ``tools/`` or
+   ``envs/`` that is not your own and private, but under a directory other
+   users can write to they could still replace a job script before it runs.
+   From an untrusted configuration a path under your home on the cluster
+   (``~/`` followed by plain path components, no ``..``) is kept; anything
+   else is reset to ``~/.clustrix/jobs`` with a warning, and the job runs
+   there.
+
+A setting not named in this section is used as an untrusted configuration
+wrote it -- the backend, partitions and resources, timeouts,
+``replicate_local_environment``, ``excluded_packages`` and ``hf_flavor``
+among them (a GPU flavor still needs ``hf_allow_gpu_flavors``) -- while the
+credential rules above still decide whether anything stored is sent to the
+host it names.
+
 In every case the fix is the same as for a refused credential: move the
 setting into ``~/.clustrix/config.yml``, pass it to ``configure()``, or name
 the file yourself with ``load_config(path)``.
