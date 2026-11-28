@@ -1,15 +1,21 @@
 import click
 import getpass
+from dataclasses import asdict
 from pathlib import Path
+
+import yaml
 
 from .config import (
     ConfigFileError,
     _read_config_bundle,
+    config_document,
     configure,
     default_config_file,
     default_cores_were_given,
     load_config,
-    save_config,
+    parse_config_file,
+    withheld_settings,
+    save_config_document,
     get_config,
     ClusterConfig,
     SUPPORTED_CLUSTER_TYPES,
@@ -54,8 +60,14 @@ def _save_configuration(config_file=None) -> Path:
     it is the per-user configuration file, which is what makes
     ``clustrix config --cluster-host ...`` followed by ``clustrix status``
     work at all -- each is a separate process, and until this existed the
-    first one changed nothing but its own memory. Secrets are left out and
-    the file is owner-only: both are ``ClusterConfig.save_to_file``'s rules.
+    first one changed nothing but its own memory. The document is
+    ``config_document``'s, so secrets are left out and the file is
+    owner-only, as ``ClusterConfig.save_to_file`` writes it.
+
+    A file being replaced can hold what a save never writes: a hand-written
+    password or ``environment_variables``. Those are kept when they are what
+    the configuration in use holds, and otherwise the save is refused --
+    replacing the file would drop them without a word.
     """
     if config_file is not None:
         destination = Path(config_file).expanduser()
@@ -68,13 +80,49 @@ def _save_configuration(config_file=None) -> Path:
                 f"was changed. Move that file aside, or name another one "
                 f"with --config-file and load it with 'clustrix load'."
             )
+    live = get_config()
+    kept = _withheld_settings_in(destination)
+    held = withheld_settings(asdict(live))
+    if kept != held:
+        _refuse_to_lose_withheld_settings(destination, kept, held)
+    # Equal, so these are both what the file already said and what is in
+    # use: putting them back is no new disclosure.
+    document = {**config_document(live), **kept}
     try:
-        save_config(str(destination))
+        save_config_document(destination, document)
     except OSError as exc:
         raise click.ClickException(
             f"Could not write {destination}: {exc}. Nothing was saved."
         ) from exc
     return destination
+
+
+def _withheld_settings_in(path: Path) -> dict:
+    """The credentials and variables ``path`` already holds, if any."""
+    if not path.is_file():
+        return {}
+    try:
+        content = parse_config_file(path)
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+    return withheld_settings(content) if isinstance(content, dict) else {}
+
+
+def _refuse_to_lose_withheld_settings(destination: Path, kept: dict, held: dict):
+    """A save cannot write these, so replacing the file would lose them."""
+    unwritten = sorted(k for k in held if kept.get(k) != held[k])
+    removed = sorted(k for k in kept if k not in held)
+    losses = []
+    if unwritten:
+        losses.append(f"leave out the {', '.join(unwritten)} now in use")
+    if removed:
+        losses.append(f"remove the {', '.join(removed)} it holds")
+    raise click.ClickException(
+        f"Saving to {destination} would {' and '.join(losses)}: passwords, "
+        f"tokens and environment_variables are never written by a save. "
+        f"Nothing was changed. Edit {destination} by hand instead (a "
+        f"password can also come from password_env_var)."
+    )
 
 
 @cli.command()

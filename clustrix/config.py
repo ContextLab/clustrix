@@ -452,13 +452,8 @@ class ClusterConfig:
         every level clustrix makes -- the same rule, and the same function,
         as the configuration directory itself.
         """
-        # Imported here: profile_manager imports this module.
-        from .profile_manager import _mkdir_private
-
-        destination = Path(config_path).expanduser()
-        _mkdir_private(destination.parent)
-        write_config_file_securely(
-            destination,
+        save_config_document(
+            Path(config_path).expanduser(),
             config_document(self, include_secrets=include_secrets),
         )
 
@@ -475,11 +470,7 @@ class ClusterConfig:
         if not config_path_obj.exists():
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
-        with open(config_path_obj, "r") as f:
-            if config_path_obj.suffix.lower() in [".yml", ".yaml"]:
-                config_data = yaml.safe_load(f)
-            else:
-                config_data = json.load(f)
+        config_data = parse_config_file(config_path_obj)
 
         return cls.from_file_content(
             config_data, CONFIG_SOURCE_EXPLICIT_FILE, origin=str(config_path_obj)
@@ -1246,6 +1237,39 @@ def without_cores_nobody_gave(config_data: Mapping[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in config_data.items() if type(v) is not _CoresNotGiven}
 
 
+def without_defaults(config_data: Mapping[str, Any]) -> Dict[str, Any]:
+    """``config_data`` less every setting that holds its ``ClusterConfig`` default.
+
+    What a file holds is read back as somebody's choice, so a default written
+    into it stays that value even after the default changes. Only
+    ``default_cores`` is judged by who set it rather than by its value: a 4
+    somebody chose is kept, and the 4 nobody chose is dropped (see
+    :func:`without_cores_nobody_gave`).
+    """
+    defaults = asdict(ClusterConfig())
+    return {
+        k: v
+        for k, v in without_cores_nobody_gave(config_data).items()
+        if k == "default_cores" or k not in defaults or v != defaults[k]
+    }
+
+
+def withheld_settings(config_data: Mapping[str, Any]) -> Dict[str, Any]:
+    """The settings in ``config_data`` that a save leaves out of the file.
+
+    Credentials (``SECRET_FIELDS``) and mappings nobody can classify
+    (``UNCLASSIFIABLE_FIELDS``), when they hold something other than their
+    default. A writer replacing an existing file compares this for the file
+    and for the configuration it is about to write, because the difference
+    is what the save would silently lose.
+    """
+    return {
+        k: v
+        for k, v in without_defaults(config_data).items()
+        if k in SECRET_FIELDS or k in UNCLASSIFIABLE_FIELDS
+    }
+
+
 def config_document(config: "ClusterConfig", include_secrets: bool = False) -> dict:
     """The document ``config`` is written to disk as.
 
@@ -1394,6 +1418,15 @@ def _discard(path: Path) -> None:
         os.unlink(path)
     except OSError:
         pass
+
+
+def save_config_document(destination: Path, document: dict) -> None:
+    """Write ``document`` to ``destination``, making a private directory for it."""
+    # Imported here: profile_manager imports this module.
+    from .profile_manager import _mkdir_private
+
+    _mkdir_private(destination.parent)
+    write_config_file_securely(destination, document)
 
 
 def write_config_file_securely(config_path_obj: Path, config_data: dict) -> None:
@@ -2324,6 +2357,14 @@ def _load_config_locked(
     return _load_config_file(config_path, file_source)
 
 
+def parse_config_file(path: Path) -> Any:
+    """The parsed content of a YAML (``.yml``/``.yaml``) or JSON file."""
+    with open(path, "r") as f:
+        if path.suffix.lower() in [".yml", ".yaml"]:
+            return yaml.safe_load(f)
+        return json.load(f)
+
+
 def _load_config_file(config_path: str, file_source: str) -> str:
     """Read ``config_path`` into the live config and return its source.
 
@@ -2345,11 +2386,7 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     if not config_path_obj.exists():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
-    with open(config_path_obj, "r") as f:
-        if config_path_obj.suffix.lower() in [".yml", ".yaml"]:
-            config_data = yaml.safe_load(f)
-        else:
-            config_data = json.load(f)
+    config_data = parse_config_file(config_path_obj)
 
     if not isinstance(config_data, dict):
         raise ValueError(
@@ -2607,11 +2644,7 @@ def _read_config_bundle(path: Path) -> Optional[Tuple[int, List[str]]]:
     except OSError:
         return None
     try:
-        with open(path) as handle:
-            if path.suffix.lower() in (".yml", ".yaml"):
-                parsed = yaml.safe_load(handle)
-            else:
-                parsed = json.load(handle)
+        parsed = parse_config_file(path)
     except Exception:
         return None
     if not isinstance(parsed, dict) or not parsed:

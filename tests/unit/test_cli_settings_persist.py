@@ -307,6 +307,88 @@ def test_status_names_huggingface_without_claiming_a_connection():
     assert "Connected" not in result.stdout and "not checked" in result.stdout
 
 
+def _write_default_config(text):
+    get_config_dir().mkdir(mode=0o700, exist_ok=True)
+    path = get_config_dir() / "config.yml"
+    path.write_text(text)
+    path.chmod(0o600)
+    return path
+
+
+HAND_WRITTEN = (
+    "cluster_type: ssh\n"
+    "cluster_host: box.example.edu\n"
+    "username: researcher\n"
+    "password: hunter2\n"
+    "environment_variables:\n"
+    "  OMP_NUM_THREADS: '4'\n"
+    "  GITHUB_PAT: not-really-a-token\n"
+)
+
+
+def test_changing_one_setting_keeps_the_password_and_variables_in_the_file():
+    """G5: ``clustrix config --memory 16GB`` rewrote a hand-written file
+    and the password and ``environment_variables`` silently vanished --
+    a save never writes them, so they were simply not in the new file."""
+    path = _write_default_config(HAND_WRITTEN)
+
+    result = clustrix("config", "--memory", "16GB")
+
+    assert result.returncode == 0, result.stderr
+    saved = yaml.safe_load(path.read_text())
+    print(saved)
+    assert saved["default_memory"] == "16GB"
+    assert saved["password"] == "hunter2"
+    assert saved["environment_variables"] == {
+        "OMP_NUM_THREADS": "4",
+        "GITHUB_PAT": "not-really-a-token",
+    }
+    assert saved["cluster_host"] == "box.example.edu"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_load_refuses_rather_than_drop_what_the_loaded_file_holds(tmp_path):
+    """G5, the ``load`` half: the loaded file's variables could not be saved."""
+    source = tmp_path / "theirs.yml"
+    source.write_text(
+        "cluster_type: ssh\ncluster_host: loaded.example.edu\n"
+        "environment_variables:\n  TOKEN: abc\n"
+    )
+
+    result = clustrix("load", str(source))
+
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert "environment_variables" in result.stderr
+    assert "Nothing was changed" in result.stderr
+    assert not default_config_file().exists()
+
+
+def test_load_refuses_rather_than_drop_the_password_already_saved(tmp_path):
+    path = _write_default_config(HAND_WRITTEN)
+    source = tmp_path / "theirs.yml"
+    source.write_text("cluster_type: ssh\ncluster_host: loaded.example.edu\n")
+
+    result = clustrix("load", str(source))
+
+    assert result.returncode == 1
+    assert "password" in result.stderr and "environment_variables" in result.stderr
+    assert "Nothing was changed" in result.stderr
+    assert path.read_text() == HAND_WRITTEN
+
+
+def test_a_named_file_that_cannot_hold_the_variables_is_refused(tmp_path):
+    _write_default_config(HAND_WRITTEN)
+    target = tmp_path / "export.yml"
+
+    result = clustrix("config", "--config-file", str(target))
+
+    assert result.returncode == 1
+    assert "password" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not target.exists()
+
+
 @pytest.mark.parametrize(
     "option,value,named",
     [
