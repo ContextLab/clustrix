@@ -50,8 +50,8 @@ def test_the_cluster_its_nodes_and_this_machine_get_labels(redaction):
     assert out == (
         "caller: local · local\n"
         "submitting to SLURM cluster\n"
-        "[('SLURM cluster node 1', 1), ('SLURM cluster node 2', 2), "
-        "('SLURM cluster node 1', 3)]\n"
+        "[('SLURM cluster host', 1), ('SLURM cluster host', 2), "
+        "('SLURM cluster host', 3)]\n"
     )
 
 
@@ -87,7 +87,7 @@ def test_install_redacts_stdout_and_stderr(redaction, monkeypatch):
     redaction.install(_slurm(redaction))
     print("worker: n07.hpc.example.edu as u123abc")
     print("Traceback: /home/u123abc/x.py", file=sys.stderr)
-    assert out.getvalue() == "worker: SLURM cluster node 1 as <user>\n"
+    assert out.getvalue() == "worker: SLURM cluster host as <user>\n"
     assert err.getvalue() == "Traceback: ~/x.py\n"
 
 
@@ -103,7 +103,7 @@ def test_this_machines_username_is_replaced_outside_the_home_too(redaction):
 def test_case_is_ignored(redaction):
     redact = _slurm(redaction)
     out = redact("LOGIN.HPC.EXAMPLE.EDU and N09.Hpc.Example.Edu as U123ABC")
-    assert out == "SLURM cluster and SLURM cluster node 1 as <user>"
+    assert out == "SLURM cluster and SLURM cluster host as <user>"
 
 
 def test_every_address_of_the_host_gets_its_label(redaction):
@@ -115,14 +115,29 @@ def test_every_address_of_the_host_gets_its_label(redaction):
     assert redact("connect to 127.0.0.1 port 22") == "connect to ssh GPU host port 22"
 
 
-def test_a_short_worker_name_is_learned_as_a_node(redaction):
-    """A cluster without a multi-label domain: the node is registered by name."""
-    redact = redaction.Redactor()
-    redact.target("SLURM cluster", host="headnode")
-    redact.node("c042", "SLURM cluster")
-    assert redact("[('c042', 1), ('C042', 2)] on headnode") == (
-        "[('SLURM cluster node 1', 1), ('SLURM cluster node 1', 2)] on SLURM cluster"
+def test_worker_hosts_get_neutral_names_by_comparison(redaction):
+    """Nothing is learned from what a worker reports; equal stays equal."""
+    names = redaction.neutral_hosts(["c042", "here", "c043", "c042"], "here")
+    assert names == {
+        "c042": "worker host 1",
+        "here": "the caller",
+        "c043": "worker host 2",
+    }
+
+
+def test_the_scripts_do_not_print_where_a_worker_ran(usecases):
+    """The loop cases' answers are printed with neutral hosts."""
+    rows = [("a", "c042", 7, "0"), ("b", "c043", 8, "1"), ("c", "c042", 7, "0")]
+    neutral = usecases.WITH_NEUTRAL_HOSTS["gpu_loop"](rows)
+    assert neutral == [
+        ("a", "worker host 1", 7, "0"),
+        ("b", "worker host 2", 8, "1"),
+        ("c", "worker host 1", 7, "0"),
+    ]
+    totals, ran_in = usecases.WITH_NEUTRAL_HOSTS["loop_divided"](
+        ([1, 2], [("c042", 1), ("c042", 2)])
     )
+    assert totals == [1, 2] and ran_in == [("worker host 1", 1), ("worker host 1", 2)]
 
 
 def test_the_nodelist_is_not_reported():
@@ -130,6 +145,27 @@ def test_the_nodelist_is_not_reported():
     for script in ("collect_execution_evidence.py", "verify_cluster_usecases.py"):
         text = (SCRIPT.parent / script).read_text(encoding="utf-8")
         assert "SLURM_JOB_NODELIST" not in text, script
+
+
+def test_a_scheduler_error_log_is_left_out(redaction):
+    """A job error's log names nodes in forms no rule could list."""
+    from clustrix.executor_scheduler_status import JobFailedError
+
+    error = JobFailedError(
+        "42",
+        "failed",
+        " (exit code 1)",
+        "/scratch/x/job_42",
+        None,
+        "slurmstepd: error: *** JOB 42 ON Node07 CANCELLED ***\n"
+        "srun: error: launch failed on node gpu-a\n",
+    )
+    print(str(error))
+    summary = redaction.error_summary(error)
+    print(summary)
+    assert summary.startswith("Job 42 failed (exit code 1).")
+    assert "Node07" not in summary and "gpu-a" not in summary
+    assert "error log" not in summary
 
 
 def test_the_backstop_writes_a_clean_output(redaction, tmp_path, monkeypatch):
@@ -210,25 +246,20 @@ def test_a_short_name_is_redacted_with_any_domain_after_it(redaction):
     assert "lab.example.edu" in redact.raw
 
 
-def test_a_nodes_domain_is_redacted_and_checked(redaction):
+def test_any_name_in_a_known_domain_is_rewritten(redaction):
+    """Leading labels, a sibling host, a leading dot: all consumed."""
     redact = redaction.Redactor()
-    redact.target("SLURM cluster", host="headnode")
-    redact.node("n7.compute.example.net", "SLURM cluster")
-    assert redact("see compute.example.net") == "see <domain>"
-    assert "compute.example.net" in redact.leaks("see compute.example.net")
-
-
-def test_a_node_named_by_the_scheduler_is_learned_before_it_prints(redaction):
-    redact = _slurm(redaction)
+    redact.target("SLURM cluster", host="login.hpc.example.edu")
     out = redact(
-        "slurmstepd: error: *** JOB 42 ON n042 CANCELLED AT 2026-11-28 ***\n"
-        "srun: error: task 0 launch failed on node gpu07: refused\n"
-        "THE JOB RAN ON THE HEAD NODE\n"
+        "n7.rack2.hpc.example.edu, sibling.hpc.example.edu, "
+        "*.hpc.example.edu and .hpc.example.edu; hpc.example.edu"
     )
     print(out)
-    assert "n042" not in out and "gpu07" not in out
-    assert "ON SLURM cluster node 1" in out and "on node SLURM cluster node 2" in out
-    assert "THE JOB RAN ON THE HEAD NODE" in out
+    assert "hpc.example" not in out and "rack2" not in out and "sibling" not in out
+    assert out == (
+        "SLURM cluster host, SLURM cluster host, " "*<domain> and <domain>; <domain>"
+    )
+    assert "hpc.example.edu" in redact.leaks("see hpc.example.edu")
 
 
 def test_a_leaking_output_is_never_written(redaction, tmp_path, monkeypatch):

@@ -73,8 +73,10 @@ from clustrix.config import (  # noqa: E402
 )
 from evidence_redaction import (  # noqa: E402
     Redactor,
+    error_summary,
     install,
     learn_hf_account,
+    neutral_hosts,
     write_if_clean,
 )
 from mypkg.mathutils import SCALE, Widget, triple  # noqa: E402
@@ -1162,7 +1164,7 @@ def _said(error: BaseException, limit: int = 500) -> str:
     further down.
     """
     # Redacted before it is cut, or a cut could leave half a hostname.
-    said = REDACT(str(error))
+    said = REDACT(error_summary(error))
     return " | ".join(line.strip() for line in said.splitlines() if line.strip())[
         :limit
     ]
@@ -1183,10 +1185,12 @@ def _run_provenance(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
         print(f"  FAIL  {type(e).__name__}: {_said(e)}")
         return {"case": "provenance", "ok": False, "detail": type(e).__name__}
 
-    REDACT.node(actual["host"], TARGET["label"])
-    print(f"  caller: {local['host']} pid={local['pid']} {local['platform']}")
-    print(f"  worker: {actual['host']} pid={actual['pid']} {actual['platform']}")
+    # Where the worker ran is compared here and not printed.
+    other_host = actual["host"] != local["host"]
+    print(f"  caller: pid={local['pid']} {local['platform']}")
+    print(f"  worker: pid={actual['pid']} {actual['platform']}")
     print(f"          python {actual['python']} at {actual['executable']}")
+    print("  ran on a host other than the caller's: " + ("yes" if other_host else "no"))
 
     if TARGET["kind"] == "local":
         # The local backend runs here by design; what the later cases show
@@ -1194,12 +1198,12 @@ def _run_provenance(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
         print("  NOT APPLICABLE — the local backend runs on the caller's machine")
         return {"case": "provenance", "ok": None, "detail": "local backend"}
 
-    elsewhere = actual["host"] != local["host"] and actual["pid"] != local["pid"]
+    elsewhere = other_host and actual["pid"] != local["pid"]
     if elsewhere:
         print("  OK — ran on a different machine")
     else:
         print("  FAIL — ran locally; every later comparison would match trivially")
-    return {"case": "provenance", "ok": elsewhere, "worker": actual["host"]}
+    return {"case": "provenance", "ok": elsewhere}
 
 
 def _run_raises(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
@@ -1215,7 +1219,7 @@ def _run_raises(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
         message_kept = str(local_error) in str(e)
         type_kept = type(e) is type(local_error)
         print(f"  local raised : {type(local_error).__name__}: {local_error}")
-        first = (REDACT(str(e)).splitlines() or [""])[0]
+        first = (REDACT(error_summary(e)).splitlines() or [""])[0]
         print(f"  remote raised: {type(e).__name__}: {first[:100]}")
         if message_kept and type_kept:
             print("  OK — original type and message both preserved")
@@ -1229,13 +1233,22 @@ def _run_raises(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
     return {"case": "raises", "ok": False, "detail": "exception not propagated"}
 
 
-#: Where each case's answer carries the hostnames its workers reported, so
-#: they are learned -- as nodes of the target -- before the answer is printed.
-#: A short node name outside the target's domain is caught only this way.
-HOSTS_REPORTED_BY: Dict[str, Callable[[Any], List[str]]] = {
-    "loop_divided": lambda actual: [row[0] for row in actual[1]],
-    "gpu_loop": lambda actual: [row[1] for row in actual],
-    "gpu_pair_loop": lambda actual: [row[1] for row in actual],
+def _rows_with_neutral_hosts(rows, at: int):
+    names = neutral_hosts([row[at] for row in rows], socket.gethostname())
+    return [(*row[:at], names[row[at]], *row[at + 1 :]) for row in rows]
+
+
+#: For each case whose answer carries the hostnames its workers reported,
+#: the answer with those replaced by neutral names. Replaced in memory, by
+#: comparison, before the answer is printed or checked: equal hosts stay
+#: equal, so every check that compares them still holds.
+WITH_NEUTRAL_HOSTS: Dict[str, Callable[[Any], Any]] = {
+    "loop_divided": lambda actual: (
+        actual[0],
+        _rows_with_neutral_hosts(actual[1], 0),
+    ),
+    "gpu_loop": lambda actual: _rows_with_neutral_hosts(actual, 1),
+    "gpu_pair_loop": lambda actual: _rows_with_neutral_hosts(actual, 1),
 }
 
 
@@ -1263,8 +1276,8 @@ def run_case(name: str, builder, decorate) -> Dict[str, Any]:
         print(f"  FAIL  {type(e).__name__}: {_said(e)}")
         return {"case": name, "ok": False, "detail": type(e).__name__}
 
-    for host in HOSTS_REPORTED_BY.get(name, lambda _: [])(actual):
-        REDACT.node(host, TARGET["label"])
+    if name in WITH_NEUTRAL_HOSTS:
+        actual = WITH_NEUTRAL_HOSTS[name](actual)
     print(f"  actual  : {_abbrev(actual, 400)}")
     if check is not None:
         # The answer is not what a call on this machine returns -- a process
@@ -1340,8 +1353,10 @@ def run_target(key: str, case_names: List[str]) -> Dict[str, Any]:
     for name in case_names:
         try:
             results.append(run_case(name, CASES[name], decorate))
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+        except Exception as e:  # noqa: BLE001
+            # The frames, and the error without any scheduler log it carries.
+            print("".join(traceback.format_tb(e.__traceback__)), end="")
+            print(f"{type(e).__name__}: {error_summary(e)}")
             results.append({"case": name, "ok": False, "detail": "harness error"})
 
         # Remoteness underwrites every later claim on this target.

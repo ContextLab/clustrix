@@ -48,6 +48,7 @@ from clustrix import cluster, configure  # noqa: E402
 from clustrix.config import ClusterConfig  # noqa: E402
 from evidence_redaction import (  # noqa: E402
     Redactor,
+    error_summary,
     install,
     learn_hf_account,
     write_if_clean,
@@ -57,9 +58,6 @@ CRED_DIR = Path.home() / ".clustrix-dev-credentials"
 
 #: Rewrites every printed line so it names no host and no account.
 REDACT = Redactor()
-
-#: The label of the target being run, for the hosts its jobs report.
-LABEL = {"now": "target"}
 
 
 def slurm_password() -> Optional[str]:
@@ -148,7 +146,6 @@ def configure_slurm() -> str:
         username=os.environ.get("CLUSTRIX_TEST_USERNAME"),
         remote_work_dir=remote_work_dir,
     )
-    LABEL["now"] = "SLURM cluster"
     if not host:
         raise RuntimeError(
             "CLUSTRIX_TEST_SLURM_HOST is not set; export it to a reachable SLURM host"
@@ -183,7 +180,6 @@ def configure_gpu() -> str:
     REDACT.target(
         "ssh GPU host", host=host, username=os.environ.get("CLUSTRIX_TEST_USERNAME")
     )
-    LABEL["now"] = "ssh GPU host"
     if not host:
         raise RuntimeError(
             "CLUSTRIX_TEST_SSH_HOST is not set; export it to a reachable SSH+GPU host"
@@ -218,7 +214,6 @@ def configure_hf() -> str:
         raise RuntimeError("no HuggingFace token available")
     namespace = os.environ.get("CLUSTRIX_HF_NAMESPACE", "contextlab")
     REDACT.user(namespace, "<hf namespace>")
-    LABEL["now"] = "HF Jobs"
     learn_hf_account(REDACT, token)
     configure(
         cluster_type="huggingface",
@@ -257,15 +252,19 @@ def run_target(key: str) -> Dict[str, Any]:
     try:
         result = probe(1000)
     except Exception as e:
-        print(f"FAILED: {type(e).__name__}: {e}")
-        traceback.print_exc()
-        return {"target": key, "status": "failed", "error": f"{type(e).__name__}: {e}"}
+        # The frames, and the error without any scheduler log it carries.
+        said = f"{type(e).__name__}: {error_summary(e)}"
+        print("".join(traceback.format_tb(e.__traceback__)), end="")
+        print(f"FAILED: {said}")
+        return {"target": key, "status": "failed", "error": said}
 
     elapsed = time.time() - started
-    REDACT.node(result["host"], LABEL["now"])
+    # Where the job ran is compared here and not printed.
+    other_host = result.pop("host") != platform.node()
+    result["ran_on_another_host"] = other_host
     print(f"RESULT ({elapsed:.0f}s): {json.dumps(result, indent=2, sort_keys=True)}")
 
-    if result["host"] == platform.node():
+    if not other_host:
         # The whole point is that the work left this machine.
         print("FAILED: the job ran on the caller's own host")
         return {"target": key, "status": "failed", "error": "ran locally"}
@@ -310,7 +309,7 @@ def _run(args: argparse.Namespace) -> int:
         line = f"{entry['target']:6s} {entry['status'].upper()}"
         if entry["status"] == "passed":
             r = entry["result"]
-            line += f"  {r['host']}  python {r['python']}  {entry['seconds']}s"
+            line += f"  another host  python {r['python']}  {entry['seconds']}s"
         elif entry["status"] == "skipped":
             line += f"  {entry['reason']}"
         else:
