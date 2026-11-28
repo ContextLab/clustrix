@@ -253,7 +253,7 @@ def run_target(key: str) -> Dict[str, Any]:
         result = probe(1000)
     except Exception as e:
         # The frames, and the error without any scheduler log it carries.
-        said = f"{type(e).__name__}: {error_summary(e)}"
+        said = error_summary(e)
         print("".join(traceback.format_tb(e.__traceback__)), end="")
         print(f"FAILED: {said}")
         return {"target": key, "status": "failed", "error": said}

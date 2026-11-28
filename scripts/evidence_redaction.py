@@ -43,9 +43,6 @@ from typing import Dict, List, Optional, Pattern, Tuple
 #: A character that may continue a hostname on either side.
 _NAME_CHAR = r"A-Za-z0-9-"
 
-#: Where a clustrix job error's scheduler log begins (``JobFailedError``).
-_ERROR_LOG_STARTS = re.compile(r"\n?(?:Its error log:|The end of its error log)")
-
 
 def _isolated(text: str) -> Pattern[str]:
     """``text``, any case and with any domain after it, as a whole hostname."""
@@ -81,8 +78,19 @@ def addresses_of(host: str) -> List[str]:
 
 
 def error_summary(error: BaseException) -> str:
-    """What an exception says, without a scheduler error log it carries."""
-    return _ERROR_LOG_STARTS.split(str(error), maxsplit=1)[0]
+    """An exception's type, and only fields known to name nothing.
+
+    Its message is never printed: remote error text is arbitrary -- a
+    scheduler log, a path, a node in any of the forms schedulers use -- and
+    no rule could list them. A ``JobFailedError`` adds its job id and
+    outcome, which clustrix sets itself.
+    """
+    summary = type(error).__name__
+    job_id, outcome = getattr(error, "job_id", None), getattr(error, "outcome", None)
+    if isinstance(job_id, str) and isinstance(outcome, str):
+        if re.fullmatch(r"[0-9A-Za-z_.-]+", job_id) and outcome.isalpha():
+            summary += f": job {job_id} {outcome}"
+    return summary
 
 
 class Redactor:
@@ -94,13 +102,15 @@ class Redactor:
         # in the same domain as a cluster, is "local".
         self._work_dirs: List[Tuple[str, str]] = []
         self._names: Dict[str, str] = {}
-        self._domains: List[Tuple[Pattern[str], str]] = []
+        self._domains: Dict[str, Tuple[Pattern[str], str]] = {}
         self._words: Dict[str, str] = {}
         #: Every raw value learned, for :meth:`leaks`.
         self.raw: set = set()
-        for name in {socket.gethostname(), platform.node()}:
+        for name in {socket.gethostname(), platform.node(), socket.getfqdn()}:
             if name:
                 self.name(name, "local")
+                if "." in name and not _is_address(name):
+                    self.domain(name.split(".", 1)[1], "local")
         home = str(Path.home())
         if home not in ("", "/"):
             self._work_dirs.append((home, "~"))
@@ -119,9 +129,12 @@ class Redactor:
 
     def domain(self, domain: str, label: str) -> None:
         """Any name in ``domain`` prints as "<label> host", the domain alone
-        as ``<domain>`` -- leading labels and a leading dot included."""
+        as ``<domain>`` -- leading labels and a leading dot included. A
+        target sharing this machine's domain names it after itself."""
         domain = domain.lower()
-        if "." not in domain or domain in self.raw:
+        if "." not in domain:
+            return
+        if domain in self._domains and label == "local":
             return
         self.raw.add(domain)
         pattern = re.compile(
@@ -129,7 +142,7 @@ class Redactor:
             rf"(?![{_NAME_CHAR}])",
             re.IGNORECASE,
         )
-        self._domains.append((pattern, label))
+        self._domains[domain] = (pattern, label)
 
     def user(self, username: Optional[str], replacement: str = "<user>") -> None:
         """A username (or namespace) to print as ``replacement``."""
@@ -162,7 +175,7 @@ class Redactor:
             text = re.sub(re.escape(path), replacement, text, flags=re.IGNORECASE)
         for name in sorted(self._names, key=len, reverse=True):
             text = _isolated(name).sub(self._names[name], text)
-        for pattern, label in self._domains:
+        for pattern, label in self._domains.values():
             text = pattern.sub(
                 lambda m, label=label: f"{label} host" if m.group(1) else "<domain>",
                 text,

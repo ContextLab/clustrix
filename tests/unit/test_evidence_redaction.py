@@ -147,25 +147,40 @@ def test_the_nodelist_is_not_reported():
         assert "SLURM_JOB_NODELIST" not in text, script
 
 
-def test_a_scheduler_error_log_is_left_out(redaction):
-    """A job error's log names nodes in forms no rule could list."""
+def test_a_job_error_is_summarised_from_its_fields(redaction):
+    """Only the job id and outcome; never the message or the scheduler log."""
     from clustrix.executor_scheduler_status import JobFailedError
 
     error = JobFailedError(
         "42",
         "failed",
-        " (exit code 1)",
+        " (exit code 1 on Node07)",
         "/scratch/x/job_42",
-        None,
+        "login.hpc.example.edu",
         "slurmstepd: error: *** JOB 42 ON Node07 CANCELLED ***\n"
         "srun: error: launch failed on node gpu-a\n",
     )
     print(str(error))
-    summary = redaction.error_summary(error)
-    print(summary)
-    assert summary.startswith("Job 42 failed (exit code 1).")
-    assert "Node07" not in summary and "gpu-a" not in summary
-    assert "error log" not in summary
+    assert redaction.error_summary(error) == "JobFailedError: job 42 failed"
+    assert redaction.error_summary(ValueError("on node gpu-a")) == "ValueError"
+
+
+def test_this_machines_domain_is_rewritten_and_checked(redaction):
+    import socket
+
+    fqdn = socket.getfqdn()
+    redact = redaction.Redactor()
+    if "." not in fqdn:
+        pytest.skip(f"this machine has no domain to check ({fqdn!r})")
+    domain = fqdn.split(".", 1)[1]
+    out = redact(f"sibling.{domain} and {domain}")
+    print(out)
+    assert domain.lower() not in out.lower()
+    assert domain.lower() in redact.raw
+    assert out == "local host and <domain>"
+    # A cluster in the same domain names its siblings after itself.
+    redact.target("SLURM cluster", host=f"login.{domain}")
+    assert redact(f"n7.{domain}") == "SLURM cluster host"
 
 
 def test_the_backstop_writes_a_clean_output(redaction, tmp_path, monkeypatch):
@@ -228,13 +243,10 @@ def test_a_missing_key_file_is_named_only_by_its_variable(usecases, monkeypatch)
     assert "localhost" not in out
 
 
-def test_an_error_is_redacted_before_it_is_cut(usecases):
+def test_a_remote_error_message_is_never_printed(usecases):
     module = usecases
-    module.REDACT.target("SLURM cluster", host="login.hpc.example.edu")
-    error = RuntimeError("x" * 495 + " on login.hpc.example.edu")
-    said = module._said(error)
-    assert "login" not in said and "hpc" not in said
-    assert module._abbrev(["y" * 100, "login.hpc.example.edu"]).count("login") == 0
+    error = RuntimeError("x" * 495 + " on login.hpc.example.edu as u9")
+    assert module._said(error) == "RuntimeError"
 
 
 def test_a_short_name_is_redacted_with_any_domain_after_it(redaction):

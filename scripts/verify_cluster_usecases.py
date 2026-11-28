@@ -1147,7 +1147,7 @@ def check_target(key: str) -> Dict[str, Any]:
                 "remote_work_dir, for the job to run in"
             )
     except Exception as e:  # noqa: BLE001
-        print(f"  FAIL  {type(e).__name__}: {_said(e)}")
+        print(f"  FAIL  {_said(e)}")
         return {"target": key, "status": "failed", "passed": 0, "total": 1}
     print("  OK — reachable")
     return {"target": key, "status": "passed", "passed": 1, "total": 1}
@@ -1156,18 +1156,9 @@ def check_target(key: str) -> Dict[str, Any]:
 # ------------------------------------------------------------------- running
 
 
-def _said(error: BaseException, limit: int = 500) -> str:
-    """What an exception says, on one line.
-
-    Not its first line: a HuggingFace API error opens with a request id and
-    says what was refused -- "missing permissions: job.write" -- three lines
-    further down.
-    """
-    # Redacted before it is cut, or a cut could leave half a hostname.
-    said = REDACT(error_summary(error))
-    return " | ".join(line.strip() for line in said.splitlines() if line.strip())[
-        :limit
-    ]
+def _said(error: BaseException) -> str:
+    """An exception as the evidence may show it: :func:`error_summary`."""
+    return REDACT(error_summary(error))
 
 
 def _format_call(name: str, args, kwargs) -> str:
@@ -1182,7 +1173,7 @@ def _run_provenance(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
     try:
         actual = remote_callable(*args, **kwargs)
     except Exception as e:  # noqa: BLE001
-        print(f"  FAIL  {type(e).__name__}: {_said(e)}")
+        print(f"  FAIL  {_said(e)}")
         return {"case": "provenance", "ok": False, "detail": type(e).__name__}
 
     # Where the worker ran is compared here and not printed.
@@ -1218,9 +1209,13 @@ def _run_raises(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
     except Exception as e:  # noqa: BLE001
         message_kept = str(local_error) in str(e)
         type_kept = type(e) is type(local_error)
+        # The local message is this file's own; the remote one is only
+        # compared, never printed.
         print(f"  local raised : {type(local_error).__name__}: {local_error}")
-        first = (REDACT(error_summary(e)).splitlines() or [""])[0]
-        print(f"  remote raised: {type(e).__name__}: {first[:100]}")
+        print(
+            f"  remote raised: {_said(e)}; message preserved: "
+            + ("yes" if message_kept else "no")
+        )
         if message_kept and type_kept:
             print("  OK — original type and message both preserved")
         elif message_kept:
@@ -1273,7 +1268,7 @@ def run_case(name: str, builder, decorate) -> Dict[str, Any]:
     try:
         actual = remote_callable(*args, **kwargs)
     except Exception as e:  # noqa: BLE001
-        print(f"  FAIL  {type(e).__name__}: {_said(e)}")
+        print(f"  FAIL  {_said(e)}")
         return {"case": name, "ok": False, "detail": type(e).__name__}
 
     if name in WITH_NEUTRAL_HOSTS:
@@ -1356,7 +1351,7 @@ def run_target(key: str, case_names: List[str]) -> Dict[str, Any]:
         except Exception as e:  # noqa: BLE001
             # The frames, and the error without any scheduler log it carries.
             print("".join(traceback.format_tb(e.__traceback__)), end="")
-            print(f"{type(e).__name__}: {error_summary(e)}")
+            print(_said(e))
             results.append({"case": name, "ok": False, "detail": "harness error"})
 
         # Remoteness underwrites every later claim on this target.
