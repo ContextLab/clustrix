@@ -761,3 +761,101 @@ def _raised_by(pool, function, *arguments):
     except BaseException as error:  # noqa: BLE001 - the outcome under test
         return error
     return None
+
+
+# -- workers kept between calls behave as freshly started ones would ----------
+
+
+def calls_helper(value):
+    import reviewed_helper
+
+    return reviewed_helper.scale(value)
+
+
+def _write_helper(directory, factor, stamp):
+    path = directory / "reviewed_helper.py"
+    path.write_text(f"def scale(value):\n    return value * {factor}\n")
+    # Two writes within one clock tick must still look different on disk.
+    os.utime(path, ns=(stamp, stamp))
+    return path
+
+
+def test_a_module_reloaded_by_the_caller_is_reloaded_for_the_workers(
+    tmp_path, monkeypatch
+):
+    """A kept worker had imported the old file and went on using it."""
+    import importlib
+
+    _write_helper(tmp_path, 10, 1_000_000_000_000_000_000)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import reviewed_helper
+
+    try:
+        with WorkerPool(2) as pool:
+            first = pool.map(calls_helper, [(1,), (2,)])
+            _write_helper(tmp_path, 100, 1_000_000_001_000_000_000)
+            importlib.reload(reviewed_helper)
+            second = pool.map(calls_helper, [(1,), (2,)])
+    finally:
+        sys.modules.pop("reviewed_helper", None)
+
+    print(first, second)
+    assert first == [10, 20]
+    assert second == [100, 200]
+
+
+def imports_late_module(value):
+    import late_reviewed_module
+
+    return late_reviewed_module.VALUE + value
+
+
+def test_a_directory_added_to_sys_path_later_is_searched_by_kept_workers(
+    tmp_path, monkeypatch
+):
+    """The search path a worker was started with used to be the one it kept."""
+    with WorkerPool(2) as pool:
+        assert pool.map(where_am_i, [(1,), (2,)])  # both started now
+        (tmp_path / "late_reviewed_module.py").write_text("VALUE = 40\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        try:
+            assert pool.map(imports_late_module, [(1,), (2,)]) == [41, 42]
+        finally:
+            sys.modules.pop("late_reviewed_module", None)
+
+
+def test_the_thread_share_follows_the_worker_count_of_each_call(no_shared_pool):
+    """After a wide call, a narrow one ran on workers with the wide call's
+    smaller share."""
+    cpus = available_cpus()
+    if cpus < 4:
+        pytest.skip(f"needs 4 CPUs to tell the shares apart; this has {cpus}")
+
+    narrow = shared_pool(2).map(thread_settings, [(), ()], limit=2)
+    wide = shared_pool(cpus).map(thread_settings, [()] * cpus, limit=cpus)
+    narrow_again = shared_pool(2).map(thread_settings, [(), ()], limit=2)
+
+    shares = [
+        sorted({settings["OMP_NUM_THREADS"] for settings in run})
+        for run in (narrow, wide, narrow_again)
+    ]
+    print(shares)
+    assert shares == [[str(cpus // 2)], ["1"], [str(cpus // 2)]]
+
+
+def test_a_gpu_pool_for_other_devices_retires_the_last_one(no_shared_pool):
+    """Pinned pools were kept for every set of devices ever asked for, each
+    worker holding its devices for the rest of the session. No GPU is needed
+    to see it: a pool only sets CUDA_VISIBLE_DEVICES."""
+    first = loop_workers.gpu_pool(["0", "1"])
+    pids = {pid for pid, _ in first.map(where_am_i, [(1,), (2,)], limit=2)}
+    assert len(pids) == 2
+
+    second = loop_workers.gpu_pool(["2"])
+    assert second is not first
+    assert loop_workers.gpu_pool(["2"]) is second
+
+    for pid in pids:
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)  # reaped: the process has ended
+    assert list(loop_workers._PINNED) == [("2",)]
