@@ -133,9 +133,19 @@ class SimpleAsyncClusterExecutor:
             self._job_counter += 1
             job_id = f"async_{int(time.time())}_{self._job_counter}"
 
-        # Submit job in background thread
+        # The configuration is read now, not when a worker thread picks the
+        # job up: ``self.config`` may be replaced meanwhile (the shared
+        # executor follows ``load_config``), and a job runs where it was
+        # decided when it was submitted.
         future = self._thread_pool.submit(
-            self._execute_job_sync, func, args, kwargs, job_config, job_id, run_here
+            self._execute_job_sync,
+            func,
+            args,
+            kwargs,
+            job_config,
+            job_id,
+            run_here,
+            self.config,
         )
 
         # Create result object
@@ -155,22 +165,22 @@ class SimpleAsyncClusterExecutor:
         job_config: dict,
         job_id: str,
         run_here: bool = False,
+        config: Optional[ClusterConfig] = None,
     ) -> Any:
         """
         Execute a job synchronously in a background thread.
 
         This method runs in a separate thread and uses either local execution
-        or the regular ClusterExecutor based on configuration.
+        or the regular ClusterExecutor based on ``config``, the configuration
+        the job was submitted under (``self.config`` when not given).
         """
+        if config is None:
+            config = self.config
         try:
             logger.debug(f"Starting execution of job {job_id} in thread")
 
             # Check if this should be local execution
-            if (
-                run_here
-                or self.config.cluster_type == "local"
-                or not self.config.cluster_host
-            ):
+            if run_here or config.cluster_type == "local" or not config.cluster_host:
                 # Local execution in background thread
                 logger.debug(f"Executing job {job_id} locally in background thread")
                 result = func(*args, **kwargs)
@@ -178,7 +188,7 @@ class SimpleAsyncClusterExecutor:
                 return result
             else:
                 # Remote execution via cluster
-                executor = ClusterExecutor(self.config)
+                executor = ClusterExecutor(config)
 
                 # Import here to avoid circular imports
                 from .utils import serialize_function

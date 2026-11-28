@@ -175,6 +175,9 @@ Local execution then splits again:
 
 With ``async_submit=True`` the same happens on a thread of a shared pool and
 the call returns a handle at once; ``handle.get_result()`` waits for it.
+The pool is shared by the whole process, but each job runs under the
+configuration that was live when it was submitted, so a ``load_config`` or
+``configure`` between two async calls applies to the second.
 
 Step 6: serialization
 ---------------------

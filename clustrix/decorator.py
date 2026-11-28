@@ -453,11 +453,21 @@ _ASYNC_EXECUTOR: Optional[Any] = None
 
 
 def _shared_async_executor(config):
-    """Return the process-wide async executor, creating it on first use."""
+    """Return the process-wide async executor, creating it on first use.
+
+    The thread pool is shared; the configuration is not frozen with it.
+    ``load_config`` replaces the live configuration object, so the executor
+    is handed the caller's current one every time -- built once and left
+    alone, it decided every later job against whatever was live at the
+    first async call. A job already submitted keeps the configuration it
+    was submitted under (``submit_job_async`` reads it at submission).
+    """
     global _ASYNC_EXECUTOR
     with _ASYNC_EXECUTOR_LOCK:
         if _ASYNC_EXECUTOR is None:
             _ASYNC_EXECUTOR = AsyncClusterExecutor(config)
+        else:
+            _ASYNC_EXECUTOR.config = config
         return _ASYNC_EXECUTOR
 
 

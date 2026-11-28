@@ -362,3 +362,99 @@ class TestAsyncOverSSH:
 
         assert isinstance(raised.value.__cause__, ValueError)
         assert handle.get_status() == "failed"
+
+
+class TestTheSharedExecutorFollowsTheConfiguration:
+    """One async executor serves the whole process; the configuration does not.
+
+    ``load_config`` replaces the live configuration object. The shared
+    executor was built with whichever object was live at the first async
+    call, and kept it: a job submitted after loading a file for an ``ssh``
+    host was decided against the old, local configuration and ran in this
+    process instead -- a right-looking answer computed in the wrong place.
+    """
+
+    def test_a_job_submitted_after_load_config_runs_where_the_file_says(
+        self, tmp_path, cluster_tools, monkeypatch
+    ):
+        import yaml
+
+        from clustrix.config import get_config, load_config
+
+        configure(cluster_type="local")
+
+        @cluster(async_submit=True)
+        def where_am_i():
+            import os
+
+            return os.getpid()
+
+        # The first async call builds the shared executor, under "local".
+        assert where_am_i().get_result(timeout=STUCK) == os.getpid()
+
+        remote = tmp_path / "remote"
+        remote.mkdir()
+        with LocalSSHServer(root=str(remote), password="s3cret") as server:
+            monkeypatch.setenv("CLUSTRIX_ASYNC_TEST_PASSWORD", "s3cret")
+            config_file = tmp_path / "ssh.yml"
+            config_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "cluster_type": "ssh",
+                        "cluster_host": server.host,
+                        "cluster_port": server.port,
+                        "username": "tester",
+                        "use_env_password": True,
+                        "password_env_var": "CLUSTRIX_ASYNC_TEST_PASSWORD",
+                        "ssh_host_key_policy": "auto_add",
+                        "remote_work_dir": cluster_tools(remote / "jobs"),
+                        "replicate_local_environment": False,
+                    }
+                )
+            )
+            load_config(str(config_file))
+            assert get_config().cluster_type == "ssh"
+
+            handle = where_am_i()
+            job_pid = handle.get_result(timeout=120)
+
+            assert (
+                "tester",
+                "password",
+            ) in server.authentications, (
+                "the job never connected to the host the loaded file names"
+            )
+        assert job_pid != os.getpid(), "the job ran in this process"
+
+    def test_a_queued_job_keeps_the_configuration_it_was_submitted_under(self):
+        """Following the configuration must not move a job already submitted.
+
+        The second job is decided under "local" and is still queued when the
+        executor is handed an ``ssh`` configuration for a port nothing
+        listens on. It must still run here, as it was submitted.
+        """
+        started, release = threading.Event(), threading.Event()
+
+        def held_open():
+            started.set()
+            assert release.wait(STUCK)
+            return "first"
+
+        def where_am_i():
+            return os.getpid()
+
+        with SimpleAsyncClusterExecutor(
+            ClusterConfig(cluster_type="local"), max_workers=1
+        ) as pool:
+            first = pool.submit_job_async(held_open, (), {}, {})
+            assert started.wait(STUCK)
+            queued = pool.submit_job_async(where_am_i, (), {}, {})
+            assert queued.get_status() == "running"
+
+            pool.config = ClusterConfig(
+                cluster_type="ssh", cluster_host="127.0.0.1", cluster_port=1
+            )
+            release.set()
+
+            assert first.get_result(timeout=STUCK) == "first"
+            assert queued.get_result(timeout=STUCK) == os.getpid()

@@ -409,6 +409,11 @@ was not is marked.
 - An `ssh` job that was killed or called `sys.exit` appeared to be running
   for a day; job ids could collide.
 - `module_loads` did nothing in a non-login shell.
+- `async_submit=True` kept the configuration that was live at the first
+  async call of the process: after `load_config`, a job for the `ssh` host
+  the file named ran in the calling process instead. The shared executor
+  now follows the live configuration; a job already submitted keeps the
+  one it was submitted under.
 - `sbatch` refusing a job produced an `IndexError`.
 - Two notebook sessions sharing a profile store erased each other's profiles;
   an unreadable store was overwritten with the built-in profiles.
