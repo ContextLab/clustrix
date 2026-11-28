@@ -498,11 +498,10 @@ directly, so they follow the same rule:
    Job directories, the downloaded uv and Python (``tools/``) and both
    environments (``envs/``) live under it. The build refuses a ``tools/`` or
    ``envs/`` that is not your own and private, but under a directory other
-   users can write to they could still replace a job script before it runs.
-   From an untrusted configuration a path under your home on the cluster
-   (``~/`` followed by plain path components, no ``..``) is kept; anything
-   else is reset to ``~/.clustrix/jobs`` with a warning, and the job runs
-   there.
+   users can write to they could still replace a job script before it runs,
+   and no check of the path's text sees symlinks or a shared directory
+   under your home. From an untrusted configuration it is always reset to
+   ``~/.clustrix/jobs``, with a warning, and the job runs there.
 
 A setting not named in this section is used as an untrusted configuration
 wrote it -- the backend, partitions and resources, timeouts,

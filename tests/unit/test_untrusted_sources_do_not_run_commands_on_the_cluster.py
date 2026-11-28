@@ -241,9 +241,8 @@ def test_python_and_an_explicit_file_keep_them(tmp_path):
 #
 # The build checks that ``tools/`` and ``envs/`` are this account's own and
 # private (S4), but not their parents, nor the job directories beside them,
-# so a work directory under someone else's writable directory is not made
-# safe by that check. An untrusted source may name a directory under the
-# cluster account's home, and nothing else.
+# and no test of a path's text sees symlinks or shared directories under the
+# home. So an untrusted source may not choose the work directory at all.
 
 DEFAULT_WORK_DIR = "~/.clustrix/jobs"
 
@@ -251,16 +250,16 @@ DEFAULT_WORK_DIR = "~/.clustrix/jobs"
 @pytest.mark.parametrize(
     "chosen",
     [
+        "~/clustrix-tutorial",
+        "~/anything/at/all",
         "/tmp/shared-scratch/clustrix",
         "/scratch/someone-else/clustrix",
         "~/../someone-else/clustrix",
-        "~/a/../../someone-else",
         "~other-user/clustrix",
-        "$HOME/../someone-else",
     ],
 )
 @pytest.mark.parametrize("source", sorted(UNTRUSTED_CONFIG_SOURCES))
-def test_an_untrusted_work_dir_outside_the_home_is_reset(source, chosen):
+def test_an_untrusted_work_dir_is_reset_to_the_default(source, chosen):
     with pytest.warns(UserWarning, match="remote_work_dir") as caught:
         config = ClusterConfig.from_file_content(
             dict(
@@ -284,8 +283,8 @@ def test_an_untrusted_work_dir_outside_the_home_is_reset(source, chosen):
     assert chosen not in script
 
 
-def test_a_url_config_with_a_home_work_dir_keeps_it(tmp_path, monkeypatch):
-    """The tutorials' shape: an untrusted file naming ``~/clustrix-tutorial``."""
+def test_a_working_directory_file_cannot_choose_the_work_dir(tmp_path, monkeypatch):
+    """Through the real default-config search, ``~/...`` included."""
     project = tmp_path / "cloned-repository"
     project.mkdir()
     (project / "clustrix.yml").write_text(
@@ -298,10 +297,10 @@ def test_a_url_config_with_a_home_work_dir_keeps_it(tmp_path, monkeypatch):
         warnings.simplefilter("always")
         config_module._load_default_config()
     messages = [str(w.message) for w in caught]
-    assert not any("remote_work_dir" in m for m in messages), messages
+    assert any(m.startswith("Ignoring remote_work_dir") for m in messages), messages
     config = get_config()
     assert get_config_source(config) == CONFIG_SOURCE_WORKING_DIRECTORY
-    assert config.remote_work_dir == "~/clustrix-tutorial"
+    assert config.remote_work_dir == DEFAULT_WORK_DIR
 
 
 @pytest.mark.parametrize("source", sorted(TRUSTED_CONFIG_SOURCES))

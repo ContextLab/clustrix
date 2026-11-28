@@ -1970,26 +1970,12 @@ CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
 #: The directory the job directories, ``tools/`` (uv, the downloaded Python)
 #: and ``envs/`` live under. The build refuses a ``tools/`` or ``envs/`` that
 #: is not this account's own and private (S4), but it checks those two
-#: directories and not their parents, nor the job directories beside them:
-#: under a directory someone else can write to, they could swap the job
-#: script before the scheduler runs it, or rename a checked directory away
-#: between the check and its use. A path under the user's own home on the
-#: cluster has no such parent, so an untrusted source may still name one
-#: (:func:`_is_under_the_remote_home`); any other value is reset to the
-#: default, ``~/.clustrix/jobs``.
+#: directories and not their parents, nor the job directories beside them,
+#: and no lexical test of a path sees symlinks, group-writable directories
+#: under the home, or content already there. So an untrusted source may not
+#: choose it at all: it is reset to the default, ``~/.clustrix/jobs``, where
+#: the job still runs.
 WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = ("remote_work_dir",)
-
-#: ``~/`` followed by plain path components, none of them ``..``.
-_UNDER_THE_REMOTE_HOME = re.compile(r"~/(?!(?:.*/)?\.\.(?:/|$))[A-Za-z0-9._/-]+")
-
-
-def _is_under_the_remote_home(value: object) -> bool:
-    """Whether ``value`` is a path below the cluster account's own home."""
-    return isinstance(value, str) and bool(_UNDER_THE_REMOTE_HOME.fullmatch(value))
-
-
-#: Values an untrusted source may keep for a setting it otherwise may not set.
-_KEPT_FROM_AN_UNTRUSTED_SOURCE_WHEN = {"remote_work_dir": _is_under_the_remote_home}
 
 #: Each group of settings an untrusted source may not set, with why, for the
 #: warning that names what was removed.
@@ -2006,9 +1992,8 @@ _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
     ),
     (
         WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
-        "outside your home directory on the cluster, other users may be able "
-        "to replace the job scripts and environments it holds before they run "
-        "as you (a directory under ~/ is kept)",
+        "it holds the job scripts and environments that run as you, and a "
+        "directory someone else chose may let other users replace them",
     ),
 )
 
@@ -2072,8 +2057,7 @@ def _drop_settings_an_untrusted_source_named(
 
     :data:`HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`,
     :data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` and
-    :data:`WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`, except a value
-    :data:`_KEPT_FROM_AN_UNTRUSTED_SOURCE_WHEN` allows.
+    :data:`WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`.
 
     Only on ``record_host`` -- a loader that knows which file it opened --
     because a source merely *inferred* in ``__post_init__`` may be the guess
@@ -2094,11 +2078,7 @@ def _drop_settings_an_untrusted_source_named(
                 unset = _EMPTY_WHEN_NONE[name]()
             else:
                 unset = {f.name: f.default for f in fields(ClusterConfig)}[name]
-            value = getattr(config, name, unset)
-            kept = _KEPT_FROM_AN_UNTRUSTED_SOURCE_WHEN.get(name)
-            if kept is not None and kept(value):
-                continue
-            if value not in (None, unset):
+            if getattr(config, name, unset) not in (None, unset):
                 named.append(name)
                 setattr(config, name, unset)
         if named:
