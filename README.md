@@ -196,8 +196,10 @@ Loop division:
 - `@cluster(gpus=1)` has been run on an `ssh` host with eight RTX A6000s and
   on a GPU partition of a university SLURM cluster
   ([docs/evidence/usecase-matrix.txt](docs/evidence/usecase-matrix.txt)).
-  Not run: GPU counting with `cluster_type="local"` on a machine that has
-  GPUs, more than one GPU per job, and any HuggingFace GPU flavor.
+  Locally, with no `gpus`, a divided loop on a machine with eight RTX
+  A6000s ran as 64 workers given `CUDA_VISIBLE_DEVICES` `0` to `7` in turn,
+  each seeing one device. Not run: `gpus=N` counting locally on a machine
+  that has GPUs, more than one GPU per job, and any HuggingFace GPU flavor.
   `auto_gpu_parallel` is accepted and does nothing.
 
 Files:

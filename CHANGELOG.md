@@ -53,7 +53,9 @@ was not is marked.
   With no `nvidia-smi`, or `CUDA_VISIBLE_DEVICES=""`, nothing is set.
   `gpus=N` is unchanged. Workers started for `gpus=N`, or for this, now get
   their share of BLAS/OpenMP threads like any other worker; they used to
-  get none. Run on a real GPU host: not yet.
+  get none. Run on a machine with eight RTX A6000s and 64 CPUs: 64
+  workers, `CUDA_VISIBLE_DEVICES` `0` to `7` eight times each, each seeing
+  exactly one device.
 - **BREAKING: `async_submit=True` divides a local loop.** It used to run the
   function once, on a thread, ignoring `cores`; it now returns a handle on
   the same divided run a direct call makes.

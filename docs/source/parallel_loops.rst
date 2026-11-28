@@ -563,11 +563,16 @@ host the variable is read from the environment a job would start in.
    are given different devices
    (``tests/real_world/test_gpu_requests_real.py``).
 
-   **Not run:** the counting and assignment of GPUs on a local machine that
-   has them (``cluster_type="local"``), where what was run is the refusal
-   when there is none, the rules for ``CUDA_VISIBLE_DEVICES`` against the
-   text ``nvidia-smi`` prints, and real worker processes started with given
-   device ids; more than one GPU per job (``gpus=2`` or more);
+   Locally (``cluster_type="local"``), on a machine with eight RTX A6000s
+   and 64 CPUs, a divided loop with no ``gpus`` ran as 64 worker processes
+   whose ``CUDA_VISIBLE_DEVICES`` were ``0`` to ``7``, each value given to
+   eight of them, and each saw exactly one device
+   (``tests/real_world/test_local_gpu_assignment_real.py``).
+
+   **Not run:** ``gpus=N`` on a local machine that has GPUs, where what was
+   run is the refusal when there is none, the rules for
+   ``CUDA_VISIBLE_DEVICES`` against the text ``nvidia-smi`` prints, and real
+   worker processes started with given device ids; more than one GPU per job (``gpus=2`` or more);
    and any HuggingFace GPU flavor. Check ``CUDA_VISIBLE_DEVICES`` in your
    first job.
 
