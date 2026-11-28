@@ -567,3 +567,26 @@ class JobRecord:
             f"JobRecord(key={self.key[:12]}..., backend={self.data.get('backend')}, "
             f"job_id={self.data.get('job_id')}, state={self.state})"
         )
+
+
+def jobs() -> List[Dict[str, Any]]:
+    """The job records on this machine, newest first, without their HMAC keys.
+
+    Only records that pass the checks :meth:`JobRecord.load` makes on the
+    file are listed; the target a record names is not checked here --
+    :func:`clustrix.resume` checks it against the configuration in force.
+    Nothing is listed from a redirected configuration directory.
+    """
+    if not config_dir_is_default() or not records_dir().is_dir():
+        return []
+    listed = []
+    for path in records_dir().glob("*.json"):
+        try:
+            data = _read_private_json(path)
+        except (OSError, ValueError) as error:
+            logger.warning("Ignoring job record %s: %s", path, error)
+            continue
+        if not isinstance(data, dict) or data.get("key") != path.stem:
+            continue
+        listed.append({k: v for k, v in data.items() if k != "result_key"})
+    return sorted(listed, key=lambda d: d.get("updated") or 0, reverse=True)

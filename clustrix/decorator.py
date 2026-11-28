@@ -692,6 +692,46 @@ def _execute_single(
         raise
 
 
+def resume(key: str) -> Any:
+    """Collect the result of the job recorded under ``key`` (#183).
+
+    ``key`` is a call key from :func:`clustrix.jobs`. The record must name
+    the target the current configuration names. A finished job's result is
+    downloaded and HMAC-verified with the recorded key; a running one is
+    waited for, as the call that submitted it would have.
+
+    Raises:
+        LookupError: no record for ``key`` that may be used with the
+            current configuration.
+        ValueError: the record's result was already delivered, or the job
+            was never submitted, failed or was cancelled.
+        RuntimeError: the job failed or its directory is gone from the
+            cluster: call the function again to run it.
+    """
+    config = get_config()
+    record = job_records.JobRecord.load(key, config)
+    if record is None:
+        raise LookupError(
+            f"No job record {key} for the current configuration "
+            f"({config.cluster_type} on {config.cluster_host}); "
+            "clustrix.jobs() lists the records on this machine."
+        )
+    if record.state != job_records.SUBMITTED:
+        raise ValueError(
+            f"Job record {key} is {record.state!r}; only a submitted job "
+            "whose result was never delivered can be resumed."
+        )
+    with ClusterExecutor(config) as executor, _sigterm_stops_the_call():
+        job_id = executor.adopt(record)
+        if job_id is None:
+            raise RuntimeError(
+                f"The job recorded under {key} cannot be taken back: it "
+                "failed, or its directory is gone. Call the function again "
+                "to run it."
+            )
+        return executor.wait_for_result(job_id)
+
+
 def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> None:
     """Cancel jobs whose results nobody is going to collect."""
     for job_id in job_ids:

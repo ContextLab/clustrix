@@ -41,11 +41,12 @@ PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
 DRIVER = """
 import logging, sys
+import clustrix
 from clustrix import cluster, configure
 
 logging.basicConfig(level=logging.INFO)  # "Resuming job ..." is INFO
 
-kind, work = sys.argv[1:3]
+kind, work, how = sys.argv[1:4]
 configure(cluster_type=kind, cluster_host={host!r}, cluster_port={port!r},
           username={user!r}, key_file={key!r}, ssh_host_key_policy="auto_add",
           remote_work_dir=work, replicate_local_environment=False,
@@ -60,7 +61,12 @@ def slow_square(x, runs):
     return x * x
 
 print("STARTING", flush=True)
-print("RESULT", slow_square(7, work + "/runs.log"), flush=True)
+if how == "resume":
+    (listed,) = clustrix.jobs()
+    assert "result_key" not in listed, "jobs() must not hand out the HMAC key"
+    print("RESULT", clustrix.resume(listed["key"]), flush=True)
+else:
+    print("RESULT", slow_square(7, work + "/runs.log"), flush=True)
 """
 
 
@@ -80,9 +86,16 @@ def _job_dirs(work: str) -> list:
     return _remote(f"ls -d ~/{work}/job_* 2>/dev/null; true").stdout.split()
 
 
+#: How the result is collected after the kill: the identical call once the
+#: job has finished; ``clustrix.resume(key)`` once it has finished; or the
+#: identical call while the job is still running, which reattaches to it.
+HOW = ["call", "resume", "running"]
+
+
+@pytest.mark.parametrize("how", HOW)
 @pytest.mark.parametrize("kind", ["slurm", "ssh"])
 def test_killed_client_result_is_taken_back_without_resubmitting(
-    kind, host_facts, tmp_path
+    kind, how, host_facts, tmp_path
 ):
     if kind == "slurm" and not host_facts["slurm"]:
         pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
@@ -100,9 +113,10 @@ def test_killed_client_result_is_taken_back_without_resubmitting(
         "CLUSTRIX_CONFIG_DIR": str(home / ".clustrix"),
     }
     command = [sys.executable, str(script), kind, f"~/{work}"]
+    call = command + ["call"]
     try:
         first = subprocess.Popen(
-            command,
+            call,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -124,21 +138,30 @@ def test_killed_client_result_is_taken_back_without_resubmitting(
         print("record after the kill:", {**submitted, "result_key": "<hidden>"})
         assert len(_job_dirs(work)) == 1
 
-        # The job finishes with nobody waiting for it.
         result_pkl = f"{submitted['remote_dir']}/result.pkl.hmac"
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            if _remote(f"test -s {result_pkl} && echo y; true").stdout.strip():
-                break
-            time.sleep(1)
+        if how != "running":
+            # The job finishes with nobody waiting for it.
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                if _remote(f"test -s {result_pkl} && echo y; true").stdout.strip():
+                    break
+                time.sleep(1)
+        else:
+            assert not _remote(f"test -s {result_pkl} && echo y; true").stdout.strip()
 
         second = subprocess.run(
-            command, capture_output=True, text=True, env=env, timeout=300
+            command + ["resume" if how == "resume" else "call"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=300,
         )
         print(second.stdout, second.stderr[-3000:])
         assert second.returncode == 0, second.stderr
         assert "RESULT 49" in second.stdout
         assert "Resuming job" in second.stderr
+        if how == "running":
+            assert "(status completed)" not in second.stderr
         assert _runs(work) == 1, "the function ran a second time"
         # Delivered, then (cleanup_on_success) removed -- in that order.
         (record,) = _records(home)
@@ -146,9 +169,11 @@ def test_killed_client_result_is_taken_back_without_resubmitting(
         assert record["job_id"] == submitted["job_id"]
         assert _job_dirs(work) == []
 
+        if how != "call":
+            return
         # Delivered is not reused without reuse_results=True: it runs again.
         third = subprocess.run(
-            command, capture_output=True, text=True, env=env, timeout=300
+            call, capture_output=True, text=True, env=env, timeout=300
         )
         assert third.returncode == 0, third.stderr
         assert "RESULT 49" in third.stdout

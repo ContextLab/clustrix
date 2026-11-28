@@ -248,3 +248,36 @@ def test_an_object_that_cannot_be_described_is_reported_as_unkeyable():
 
     with pytest.raises(job_records.Unkeyable):
         job_records.canonical_digest(threading.Lock())
+
+
+def test_jobs_lists_records_without_their_hmac_keys():
+    import clustrix
+
+    assert clustrix.jobs() == []
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    _record_on_disk(key, config)
+    (listed,) = clustrix.jobs()
+    print(listed)
+    assert listed["key"] == key and listed["job_id"] == "4242"
+    assert "result_key" not in listed
+    assert "k" * 64 not in json.dumps(listed)
+
+
+def test_resume_refuses_what_it_cannot_take_back():
+    import clustrix
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    with pytest.raises(LookupError, match="No job record"):
+        clustrix.resume("0" * 64)
+    key = _key(_plain)
+    record = job_records.JobRecord.new(key, ClusterConfig(**SLURM))
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    record.save(state=job_records.DELIVERED)
+    with pytest.raises(ValueError, match="'delivered'"):
+        clustrix.resume(key)
+    # A record for another host is not this configuration's to resume.
+    configure(cluster_host="h2")
+    with pytest.raises(LookupError):
+        clustrix.resume(key)
