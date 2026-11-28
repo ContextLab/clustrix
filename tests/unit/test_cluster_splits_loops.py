@@ -14,6 +14,7 @@ import inspect
 import logging
 import os
 import random
+import subprocess
 import sys
 import threading
 import time
@@ -32,6 +33,48 @@ pytestmark = pytest.mark.skipif(
 )
 
 CPUS = available_cpus()
+
+
+def physical_cores_this_process_may_use():
+    """How many distinct physical cores the CPUs this process may use sit on.
+
+    ``available_cpus`` counts logical CPUs. On a machine with simultaneous
+    multithreading two of them share one core's execution units, so four
+    CPU-bound processes on "4 CPUs" that are two cores finish in about half
+    the time, not a quarter: GitHub's 4-vCPU Linux runner measured 1.63x
+    (0.92 s against 1.50 s). A speed bound has to be set from the cores.
+
+    Linux: the distinct ``core_cpus_list`` (older kernels:
+    ``thread_siblings_list``) of the CPUs in the affinity mask. macOS:
+    ``hw.physicalcpu`` (there is no affinity mask). Anything else, or a
+    topology that cannot be read, raises: guessing would make the bound
+    either meaningless or unpassable.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        cores = set()
+        for cpu in os.sched_getaffinity(0):
+            topology = f"/sys/devices/system/cpu/cpu{cpu}/topology"
+            for name in ("core_cpus_list", "thread_siblings_list"):
+                try:
+                    with open(f"{topology}/{name}") as siblings:
+                        cores.add(siblings.read().strip())
+                    break
+                except OSError:
+                    continue
+            else:
+                raise RuntimeError(f"cannot read the core of CPU {cpu} in {topology}")
+        return len(cores)
+    if sys.platform == "darwin":
+        answer = subprocess.run(
+            ["sysctl", "-n", "hw.physicalcpu"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return int(answer.stdout.strip())
+    raise RuntimeError(f"no way to count physical cores on {sys.platform}")
+
+
 needs_two_cpus = pytest.mark.skipif(
     CPUS < 2,
     reason=(
@@ -141,9 +184,13 @@ def test_a_cpu_bound_loop_is_divided_among_other_processes_and_is_faster(rounds)
     split = divided(values, work)
     split_seconds = time.perf_counter() - started
 
+    # The work can run at once on at most this many cores: the speed-up
+    # cannot exceed it, however many logical CPUs the workers are spread on.
+    cores = min(workers, physical_cores_this_process_may_use())
     print(
-        f"\n{len(values)} iterations, {workers} workers on {CPUS} CPUs: "
-        f"sequential {sequential_seconds:.2f}s, split {split_seconds:.2f}s "
+        f"\n{len(values)} iterations, {workers} workers on {CPUS} CPUs "
+        f"({cores} physical cores usable): sequential "
+        f"{sequential_seconds:.2f}s, split {split_seconds:.2f}s "
         f"({sequential_seconds / split_seconds:.2f}x)"
     )
 
@@ -151,12 +198,17 @@ def test_a_cpu_bound_loop_is_divided_among_other_processes_and_is_faster(rounds)
     pids = pids_of(split)
     assert os.getpid() not in pids, "an iteration ran in the calling process"
     assert len(pids) == workers, pids
-    if CPUS >= 4:
-        # Ideal is 0.25; 0.6 leaves room for a loaded machine. With fewer
-        # CPUs the ideal is too close to any bound worth asserting.
-        assert split_seconds < 0.6 * sequential_seconds, (
-            f"dividing among {workers} workers took {split_seconds:.2f}s "
-            f"against {sequential_seconds:.2f}s sequentially"
+    if cores >= 2:
+        # Divided ideally the loop takes 1/cores of the sequential time; not
+        # divided (all in one process, or the workers queued on one core) it
+        # takes the whole of it, plus the pool's overhead. The bound is the
+        # midpoint of those two: 0.75 on two cores, 0.625 on four. On one
+        # core the two outcomes take the same time and nothing separates them.
+        bound = (1 + 1 / cores) / 2
+        assert split_seconds < bound * sequential_seconds, (
+            f"dividing among {workers} workers on {cores} physical cores took "
+            f"{split_seconds:.2f}s against {sequential_seconds:.2f}s "
+            f"sequentially; divided it should take under {bound:.3f} of that"
         )
 
 
