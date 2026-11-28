@@ -20,7 +20,7 @@ from typing import (
 from .config import default_cores_were_given, get_config
 from .executor import ClusterExecutor
 from .async_executor_simple import AsyncClusterExecutor
-from . import auto_stage, parallelize
+from . import auto_stage, job_records, parallelize
 from .loop_workers import (
     NotPicklable,
     TaskOutput,
@@ -132,6 +132,10 @@ def cluster(
             paths to the input files staged on an ssh or slurm cluster for
             each call, and ``no_data=[...]`` keeps a path -- and everything
             under it -- from being staged (see ``clustrix.auto_stage``).
+            ``inputs=[...]`` names files the function reads without an
+            argument naming them; their content is part of the call key
+            that lets a later identical ssh/slurm call take back a job whose
+            result was never delivered (``clustrix.job_records``).
             Any other keyword has no effect and is reported, except
             ``environment``, which is refused: it named an existing conda
             environment to run in, and that has been removed.
@@ -219,17 +223,27 @@ def cluster(
                 if param in kwargs:
                     job_config[param] = kwargs[param]
 
+            # #183: files the function reads that no argument names. Their
+            # content goes into the call key (``job_records.call_key``).
+            if "inputs" in kwargs:
+                job_config["inputs"] = [os.fspath(p) for p in kwargs["inputs"]]
+
             # A silently ignored option is worse than a rejected one: the job
             # runs with settings the caller believes they changed.
             unknown_kwargs = sorted(
-                set(kwargs) - set(passthrough_params) - set(INPUT_DATA_OPTIONS)
+                set(kwargs)
+                - set(passthrough_params)
+                - set(INPUT_DATA_OPTIONS)
+                - {"inputs"}
             )
             if unknown_kwargs:
                 logger.warning(
                     "@cluster received unrecognised option(s) %s; they have no "
                     "effect. Recognised extras: %s",
                     ", ".join(unknown_kwargs),
-                    ", ".join(sorted([*passthrough_params, *INPUT_DATA_OPTIONS])),
+                    ", ".join(
+                        sorted([*passthrough_params, *INPUT_DATA_OPTIONS, "inputs"])
+                    ),
                 )
 
             # #158: ``default_queue`` outlived its only consumers. ``queue``
@@ -625,8 +639,43 @@ def _execute_single(
     # Serialize function and dependencies
     func_data = serialize_function(func, args, kwargs)
 
+    # #183: a call an earlier client submitted and never collected the
+    # result of -- it was killed, the laptop slept, the download failed --
+    # is taken back rather than run again. ssh and slurm only for now.
+    record = None
+    job_id = None
+    if executor.config.cluster_type in (
+        "ssh",
+        "slurm",
+    ) and job_records.records_are_trusted(executor.config):
+        try:
+            key: Optional[str] = job_records.call_key(
+                func,
+                args,
+                kwargs,
+                config=executor.config,
+                job_config=job_config,
+                requirements=func_data["requirements"],
+                inputs=job_config.get("inputs", ()),
+            )
+        except job_records.Unkeyable as error:
+            # A record only saves work; it is never why a call cannot run.
+            logger.warning(
+                "This call keeps no job record, so it cannot be resumed if "
+                "this process dies: %s",
+                error,
+            )
+            key = None
+        if key is not None:
+            record = job_records.JobRecord.load(key, executor.config)
+            if record is not None and record.state == job_records.SUBMITTED:
+                job_id = executor.adopt(record)
+            if job_id is None:
+                record = job_records.JobRecord.new(key, executor.config)
+
     # Submit job
-    job_id = executor.submit_job(func_data, job_config)
+    if job_id is None:
+        job_id = executor.submit_job(func_data, job_config, record)
 
     # Wait for completion and get result
     try:
@@ -638,6 +687,8 @@ def _execute_single(
         # that outlasted job_wait_timeout, is a different matter and is
         # not touched.
         _cancel_abandoned(executor, [job_id])
+        if record is not None:
+            record.save(state=job_records.CANCELLED)
         raise
 
 

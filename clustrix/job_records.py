@@ -73,6 +73,8 @@ import json
 import logging
 import math
 import os
+import re
+import stat
 import sys
 import sysconfig
 import time
@@ -80,7 +82,12 @@ import types
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from .config import get_config_dir, write_text_securely
+from .config import (
+    config_dir_is_default,
+    config_source_is_trusted,
+    get_config_dir,
+    write_text_securely,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -293,9 +300,22 @@ class _Digester:
                 yield self.digest(value)
 
 
+class Unkeyable(Exception):
+    """An object the call key cannot describe; the call runs without a record."""
+
+
 def canonical_digest(obj: Any) -> str:
-    """A hex SHA-256 of ``obj`` that is the same in every process."""
-    return _Digester().digest(obj).hex()
+    """A hex SHA-256 of ``obj`` that is the same in every process.
+
+    Raises:
+        Unkeyable: when part of ``obj`` cannot be described canonically --
+            its ``__reduce_ex__`` refuses, or it nests deeper than the
+            recursion limit.
+    """
+    try:
+        return _Digester().digest(obj).hex()
+    except (TypeError, ValueError, AttributeError, RecursionError) as error:
+        raise Unkeyable(f"{type(error).__name__}: {error}") from error
 
 
 def path_digest(path: Any) -> str:
@@ -311,15 +331,34 @@ def path_digest(path: Any) -> str:
         raise FileNotFoundError(
             f"@cluster(inputs=[...]) names {str(path)!r}, which does not exist."
         )
+
+    def frame(h: Any, part: bytes) -> None:
+        h.update(len(part).to_bytes(8, "big"))
+        h.update(part)
+
+    def file_digest(item: Path) -> bytes:
+        inner = hashlib.sha256()
+        with item.open("rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                inner.update(block)
+        return inner.digest()
+
+    # Every name is length-framed and every file reduced to its own fixed
+    # length digest first, so no two trees -- a name ending where file
+    # bytes begin, say -- can feed the outer hash the same stream.
     h = hashlib.sha256()
-    files = [root] if root.is_file() else sorted(p for p in root.rglob("*"))
-    for item in files:
-        relative = item.relative_to(root).as_posix() if item != root else ""
-        h.update(f"{relative}\0{'d' if item.is_dir() else 'f'}\0".encode())
+    if root.is_file():
+        frame(h, b"file")
+        frame(h, file_digest(root))
+        return h.hexdigest()
+    frame(h, b"tree")
+    for item in sorted(root.rglob("*")):
+        frame(h, item.relative_to(root).as_posix().encode("utf-8", "surrogateescape"))
         if item.is_file():
-            with item.open("rb") as handle:
-                for block in iter(lambda: handle.read(1 << 20), b""):
-                    h.update(block)
+            frame(h, b"f")
+            frame(h, file_digest(item))
+        else:
+            frame(h, b"d" if item.is_dir() else b"o")
     return h.hexdigest()
 
 
@@ -342,16 +381,14 @@ def call_key(
     config,
     job_config: Dict[str, Any],
     requirements: Dict[str, str],
-    staged_inputs: Iterable[Any] = (),
     inputs: Iterable[Any] = (),
 ) -> str:
     """The SHA-256 naming this call on this target with these resources.
 
-    ``staged_inputs`` are ``auto_stage.StagedInput`` items; each is keyed by
-    its local path, its remote path (content-addressed when uploaded) and
-    its size -- not by how it got there, which differs between the first
-    call ("uploaded") and the next ("already uploaded"). ``inputs`` are the
-    paths named in ``@cluster(inputs=[...])``, keyed by content.
+    The input files ``auto_stage`` staged reach the key through
+    ``job_config["data_links"]``: each names the remote copy, which for an
+    uploaded input is its content-addressed place in the store. ``inputs``
+    are the paths named in ``@cluster(inputs=[...])``, keyed by content.
     """
     document = {
         "version": KEY_VERSION,
@@ -359,10 +396,6 @@ def call_key(
         "function": canonical_digest(func),
         "args": canonical_digest(args),
         "kwargs": canonical_digest(kwargs),
-        "staged": sorted(
-            [str(item.local), str(item.remote), int(item.size)]
-            for item in staged_inputs
-        ),
         "inputs": [[str(p), path_digest(p)] for p in inputs],
         "data_links": sorted(list(pair) for pair in job_config.get("data_links", ())),
         "target": target_of(config),
@@ -382,6 +415,52 @@ def call_key(
 
 def records_dir() -> Path:
     return get_config_dir() / "jobs"
+
+
+def records_are_trusted(config) -> bool:
+    """Whether records may be written and read for ``config`` at all.
+
+    Not in a configuration directory ``CLUSTRIX_CONFIG_DIR`` redirected
+    elsewhere, and not for a configuration from an untrusted source: the
+    same lines ``config_source_is_trusted`` draws for credentials, because
+    a record carries one (the result's HMAC key).
+    """
+    return config_dir_is_default() and config_source_is_trusted(config)
+
+
+def _read_private_json(path: Path) -> Any:
+    """Parse ``path`` if it and its directory are this user's alone."""
+    uid = os.getuid()
+    folder = os.lstat(path.parent)
+    if (
+        not stat.S_ISDIR(folder.st_mode)
+        or folder.st_uid != uid
+        or folder.st_mode & 0o022
+    ):
+        raise PermissionError(
+            f"{path.parent} must be a directory owned by you that nobody else "
+            "can write to"
+        )
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+            raise PermissionError(
+                "it must be a regular file owned by you with mode 0600"
+            )
+        return json.loads(handle.read().decode())
+
+
+#: What ``SchedulerManager._prepare_job_dir`` names a job directory.
+_JOB_DIR_NAME = re.compile(r"job_[0-9]+_[0-9a-f]{8}")
+
+
+def is_generated_job_dir(remote_dir: Any, work_root: str) -> bool:
+    """Whether ``remote_dir`` is a job directory clustrix makes, in ``work_root``."""
+    if not isinstance(remote_dir, str):
+        return False
+    parent, _, name = remote_dir.rpartition("/")
+    return parent == work_root.rstrip("/") and bool(_JOB_DIR_NAME.fullmatch(name))
 
 
 def record_path(key: str) -> Path:
@@ -415,14 +494,41 @@ class JobRecord:
         )
 
     @classmethod
-    def load(cls, key: str) -> Optional["JobRecord"]:
+    def load(cls, key: str, config) -> Optional["JobRecord"]:
+        """The record of ``key`` for ``config``'s target, if one can be trusted.
+
+        A record hands over an HMAC key and the directory a result is read
+        from, so loading one is a trust decision, made here once:
+
+        * only from the user's own configuration directory, for a
+          configuration from a trusted source (:func:`records_are_trusted`);
+        * the jobs directory owned by this user and writable by nobody else;
+        * the file opened without following a symlink, and then a regular
+          file owned by this user with no group or other permissions;
+        * a JSON object whose ``key`` is the key asked for and whose target
+          is this configuration's target.
+
+        Anything else is reported and ignored -- the call then runs as if
+        there were no record -- rather than raised: a record is an
+        optimisation, never a reason a call cannot run.
+        """
+        if not records_are_trusted(config):
+            return None
         path = record_path(key)
         try:
-            data = json.loads(path.read_text())
+            data = _read_private_json(path)
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as error:
-            logger.warning("Ignoring unreadable job record %s: %s", path, error)
+            logger.warning("Ignoring job record %s: %s", path, error)
+            return None
+        if not isinstance(data, dict) or data.get("key") != key:
+            logger.warning("Ignoring job record %s: it names another call", path)
+            return None
+        if data.get("target") != target_of(config) or data.get("backend") != getattr(
+            config, "cluster_type", None
+        ):
+            logger.warning("Ignoring job record %s: it names another target", path)
             return None
         return cls(key, data)
 

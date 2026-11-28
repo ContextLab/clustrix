@@ -116,13 +116,24 @@ def test_code_target_resources_and_inputs_all_change_the_key(tmp_path):
         _key(_plain, inputs=[tmp_path / "missing"])
 
 
-def test_record_is_0600_holds_what_resume_needs(tmp_path, monkeypatch):
-    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "cfg"))
-    config = ClusterConfig(cluster_type="slurm", cluster_host="h", username="u")
+def _record_on_disk(key, config):
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    record.submitted("4242")
+    return job_records.record_path(key)
+
+
+SLURM = dict(cluster_type="slurm", cluster_host="h", username="u")
+
+
+def test_record_is_0600_holds_what_resume_needs():
+    # conftest points CLUSTRIX_CONFIG_DIR at $HOME/.clustrix, the default.
+    config = ClusterConfig(**SLURM)
     key = _key(_plain)
     record = job_records.JobRecord.new(key, config)
-    record.staged("/remote/job_1_ab", "k" * 64)
-    path = tmp_path / "cfg" / "jobs" / f"{key}.json"
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    path = job_records.record_path(key)
+    assert path == Path.home() / ".clustrix" / "jobs" / f"{key}.json"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     data = json.loads(path.read_text())
@@ -134,12 +145,106 @@ def test_record_is_0600_holds_what_resume_needs(tmp_path, monkeypatch):
     assert data["backend"] == "slurm"
     assert data["target"]["cluster_host"] == "h"
     assert data["job_id"] == "4242"
-    assert data["remote_dir"] == "/remote/job_1_ab"
+    assert data["remote_dir"] == "/remote/job_1_0123abcd"
     assert data["result_key"] == "k" * 64
     assert data["state"] == "submitted"
-    loaded = job_records.JobRecord.load(key)
+    loaded = job_records.JobRecord.load(key, config)
+    assert loaded is not None
     assert loaded.job_info()["result_key"] == "k" * 64
     assert "k" * 64 not in repr(loaded)
-    assert job_records.JobRecord.load("0" * 64) is None
+    assert job_records.JobRecord.load("0" * 64, config) is None
     with pytest.raises(ValueError):
         job_records.record_path("../../etc/passwd")
+
+
+def test_a_record_for_another_target_or_key_is_refused():
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    path = _record_on_disk(key, config)
+    other_host = ClusterConfig(**{**SLURM, "cluster_host": "h2"})
+    assert job_records.JobRecord.load(key, other_host) is None
+    other_backend = ClusterConfig(**{**SLURM, "cluster_type": "ssh"})
+    assert job_records.JobRecord.load(key, other_backend) is None
+    # A record copied to another key's name is not that key's record.
+    other_key = "f" * 64
+    job_records.write_text_securely(
+        job_records.record_path(other_key), path.read_text()
+    )
+    assert job_records.JobRecord.load(other_key, config) is None
+    # Not a JSON object at all.
+    job_records.write_text_securely(path, "[1, 2]")
+    assert job_records.JobRecord.load(key, config) is None
+
+
+def test_a_record_others_could_have_written_is_refused(tmp_path):
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    path = _record_on_disk(key, config)
+    assert job_records.JobRecord.load(key, config) is not None
+
+    path.chmod(0o640)
+    assert job_records.JobRecord.load(key, config) is None
+    path.chmod(0o600)
+
+    path.parent.chmod(0o770)
+    assert job_records.JobRecord.load(key, config) is None
+    path.parent.chmod(0o700)
+
+    # A symlink in the record's place is not followed.
+    target = tmp_path / "elsewhere.json"
+    target.write_text(path.read_text())
+    target.chmod(0o600)
+    path.unlink()
+    path.symlink_to(target)
+    assert job_records.JobRecord.load(key, config) is None
+
+
+def test_no_records_in_a_redirected_config_dir(tmp_path, monkeypatch):
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    _record_on_disk(key, config)
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "redirected"))
+    assert not job_records.records_are_trusted(config)
+    job_records.JobRecord.new(key, config).save(state="submitted")
+    assert job_records.JobRecord.load(key, config) is None
+
+
+def test_only_a_generated_job_dir_under_the_work_root_is_accepted():
+    ok = job_records.is_generated_job_dir
+    assert ok(
+        "/home/u/.clustrix/jobs/job_1700000000_0123abcd", "/home/u/.clustrix/jobs"
+    )
+    assert ok("/w/job_1_0123abcd", "/w/")
+    assert not ok("/w/job_1_0123abcd/../../etc", "/w")
+    assert not ok("/w/sub/job_1_0123abcd", "/w")
+    assert not ok("/elsewhere/job_1_0123abcd", "/w")
+    assert not ok("/w/job_1_0123abcd; rm -rf ~", "/w")
+    assert not ok(None, "/w")
+
+
+def test_input_tree_digest_is_framed(tmp_path):
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    (a / "x").mkdir(parents=True)
+    (b / "x").mkdir(parents=True)
+    # Same concatenation of names and bytes, different trees.
+    (a / "x" / "ab").write_bytes(b"c")
+    (b / "x" / "a").write_bytes(b"bc")
+    assert job_records.path_digest(a) != job_records.path_digest(b)
+    # A file and a one-file tree holding the same bytes differ.
+    (tmp_path / "f").write_bytes(b"c")
+    (tmp_path / "t").mkdir()
+    (tmp_path / "t" / "f").write_bytes(b"c")
+    assert job_records.path_digest(tmp_path / "f") != job_records.path_digest(
+        tmp_path / "t"
+    )
+    before = job_records.path_digest(a)
+    (a / "x" / "ab").write_bytes(b"d")
+    assert job_records.path_digest(a) != before
+
+
+def test_an_object_that_cannot_be_described_is_reported_as_unkeyable():
+    import threading
+
+    with pytest.raises(job_records.Unkeyable):
+        job_records.canonical_digest(threading.Lock())

@@ -40,6 +40,7 @@ from pathlib import Path
 import pytest
 
 import clustrix
+from clustrix.config import ClusterConfig
 from clustrix.decorator import _execute_single
 
 REPO_ROOT = str(Path(clustrix.__file__).resolve().parent.parent)
@@ -81,8 +82,11 @@ class SubprocessJobRunner:
         self.workdir = workdir
         self.submitted = []
         self._jobs = {}
+        # What ``_execute_single`` reads to decide whether a call keeps a
+        # job record (#183): ssh and slurm do; this runner is neither.
+        self.config = ClusterConfig()
 
-    def submit_job(self, func_data, job_config):
+    def submit_job(self, func_data, job_config, record=None):
         job_id = f"job{len(self.submitted)}"
         self.submitted.append(func_data)
 

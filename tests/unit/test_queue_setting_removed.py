@@ -117,9 +117,9 @@ def test_queue_never_reaches_the_job_config_the_backends_read(monkeypatch):
     seen = {}
 
     class RecordingExecutor(ClusterExecutor):
-        def submit_job(self, func_data, job_config):
+        def submit_job(self, func_data, job_config, record=None):
             seen.update(job_config)
-            return super().submit_job(func_data, job_config)
+            return super().submit_job(func_data, job_config, record)
 
     monkeypatch.setattr("clustrix.decorator.ClusterExecutor", RecordingExecutor)
     configure(

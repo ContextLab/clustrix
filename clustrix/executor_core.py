@@ -16,6 +16,13 @@ from .config import validate_cluster_type
 from .executor_connections import ConnectionManager
 from .executor_schedulers import SchedulerManager
 from .hf_jobs import HFJobsManager
+from .job_records import (
+    DELIVERED,
+    FAILED,
+    SUBMITTED,
+    JobRecord,
+    is_generated_job_dir,
+)
 from .utils import loads_remote_payload, verify_signed_payload
 
 logger = logging.getLogger(__name__)
@@ -57,16 +64,26 @@ class ClusterExecutor:
 
         # Combined active jobs tracking
         self.active_jobs: Dict[str, Any] = {}
+        # The job record of each job submitted or adopted with one (#183).
+        self.records: Dict[str, JobRecord] = {}
 
         # Connection will be established on-demand
 
-    def submit_job(self, func_data: Dict[str, Any], job_config: Dict[str, Any]) -> str:
+    def submit_job(
+        self,
+        func_data: Dict[str, Any],
+        job_config: Dict[str, Any],
+        record: Optional[JobRecord] = None,
+    ) -> str:
         """
         Submit a job to the cluster.
 
         Args:
             func_data: Serialized function and data
             job_config: Job configuration parameters
+            record: The call's job record (#183), written before the job is
+                submitted and marked delivered once its result is loaded.
+                ssh and slurm only; HuggingFace Jobs do not keep one yet.
 
         Returns:
             Job ID for tracking
@@ -99,15 +116,88 @@ class ClusterExecutor:
         self.connect()
 
         if self.config.cluster_type == "slurm":
-            job_id = self.scheduler_manager.submit_slurm_job(func_data, job_config)
+            job_id = self.scheduler_manager.submit_slurm_job(
+                func_data, job_config, record
+            )
+            self._track_record(job_id, record)
             self.active_jobs[job_id] = {"manager": "scheduler", "job_id": job_id}
             return job_id
         elif self.config.cluster_type == "ssh":
-            job_id = self.scheduler_manager.submit_ssh_job(func_data, job_config)
+            job_id = self.scheduler_manager.submit_ssh_job(
+                func_data, job_config, record
+            )
+            self._track_record(job_id, record)
             self.active_jobs[job_id] = {"manager": "scheduler", "job_id": job_id}
             return job_id
         else:
             raise ValueError(f"Unsupported cluster type: {self.config.cluster_type}")
+
+    def _track_record(self, job_id: str, record: Optional[JobRecord]) -> None:
+        if record is not None:
+            self.records[job_id] = record
+
+    def adopt(self, record: JobRecord) -> Optional[str]:
+        """Take back a job an earlier client submitted, from its record.
+
+        Returns the job id to wait on -- the job finished, or is still
+        running -- or ``None`` when there is nothing to take back and the
+        call has to be submitted again: the record never reached
+        submission, the job directory is gone, or the job failed (#183:
+        "failed or gone: submit again").
+
+        The recorded HMAC key is put back exactly where submission puts a
+        new one, so the result is verified before it is loaded by the same
+        code that verifies a job this client submitted.
+        """
+        data = record.data
+        if record.state != SUBMITTED or not data.get("job_id"):
+            return None
+        # Its target was checked against this configuration when it was
+        # loaded (``JobRecord.load``); its directory is checked here, where
+        # the verified work root is known.
+        self.connect()
+        remote_dir = data["remote_dir"]
+        work_root = self.connection_manager.verified_work_root(
+            self.connection_manager.resolve_remote_path(self.config.remote_work_dir)
+        )
+        if not is_generated_job_dir(remote_dir, work_root):
+            logger.warning(
+                "Ignoring the job record for this call: %r is not a job "
+                "directory clustrix made in %s.",
+                remote_dir,
+                work_root,
+            )
+            return None
+        stdout, _ = self.connection_manager.execute_remote_command(
+            f"test -d {shlex.quote(remote_dir)} && echo here || echo gone"
+        )
+        if stdout.strip() != "here":
+            logger.info(
+                "The job recorded for this call (%s) is gone from the cluster; "
+                "submitting it again.",
+                data["job_id"],
+            )
+            return None
+        job_id = data["job_id"]
+        self.scheduler_manager.active_jobs[job_id] = record.job_info()
+        status = self.scheduler_manager.check_job_status(job_id)
+        if status == "failed":
+            logger.info(
+                "The job recorded for this call (%s) failed; submitting it again.",
+                job_id,
+            )
+            del self.scheduler_manager.active_jobs[job_id]
+            record.save(state=FAILED)
+            return None
+        logger.info(
+            "Resuming job %s, recorded for this call (status %s) instead of "
+            "submitting it again.",
+            job_id,
+            status,
+        )
+        self.active_jobs[job_id] = {"manager": "scheduler", "job_id": job_id}
+        self.records[job_id] = record
+        return job_id
 
     def wait_for_result(self, job_id: str) -> Any:
         """
@@ -214,6 +304,14 @@ class ClusterExecutor:
                 # caller's own classes rather than fresh copies of them.
                 result = loads_remote_payload(payload)
 
+                # Delivered from here on, so the record says so *before*
+                # cleanup_on_success may delete the only copy (#183): a
+                # client that dies in between finds a delivered record, not
+                # a submitted one pointing at nothing.
+                record = self.records.pop(job_id, None)
+                if record is not None:
+                    record.save(state=DELIVERED)
+
                 # Cleanup
                 if self.config.cleanup_on_success:
                     self.connection_manager.execute_remote_command(
@@ -224,6 +322,9 @@ class ClusterExecutor:
                 return result
 
             elif status == "failed":
+                record = self.records.pop(job_id, None)
+                if record is not None:
+                    record.save(state=FAILED)
                 # SSH-based error handling
                 error_log = self.scheduler_manager.get_error_log(job_id)
                 original_exception = self.scheduler_manager.extract_original_exception(

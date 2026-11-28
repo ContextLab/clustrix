@@ -1,0 +1,166 @@
+"""A finished job whose result was never delivered is taken back, not rerun (#183).
+
+A real client process submits a real job to a real SLURM or ``sshd`` and is
+killed with SIGKILL -- nothing in it runs on the way out, as when a laptop
+suspends or a notebook kernel dies -- before the job finishes. A second
+client then makes the identical call. Before #183 it submitted the job
+again and computed everything twice; now it finds the job record written
+before submission, downloads the result, verifies its HMAC with the
+recorded key, and returns it.
+
+"No second submission" is measured on the host, not taken from a log: the
+function appends one line per execution to a file of this test's own, and
+every submission creates its own job directory.
+
+Run as ``tests/real_world/test_local_sshd_slurm.py`` describes.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from tests.real_world.test_local_sshd_slurm import (  # noqa: F401
+    HOST,
+    KEY,
+    PORT,
+    USER,
+    _remote,
+    host_facts,
+    pytestmark,
+)
+
+PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+
+DRIVER = """
+import logging, sys
+from clustrix import cluster, configure
+
+logging.basicConfig(level=logging.INFO)  # "Resuming job ..." is INFO
+
+kind, work = sys.argv[1:3]
+configure(cluster_type=kind, cluster_host={host!r}, cluster_port={port!r},
+          username={user!r}, key_file={key!r}, ssh_host_key_policy="auto_add",
+          remote_work_dir=work, replicate_local_environment=False,
+          job_poll_interval=1, cleanup_on_success=True)
+
+@cluster(cores=1, memory="200MB", time="00:10:00", parallel=False)
+def slow_square(x, runs):
+    import os, time
+    with open(os.path.expanduser(runs), "a") as log:
+        log.write("ran\\n")
+    time.sleep(15)
+    return x * x
+
+print("STARTING", flush=True)
+print("RESULT", slow_square(7, work + "/runs.log"), flush=True)
+"""
+
+
+def _records(home: Path) -> list:
+    folder = home / ".clustrix" / "jobs"
+    if not folder.is_dir():
+        return []
+    return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
+
+
+def _runs(work: str) -> int:
+    out = _remote(f"cat ~/{work}/runs.log 2>/dev/null; true").stdout
+    return len(out.split())
+
+
+def _job_dirs(work: str) -> list:
+    return _remote(f"ls -d ~/{work}/job_* 2>/dev/null; true").stdout.split()
+
+
+@pytest.mark.parametrize("kind", ["slurm", "ssh"])
+def test_killed_client_result_is_taken_back_without_resubmitting(
+    kind, host_facts, tmp_path
+):
+    if kind == "slurm" and not host_facts["slurm"]:
+        pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
+    work = f"clustrix-resume-{uuid.uuid4().hex[:10]}"
+    script = tmp_path / "driver.py"
+    script.write_text(
+        textwrap.dedent(DRIVER).format(host=HOST, port=PORT, user=USER, key=KEY)
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        **os.environ,
+        "PYTHONPATH": PACKAGE_ROOT,
+        "HOME": str(home),
+        "CLUSTRIX_CONFIG_DIR": str(home / ".clustrix"),
+    }
+    command = [sys.executable, str(script), kind, f"~/{work}"]
+    try:
+        first = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        # Killed once the job is submitted and running, before it ends.
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline and first.poll() is None:
+            records = _records(home)
+            if records and records[0]["state"] == "submitted" and _runs(work):
+                break
+            time.sleep(1)
+        assert first.poll() is None, first.communicate()
+        records = _records(home)
+        assert [r["state"] for r in records] == ["submitted"], records
+        submitted = records[0]
+        first.send_signal(signal.SIGKILL)
+        first.communicate(timeout=30)
+        print("record after the kill:", {**submitted, "result_key": "<hidden>"})
+        assert len(_job_dirs(work)) == 1
+
+        # The job finishes with nobody waiting for it.
+        result_pkl = f"{submitted['remote_dir']}/result.pkl.hmac"
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if _remote(f"test -s {result_pkl} && echo y; true").stdout.strip():
+                break
+            time.sleep(1)
+
+        second = subprocess.run(
+            command, capture_output=True, text=True, env=env, timeout=300
+        )
+        print(second.stdout, second.stderr[-3000:])
+        assert second.returncode == 0, second.stderr
+        assert "RESULT 49" in second.stdout
+        assert "Resuming job" in second.stderr
+        assert _runs(work) == 1, "the function ran a second time"
+        # Delivered, then (cleanup_on_success) removed -- in that order.
+        (record,) = _records(home)
+        assert record["state"] == "delivered"
+        assert record["job_id"] == submitted["job_id"]
+        assert _job_dirs(work) == []
+
+        # Delivered is not reused without reuse_results=True: it runs again.
+        third = subprocess.run(
+            command, capture_output=True, text=True, env=env, timeout=300
+        )
+        assert third.returncode == 0, third.stderr
+        assert "RESULT 49" in third.stdout
+        assert _runs(work) == 2
+    finally:
+        if kind == "slurm":
+            listed = _remote("squeue -h -u $(id -un) -o '%i %Z'").stdout
+            mine = [
+                line.split()[0]
+                for line in listed.splitlines()
+                if f"/{work}/" in line + "/"
+            ]
+            if mine:
+                _remote("scancel " + " ".join(mine))
+        _remote(f"rm -rf ~/{work}")

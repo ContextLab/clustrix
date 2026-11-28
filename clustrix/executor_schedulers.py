@@ -36,6 +36,7 @@ from .utils import (
 )
 from .auto_stage import link_into_job_directory
 from .executor_scheduler_status import SchedulerStatusManager
+from .job_records import JobRecord
 
 logger = logging.getLogger(__name__)
 
@@ -216,10 +217,17 @@ class SchedulerManager:
         return venv_info
 
     def submit_slurm_job(
-        self, func_data: Dict[str, Any], job_config: Dict[str, Any]
+        self,
+        func_data: Dict[str, Any],
+        job_config: Dict[str, Any],
+        record: Optional[JobRecord] = None,
     ) -> str:
         """Submit job via SLURM."""
         remote_job_dir, result_key = self._stage_job_directory(func_data)
+        if record is not None:
+            # Before anything is submitted (#183): a client that dies from
+            # here on leaves a record that names the directory and its key.
+            record.staged(remote_job_dir, result_key)
         # Input files found for this call (clustrix.auto_stage) are linked
         # in at the relative paths the code names them by.
         link_into_job_directory(
@@ -257,6 +265,9 @@ class SchedulerManager:
                 f"script is at {remote_job_dir}/job.sh on the cluster."
             )
 
+        if record is not None:
+            record.submitted(job_id)
+
         # Store job info
         self.active_jobs[job_id] = {
             "remote_dir": remote_job_dir,
@@ -268,10 +279,17 @@ class SchedulerManager:
         return job_id
 
     def submit_ssh_job(
-        self, func_data: Dict[str, Any], job_config: Dict[str, Any]
+        self,
+        func_data: Dict[str, Any],
+        job_config: Dict[str, Any],
+        record: Optional[JobRecord] = None,
     ) -> str:
         """Submit job via direct SSH using two-venv approach."""
         remote_job_dir, result_key = self._stage_job_directory(func_data)
+        if record is not None:
+            # Before anything is submitted (#183): a client that dies from
+            # here on leaves a record that names the directory and its key.
+            record.staged(remote_job_dir, result_key)
         # Input files found for this call (clustrix.auto_stage) are linked
         # in at the relative paths the code names them by.
         link_into_job_directory(
@@ -326,6 +344,8 @@ class SchedulerManager:
         # gave two submissions in the same second the same id, and the second
         # silently replaced the first in active_jobs.
         job_id = "ssh_" + os.path.basename(remote_job_dir)[len("job_") :]
+        if record is not None:
+            record.submitted(job_id, int(pid))
 
         self.active_jobs[job_id] = {
             "remote_dir": remote_job_dir,
