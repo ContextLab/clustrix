@@ -195,3 +195,54 @@ def test_a_split_found_unsafe_on_the_host_is_rerun_whole_and_says_so(ssh, caplog
     assert "tallied: not split -- the loop changed" in caplog.text
     # pre (it defines bump), two chunks, then the whole loop again.
     assert jobs_submitted(ssh, before) == 4
+
+
+#: What ``nvidia-smi`` reported on the eight-GPU ``ssh`` host where both
+#: tests below were first run for real (docs/evidence/usecase-matrix.txt).
+#: The server here has no GPU, so the host's answer is put where clustrix
+#: keeps it, per account, after asking once.
+EIGHT_DEVICES = ["0", "1", "2", "3", "4", "5", "6", "7"]
+
+
+def test_a_job_that_asks_for_two_gpus_sees_two_not_every_device(ssh, monkeypatch):
+    """On that host a gpus=2 function with no loop saw all eight devices:
+    nothing told the job which were its own."""
+    from clustrix import decorator
+
+    account = (ssh.host, ssh.port, "tester")
+    monkeypatch.setitem(decorator._REMOTE_GPU_DEVICES, account, EIGHT_DEVICES)
+
+    @cluster(cores=1, gpus=2)
+    def devices_seen(_):
+        import os
+
+        return os.environ.get("CUDA_VISIBLE_DEVICES")
+
+    assert devices_seen(0) == "0,1"
+
+
+def test_pieces_of_a_loop_that_ask_for_two_gpus_each_get_two_of_their_own(
+    ssh, monkeypatch
+):
+    from clustrix import decorator
+
+    account = (ssh.host, ssh.port, "tester")
+    monkeypatch.setitem(decorator._REMOTE_GPU_DEVICES, account, EIGHT_DEVICES)
+
+    @cluster(cores=1, gpus=2, parallel=True)
+    def devices_for_each(labels):
+        import os
+
+        seen = []
+        for label in labels:
+            seen.append((label, os.getpid(), os.environ.get("CUDA_VISIBLE_DEVICES")))
+        return seen
+
+    labels = [f"i{n}" for n in range(8)]
+    seen = devices_for_each(labels)
+    pieces = {(pid, devices) for _, pid, devices in seen}
+    print(sorted(pieces))
+
+    assert [label for label, _, _ in seen] == labels
+    assert {devices for _, devices in pieces} == {"0,1", "2,3", "4,5", "6,7"}
+    assert len(pieces) == 4

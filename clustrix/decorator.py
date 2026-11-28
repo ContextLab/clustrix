@@ -100,12 +100,12 @@ def cluster(
             ``ValueError`` if not, whether or not a loop is divided. When
             one is, each piece is given its own of those devices through
             ``CUDA_VISIBLE_DEVICES`` and no more pieces run at once than
-            there are devices for; a function that is not divided is left
-            to use whatever it finds. For HuggingFace Jobs choose a GPU
-            ``hf_flavor`` instead. ``gpus=1`` has been run on real GPUs over
-            ``ssh`` and through SLURM, and ``hf_flavor="t4-small"`` on a
-            Tesla T4; more than one GPU per job, and ``gpus=N`` on the local
-            route, have not. Not given, locally, a divided loop's workers are
+            there are devices for. On ``ssh`` a function that is not
+            divided is given the first ``N``; locally it runs in this
+            process and uses whatever it finds. For HuggingFace Jobs choose
+            a GPU ``hf_flavor`` instead. What has been run on real GPUs is
+            listed in ``docs/source/parallel_loops.rst``. Not given,
+            locally, a divided loop's workers are
             each given one of the GPUs ``nvidia-smi`` lists (and
             ``CUDA_VISIBLE_DEVICES`` allows), in turn, sharing them when
             there are more workers than GPUs; with none, nothing is set.
@@ -320,6 +320,18 @@ def cluster(
             # cannot be met. Every route below goes through this one check,
             # divided loop or not.
             gpu_devices = _gpu_devices_for(job_config["gpus"], config, execution_mode)
+            if (
+                gpu_devices is not None
+                and execution_mode != "local"
+                and config.cluster_type == "ssh"
+            ):
+                # Nothing on a plain host limits a job to what it asked for:
+                # without this a gpus=2 job saw all eight devices. A job is
+                # given the first N; each piece of a divided loop is given
+                # its own group instead (_run_split_remotely).
+                job_config["cuda_visible_devices"] = gpu_device_groups(
+                    gpu_devices, job_config["gpus"], 1
+                )[0]
 
             if execution_mode == "local":
                 if not should_parallelize:

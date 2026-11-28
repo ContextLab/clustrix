@@ -472,6 +472,94 @@ def test_a_helper_that_uses_the_global_generator_is_caught_at_run_time():
     assert "random number generator" in reasons[0]
 
 
+_FIRST_IMPORT_MODULE = """
+def imports_numpy_in_the_loop(n):
+    out = []
+    for i in range(n):
+        import numpy
+
+        out.append(int(numpy.int64(i) * 2))
+    return out
+
+
+def seed_numpy():
+    import numpy
+
+    numpy.random.seed(0)
+    return float(numpy.random.rand())
+
+
+def seeds_numpy_through_a_helper(n):
+    out = []
+    for _ in range(n):
+        out.append(seed_numpy())
+    return out
+"""
+
+_FIRST_IMPORT_RUNNER = """
+import json, sys
+import cloudpickle
+from clustrix import parallelize
+import first_import
+
+def in_process(body, env, chunks):
+    shipped = cloudpickle.dumps(env)
+    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
+
+loaded_at_start = "numpy" in sys.modules
+report = {"numpy_loaded_at_start": loaded_at_start}
+for name in ("imports_numpy_in_the_loop", "seeds_numpy_through_a_helper"):
+    func = getattr(first_import, name)
+    plan = parallelize.plan(func)
+    reasons = []
+    result = parallelize.run(
+        plan, func, (6,), {}, in_process, 3, on_fallback=reasons.append
+    )
+    report[name] = {"split": plan.parallelizable, "reasons": reasons,
+                    "result": result}
+print(json.dumps(report))
+"""
+
+
+def test_a_loop_that_first_imports_numpy_is_divided_and_a_seed_still_caught(
+    tmp_path,
+):
+    """A loop whose iterations ``import torch`` (which imports NumPy) was
+    refused on a real GPU host for "changing the global random number
+    generator": NumPy was not loaded before the first chunk and was after,
+    so the state looked moved when nothing had drawn from it. Run in a fresh
+    interpreter, where NumPy really is imported for the first time inside
+    the loop. The check must still see a helper that seeds NumPy's global
+    generator, which the loop body never names."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "first_import.py").write_text(_FIRST_IMPORT_MODULE)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    finished = subprocess.run(
+        [sys.executable, "-c", _FIRST_IMPORT_RUNNER],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), root])},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert finished.returncode == 0, finished.stderr
+    report = json.loads(finished.stdout.strip().splitlines()[-1])
+    print(json.dumps(report, indent=2))
+
+    assert report["numpy_loaded_at_start"] is False, "the test proves nothing"
+    imports = report["imports_numpy_in_the_loop"]
+    assert imports["split"] and imports["reasons"] == []
+    assert imports["result"] == [0, 2, 4, 6, 8, 10]
+    seeds = report["seeds_numpy_through_a_helper"]
+    assert seeds["split"]
+    assert len(seeds["reasons"]) == 1
+    assert "random number generator" in seeds["reasons"][0]
+
+
 def test_the_code_before_the_loop_runs_once_even_when_the_split_is_abandoned():
     calls = []
 

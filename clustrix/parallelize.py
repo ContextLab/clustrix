@@ -1281,7 +1281,16 @@ def {_P}rng_state():
     import random
     import sys
     digest = hashlib.sha1(repr(random.getstate()).encode())
+    # NumPy is imported here when it is installed, not only looked up: a
+    # loop whose first iteration imports it (directly, or through PyTorch)
+    # would otherwise have no NumPy state before and one after, and be
+    # refused for moving a generator nobody had drawn from.
     numpy = sys.modules.get("numpy")
+    if numpy is None:
+        try:
+            import numpy
+        except ImportError:
+            numpy = None
     if numpy is not None:
         try:
             state = numpy.random.get_state()
@@ -2391,8 +2400,14 @@ def run(
 
     split = bind(parallel_plan, func)
     arguments = bound_arguments(func, args, kwargs)
-    around_pre = _here if parallel_plan.pre_is_cheap else invoke
-    around_post = _here if parallel_plan.post_is_cheap else invoke
+    # Annotated and assigned in two steps: mypy joins ``_here`` and
+    # ``invoke`` in a conditional expression to an uncallable ``function``.
+    around_pre: Callable[..., Any] = invoke
+    around_post: Callable[..., Any] = invoke
+    if parallel_plan.pre_is_cheap:
+        around_pre = _here
+    if parallel_plan.post_is_cheap:
+        around_post = _here
 
     # Wherever ``pre`` runs away from here, it runs the loop itself if the
     # aliasing check fails: the values are there, and may not travel.
