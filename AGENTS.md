@@ -37,7 +37,7 @@ clustrix/
 | Notebook UI | `notebook_magic_core.py` (%%remote, %clustrix), `modern_notebook_widget.py`, `widget_style.py` | One widget. Form is a draft; Apply saves and makes live. Never auto-displays on import unless `CLUSTRIX_AUTO_WIDGET=1` |
 | Declared data | `staging.py` (`data_package`, `materialize_packages`) | Explicit packages; a large one lives in a private HF repo that an ssh/slurm worker cannot read; nothing auto-deleted |
 | Docs | `docs/source/`, `scripts/check_docs_examples.py`, `scripts/check_docs_markup.py` | Every Python block is executed or, if marked `# cluster-required`, statically checked |
-| Quality gates | `scripts/pre_push_check.py` (retries 5x), `scripts/check_quality.py` | Run repeatedly until ALL pass before commit |
+| Quality gates | `scripts/pre_push_check.py` (repeats black only; flake8, mypy, `scripts/check_claude_md.py`, pytest once each), `scripts/check_quality.py` (the same checks, `--check --coverage`) | Run until ALL pass before commit |
 | Regenerate backend evidence | `scripts/verify_cluster_usecases.py`, `scripts/collect_execution_evidence.py` | Output committed under `docs/evidence/` |
 | CI changes | `.github/workflows/` | `real-world-tests.yml` has NO push/PR trigger deliberately (credentialed jobs); secrets gate via `check-secrets` job outputs — `secrets` context is illegal in `if:` |
 
@@ -88,7 +88,7 @@ clustrix/
 
 ```bash
 pip install -e ".[dev]"                 # dev env (widget extra needed for widget tests)
-python scripts/pre_push_check.py        # black+flake8+mypy+pytest, retries until clean — run before EVERY commit
+python scripts/pre_push_check.py        # black (repeated until clean), then flake8+mypy+check_claude_md+pytest once — run before EVERY commit
 pytest tests/ -m "not real_world" --ignore=tests/real_world   # what CI runs
 pytest tests/unit/ -q                   # fast loop
 python scripts/collect_execution_evidence.py   # real job per reachable backend; needs credentials

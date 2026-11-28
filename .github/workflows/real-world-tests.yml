@@ -20,10 +20,10 @@ jobs:
     # Manual-only. This job needs no secret: the cluster it tests against is
     # one it builds itself, in the job's own container.
     #
-    # NOT YET RUN ON GITHUB. scripts/setup_local_slurm.sh and the suite were
-    # developed and run as root in an Ubuntu 24.04 container, which is what
-    # `container:` below asks for; that this job behaves the same on a hosted
-    # runner is inferred from reading the script, not observed. The container
+    # Run on GitHub: run 46167494951 (dev, 2026-11-28) passed, 137 passed and
+    # 10 skipped. scripts/setup_local_slurm.sh and the suite were developed
+    # and run as root in an Ubuntu 24.04 container, which is what
+    # `container:` below asks for. The container
     # rather than the runner's own VM is deliberate: the hosted image ships
     # MySQL with a populated /var/lib/mysql, and the script installs MariaDB
     # and skips mariadb-install-db when that directory exists.
