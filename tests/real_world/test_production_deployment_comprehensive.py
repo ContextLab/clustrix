@@ -475,13 +475,20 @@ class TestProductionDeploymentComprehensive:
                             "python",
                             "-c",
                             """
-import requests
 import os
+import urllib.error
+import urllib.request
 token = os.getenv('PYPI_TEST_TOKEN')
 if token:
     headers = {'Authorization': f'token {token}'}
-    resp = requests.get('https://test.pypi.org/legacy/', headers=headers)
-    print(f'Auth test status: {resp.status_code}')
+    request = urllib.request.Request('https://test.pypi.org/legacy/', headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=25) as resp:
+            status = resp.status
+    except urllib.error.HTTPError as error:
+        # requests.get returned 4xx/5xx responses; urlopen raises them.
+        status = error.code
+    print(f'Auth test status: {status}')
 else:
     print('No test token available')
 """,
