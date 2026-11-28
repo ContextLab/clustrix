@@ -72,11 +72,20 @@ def spin(rounds):
 
 @pytest.fixture(scope="module")
 def rounds():
-    """How many rounds of ``spin`` take about 0.12 s on this machine."""
+    """How many rounds of ``spin`` take about 0.12 s on this machine.
+
+    The fastest of several probes: one probe of a few milliseconds, taken
+    while the CPU was busy with an earlier test's processes (or on a slower
+    core), made ``rounds`` a third of what it should be, and a loop sized
+    to cost 0.48 s measured 0.17 s -- under the threshold the test is about.
+    """
     probe = 200_000
-    started = time.perf_counter()
-    spin(probe)
-    return max(probe, int(probe * 0.12 / (time.perf_counter() - started)))
+    fastest = float("inf")
+    for _ in range(5):
+        started = time.perf_counter()
+        spin(probe)
+        fastest = min(fastest, time.perf_counter() - started)
+    return max(probe, int(probe * 0.12 / fastest))
 
 
 def squares_and_pids(values, rounds):

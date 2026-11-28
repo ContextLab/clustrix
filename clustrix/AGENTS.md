@@ -8,7 +8,7 @@ Flat layout, no subpackages. `__init__.__all__` is the public API; everything el
 |-|-|-|
 | Entry | `decorator.py`, `async_executor_simple.py` | `@cluster`; one shared async executor per process |
 | Loop division | `parallelize.py`, `loop_workers.py` | `plan`/`explain`/`run`; local workers are plain subprocesses, not `multiprocessing`. The only loop analyser |
-| Execution | `executor_core.py`, `executor_connections.py`, `executor_schedulers.py`, `executor_scheduler_status.py`, `local_executor.py`, `hf_jobs.py` | `executor.py` is a compat shim — edit the split modules, not the shim. `local_executor.py` holds `LocalJobManager` only |
+| Execution | `executor_core.py`, `executor_connections.py`, `executor_schedulers.py`, `executor_scheduler_status.py`, `hf_jobs.py` | `executor.py` is a compat shim — edit the split modules, not the shim. `local_executor.py` holds `LocalJobManager` only |
 | Config | `config.py`, `profile_manager.py` | `SUPPORTED_CLUSTER_TYPES` is the single backend list; no ClusterType enum |
 | Auth/credentials | `auth_manager.py`, `auth_methods.py`, `auth_fallbacks.py`, `credential_manager.py`, `credential_release.py`, `secure_credentials.py`, `cli_credentials.py` | Credential priority: an environment variable overrides the same name in `.env`; `.env` supplies the rest; GitHub Actions last. `.env` values are single-quoted and read literally. Every stored SSH secret is released through `credential_release.release_credential` |
 | SSH | `ssh_security.py`, `ssh_utils.py` | Host-key policy lives ONLY in `ssh_security.configure_host_key_policy` |

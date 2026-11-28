@@ -28,6 +28,39 @@ was not is marked.
   work would run on the submitting machine. *Migration:* add
   `cluster_type="slurm"` (or `"ssh"`) wherever a host is set without one.
   Files written by `save_to_file` and profiles already name it.
+- **BREAKING: `cluster_type="local"` with a `cluster_host` raises
+  `ValueError`**, in `configure()` (including `configure(cluster_type=
+  "local")` while a host is set), `ClusterConfig(...)` and a configuration
+  file. It used to send the call through `ClusterExecutor` to
+  `LocalJobManager`, which ran the function once, serially, ignoring
+  `cores`; `LocalJobManager` and `clustrix/local_executor.py` are deleted
+  and `ClusterExecutor` refuses a local job. A notebook widget profile set
+  to local no longer keeps a host (the form still shows it). *Migration:*
+  `cluster_host=None` for local, or name `ssh`/`slurm`.
+- **BREAKING: locally, a divided loop uses every CPU by default.** With
+  neither `@cluster(cores=...)` nor a `default_cores` given, a local loop
+  is divided among every CPU the process may use (`SLURM_CPUS_PER_TASK`,
+  then the affinity mask), not four. A `default_cores` that was set -- by
+  `configure()`, `ClusterConfig(...)` or a file, a saved
+  `default_cores: 4` included -- still caps it. `ssh` and `slurm` jobs still
+  ask for 4 cores when nothing is given. `save_to_file` no longer writes a
+  `default_cores` nobody set. *Migration:* pass `cores=4` or
+  `configure(default_cores=4)` to keep four workers.
+- **Locally, a divided loop's workers are given GPUs.** When `gpus` is not
+  given and `nvidia-smi` lists GPUs this process may use, each worker is
+  started with one of them in `CUDA_VISIBLE_DEVICES`, in turn (shared when
+  there are more workers than GPUs), and the assignment is logged at INFO.
+  With no `nvidia-smi`, or `CUDA_VISIBLE_DEVICES=""`, nothing is set.
+  `gpus=N` is unchanged. Workers started for `gpus=N`, or for this, now get
+  their share of BLAS/OpenMP threads like any other worker; they used to
+  get none. Run on a real GPU host: not yet.
+- **BREAKING: `async_submit=True` divides a local loop.** It used to run the
+  function once, on a thread, ignoring `cores`; it now returns a handle on
+  the same divided run a direct call makes.
+- **BREAKING: `local_parallel_threshold` is removed.** Nothing read it.
+  `ClusterConfig(local_parallel_threshold=...)` raises `TypeError`;
+  `configure()` and a file that set it to anything but its old default
+  (1000) raise `ValueError`, and a file saved earlier with 1000 still loads.
 
 - **`clustrix.setup_environment` is deleted**, with `utils.is_uv_available`,
   `is_conda_available` and `get_package_manager_command`. It built a list of
@@ -566,7 +599,8 @@ Landed last on the merge train, after this draft was first written:
   `rapids_ecosystem` are leftovers of the automatic-GPU machinery whose
   execution path was deleted. They stay accepted so old configuration files
   keep loading, and each warns with its own reason instead of being silently
-  absorbed (#158's precedent). Defaults stay silent.
+  absorbed (#158's precedent). Defaults stay silent. (`local_parallel_threshold`
+  was then removed outright; see the breaking changes above.)
 
 Some entries below describe defects in backends that this same release then
 removed (see **Removed — unverified backends**). They are kept because the

@@ -411,10 +411,42 @@ class TestTheDefaultBackendIsThisMachine:
         with pytest.raises(ValueError, match="names a cluster_host without"):
             load_config(str(path))
 
-    def test_local_with_a_host_is_allowed_when_it_is_written_down(self):
-        config = ClusterConfig(cluster_type="local", cluster_host="localhost")
+    def test_local_with_a_host_is_refused_by_the_constructor(self):
+        """Written down or not, the host would be ignored: local runs here."""
+        with pytest.raises(ValueError) as refused:
+            ClusterConfig(cluster_type="local", cluster_host="localhost")
 
-        assert config.cluster_type == "local"
+        message = str(refused.value)
+        print(message)
+        assert "together with cluster_type='local'" in message
+        assert "cluster_host=None to run on this machine" in message
+
+    def test_configure_refuses_local_with_a_host_and_changes_nothing(self):
+        configure(cluster_type="ssh", cluster_host="a.example.edu")
+
+        with pytest.raises(ValueError, match=r"configure\(\) names a cluster_host"):
+            configure(cluster_type="local")
+        with pytest.raises(ValueError, match=r"configure\(\) names a cluster_host"):
+            configure(cluster_type="local", cluster_host="b.example.edu")
+        assert (get_config().cluster_type, get_config().cluster_host) == (
+            "ssh",
+            "a.example.edu",
+        )
+
+        configure(cluster_type="local", cluster_host=None)
+        assert (get_config().cluster_type, get_config().cluster_host) == (
+            "local",
+            None,
+        )
+
+    def test_a_file_that_names_local_and_a_host_is_refused(self, tmp_path):
+        path = tmp_path / "clustrix.yml"
+        path.write_text("cluster_type: local\ncluster_host: login.example.edu\n")
+
+        with pytest.raises(ValueError) as refused:
+            load_config(str(path))
+        assert str(path) in str(refused.value)
+        assert "together with cluster_type='local'" in str(refused.value)
 
 
 class TestPlainEnvironmentVariables:

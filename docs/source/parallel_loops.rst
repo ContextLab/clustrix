@@ -215,8 +215,15 @@ Where the pieces run
    * - No ``cluster_host`` (local)
      - The loop is divided among ``cores`` worker processes on this machine.
        ``cores=-1`` means every CPU available to the process
-       (``SLURM_CPUS_PER_TASK`` is honoured, then the CPU affinity mask). The
-       code before and after the loop runs in the calling process.
+       (``SLURM_CPUS_PER_TASK`` is honoured, then the CPU affinity mask), and
+       so does giving neither ``cores`` nor ``default_cores``. A
+       ``default_cores`` you set -- with ``configure()``, in
+       ``ClusterConfig(...)`` or in a file, 4 included -- caps it. When
+       ``gpus`` is not given and ``nvidia-smi`` lists GPUs, each worker is
+       given one of them through ``CUDA_VISIBLE_DEVICES``, in turn (see
+       below). The code before and after the loop runs in the calling
+       process. ``async_submit=True`` runs the same divided loop on a thread
+       and returns a handle at once.
    * - ``ssh``, ``slurm``
      - The items are cut into at most ``max_parallel_jobs`` contiguous pieces
        and each piece is submitted as one job with the resources the
@@ -246,6 +253,11 @@ Local behaviour in more detail
   (about 0.001s in all); it runs in this process.``
 * What the iterations print is shown after the loop has finished, in
   iteration order.
+* Each worker's numerical libraries are told their share of the CPUs
+  (``OMP_NUM_THREADS``, ``OPENBLAS_NUM_THREADS``, ``MKL_NUM_THREADS``,
+  ``NUMEXPR_NUM_THREADS``, ``VECLIB_MAXIMUM_THREADS``: the CPUs divided by
+  the workers), GPU workers included. A variable you set yourself is left as
+  it is.
 * A decorated function called from inside an iteration that is already
   running in a worker is not divided again.
 * The workers do not outlive the process that started them. If it is killed
@@ -502,6 +514,13 @@ that means each piece.
      - The same, with worker processes in place of jobs: at most
        ``min(cores, GPUs // N)`` workers, each started seeing only its own
        devices.
+   * - local, ``gpus`` not given
+     - A divided loop keeps one worker per CPU, and each worker is started
+       with one of the GPUs this process may use in ``CUDA_VISIBLE_DEVICES``,
+       in turn: with 12 workers and 8 GPUs, four GPUs are each shared by two
+       workers. The assignment is logged at INFO by ``clustrix.decorator``.
+       With no ``nvidia-smi``, or ``CUDA_VISIBLE_DEVICES=""``, nothing is
+       set; a function that is not divided, and ``gpus=0``, are left alone.
    * - ``huggingface``
      - No effect, with a warning. The hardware is the flavor: pass
        ``hf_flavor``.
@@ -544,10 +563,11 @@ host the variable is read from the environment a job would start in.
    are given different devices
    (``tests/real_world/test_gpu_requests_real.py``).
 
-   **Not run:** the counting of GPUs on a local machine that has them
-   (``cluster_type="local"``), where what was run is the refusal when there
-   is none and the rules for ``CUDA_VISIBLE_DEVICES`` against the text
-   ``nvidia-smi`` prints; more than one GPU per job (``gpus=2`` or more);
+   **Not run:** the counting and assignment of GPUs on a local machine that
+   has them (``cluster_type="local"``), where what was run is the refusal
+   when there is none, the rules for ``CUDA_VISIBLE_DEVICES`` against the
+   text ``nvidia-smi`` prints, and real worker processes started with given
+   device ids; more than one GPU per job (``gpus=2`` or more);
    and any HuggingFace GPU flavor. Check ``CUDA_VISIBLE_DEVICES`` in your
    first job.
 
@@ -561,7 +581,7 @@ Turning it off
 
    from clustrix import cluster, configure
 
-   configure(cluster_type="local")
+   configure(cluster_type="local", cluster_host=None)
 
 
    @cluster(parallel=False)

@@ -43,6 +43,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .config import (
+    DEFAULT_CLUSTER_TYPE,
     ClusterConfig,
     SUPPORTED_CLUSTER_TYPES,
     config_source_for_discovered_path,
@@ -146,8 +147,10 @@ def test_job():
 #: or who pays for it.
 BACKEND_DESCRIPTIONS = {
     "local": (
-        "Runs in this Python process. CPUs, memory and walltime are recorded "
-        "but not enforced here."
+        "Runs on this machine. A loop the function can divide is spread "
+        "over CPUs worker processes (-1: every CPU), each given one GPU in "
+        "turn when there are NVIDIA GPUs. Memory and walltime are not "
+        "enforced here."
     ),
     "ssh": "Runs on one remote machine over SSH, with no scheduler.",
     "slurm": "Submits a batch job to a SLURM scheduler over SSH.",
@@ -1578,7 +1581,7 @@ class ModernClustrixWidget:
         with the same host-key policy and the same credential gate.
         """
         if config.cluster_type == "local":
-            return ["Nothing to connect to: local jobs run in this Python process."]
+            return ["Nothing to connect to: local jobs run on this machine."]
 
         if config.cluster_type == "huggingface":
             from .hf_jobs import HFJobsManager
@@ -2116,14 +2119,19 @@ class ModernClustrixWidget:
         def text(key: str) -> str:
             return str(w[key].value).strip()
 
+        cluster_type = w["cluster_type"].value
         return {
-            "cluster_type": w["cluster_type"].value,
+            "cluster_type": cluster_type,
             "default_cores": w["cpus"].value,
             "default_memory": text("ram"),
             "default_time": text("time"),
             "default_partition": text("partition") or None,
-            # SSH
-            "cluster_host": text("host") or None,
+            # SSH. A local configuration cannot name a host -- it would be
+            # ignored, and ClusterConfig refuses it -- so the host stays on
+            # screen, for switching back, but not in a local profile.
+            "cluster_host": (
+                None if cluster_type == DEFAULT_CLUSTER_TYPE else text("host") or None
+            ),
             "cluster_port": w["port"].value,
             "username": text("username") or None,
             "password": self.secret("password") or None,

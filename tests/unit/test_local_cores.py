@@ -15,14 +15,12 @@ This module is about "everywhere else":
   per decorated function per distinct request, not on every call;
 * a core count that cannot mean anything must be refused, not absorbed.
 
-Nothing here is mocked. Every test drives the real decorator and the real
-``LocalJobManager``.
+Nothing here is mocked. Every test drives the real decorator.
 """
 
 import io
 import logging
 import os
-import threading
 from contextlib import contextmanager
 
 import pytest
@@ -30,8 +28,6 @@ import pytest
 from clustrix import cluster, configure, explain
 from clustrix.config import get_config
 from clustrix.decorator import UNCONFIRMED_REPEAT_LIMIT
-from clustrix.local_executor import LocalJobManager
-from clustrix.utils import serialize_function
 
 N = 64
 TOP_MARKER = (N - 1) * (N - 1)
@@ -45,23 +41,6 @@ def pid_of_whole_call(n):
     for i in range(n):
         marker = i * i
     return {"marker": marker, "pid": os.getpid()}
-
-
-def where_this_ran(n):
-    """Report the process *and* thread that ran the call.
-
-    A pool that actually executes something is visible here even when it is
-    only one worker wide: a ``ThreadPoolExecutor`` answers on a different
-    thread, a ``ProcessPoolExecutor`` in a different process.
-    """
-    marker = 0
-    for i in range(n):
-        marker = i * i
-    return {
-        "marker": marker,
-        "pid": os.getpid(),
-        "thread": threading.get_ident(),
-    }
 
 
 def has_no_loop_to_split(n):
@@ -144,21 +123,6 @@ def test_parallel_true_that_cannot_split_still_reports_the_request(caplog):
     assert "marker is assigned in the loop and used after it" in explain(
         pid_of_whole_call
     )
-
-
-def test_cluster_type_local_reports_the_request_and_still_returns(caplog):
-    """The ``LocalJobManager`` route: a serialized job, run here as one unit."""
-    configure(cluster_type="local", cluster_host="host-the-local-manager-ignores")
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
-        result = cluster(cores=8)(pid_of_whole_call)(N)
-
-    assert result == {"marker": TOP_MARKER, "pid": os.getpid()}
-    messages = warnings_from(caplog)
-    assert any(
-        "cores=8" in message and "single unit of work" in message
-        for message in messages
-    ), messages
 
 
 def test_a_default_cores_the_user_set_is_reported_too(caplog):
@@ -825,35 +789,3 @@ def test_every_cpu_cannot_be_asked_of_a_slurm_job():
     configure(default_cores=-1)
     with pytest.raises(ValueError, match="cores=-1 means every CPU"):
         cluster(has_no_loop_to_split)(N)
-
-
-def test_local_job_manager_runs_the_job_here_and_builds_no_pool():
-    """It used to build a pool sized by ``cores`` and then not use it.
-
-    A pool object built and then not used is what made ``cores`` look honoured
-    here.
-
-    The check is behavioural rather than a search of the source, which any
-    reintroduction under an alias would pass. A pool that
-    *runs* anything is visible: the call would answer from another thread or
-    another process, and it would move when ``cores`` moved. So the job is run
-    twice, with the two core counts furthest apart, and must land in this exact
-    thread of this exact process both times.
-    """
-    manager = LocalJobManager(get_config())
-    here = {"pid": os.getpid(), "thread": threading.get_ident()}
-
-    ran = []
-    for cores in (1, 8):
-        job_id = manager.submit_job(
-            serialize_function(where_this_ran, (N,), {}), {"cores": cores}
-        )
-        assert manager.get_job_status(job_id) == "completed"
-        result = manager.wait_for_result(job_id)
-        assert result["marker"] == TOP_MARKER
-        ran.append({"pid": result["pid"], "thread": result["thread"]})
-
-    assert ran == [here, here], (
-        f"the job did not run on the caller's own thread: {ran} != {here}; "
-        "something executed it through a pool"
-    )

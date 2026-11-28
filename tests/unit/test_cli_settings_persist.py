@@ -108,6 +108,19 @@ def test_zero_cores_is_refused_not_ignored(tmp_path):
     assert "default_cores: 6" in clustrix("config").stdout
 
 
+def test_a_core_count_nobody_set_is_shown_as_not_set_and_stays_so():
+    """Saving another setting must not write the default as a choice: a
+    saved 4 would hold this machine's loops to four workers."""
+    unset = "default_cores: not set (4 per ssh or slurm job; every CPU locally)"
+    assert unset in clustrix("config").stdout
+
+    assert clustrix("config", "--memory", "16GB").returncode == 0
+
+    assert unset in clustrix("config").stdout
+    saved = yaml.safe_load((get_config_dir() / "config.yml").read_text())
+    assert "default_cores" not in saved
+
+
 def test_minus_one_cores_is_every_core_and_is_accepted():
     assert clustrix("config", "--cores", "-1").returncode == 0
     assert "default_cores: -1" in clustrix("config").stdout
@@ -271,7 +284,7 @@ def test_status_with_nothing_configured_says_local_and_is_not_a_failure():
 def test_status_for_the_local_backend_makes_no_connection():
     get_config_dir().mkdir(mode=0o700, exist_ok=True)
     (get_config_dir() / "config.yml").write_text(
-        yaml.safe_dump(dict(cluster_type="local", cluster_host="127.0.0.1"))
+        yaml.safe_dump(dict(cluster_type="local", username="alice"))
     )
 
     result = clustrix("status")

@@ -8,7 +8,7 @@ Python reads your ``@cluster`` decorator to the moment your result comes back.
 Everything here was traced in the source (``clustrix/decorator.py``,
 ``clustrix/utils.py``, ``clustrix/executor_core.py``,
 ``clustrix/executor_connections.py``, ``clustrix/executor_schedulers.py``,
-``clustrix/local_executor.py``, ``clustrix/hf_jobs.py``), and every message
+``clustrix/loop_workers.py``, ``clustrix/hf_jobs.py``), and every message
 quoted below is the real message the code prints.
 
 If you only remember one thing: **the decorator does almost nothing at import
@@ -115,6 +115,14 @@ validated before that merge: anything other than a positive integer or
 ``bool`` subclasses ``int`` and would otherwise be read as one worker. Any resource key still missing when a job script is
 generated is filled in again by ``resolve_job_resources``.
 
+On this machine there is one more rule. When the call runs locally and
+neither ``@cluster(cores=...)`` nor a ``default_cores`` was given, ``cores``
+becomes ``-1``: a divided loop uses every CPU the process may use. The
+``default_cores`` nobody set holds 4, the number an ``ssh`` or ``slurm`` job
+asks for, but it is a ``ClusterConfig`` default of its own type
+(``clustrix.config.default_cores_were_given`` tells it apart), so a 4
+written in ``configure()``, a constructor or a file is still a 4.
+
 ``queue`` is not a decorator parameter. ``@cluster(queue=...)`` lands in
 ``**kwargs`` and is reported as an unrecognized option. ``ClusterConfig``
 still carries ``default_queue`` so that older configuration files and saved
@@ -146,9 +154,9 @@ Step 3: local or remote
 
 Note rule 2: with the default configuration and no ``cluster_host``, a
 ``@cluster`` function runs on your own machine. That is the intended
-development behaviour, not a failure. ``cluster_type="local"`` is different --
-it is a real backend that goes through serialization (see
-:ref:`per-backend-divergence`).
+development behaviour, not a failure. ``cluster_type="local"`` cannot be
+given a ``cluster_host``: ``configure()``, ``ClusterConfig(...)`` and a
+configuration file refuse the pair, so a local call always takes rule 2.
 
 Local execution then splits again:
 
@@ -160,8 +168,13 @@ Local execution then splits again:
   ``cores`` contiguous pieces that run in worker subprocesses
   (``clustrix.loop_workers``), and the recorded writes are replayed in order
   before the code after the loop runs. The return value is the function's
-  own. If no loop qualifies, the function is called directly. See
-  :doc:`parallel_loops`.
+  own. If no loop qualifies, the function is called directly. When ``gpus``
+  was not given and ``nvidia-smi`` lists GPUs this process may use, each
+  worker is started with one of them in ``CUDA_VISIBLE_DEVICES``, in turn.
+  See :doc:`parallel_loops`.
+
+With ``async_submit=True`` the same happens on a thread of a shared pool and
+the call returns a handle at once; ``handle.get_result()`` waits for it.
 
 Step 6: serialization
 ---------------------
@@ -750,12 +763,10 @@ Per-backend divergence
 ===================  ==================================================================
 Backend              How the flow differs
 ===================  ==================================================================
-``local``            Reached when ``cluster_type="local"`` *and* a ``cluster_host``
-                     is set. No SSH, no job script, no venvs, no HMAC. ``LocalJobManager``
-                     deserializes the payload and runs it **synchronously inside**
-                     ``submit_job``; ``wait_for_result`` just returns the recorded
-                     outcome or re-raises the recorded exception. ``cancel_job``
-                     always raises, because the work already happened.
+``local``            Never submitted: it is Step 3's local route. No SSH, no job
+                     script, no venvs, no HMAC.
+                     ``ClusterExecutor.submit_job`` refuses ``cluster_type="local"``
+                     with ``ValueError``.
 ``ssh``              Full flow. ``nohup bash job.sh > job.out 2> job.err &``. Job id
                      is ``ssh_<unix-time>``; completion is detected by the presence
                      of ``result.pkl``.

@@ -7,6 +7,7 @@ from .config import (
     _read_config_bundle,
     configure,
     default_config_file,
+    default_cores_were_given,
     load_config,
     save_config,
     get_config,
@@ -142,7 +143,10 @@ def config(
         click.echo(f"  cluster_type: {current_config.cluster_type}")
         click.echo(f"  cluster_host: {current_config.cluster_host}")
         click.echo(f"  username: {current_config.username}")
-        click.echo(f"  default_cores: {current_config.default_cores}")
+        cores = current_config.default_cores
+        if not default_cores_were_given(current_config):
+            cores = f"not set ({cores} per ssh or slurm job; every CPU locally)"
+        click.echo(f"  default_cores: {cores}")
         click.echo(f"  default_memory: {current_config.default_memory}")
         click.echo(f"  default_time: {current_config.default_time}")
 

@@ -232,6 +232,28 @@ def _managed(config):
     return {name: getattr(config, name) for name in sorted(WIDGET_MANAGED_FIELDS)}
 
 
+def _everything_set_for(backend):
+    """``EVERYTHING_SET``, less the host for ``local``: a local configuration
+    that names a host is refused, since the host would be ignored."""
+    if backend == "local":
+        return {**EVERYTHING_SET, "cluster_host": None}
+    return EVERYTHING_SET
+
+
+def test_a_local_form_keeps_the_host_on_screen_and_out_of_the_profile():
+    """Glancing at ``local`` must not erase the host typed for ssh; saving
+    a local profile must not carry it, or the profile could not be built."""
+    widget = ModernClustrixWidget()
+    widget._load_config_to_widgets(ClusterConfig(cluster_type="ssh", **EVERYTHING_SET))
+
+    widget.widgets["cluster_type"].value = "local"
+
+    assert widget.widgets["host"].value == EVERYTHING_SET["cluster_host"]
+    saved = widget._get_config_from_widgets()
+    assert (saved.cluster_type, saved.cluster_host) == ("local", None)
+    assert saved.username == EVERYTHING_SET["username"]
+
+
 class TestFormAndConfigurationAgree:
     def test_the_fixture_sets_every_managed_field_away_from_its_default(self):
         """Or the round trip below would pass on fields it never exercised."""
@@ -244,11 +266,13 @@ class TestFormAndConfigurationAgree:
     def test_a_configuration_round_trips_through_the_controls(self, backend):
         """Shown, then read back: nothing lost, whichever backend is chosen.
 
-        Every backend keeps every field, on purpose: the form holds the
-        selected *profile*, and glancing at another backend must not erase
-        the host from the one being edited.
+        Every backend keeps every field it can hold, on purpose: the form
+        holds the selected *profile*, and glancing at another backend must
+        not erase the host from the one being edited. A local configuration
+        cannot hold a host
+        (``test_a_local_form_keeps_the_host_on_screen_and_out_of_the_profile``).
         """
-        config = ClusterConfig(cluster_type=backend, **EVERYTHING_SET)
+        config = ClusterConfig(cluster_type=backend, **_everything_set_for(backend))
         widget = ModernClustrixWidget()
 
         widget._load_config_to_widgets(config)
@@ -263,7 +287,7 @@ class TestFormAndConfigurationAgree:
         starts from carries only what the chosen backend uses."""
         widget = ModernClustrixWidget()
         widget._load_config_to_widgets(
-            ClusterConfig(cluster_type=backend, **EVERYTHING_SET)
+            ClusterConfig(cluster_type=backend, **_everything_set_for(backend))
         )
 
         used = widget._config_for_backend()
@@ -1982,6 +2006,8 @@ class TestAHeldSecretCanBeDropped:
     def test_duplicate_does_not_carry_a_held_password_or_token(self, capsys):
         widget = ModernClustrixWidget()
         original = widget.widgets["profile_dropdown"].value
+        # ssh, because a local profile holds no host to copy.
+        widget.widgets["cluster_type"].value = "ssh"
         widget.widgets["password"].value = "typed-password"
         widget.widgets["hf_token"].value = "typed-token"
         widget.widgets["host"].value = "login.example.edu"

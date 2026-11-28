@@ -107,7 +107,12 @@ class SimpleAsyncClusterExecutor:
         self._lock = threading.Lock()
 
     def submit_job_async(
-        self, func: Callable, args: tuple, kwargs: dict, job_config: dict
+        self,
+        func: Callable,
+        args: tuple,
+        kwargs: dict,
+        job_config: dict,
+        run_here: bool = False,
     ) -> AsyncJobResult:
         """
         Submit a job asynchronously.
@@ -117,6 +122,9 @@ class SimpleAsyncClusterExecutor:
             args: Function arguments
             kwargs: Function keyword arguments
             job_config: Job configuration
+            run_here: Call ``func`` on this machine, whatever the
+                configuration this executor was built with says. ``@cluster``
+                passes it for a call it has already decided runs here.
 
         Returns:
             AsyncJobResult that can be used to check status and get results
@@ -127,7 +135,7 @@ class SimpleAsyncClusterExecutor:
 
         # Submit job in background thread
         future = self._thread_pool.submit(
-            self._execute_job_sync, func, args, kwargs, job_config, job_id
+            self._execute_job_sync, func, args, kwargs, job_config, job_id, run_here
         )
 
         # Create result object
@@ -140,7 +148,13 @@ class SimpleAsyncClusterExecutor:
         return result
 
     def _execute_job_sync(
-        self, func: Callable, args: tuple, kwargs: dict, job_config: dict, job_id: str
+        self,
+        func: Callable,
+        args: tuple,
+        kwargs: dict,
+        job_config: dict,
+        job_id: str,
+        run_here: bool = False,
     ) -> Any:
         """
         Execute a job synchronously in a background thread.
@@ -152,7 +166,11 @@ class SimpleAsyncClusterExecutor:
             logger.debug(f"Starting execution of job {job_id} in thread")
 
             # Check if this should be local execution
-            if self.config.cluster_type == "local" or not self.config.cluster_host:
+            if (
+                run_here
+                or self.config.cluster_type == "local"
+                or not self.config.cluster_host
+            ):
                 # Local execution in background thread
                 logger.debug(f"Executing job {job_id} locally in background thread")
                 result = func(*args, **kwargs)

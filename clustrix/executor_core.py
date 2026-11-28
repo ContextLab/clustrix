@@ -1,7 +1,8 @@
 """Core ClusterExecutor class that coordinates all execution types.
 
 This module provides the main ClusterExecutor class that acts as a coordinator
-for the supported job execution backends: local, ssh, slurm and huggingface.
+for the job execution backends: ssh, slurm and huggingface. ``local`` is not
+one of them: ``@cluster`` runs it on this machine (``clustrix.loop_workers``).
 """
 
 import shlex
@@ -16,7 +17,6 @@ from .config import validate_cluster_type
 from .executor_connections import ConnectionManager
 from .executor_schedulers import SchedulerManager
 from .hf_jobs import HFJobsManager
-from .local_executor import LocalJobManager
 from .utils import loads_remote_payload, verify_signed_payload
 
 logger = logging.getLogger(__name__)
@@ -55,7 +55,6 @@ class ClusterExecutor:
         self.connection_manager = ConnectionManager(config)
         self.scheduler_manager = SchedulerManager(config, self.connection_manager)
         self.hf_jobs_manager = HFJobsManager(config)
-        self.local_manager = LocalJobManager(config)
 
         # Combined active jobs tracking
         self.active_jobs: Dict[str, Any] = {}
@@ -73,15 +72,16 @@ class ClusterExecutor:
         Returns:
             Job ID for tracking
         """
-        # "local" runs the function on this machine. It is advertised in the
-        # widget's cluster-type dropdown and in the docs, but had no branch
-        # here and raised "Unsupported cluster type: local" (#120). Like
-        # huggingface below, it must not fall through to connect(): there is
-        # no host to SSH into.
+        # "local" is not a job backend: a @cluster call runs it on this
+        # machine, its loop divided among worker processes, and never builds
+        # an executor. Said before connect(), which has no host to reach.
         if self.config.cluster_type == "local":
-            job_id = self.local_manager.submit_job(func_data, job_config)
-            self.active_jobs[job_id] = {"manager": "local", "job_id": job_id}
-            return job_id
+            raise ValueError(
+                "cluster_type 'local' is not submitted as a job: a @cluster "
+                "call with it runs on this machine, dividing a loop among "
+                "worker processes. ClusterExecutor runs ssh, slurm and "
+                "huggingface jobs."
+            )
 
         # HuggingFace Jobs talks to an HTTP API, not a host: there is nothing
         # to SSH into, and calling connect() here would fail on a config that
@@ -128,10 +128,6 @@ class ClusterExecutor:
                 result = self.hf_jobs_manager.wait_for_result(job_id)
                 del self.active_jobs[job_id]
                 return result
-            elif manager_type == "local":
-                result = self.local_manager.wait_for_result(job_id)
-                del self.active_jobs[job_id]
-                return result
             elif manager_type == "scheduler":
                 # For scheduler jobs, delegate to wait_for_scheduler_result
                 result = self._wait_for_scheduler_result(job_id)
@@ -140,8 +136,6 @@ class ClusterExecutor:
 
         # Fallback for jobs not in our tracking
         # This handles backward compatibility
-        if job_id.startswith("local_"):
-            return self.local_manager.wait_for_result(job_id)
         return self._wait_for_scheduler_result(job_id)
 
     def _verify_result_signature(
@@ -307,14 +301,10 @@ class ClusterExecutor:
 
             if manager_type == "huggingface":
                 return self.hf_jobs_manager.get_job_status(job_id)
-            elif manager_type == "local":
-                return self.local_manager.get_job_status(job_id)
             elif manager_type == "scheduler":
                 return self.scheduler_manager.check_job_status(job_id)
 
         # Fallback for untracked jobs
-        if job_id.startswith("local_"):
-            return self.local_manager.get_job_status(job_id)
         return self.scheduler_manager.check_job_status(job_id)
 
     def get_result(self, job_id: str) -> Any:
@@ -327,9 +317,6 @@ class ClusterExecutor:
         if job_id in self.active_jobs:
             manager_type = self.active_jobs[job_id]["manager"]
 
-            if manager_type == "local":
-                self.local_manager.cancel_job(job_id)
-                return
             if manager_type == "huggingface":
                 if not self.hf_jobs_manager.cancel_job(job_id):
                     # Keep tracking it: an uncancelled job is still running
@@ -348,9 +335,6 @@ class ClusterExecutor:
                 return
 
         # Fallback for untracked jobs
-        if job_id.startswith("local_"):
-            self.local_manager.cancel_job(job_id)
-            return
         self.scheduler_manager.cancel_job(job_id)
 
     def connect(self):
@@ -386,7 +370,7 @@ class ClusterExecutor:
         """Enter a scope whose exit closes the cluster connection.
 
         Nothing is connected here. ``submit_job`` connects on demand, and the
-        backends that have no host to dial (``local``, ``huggingface``) must
+        backend that has no host to dial (``huggingface``) must
         be usable under ``with`` too.
         """
         return self
@@ -486,12 +470,8 @@ class ClusterExecutor:
             manager_type = self.active_jobs[job_id]["manager"]
             if manager_type == "scheduler":
                 return self.scheduler_manager.get_error_log(job_id)
-            elif manager_type == "local":
-                return self.local_manager.get_error_log(job_id)
 
         # Fallback for untracked jobs
-        if job_id.startswith("local_"):
-            return self.local_manager.get_error_log(job_id)
         return self.scheduler_manager.get_error_log(job_id)
 
     def _extract_original_exception(self, job_id: str) -> Optional[Exception]:

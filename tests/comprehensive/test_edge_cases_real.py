@@ -97,7 +97,7 @@ if __name__ == "__main__":
         executed locally (no cluster_host configured, so it's a direct
         in-process call) and when actually pushed through serialization.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         func = cluster(cores=1)(lambda x: x * 2)
         assert func(5) == 10
@@ -116,7 +116,7 @@ if __name__ == "__main__":
 
         Functions with closures are challenging to serialize.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         def outer_function(multiplier):
             @cluster(cores=2, memory="2GB")
@@ -143,7 +143,7 @@ if __name__ == "__main__":
 
         Methods need special handling for serialization.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         class DataProcessor:
             def __init__(self, scale_factor):
@@ -169,7 +169,7 @@ if __name__ == "__main__":
 
         Large data can cause memory issues or timeouts.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=4, memory="8GB")
         def process_large_data(size_mb):
@@ -201,7 +201,7 @@ if __name__ == "__main__":
 
         Circular references can cause infinite loops in serialization.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=1, memory="2GB")
         def process_graph(num_nodes):
@@ -257,7 +257,7 @@ class TestResourceLimitEdgeCases:
         for, silently (#152). A worker count of zero is a caller error, and is
         now refused where it is written.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         with pytest.raises(ValueError, match="positive integer"):
 
@@ -271,7 +271,7 @@ class TestResourceLimitEdgeCases:
 
         Requests beyond system capacity should be handled gracefully.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=9999, memory="10000GB")
         def excessive_resources():
@@ -298,7 +298,7 @@ class TestResourceLimitEdgeCases:
 
         Different systems use different memory formats.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         memory_formats = [
             "1GB",
@@ -435,7 +435,7 @@ class TestNetworkEdgeCases:
 
         Large data transfers can fail or timeout.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=2, memory="4GB")
         def generate_large_output(size_mb):
@@ -488,7 +488,9 @@ class TestConcurrencyEdgeCases:
         correctness under real concurrent execution, not artificial
         serialization.
         """
-        configure(cluster_type="local", max_parallel_jobs=3)  # Limit parallel jobs
+        configure(
+            cluster_type="local", cluster_host=None, max_parallel_jobs=3
+        )  # Limit parallel jobs
 
         @cluster(cores=1, memory="512MB")
         def quick_task(task_id):
@@ -530,7 +532,7 @@ class TestConcurrencyEdgeCases:
 
         Concurrent access to shared resources needs proper handling.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         # Shared file for testing race conditions
         with tempfile.NamedTemporaryFile(mode="w", delete=False) as f:
@@ -588,7 +590,7 @@ class TestConcurrencyEdgeCases:
 
         Ensure system handles potential deadlocks.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=2, memory="2GB", timeout=10)
         def potential_deadlock():
@@ -655,7 +657,7 @@ class TestErrorRecoveryEdgeCases:
 
         Some tasks succeed while others fail.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=2, memory="2GB")
         def task_with_partial_failures(items):
@@ -704,7 +706,7 @@ class TestErrorRecoveryEdgeCases:
         unrecognized kwarg to `configure()` raises `ValueError: Unknown
         configuration parameter`, which is what actually failed here.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         temp_files = []
 
@@ -738,7 +740,7 @@ class TestErrorRecoveryEdgeCases:
 
         Jobs should handle signals gracefully.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=1, memory="1GB")
         def interruptible_task(duration):
@@ -779,7 +781,7 @@ class TestPlatformSpecificEdgeCases:
 
         Windows vs Unix path handling.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=1, memory="1GB")
         def handle_paths(paths):
@@ -827,6 +829,7 @@ class TestPlatformSpecificEdgeCases:
         """
         configure(
             cluster_type="local",
+            cluster_host=None,
             environment_variables={
                 "TEST_VAR": "test_value",
                 "PATH_VAR": "$PATH:/custom/path",
@@ -866,7 +869,7 @@ class TestPlatformSpecificEdgeCases:
 
         Different platforms use different line endings.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=1, memory="1GB")
         def process_text_file(content, line_ending):

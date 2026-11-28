@@ -76,7 +76,9 @@ def _status_summary(config) -> str:
     depends on the configuration alone, so the function and arguments it is
     also handed are placeholders.
     """
+    from .config import default_cores_were_given
     from .decorator import _choose_execution_mode
+    from .loop_workers import available_cpus
 
     if config.cluster_type == "local":
         backend = "local"
@@ -96,9 +98,12 @@ def _status_summary(config) -> str:
         lines.append(f"host         : {config.cluster_host}")
     if remote and config.username:
         lines.append(f"username     : {config.username}")
+    cores = f"{config.default_cores} cores"
+    if not remote and not default_cores_were_given(config):
+        # What a divided loop here uses when nobody gave a number.
+        cores = f"every CPU ({available_cpus()} here)"
     lines.append(
-        f"resources    : {config.default_cores} cores, "
-        f"{config.default_memory}, {config.default_time}"
+        f"resources    : {cores}, {config.default_memory}, {config.default_time}"
     )
     if remote and config.cluster_host:
         lines.append(f"work dir     : {config.remote_work_dir}")

@@ -33,6 +33,7 @@ import clustrix  # noqa: E402
 from clustrix import configure, get_config  # noqa: E402
 from clustrix import notebook_magic, notebook_magic_fallback  # noqa: E402
 from clustrix.config import ClusterConfig  # noqa: E402
+from clustrix.loop_workers import available_cpus  # noqa: E402
 from clustrix.profile_manager import ProfileManager  # noqa: E402
 
 WIDGET_VIEW = "application/vnd.jupyter.widget-view+json"
@@ -235,9 +236,10 @@ class TestStatus:
             return os.getpid()
 
         assert where() == os.getpid(), "the premise: this configuration runs here"
+        # Nobody gave a core count, so a divided loop here uses every CPU.
         assert captured.stdout.splitlines() == [
             "backend      : local",
-            f"resources    : {fresh.default_cores} cores, "
+            f"resources    : every CPU ({available_cpus()} here), "
             f"{fresh.default_memory}, {fresh.default_time}",
         ]
 

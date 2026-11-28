@@ -498,10 +498,14 @@ Resources
      - Default
      - Effect
    * - ``default_cores``
-     - ``4``
+     - ``4`` (unset)
      - CPUs per job (``--cpus-per-task`` on SLURM). Locally, the number of
        worker processes a divided loop uses; ``-1`` means every CPU available
-       to the process and is refused for a SLURM job. ``0`` is refused.
+       to the process and is refused for a SLURM job. ``0`` is refused. Left
+       unset, an ``ssh`` or ``slurm`` job asks for 4 and a local loop uses
+       every CPU; a value you set -- 4 included, in ``configure()``,
+       ``ClusterConfig(...)`` or a file -- is used everywhere. The unset
+       value is not written by ``save_to_file``.
    * - ``default_memory``
      - ``"8GB"``
      - Rewritten per scheduler by ``normalize_memory``: ``8G`` for SLURM.
@@ -635,7 +639,8 @@ Execution behaviour
        ``@cluster(parallel=...)`` overrides it per function.
    * - ``async_submit``
      - ``False``
-     - Return an ``AsyncJobResult`` immediately instead of blocking. Loop
+     - Return an ``AsyncJobResult`` immediately instead of blocking. Locally
+       a loop is divided as in a direct call; on a cluster, loop
        division and automatic input staging do not apply to such a call.
    * - ``job_poll_interval``
      - ``30``
@@ -811,7 +816,6 @@ Field                         Status
                               GPUs inside your own function. The field is
                               accepted so that existing config files keep
                               loading, and passing it to ``@cluster`` warns.
-``local_parallel_threshold``  Not read; warns when set.
 ``cache_credentials``         Not read; warns when set.
 ``credential_cache_ttl``      Not read; warns when set.
 ``default_queue``             Retained so older configuration files and widget

@@ -5,26 +5,26 @@ import os
 import signal
 import threading
 import weakref
-from dataclasses import fields
 from typing import Any, Callable, Iterator, NamedTuple, Optional, Dict, List, Sequence
 
-from .config import ClusterConfig, get_config
+from .config import default_cores_were_given, get_config
 from .executor import ClusterExecutor
 from .async_executor_simple import AsyncClusterExecutor
 from . import auto_stage, parallelize
-from .local_executor import is_worker_count
 from .loop_workers import (
     NotPicklable,
     TaskOutput,
     available_cpus,
     gpu_pool,
     in_worker,
+    is_worker_count,
     shared_pool,
     timed_call,
 )
 from .utils import (
     gpu_device_groups,
     local_gpu_devices,
+    one_gpu_per_worker,
     remote_gpu_devices,
     serialize_function,
 )
@@ -38,14 +38,6 @@ INPUT_DATA_OPTIONS = ("data", "no_data")
 #: Cluster types that submit work over an API instead of SSH, and therefore
 #: never have a ``cluster_host``.
 HOSTLESS_CLUSTER_TYPES = frozenset({"huggingface"})
-
-#: ``ClusterConfig.default_cores`` as shipped. A value the user never touched
-#: is a resource default rather than an instruction, so it is not reported when
-#: a local route cannot use it; a value they set is (#152). Read off the
-#: dataclass so the two cannot drift apart.
-SHIPPED_DEFAULT_CORES = next(
-    f.default for f in fields(ClusterConfig) if f.name == "default_cores"
-)
 
 #: How many times one ``(where, because)`` reason may be spoken while
 #: ``_warning_reaches_someone`` is unable to confirm that anybody heard it.
@@ -94,7 +86,9 @@ def cluster(
     Args:
         cores: Number of CPU cores to request. Locally, the number of worker
             processes a loop is divided among; ``-1`` means every CPU this
-            process may use, and has no meaning for a SLURM job.
+            process may use, and has no meaning for a SLURM job. Locally,
+            when neither this nor ``default_cores`` was given, a loop is
+            divided among every CPU this process may use.
         memory: Memory to request (e.g., "8GB")
         time: Time limit (e.g., "01:00:00")
         partition: Cluster partition to use
@@ -110,7 +104,10 @@ def cluster(
             to use whatever it finds. For HuggingFace Jobs choose a GPU
             ``hf_flavor`` instead. ``gpus=1`` has been run on real GPUs over
             ``ssh`` and through SLURM; more than one GPU per job and the
-            local route have not.
+            local route have not. Not given, locally, a divided loop's
+            workers are each given one of the GPUs ``nvidia-smi`` lists (and
+            ``CUDA_VISIBLE_DEVICES`` allows), in turn, sharing them when
+            there are more workers than GPUs; with none, nothing is set.
         parallel: Whether to parallelize loops automatically
         auto_gpu_parallel: NO EFFECT. The client-side GPU path it selected
             never called the decorated function -- it ran a fixed torch
@@ -251,6 +248,16 @@ def cluster(
             # Determine execution mode
             execution_mode = _choose_execution_mode(config, func, args, func_kwargs)
 
+            # On this machine, a loop nobody gave a worker count is divided
+            # among every CPU there is. A job elsewhere still asks for the
+            # default_cores it always asked for.
+            if (
+                execution_mode == "local"
+                and cores is None
+                and not default_cores_were_given(config)
+            ):
+                job_config["cores"] = -1
+
             # "Every CPU available" is a statement about the machine the
             # caller is on. A scheduler has to be asked for a number, and
             # ``--cpus-per-task=-1`` is refused by sbatch with a message that
@@ -278,23 +285,16 @@ def cluster(
                 else getattr(config, "async_submit", False)
             )
 
-            # #152: ``cores`` asks for N workers. Three routes run the function
-            # exactly once on this machine, where there is no second unit of
-            # work to give a second worker, and the number was simply dropped:
-            # the plain local path, the async local path (one job on a thread),
-            # and ``cluster_type="local"``, which reaches LocalJobManager.
+            # #152: ``cores`` asks for N workers. With ``parallel=False`` a
+            # local call runs the function exactly once, in this process,
+            # where there is no second unit of work to give a second worker,
+            # and the number used to be dropped in silence.
             requested = _requested_cores(cores, config, cores_reported)
-            if execution_mode == "local" and (use_async or not should_parallelize):
+            if execution_mode == "local" and not should_parallelize:
                 _warn_cores_unused(
                     requested,
                     "the local backend runs the decorated function once, in "
-                    "this process" + (", on a worker thread" if use_async else ""),
-                )
-            elif execution_mode == "remote" and config.cluster_type == "local":
-                _warn_cores_unused(
-                    requested,
-                    'cluster_type "local" runs the submitted function here '
-                    "as a single unit of work",
+                    "this process",
                 )
 
             # ``auto_gpu_parallel`` no longer does anything. The path it
@@ -321,24 +321,25 @@ def cluster(
             gpu_devices = _gpu_devices_for(job_config["gpus"], config, execution_mode)
 
             if execution_mode == "local":
-                if use_async:
-                    # Async local execution
-                    async_executor = _shared_async_executor(config)
-                    return async_executor.submit_job_async(
-                        func, args, func_kwargs, job_config
-                    )
-                elif should_parallelize:
-                    return _run_split_locally(
-                        func,
-                        args,
-                        func_kwargs,
-                        job_config,
-                        requested=requested,
-                        gpu_devices=gpu_devices,
-                    )
+                if not should_parallelize:
+                    call, call_args, call_kwargs = func, args, func_kwargs
                 else:
-                    # Execute locally without parallelization
-                    return func(*args, **func_kwargs)
+                    # The same divided run whether the caller waits for it
+                    # or not: async only moves it onto a thread.
+                    call, call_args, call_kwargs = (
+                        _run_split_locally,
+                        (func, args, func_kwargs, job_config),
+                        dict(
+                            requested=requested,
+                            gpu_devices=gpu_devices,
+                            assign_gpus=gpus is None,
+                        ),
+                    )
+                if use_async:
+                    return _shared_async_executor(config).submit_job_async(
+                        call, call_args, call_kwargs, job_config, run_here=True
+                    )
+                return call(*call_args, **call_kwargs)
             else:
                 # Remote execution
                 if use_async:
@@ -645,8 +646,8 @@ def _gpu_devices_for(gpus: int, config, execution_mode: str) -> Optional[List[st
     """The devices a call that needs ``gpus`` may use, where clustrix must know.
 
     ``None`` when no GPU was asked for, and on SLURM and HuggingFace, where
-    the scheduler or the flavor decides. Locally -- no cluster, or
-    ``cluster_type="local"`` -- and on an ``ssh`` host nothing else stands
+    the scheduler or the flavor decides. Locally and on an ``ssh`` host
+    nothing else stands
     between the request and the hardware, so the devices are counted here,
     before anything runs, and a call that asks for more than there are is
     refused: a function with no loop, ``cores=1``, ``parallel=False`` and
@@ -660,7 +661,7 @@ def _gpu_devices_for(gpus: int, config, execution_mode: str) -> Optional[List[st
     """
     if not gpus:
         return None
-    if execution_mode == "local" or config.cluster_type == "local":
+    if execution_mode == "local":
         devices, where = local_gpu_devices(), "this machine"
         visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     elif config.cluster_type == "ssh":
@@ -855,18 +856,16 @@ def _requested_cores(
     """The worker count the caller asked for, and where they asked for it.
 
     Two places count as asking. ``@cluster(cores=N)`` is the obvious one. A
-    ``default_cores`` the user set with ``configure()`` is the other: it was
-    previously treated as never worth reporting, on the grounds that the
-    shipped default of 4 would then fire a warning on every local call. That
-    reasoning holds for the shipped value and only for it -- someone who wrote
-    ``configure(default_cores=8)`` and got one core in silence has exactly the
-    complaint #152 is about. So the shipped value is compared against, not
-    assumed: only a changed one is an instruction.
+    ``default_cores`` the user set -- with ``configure()``, a constructor or
+    a file -- is the other: someone who wrote ``configure(default_cores=8)``
+    and got one core in silence has exactly the complaint #152 is about. The
+    value nobody set is not an instruction, whatever number it holds
+    (:func:`clustrix.config.default_cores_were_given`).
     """
     if cores is not None:
         return _CoreRequest(cores, f"@cluster(cores={cores})", reported)
-    default = getattr(config, "default_cores", None)
-    if default is not None and default != SHIPPED_DEFAULT_CORES:
+    if default_cores_were_given(config):
+        default = config.default_cores
         return _CoreRequest(default, f"configure(default_cores={default})", reported)
     return None
 
@@ -1030,11 +1029,18 @@ def _run_split_locally(
     job_config: dict,
     requested: Optional[_CoreRequest] = None,
     gpu_devices: Optional[List[str]] = None,
+    assign_gpus: bool = False,
 ) -> Any:
     """Run ``func`` here with its loop divided among worker processes.
 
     ``cores`` is the number of workers (``-1``: every CPU this process may
     use). The code around the loop runs in this process, as it would have.
+
+    ``gpu_devices`` are the devices a ``gpus=N`` request may use, ``N`` to
+    a worker. ``assign_gpus`` -- no ``gpus`` was given -- gives each worker
+    one of the GPUs this process may use, in turn, when there are any
+    (:func:`clustrix.utils.one_gpu_per_worker`); the number of workers is
+    still the number of CPUs.
 
     The first call of a function divides its loop and measures, in the
     workers, what an iteration costs. A later call whose loop that
@@ -1075,6 +1081,9 @@ def _run_split_locally(
         _warn_cores_unused(requested, "only one CPU is available to this process")
         return func(*args, **kwargs)
 
+    shared_devices = one_gpu_per_worker(
+        local_gpu_devices() if assign_gpus else [], workers
+    )
     if gpu_devices is not None:
         # One worker per group of devices, each started seeing only its own.
         groups = gpu_device_groups(gpu_devices, job_config["gpus"], workers)
@@ -1085,6 +1094,16 @@ def _run_split_locally(
             return func(*args, **kwargs)
         workers = len(groups)
         pool = gpu_pool(groups)
+    elif shared_devices:
+        logger.info(
+            "%s: its loop is divided among %d worker processes, given "
+            "CUDA_VISIBLE_DEVICES %s in turn; pass gpus=N to give each "
+            "worker N devices of its own.",
+            name,
+            workers,
+            ", ".join(shared_devices),
+        )
+        pool = gpu_pool(shared_devices)
     else:
         pool = shared_pool(workers)
 

@@ -71,24 +71,6 @@ def _double(x):
     return x * 2
 
 
-def _explode():
-    """A real failure with a real traceback."""
-    return 1 / 0
-
-
-def _refuse_negative(x):
-    if x < 0:
-        raise ValueError(f"Negative value not allowed: {x}")
-    return x * 2
-
-
-def _square_slowly(n):
-    import time
-
-    time.sleep(0.1)
-    return n * n
-
-
 #: (cluster_type, ClusterExecutor submission method, directive unique to it).
 #: PBS and SGE used to be listed here too. Both backends were removed --
 #: neither had ever been run against a real scheduler (issues #140, #141) --
@@ -363,55 +345,6 @@ class TestClusterExecutor:
             executor.disconnect()
 
     # ------------------------------------------------------------------
-    # Status and results.
-    #
-    # These three used to hand-build `active_jobs["job_12345"] =
-    # {"remote_dir": ...}` and mock an SFTP `stat`. `get_job_status` now
-    # dispatches on `active_jobs[job_id]["manager"]` -- there are several job
-    # managers (scheduler, local, huggingface) -- so the
-    # hand-built entry raised KeyError. The stale part was the TEST: the entry
-    # clustrix writes has that key.
-    #
-    # `cluster_type="local"` is a real backend, so these now submit real work,
-    # run it, and read the real bookkeeping back.
-    # ------------------------------------------------------------------
-
-    def test_get_job_status_completed(self):
-        """A completed job's status, routed by the manager that owns it."""
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(
-            serialize_function(_double, (21,), {}), {"cores": 1}
-        )
-
-        assert executor.active_jobs[job_id]["manager"] == "local"
-        assert executor.get_job_status(job_id) == "completed"
-
-    def test_get_job_status_failed(self):
-        """A job that really raised is reported as failed, not as unknown."""
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(serialize_function(_explode, (), {}), {"cores": 1})
-
-        assert executor.active_jobs[job_id]["manager"] == "local"
-        assert executor.get_job_status(job_id) == "failed"
-        # The backward-compatibility alias must agree with the public method.
-        assert executor._check_job_status(job_id) == "failed"
-
-    def test_get_result_success(self):
-        """`get_result` returns the real value and stops tracking the job.
-
-        The old version mocked SFTP to write a pickle of its own dict and
-        asserted it got that dict back. It could not run today anyway: a
-        result is HMAC-verified against the key recorded at submission before
-        anything unpickles it, and a hand-written pickle carries no signature.
-        """
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(
-            serialize_function(_double, (21,), {}), {"cores": 1}
-        )
-
-        assert executor.get_result(job_id) == 42
-        assert job_id not in executor.active_jobs
-
     def test_cancel_job_slurm(self, ssh_server):
         """`scancel` really crosses the wire, and a cancellation the host
         refused is an error that keeps the job tracked.
@@ -459,17 +392,10 @@ class TestClusterExecutor:
 
         assert "12345" in executor.active_jobs
 
-    def test_get_error_log(self):
-        """The real traceback of a real failure, and the unknown-job path."""
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(serialize_function(_explode, (), {}), {"cores": 1})
-
-        error_log = executor._get_error_log(job_id)
-        assert "Traceback (most recent call last)" in error_log
-        assert "_explode" in error_log
-
-        # An ID nobody recorded falls through to the scheduler manager, which
-        # says so rather than guessing.
+    def test_the_error_log_of_a_job_nobody_recorded_says_so(self):
+        """An ID nobody recorded falls through to the scheduler manager, which
+        says so rather than guessing."""
+        executor = ClusterExecutor(ClusterConfig(cluster_type="slurm"))
         assert "No job info available" in executor._get_error_log("unknown_job")
 
 
@@ -576,66 +502,25 @@ class TestJobStatusAndResults:
         assert status == "unknown"
 
 
-class TestLocalBackend:
-    """``cluster_type="local"`` is a real backend: the function really runs."""
+class TestLocalIsNotAJobBackend:
+    """``cluster_type="local"`` runs in ``@cluster`` itself, its loop divided
+    among worker processes. It used to have a second, serial route through
+    ``ClusterExecutor`` (``LocalJobManager``), which nothing reached once a
+    local configuration could no longer name a host; it is gone."""
 
-    def test_submission_records_which_manager_owns_the_job(self):
+    @pytest.mark.parametrize("submit", ["submit_job", "execute"])
+    def test_submitting_a_local_job_is_refused_and_says_where_it_runs(self, submit):
         executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
 
-        job_id = executor.submit_job(
-            serialize_function(_double, (5,), {}), {"cores": 1}
-        )
-
-        assert executor.active_jobs[job_id] == {"manager": "local", "job_id": job_id}
-        assert job_id in executor.local_manager.active_jobs
-
-    def test_wait_for_result_returns_the_value_once(self):
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(
-            serialize_function(_double, (21,), {}), {"cores": 1}
-        )
-
-        assert executor.wait_for_result(job_id) == 42
-        assert job_id not in executor.active_jobs
-
-    def test_a_job_that_raised_re_raises_the_original_exception(self):
-        """The user's own exception type and message, not a wrapper.
-
-        ``test_executor_real.py`` accepted any ``Exception`` whose text
-        contained "error", which every failure there is satisfies.
-        """
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(
-            serialize_function(_refuse_negative, (-5,), {}), {"cores": 1}
-        )
-
-        with pytest.raises(ValueError, match="^Negative value not allowed: -5$"):
-            executor.wait_for_result(job_id)
-
-    def test_execute_runs_the_function_and_returns_its_value(self):
-        """``execute`` used to be tested by replacing submit and wait with Mocks."""
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-
-        assert executor.execute(_double, (5,), {}) == 10
-        assert executor.execute(_refuse_negative, (), {"x": 4}) == 8
-        assert executor.active_jobs == {}
-
-    def test_several_jobs_keep_their_own_results(self):
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-
-        job_ids = [
-            executor.submit_job(
-                serialize_function(_square_slowly, (n,), {}), {"cores": 1}
-            )
-            for n in range(5)
-        ]
-
-        assert len(set(job_ids)) == 5
-        # Collected in reverse, so a result cannot be matched by order.
-        results = {
-            job_id: executor.wait_for_result(job_id) for job_id in reversed(job_ids)
-        }
-        assert [results[job_id] for job_id in job_ids] == [0, 1, 4, 9, 16]
+        with pytest.raises(ValueError) as refused:
+            if submit == "submit_job":
+                executor.submit_job(serialize_function(_double, (5,), {}), {})
+            else:
+                executor.execute(_double, (5,), {})
+        message = str(refused.value)
+        print(message)
+        assert "cluster_type 'local' is not submitted as a job" in message
+        assert "runs on this machine" in message
         assert executor.active_jobs == {}
 
     def test_connect_and_disconnect_open_nothing(self):

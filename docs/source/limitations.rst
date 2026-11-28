@@ -404,7 +404,11 @@ Smaller sharp edges
 * ``cores`` **must be a positive integer, or -1.** ``@cluster(cores=0)``,
   ``@cluster(cores=-2)`` and ``@cluster(cores=True)`` raise ``ValueError``
   when the decorator is applied. ``-1`` means every CPU available to the
-  calling process and is refused for a SLURM job.
+  calling process and is refused for a SLURM job. Locally, giving neither
+  ``cores`` nor ``default_cores`` means the same as ``-1``.
+* ``cluster_type="local"`` **cannot have a** ``cluster_host``. The pair is
+  refused by ``configure()``, ``ClusterConfig(...)`` and a configuration
+  file; a widget profile set to local does not keep the host.
 * **Unknown** ``@cluster`` **keywords are warned about, not rejected.** The
   warning goes to the ``clustrix.decorator`` logger on every call, so a typo in
   a keyword name is easy to miss if nothing is watching that logger. This is

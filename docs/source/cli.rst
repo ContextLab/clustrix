@@ -34,10 +34,10 @@ Without options it prints the settings in effect:
 
    $ clustrix config
    Current Clustrix Configuration:
-     cluster_type: slurm
+     cluster_type: local
      cluster_host: None
      username: None
-     default_cores: 4
+     default_cores: not set (4 per ssh or slurm job; every CPU locally)
      default_memory: 8GB
      default_time: 01:00:00
 
@@ -144,15 +144,15 @@ it says where ``@cluster`` runs a function instead, in the same words as
 
    $ clustrix status
    backend      : local
-   resources    : 4 cores, 8GB, 01:00:00
+   resources    : every CPU (8 here), 8GB, 01:00:00
    connection   : not checked (no ssh or slurm host is configured)
    $ echo $?
    0
 
-That is a fresh installation: ``cluster_type`` defaults to ``slurm``, and
-with no host the function runs on this machine, so that is what the first
-line says. After ``clustrix config --cluster-type local`` it reads
-``backend      : local``. For ``huggingface`` the backend is named and no
+That is a fresh installation on a machine with eight CPUs: ``cluster_type``
+defaults to ``local``, so the function runs on this machine, and with no
+``default_cores`` set a divided loop uses every CPU. With
+``default_cores`` set, the line gives that number. For ``huggingface`` the backend is named and no
 connection is attempted: this command does not check a HuggingFace token.
 
 A host that has never been connected to is refused (see
