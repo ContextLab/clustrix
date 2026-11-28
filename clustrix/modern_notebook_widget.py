@@ -65,6 +65,7 @@ from .profile_manager import (
     carry_profile_provenance,
 )
 from .hf_jobs import DEFAULT_FLAVOR as HF_DEFAULT_FLAVOR
+from .hf_jobs import job_namespace
 from .ssh_security import HostKeyVerificationError, trust_offered_host_key
 from .widget_controls import set_choice
 from .widget_style import STYLESHEET
@@ -960,7 +961,7 @@ class ModernClustrixWidget:
         """Say in the header what ``@cluster`` will do right now."""
         live = get_config()
         if live.cluster_type == "huggingface":
-            where = f"Hugging Face ({live.hf_namespace or HF_TOKEN_ACCOUNT})"
+            where = f"Hugging Face ({job_namespace(live) or HF_TOKEN_ACCOUNT})"
         elif live.cluster_type in ("ssh", "slurm") and live.cluster_host:
             where = f"{live.cluster_type} on {live.cluster_host}"
         else:
@@ -1650,7 +1651,7 @@ class ModernClustrixWidget:
                 print(f"  host       {live.username}@{live.cluster_host}")
             if live.cluster_type == "huggingface":
                 print(
-                    f"  namespace  {live.hf_namespace or HF_TOKEN_ACCOUNT} "
+                    f"  namespace  {job_namespace(live) or HF_TOKEN_ACCOUNT} "
                     f"({live.hf_flavor or live.hf_hardware or HF_DEFAULT_FLAVOR})"
                 )
             else:
@@ -1746,11 +1747,12 @@ class ModernClustrixWidget:
             name = account.get("name", "unknown")
             lines = [f"Authenticated to HuggingFace as {name}."]
             namespaces = {name} | {org.get("name") for org in account.get("orgs", [])}
-            if not config.hf_namespace:
+            namespace = job_namespace(config)
+            if not namespace:
                 lines.append(f"No namespace set: jobs run under {name}'s account.")
-            elif config.hf_namespace not in namespaces:
+            elif namespace not in namespaces:
                 lines.append(
-                    f"Note: {config.hf_namespace!r} is not this account or one of "
+                    f"Note: {namespace!r} is not this account or one of "
                     "its organisations; jobs there may be refused."
                 )
             return lines

@@ -167,6 +167,32 @@ class TestRejectedValues:
         assert "the token's own account" in printed
         assert "None" not in printed
 
+    def test_an_older_hf_username_is_reported_as_where_jobs_go(self, tmp_path, capsys):
+        """With no hf_namespace the backend submits to hf_username
+        (HFJobsManager._namespace), so that, not the token's account, is
+        what the widget must say jobs run and are billed under."""
+        from clustrix.hf_jobs import HFJobsManager, job_namespace
+        from clustrix.config import ClusterConfig
+
+        assert job_namespace(ClusterConfig(hf_username="labuser")) == "labuser"
+        assert HFJobsManager(ClusterConfig(hf_username="labuser"))._namespace() == (
+            "labuser"
+        )
+        profile = tmp_path / "hf_user.yml"
+        profile.write_text(
+            "cluster_type: huggingface\nhf_username: labuser\n", encoding="utf-8"
+        )
+        widget = ModernClustrixWidget()
+        widget.load_url(str(profile))
+        capsys.readouterr()
+        live = widget.apply()
+        assert live.hf_namespace is None and live.hf_username == "labuser"
+        printed = capsys.readouterr().out
+        print(printed)
+        assert "namespace  labuser" in printed
+        assert "the token's own account" not in printed
+        assert "labuser" in widget.widgets["in_use"].value
+
     def test_every_problem_is_reported_not_just_the_first(self):
         """One round-trip should surface everything that is wrong."""
         widget = _widget("slurm", cpus="0", ram="banana", time="soon", host="", port=0)
