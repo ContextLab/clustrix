@@ -709,7 +709,7 @@ class TestAFailedCancelKeepsTheJob:
         from huggingface_hub import HfApi
 
         manager = _manager(hf_namespace="tester")
-        manager._api = HfApi(endpoint=jobs_api.url, token="hf_not_a_real_token")
+        manager._api = HfApi(endpoint=jobs_api.url, token="fake-token")
         manager._jobs["job-1"] = {"hmac_key": "k" * 64, "staged": None}
         return manager
 
