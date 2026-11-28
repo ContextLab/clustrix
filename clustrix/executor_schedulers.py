@@ -29,31 +29,13 @@ from .utils import (
     create_job_script,
     process_tree_kill_command,
     refuse_uninstallable_imports,
+    serializer_requirements,
     setup_two_venv_environment,
 )
 from .auto_stage import link_into_job_directory
 from .executor_scheduler_status import SchedulerStatusManager
 
 logger = logging.getLogger(__name__)
-
-
-def config_for_job_script(config, venv_info: Dict[str, Any]):
-    """Record the environment layout the job script is generated from.
-
-    The one place a completed environment build is written back onto the
-    config, and deliberately the *only* field it writes: ``config`` is the
-    process-wide singleton, so anything else written here would outlive the
-    submission and be read by the next job as if the user had configured it.
-
-    Args:
-        config: The cluster configuration, mutated in place and returned.
-        venv_info: The layout ``setup_two_venv_environment`` returned.
-
-    Returns:
-        ``config``, for the caller to generate the job script from.
-    """
-    config.venv_info = venv_info
-    return config
 
 
 class SchedulerManager:
@@ -150,10 +132,16 @@ class SchedulerManager:
         shipped with it were found to import, closed over their dependencies
         -- a small environment that builds in seconds. That setting used to
         install nothing at all, so a function importing numpy could not run.
+
+        Either way the serializers are pinned at the versions that wrote the
+        payload (:func:`clustrix.utils.serializer_requirements`).
         """
         if getattr(self.config, "replicate_local_environment", True):
             return func_data["requirements"]
-        return func_data.get("required_packages") or {}
+        return {
+            **(func_data.get("required_packages") or {}),
+            **serializer_requirements(),
+        }
 
     def _setup_job_environment(self, remote_job_dir: str, func_data: Dict[str, Any]):
         """Build the Python environment the generated job script will activate.
@@ -170,8 +158,11 @@ class SchedulerManager:
             remote_job_dir: The job directory already staged on the cluster.
             func_data: The serialized function and its requirements.
 
-        Returns the config to generate the job script from, with `venv_info`
-        set.
+        Returns the environment layout to generate the job script from. It
+        is returned, not written onto ``self.config``: that is the shared,
+        process-wide configuration, and two submissions on different threads
+        (``async_submit``) each wrote their own layout there and could then
+        generate a script from the other's.
 
         Raises:
             RuntimeError: when the environment could not be built, or when
@@ -198,7 +189,7 @@ class SchedulerManager:
         refuse_uninstallable_imports(
             venv_info["skipped_packages"], func_data.get("imported_distributions", ())
         )
-        return config_for_job_script(self.config, venv_info)
+        return venv_info
 
     def submit_slurm_job(
         self, func_data: Dict[str, Any], job_config: Dict[str, Any]
@@ -210,14 +201,15 @@ class SchedulerManager:
         link_into_job_directory(
             self.connection_manager, remote_job_dir, job_config.get("data_links", ())
         )
-        updated_config = self._setup_job_environment(remote_job_dir, func_data)
+        venv_info = self._setup_job_environment(remote_job_dir, func_data)
 
         # Create job script
         script_content = create_job_script(
             cluster_type="slurm",
             job_config=job_config,
             remote_job_dir=remote_job_dir,
-            config=updated_config,
+            config=self.config,
+            venv_info=venv_info,
             job_name=func_data.get("func_info", {}).get("job_name") or DEFAULT_JOB_NAME,
         )
 
@@ -261,14 +253,15 @@ class SchedulerManager:
         link_into_job_directory(
             self.connection_manager, remote_job_dir, job_config.get("data_links", ())
         )
-        updated_config = self._setup_job_environment(remote_job_dir, func_data)
+        venv_info = self._setup_job_environment(remote_job_dir, func_data)
 
         # Create execution script
         script_content = create_job_script(
             cluster_type="ssh",
             job_config=job_config,
             remote_job_dir=remote_job_dir,
-            config=updated_config,
+            config=self.config,
+            venv_info=venv_info,
         )
 
         script_path = f"{remote_job_dir}/{JOB_SCRIPT_NAME}"

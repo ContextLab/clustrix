@@ -257,44 +257,13 @@ def test_a_result_is_not_complete_until_the_job_has_exited(connection):
         )
 
 
-@pytest.mark.timeout(120)
-def test_a_file_that_cannot_be_scanned_for_a_traceback_is_named(connection, caplog):
-    """A scan that skipped a file must not look like a scan that found nothing.
-
-    The last-resort probe greps every ``.out`` / ``.err`` / ``.log`` file in
-    the job directory for a traceback. When the grep raised, the file was
-    skipped in silence -- and the file that was skipped may have been the one
-    holding the traceback, so an exhaustive-looking scan was not exhaustive.
-    Continuing is still right (the remaining files, and the accounting query
-    after them, can produce a correct verdict); losing the reason is not.
-
-    The trigger is real: the directory listing goes through a
-    ``ClusterFilesystem``, which holds its own SSH connection, while the grep
-    goes through this manager's connection manager. Closing only the latter
-    leaves the listing working and every subsequent command raising -- exactly
-    the shape of a transport that dropped mid-probe.
-
-    This test is slow on purpose: reaching that probe requires the retry loop
-    above it to exhaust its five attempts with exponential backoff, and
-    shortening that would mean changing production timing to suit a test.
-    """
-    remote_dir = pathlib.Path(connection.config.remote_work_dir) / "job-4"
-    remote_dir.mkdir()
-    (remote_dir / "slurm-99.out").write_text("some output\n")
-
-    manager = SchedulerStatusManager(connection.config, connection)
-
-    # A live ClusterFilesystem for the listing, a dead one for the commands.
-    connection.ssh_client = None
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.executor_scheduler_status"):
-        status = manager._check_job_completion_with_retry("job-4", str(remote_dir))
-
-    assert status == "unknown"
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "slurm-99.out" in message and "skipping" in message for message in messages
-    ), messages
+# The test that stood here drove the SLURM fallback's scan of slurm-*.out for
+# a traceback, and asserted that a file the scan skipped was named. That scan
+# is gone (R3): it read the user's own output as a verdict. The SLURM fallback
+# now reads only the job.exit record, and the same property -- a look that
+# could not be taken is said, and is not read as an answer -- is asserted in
+# tests/unit/test_slurm_completion_marker.py::
+# test_a_probe_that_cannot_run_is_reported_not_read_as_pending.
 
 
 def test_an_unreadable_error_log_says_so_instead_of_saying_there_is_none(

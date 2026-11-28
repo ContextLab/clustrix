@@ -141,7 +141,7 @@ def test_a_slurm_script_asks_for_a_partition_and_knows_no_queue(tmp_path):
     """Proof the removed knob had no consumer: only ``partition`` reaches SLURM."""
     config = ClusterConfig(cluster_type="slurm", remote_work_dir=str(tmp_path))
     # What a submission records once the job's environment is built.
-    config.venv_info = {
+    venv_info = {
         "venv1_path": "/w/envs/k/venv1_serialization",
         "venv2_path": "/w/envs/k/venv2_execution",
     }
@@ -151,6 +151,7 @@ def test_a_slurm_script_asks_for_a_partition_and_knows_no_queue(tmp_path):
         {"cores": 2, "memory": "4GB", "time": "01:00:00", "partition": "compute"},
         str(tmp_path),
         config,
+        venv_info=venv_info,
     )
     assert "--partition=compute" in script
 
@@ -161,5 +162,6 @@ def test_a_slurm_script_asks_for_a_partition_and_knows_no_queue(tmp_path):
         {"cores": 2, "memory": "4GB", "time": "01:00:00", "queue": "gpu"},
         str(tmp_path),
         config,
+        venv_info=venv_info,
     )
     assert "gpu" not in stale, stale

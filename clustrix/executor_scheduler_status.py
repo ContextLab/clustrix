@@ -285,6 +285,28 @@ class SchedulerStatusManager:
         )
         return stdout.strip()
 
+    def _status_from_exit_record(self, answer: str, job_info: Dict[str, Any]) -> str:
+        """The verdict on a job whose ``job.exit`` record reads ``answer``.
+
+        ``answer`` is ``exit <status>``. Shared by the ssh and SLURM backends,
+        which both write that record last (the ssh wrapper; the SLURM
+        script's ``EXIT`` trap), so its presence means result.pkl and its
+        signature are whole.
+        """
+        status = answer[len("exit ") :].strip()
+        if status != "0":
+            job_info["exit_status"] = status
+            return "failed"
+        if self.connection_manager.remote_file_exists(
+            f"{job_info['remote_dir']}/result.pkl"
+        ):
+            return "completed"
+        # Exit status 0 and no result: the script was cut short in a way
+        # that still reported success (a pre-execution command that called
+        # `exit 0`, say). There is nothing to fetch, so it failed.
+        job_info["exit_status"] = "0, but it wrote no result"
+        return "failed"
+
     def _check_ssh_job_status(self, job_id: str, job_info: Dict[str, Any]) -> str:
         """Status of a job run directly over SSH, from its recorded exit status.
 
@@ -306,19 +328,8 @@ class SchedulerStatusManager:
         answer = self._probe_ssh_job(job_info)
         if answer == "running":
             return "running"
-        if answer == "exit 0":
-            if self.connection_manager.remote_file_exists(
-                f"{job_info['remote_dir']}/result.pkl"
-            ):
-                return "completed"
-            # Exit status 0 and no result: the script was cut short in a way
-            # that still reported success (a pre-execution command that
-            # called `exit 0`, say). There is nothing to fetch, so it failed.
-            job_info["exit_status"] = "0, but it wrote no result"
-            return "failed"
         if answer.startswith("exit "):
-            job_info["exit_status"] = answer[len("exit ") :].strip()
-            return "failed"
+            return self._status_from_exit_record(answer, job_info)
         if answer == "gone":
             job_info["exit_status"] = "unrecorded: its process is gone"
             return "failed"
@@ -413,182 +424,106 @@ class SchedulerStatusManager:
             return "completed"
 
         job_info = active_jobs[job_id]
-        remote_dir = job_info["remote_dir"]
+        return self._check_job_completion_with_retry(job_id, job_info)
 
-        return self._check_job_completion_with_retry(job_id, remote_dir)
+    #: Looks at ``job.exit`` before concluding the job wrote none: 1, 2, 4 and
+    #: 8 seconds apart, for a shared filesystem that shows a file on the
+    #: compute node some time before it shows it on the login node.
+    _EXIT_RECORD_ATTEMPTS = 5
 
-    def _check_job_completion_with_retry(self, job_id: str, remote_dir: str) -> str:
+    def _check_job_completion_with_retry(
+        self, job_id: str, job_info: Dict[str, Any]
+    ) -> str:
+        """Status of a SLURM job that has left the queue, from ``job.exit``.
+
+        The job script's ``EXIT`` trap writes that record last, so it is the
+        one thing that says the job is over and its result and signature are
+        whole. This used to decide from ``result.pkl`` alone -- which exists
+        a moment before its signature -- and failing that from the words
+        "error", "failed", "exception" or "traceback" in ``slurm-*.out``,
+        which is the user's own output: a function that printed "error bars
+        computed" was reported failed. Neither is read now.
+
+        Every look goes over the executor's own connection. Each used to
+        build a ``ClusterFilesystem``, which opened and authenticated a new
+        SSH connection on every status check.
+
+        A job whose record never appears ended without its script finishing
+        -- killed outright, or its node lost -- and the accounting database
+        is asked why; with no answer there either the status is "unknown".
         """
-        Check job completion with exponential backoff retry for file system delays.
-
-        This handles the common scenario where SLURM jobs complete but result files
-        aren't immediately visible due to NFS/Lustre synchronization delays.
-        """
-        from clustrix.filesystem import ClusterFilesystem
-
-        # Try to use ClusterFilesystem for reliable file operations
-        # Fall back to direct SSH if ClusterFilesystem fails (e.g., in unit tests)
-        fs = None
-        try:
-            fs = ClusterFilesystem(self.config)
-        except Exception as e:
-            logger.debug(f"Could not create ClusterFilesystem, using direct SSH: {e}")
-            fs = None
-
-        result_path = f"{remote_dir}/result.pkl"
-        error_path = f"{remote_dir}/error.pkl"
-
-        # Retry logic with exponential backoff
-        max_retries = 5
-        base_delay = 1.0  # Start with 1 second
-
-        for attempt in range(max_retries):
-            try:
-                # Check for result file first (success case)
-                if fs and fs.exists(result_path):
-                    logger.info(
-                        f"Job {job_id} completed successfully - result.pkl found"
-                    )
-                    return "completed"
-                elif not fs and self.connection_manager.remote_file_exists(result_path):
-                    logger.info(
-                        f"Job {job_id} completed successfully - result.pkl found"
-                    )
-                    return "completed"
-
-                # Check for error file (failure case)
-                if fs and fs.exists(error_path):
-                    logger.info(f"Job {job_id} failed - error.pkl found")
-                    return "failed"
-                elif not fs and self.connection_manager.remote_file_exists(error_path):
-                    logger.info(f"Job {job_id} failed - error.pkl found")
-                    return "failed"
-
-                # Check for SLURM output files for additional error context
-                slurm_files = []
-                if fs:
-                    slurm_files = fs.glob("slurm-*.out", remote_dir)
-                else:
-                    # Fallback to direct SSH command
-                    try:
-                        cmd = f"ls {remote_dir}/slurm-*.out 2>/dev/null | head -5"
-                        stdout, stderr = self.connection_manager.execute_remote_command(
-                            cmd
-                        )
-                        slurm_files = (
-                            stdout.strip().split("\n") if stdout.strip() else []
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Could not list slurm-*.out under %s (%s); this "
-                            "job's status is being decided without them.",
-                            remote_dir,
-                            exc,
-                        )
-                        slurm_files = []
-
-                if slurm_files:
-                    # Check if any SLURM output files contain error indicators
-                    for slurm_file in slurm_files:
-                        try:
-                            # Read first/last few lines to check for errors without full download
-                            cmd = (
-                                f"tail -20 {remote_dir}/{slurm_file} | "
-                                f"grep -i 'error\\|failed\\|exception\\|traceback' | head -5"
-                            )
-                            stdout, stderr = (
-                                self.connection_manager.execute_remote_command(cmd)
-                            )
-                            if stdout.strip():
-                                logger.warning(
-                                    f"Job {job_id} shows errors in SLURM output: {stdout.strip()}"
-                                )
-                                return "failed"
-                        except Exception as e:
-                            logger.debug(
-                                f"Could not check SLURM output file {slurm_file}: {e}"
-                            )
-
-                # If this is not the last attempt, wait with exponential backoff
-                if attempt < max_retries - 1:
-                    delay = base_delay * (2**attempt)  # Exponential backoff
-                    logger.debug(
-                        f"Job {job_id} files not ready, waiting {delay}s "
-                        f"before retry {attempt + 2}/{max_retries}"
-                    )
-                    time.sleep(delay)
-
-            except Exception as e:
-                logger.error(
-                    f"Error checking job {job_id} completion (attempt {attempt + 1}): {e}"
-                )
-                if attempt == max_retries - 1:
-                    return "unknown"
-                time.sleep(base_delay * (2**attempt))
-
-        # If we get here, no result or error files found after all retries
-        logger.error(
-            f"Job {job_id} completion status unknown - no result or error files "
-            f"found after {max_retries} attempts"
+        quoted_dir = shlex.quote(job_info["remote_dir"])
+        probe = (
+            f"cd {quoted_dir} || exit 1; "
+            'if [ -f job.exit ]; then echo "exit $(cat job.exit)"; '
+            "else echo pending; fi"
         )
-
-        # Final fallback: check if job directory exists and has any files
-        try:
-            if fs:
-                files = fs.ls(remote_dir)
-            else:
-                cmd = f"ls -la {remote_dir} 2>/dev/null || true"
-                stdout, stderr = self.connection_manager.execute_remote_command(cmd)
-                files = stdout.strip().split("\n") if stdout.strip() else []
-            if files:
-                logger.warning(
-                    f"Job {job_id} directory contains files but no result/error: {files}"
+        delay = 1.0
+        failure: Optional[Exception] = None
+        for attempt in range(self._EXIT_RECORD_ATTEMPTS):
+            if attempt:
+                time.sleep(delay)
+                delay *= 2
+            try:
+                stdout, _ = self.connection_manager.execute_remote_command(
+                    probe, check=True
                 )
-                # Look for any Python traceback in job directory files
-                for filename in files:
-                    if filename.endswith((".out", ".err", ".log")):
-                        try:
-                            cmd = f"grep -l -i 'traceback\\|exception' {remote_dir}/{filename}"
-                            stdout, stderr = (
-                                self.connection_manager.execute_remote_command(cmd)
-                            )
-                            if stdout.strip():
-                                logger.info(
-                                    f"Job {job_id} failed - Python traceback found in {filename}"
-                                )
-                                return "failed"
-                        except Exception as exc:
-                            # Log and continue: the remaining files, and the
-                            # accounting query below, can still produce a
-                            # correct verdict, so one unreadable file is not
-                            # fatal. But it is not nothing either -- the file
-                            # that was skipped may have been the one holding
-                            # the traceback, so name it rather than letting
-                            # the scan look exhaustive when it was not.
-                            logger.warning(
-                                "Job %s: could not scan %s for a traceback "
-                                "(%s); skipping that file.",
-                                job_id,
-                                filename,
-                                exc,
-                            )
-            else:
-                logger.warning(f"Job {job_id} directory is empty or doesn't exist")
-        except Exception as e:
-            logger.error(f"Could not list job {job_id} directory: {e}")
+            except Exception as exc:
+                failure = exc
+                logger.warning(
+                    "Job %s: could not read its completion record in %s "
+                    "(attempt %d of %d): %s",
+                    job_id,
+                    job_info["remote_dir"],
+                    attempt + 1,
+                    self._EXIT_RECORD_ATTEMPTS,
+                    exc,
+                )
+                continue
+            answer = stdout.strip()
+            if answer.startswith("exit "):
+                try:
+                    return self._status_from_exit_record(answer, job_info)
+                except Exception as exc:
+                    failure = exc
+                    logger.warning(
+                        "Job %s: could not check for its result: %s", job_id, exc
+                    )
+                    continue
+            failure = None
+            logger.debug(
+                "Job %s has left the queue and has no completion record yet "
+                "(attempt %d of %d)",
+                job_id,
+                attempt + 1,
+                self._EXIT_RECORD_ATTEMPTS,
+            )
 
-        # Last resort: ask the scheduler itself what happened. A job that leaves
-        # no result.pkl, no error.pkl and no output files never got far enough to
-        # write them -- typically the working directory was not visible from the
-        # compute node, so the job script died before its first redirect. The
-        # accounting database is the only place that still knows, and reporting
-        # "unknown" instead of its verdict is what makes this failure so
-        # expensive to diagnose.
+        if failure is not None:
+            logger.warning(
+                "Job %s: its status is unknown, because its completion record "
+                "could not be read: %s",
+                job_id,
+                failure,
+            )
+            return "unknown"
+
+        # The script never finished. Only the scheduler still knows why --
+        # typically the working directory was not visible from the compute
+        # node, so the script died before it could set its trap -- and
+        # reporting "unknown" instead of its verdict is what makes that
+        # failure so expensive to diagnose.
         accounting = self._get_scheduler_failure_reason(job_id)
         if accounting:
             logger.error(f"Job {job_id} failed {accounting}")
             return "failed"
-
+        logger.error(
+            "Job %s has left the queue and wrote no completion record (%s/%s); "
+            "its status is unknown.",
+            job_id,
+            job_info["remote_dir"],
+            "job.exit",
+        )
         return "unknown"
 
     # Scheduler states that mean the job is over and did not succeed.

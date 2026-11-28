@@ -17,6 +17,25 @@ from clustrix.ssh_security import configure_host_key_policy
 
 logger = logging.getLogger(__name__)
 
+#: Seconds a remote command or SFTP transfer may go without the host sending
+#: anything before it is abandoned. Generous, because a command that hashes
+#: input files (``clustrix.auto_stage``) prints nothing until it is done.
+REMOTE_COMMAND_TIMEOUT = 300
+
+#: Seconds between SSH keepalive messages on an idle connection, so that a
+#: NAT or firewall in between does not silently drop it while a job runs.
+KEEPALIVE_INTERVAL = 30
+
+#: How much of a command an error message quotes. A probe naming thousands
+#: of paths is megabytes long, and quoting it whole buried the reason.
+_QUOTED_COMMAND_CHARS = 400
+
+
+def _shortened(command: str) -> str:
+    if len(command) <= _QUOTED_COMMAND_CHARS:
+        return command
+    return command[:_QUOTED_COMMAND_CHARS] + f"... ({len(command)} characters in all)"
+
 
 def is_home_relative(path: str) -> bool:
     """Whether ``path`` is ``~`` or starts with ``~/``.
@@ -141,8 +160,12 @@ class ConnectionManager:
 
         self.disconnect()
 
-        self.ssh_client = paramiko.SSHClient()
-        configure_host_key_policy(self.ssh_client, self.config)
+        # Held locally until it has connected: a client whose connect failed
+        # has no transport, and left in ``self.ssh_client`` it made the next
+        # command fail with an AttributeError from inside paramiko instead of
+        # "not connected".
+        client = paramiko.SSHClient()
+        configure_host_key_policy(client, self.config)
 
         # Connect using provided credentials
         connect_kwargs = {
@@ -222,8 +245,11 @@ class ConnectionManager:
         connect_kwargs["auth_timeout"] = connect_timeout
 
         try:
-            self.ssh_client.connect(**connect_kwargs)
-        except TimeoutError as exc:
+            client.connect(**connect_kwargs)
+        except BaseException as exc:
+            client.close()
+            if not isinstance(exc, TimeoutError):
+                raise
             # The bare exception says "timed out" and nothing else.
             raise TimeoutError(
                 f"No answer from {self.config.cluster_host} port "
@@ -232,6 +258,35 @@ class ConnectionManager:
                 "or a VPN that is not connected) or too busy to accept the "
                 "connection."
             ) from exc
+        transport = client.get_transport()
+        if transport is not None:
+            transport.set_keepalive(KEEPALIVE_INTERVAL)
+        self.ssh_client = client
+
+    def is_connected(self) -> bool:
+        """Whether the held client's transport is still up.
+
+        A client whose session the host dropped is still an object, so
+        ``ssh_client is not None`` said nothing about whether it works.
+        """
+        transport = self.ssh_client.get_transport() if self.ssh_client else None
+        return transport is not None and transport.is_active()
+
+    def _open_sftp(self) -> paramiko.SFTPClient:
+        """An SFTP channel whose reads give up after ``REMOTE_COMMAND_TIMEOUT``.
+
+        Without it a transfer to a host that stopped answering blocked as
+        long as a remote command did: forever.
+        """
+        if self.ssh_client is None:
+            raise RuntimeError(
+                "SSH client not connected. Call setup_ssh_connection() first."
+            )
+        sftp = self.ssh_client.open_sftp()
+        channel = sftp.get_channel()
+        if channel is not None:
+            channel.settimeout(REMOTE_COMMAND_TIMEOUT)
+        return sftp
 
     def execute_remote_command(self, command: str, check: bool = False) -> tuple:
         """Execute command on remote cluster.
@@ -246,14 +301,29 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        stdin, stdout, stderr = self.ssh_client.exec_command(command)
-        out = stdout.read().decode()
-        err = stderr.read().decode()
+        # Bounded. With no timeout a host that stopped answering -- a dropped
+        # VPN, a login node that hung, a NAT that forgot the connection --
+        # held the read forever: every job status poll goes through here, so
+        # job_wait_timeout never fired and the call never returned.
+        stdin, stdout, stderr = self.ssh_client.exec_command(
+            command, timeout=REMOTE_COMMAND_TIMEOUT
+        )
+        try:
+            out = stdout.read().decode()
+            err = stderr.read().decode()
+        except TimeoutError as exc:
+            stdout.channel.close()
+            raise TimeoutError(
+                f"{self.config.cluster_host} sent nothing for "
+                f"{REMOTE_COMMAND_TIMEOUT}s in reply to a remote command, so "
+                f"it was abandoned: {_shortened(command)}"
+            ) from exc
         if check:
             status = stdout.channel.recv_exit_status()
             if status != 0:
                 raise RuntimeError(
-                    f"Remote command failed (exit {status}): {command}\n{err.strip()}"
+                    f"Remote command failed (exit {status}): "
+                    f"{_shortened(command)}\n{err.strip()}"
                 )
         return out, err
 
@@ -289,7 +359,7 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self.ssh_client.open_sftp()
+        sftp = self._open_sftp()
         try:
             sftp.put(local_path, remote_path)
         finally:
@@ -301,7 +371,7 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self.ssh_client.open_sftp()
+        sftp = self._open_sftp()
         try:
             sftp.get(remote_path, local_path)
         finally:
@@ -319,7 +389,7 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self.ssh_client.open_sftp()
+        sftp = self._open_sftp()
         try:
             with sftp.open(remote_path, "w") as f:
                 if mode is not None:
@@ -352,7 +422,7 @@ class ConnectionManager:
         # Opened outside the try: a channel that failed to open is not one to
         # close, and failing to open one says nothing about the file, so it
         # propagates.
-        sftp = self.ssh_client.open_sftp()
+        sftp = self._open_sftp()
         # The close has to be in a finally, and this method is the reason:
         # a missing file is its *expected* answer, not an error, and
         # sftp.stat raises for it. With the close inside the try, every
@@ -373,9 +443,14 @@ class ConnectionManager:
             sftp.close()
 
     def connect(self):
-        """Establish connection to cluster (for manual connection)."""
+        """Connect to the cluster, or reconnect when the held session is dead.
+
+        A connection the host dropped used to be kept, because only its
+        absence was checked, so ``connect()`` never replaced it and every
+        later command failed. ``setup_ssh_connection`` releases the dead one.
+        """
         if self.config.cluster_type in ["slurm", "ssh"]:
-            if not self.ssh_client:
+            if not self.is_connected():
                 self.setup_ssh_connection()
 
     def disconnect(self):

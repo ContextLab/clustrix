@@ -19,7 +19,7 @@ Flat layout, no subpackages. `__init__.__all__` is the public API; everything el
 ## CONVENTIONS
 
 - Serialization pairs come in symmetric dill/cloudpickle twins (`serialize_function`/`deserialize_function`, `serialize_result`/`deserialize_result`). Change one side → change both.
-- Every remote result is HMAC-SHA256 verified before unpickling; the per-job key travels via `CLUSTRIX_RESULT_KEY` from a 0600 file, never baked into world-readable `job.sh` (`utils.result_key_export_line`).
+- Every remote result is HMAC-SHA256 verified before unpickling; the per-job key arrives as a 0600 file, never baked into world-readable `job.sh`; the job script reads it into an unexported shell variable and deletes it before anything the user wrote runs (`utils.result_key_capture_line`), and only stage 3 is handed it, on descriptor 3, after the function's process has exited. On HF the function runs in a child of the bootstrap, which holds the key (`hf_jobs._function_runner_source`).
 - Two-venv execution: VENV1 (only dill/cloudpickle) moves bytes and signs the result; VENV2 runs the function and is the only place user objects exist. Both are built by clustrix (`utils.environment_build_script`: uv and a managed CPython under `<remote_work_dir>/tools/`; nothing installed on the host is used), content-keyed under `<remote_work_dir>/envs/` and reused. Commands generated in `utils.py`; round-trip tests in `tests/unit/test_two_venv_execution.py`.
 - Removed config settings raise `ValueError` naming the replacement (`config._removed_setting_reason`) — never silently ignore a stale key.
 - Extensive rationale comments with issue refs (#109–#159) are the house style. Keep them current when you change the code they explain.

@@ -68,13 +68,17 @@ def make_config(**overrides):
 
 def generated(name):
     cluster_type, overrides = SCENARIOS[name]
-    overrides = dict(overrides, venv_info=dict(VENV_INFO))
+    overrides = dict(overrides)
     job_config = dict(BASE_JOB)
     partition = overrides.pop("partition", None)
     if partition:
         job_config["partition"] = partition
     return create_job_script(
-        cluster_type, job_config, "/remote/job", make_config(**overrides)
+        cluster_type,
+        job_config,
+        "/remote/job",
+        make_config(**overrides),
+        venv_info=dict(VENV_INFO),
     )
 
 
@@ -128,4 +132,4 @@ def test_a_script_cannot_be_written_before_an_environment_was_built(cluster_type
     with pytest.raises(RuntimeError, match="No environment has been built"):
         create_job_script(cluster_type, dict(BASE_JOB), "/remote/job", make_config())
     with pytest.raises(RuntimeError, match="No environment has been built"):
-        job_execution_lines("/remote/job", make_config())
+        job_execution_lines("/remote/job", None, [])

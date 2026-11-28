@@ -177,7 +177,9 @@ class TestJobScriptEmitsTheSignature:
 
         script = "\n".join(generate_two_venv_execution_commands("/e/venv1", "/e/venv2"))
         assert "result.pkl.hmac" in script
-        assert "CLUSTRIX_RESULT_KEY" in script
+        # Stage 3 is handed the key on descriptor 3 by the shell.
+        assert 'exec 3<<<"$_clustrix_key"' in script
+        assert "with open(3) as _keyf:" in script
 
     def test_signature_covers_the_bytes_actually_written(self):
         """Signing a re-serialization instead of the written bytes would give
@@ -207,18 +209,28 @@ class TestJobScriptEmitsTheSignature:
         assert "error.pkl.hmac" in script
         assert "_hmac.new(_CLUSTRIX_KEY.encode(), _blob, _hashlib.sha256)" in script
 
-    def test_the_key_is_taken_out_of_the_environment(self):
-        """Anything running in the job could otherwise forge a result."""
+    def test_the_key_never_enters_an_environment(self):
+        """Anything running in the job could otherwise forge a result (R1).
+
+        The key used to be exported and popped by each stage, so the user's
+        function ran in a process whose ``__main__`` held it. Now it is a
+        shell variable that is never exported, and only stage 3 reads it.
+        """
         from clustrix.utils import generate_two_venv_execution_commands
 
         script = "\n".join(generate_two_venv_execution_commands("/e/venv1", "/e/venv2"))
-        assert "_os.environ.pop('CLUSTRIX_RESULT_KEY', '')" in script
-        assert "environ.get('CLUSTRIX_RESULT_KEY'" not in script
+        assert "CLUSTRIX_RESULT_KEY" not in script
+        assert "export _clustrix_key" not in script
+        stage_two = script[script.index("VENV2 - Executing") : script.index("# Step 3")]
+        assert "_CLUSTRIX_KEY" not in stage_two
+        assert "_clustrix_key" not in stage_two
 
-    def test_key_is_read_from_a_file_not_baked_into_the_script(self):
-        """job.sh is readable by others on some shared filesystems."""
-        from clustrix.utils import result_key_export_line
+    def test_key_is_read_from_a_file_and_the_file_is_deleted(self):
+        """job.sh is readable by others on some shared filesystems, and the
+        file must be gone before anything the user wrote runs."""
+        from clustrix.utils import result_key_capture_line
 
-        line = result_key_export_line("/scratch/job_1")
-        assert "/scratch/job_1/.clustrix_result_key" in line
-        assert "export CLUSTRIX_RESULT_KEY=" in line
+        line = result_key_capture_line("/scratch/job_1")
+        assert "read -r _clustrix_key < /scratch/job_1/.clustrix_result_key" in line
+        assert "rm -f /scratch/job_1/.clustrix_result_key || exit 1" in line
+        assert "export" not in line

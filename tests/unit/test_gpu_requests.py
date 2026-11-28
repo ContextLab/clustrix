@@ -135,14 +135,18 @@ def test_gpus_must_be_a_whole_number(bad):
 def test_a_slurm_script_asks_for_the_gpus_and_only_when_asked():
     config = ClusterConfig(cluster_type="slurm", cluster_host="login.example.edu")
     # What a submission records once the job's environment is built.
-    config.venv_info = {
+    venv_info = {
         "venv1_path": "/w/envs/k/venv1_serialization",
         "venv2_path": "/w/envs/k/venv2_execution",
     }
     resources = {"cores": 2, "memory": "4GB", "time": "00:10:00"}
 
-    with_gpus = create_job_script("slurm", {**resources, "gpus": 2}, "/w/job", config)
-    without = create_job_script("slurm", {**resources, "gpus": 0}, "/w/job", config)
+    with_gpus = create_job_script(
+        "slurm", {**resources, "gpus": 2}, "/w/job", config, venv_info=venv_info
+    )
+    without = create_job_script(
+        "slurm", {**resources, "gpus": 0}, "/w/job", config, venv_info=venv_info
+    )
 
     assert "#SBATCH --gres=gpu:2" in with_gpus.splitlines()
     assert "--gres" not in without
@@ -151,16 +155,20 @@ def test_a_slurm_script_asks_for_the_gpus_and_only_when_asked():
 def test_an_ssh_script_exports_the_devices_before_anything_else_runs():
     config = ClusterConfig(cluster_type="ssh", cluster_host="gpu.example.edu")
     # What a submission records once the job's environment is built.
-    config.venv_info = {
+    venv_info = {
         "venv1_path": "/w/envs/k/venv1_serialization",
         "venv2_path": "/w/envs/k/venv2_execution",
     }
     resources = {"cores": 2, "memory": "4GB", "time": "00:10:00"}
 
     script = create_job_script(
-        "ssh", {**resources, "cuda_visible_devices": "2,3"}, "/w/job", config
+        "ssh",
+        {**resources, "cuda_visible_devices": "2,3"},
+        "/w/job",
+        config,
+        venv_info=venv_info,
     ).splitlines()
-    plain = create_job_script("ssh", resources, "/w/job", config)
+    plain = create_job_script("ssh", resources, "/w/job", config, venv_info=venv_info)
 
     assert script.index("export CUDA_VISIBLE_DEVICES=2,3") == 3
     assert "CUDA_VISIBLE_DEVICES" not in plain

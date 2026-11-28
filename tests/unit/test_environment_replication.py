@@ -434,3 +434,61 @@ def test_payload_using_an_uninstallable_package_is_refused(tmp_path, monkeypatch
     finally:
         sys.path.remove(str(site))
         sys.modules.pop("privatepkg", None)
+
+
+# ---------------------------------------------------------------------------
+# R5: the serializers are pinned even when the environment is not mirrored
+# ---------------------------------------------------------------------------
+
+
+def _serializer_pins():
+    return {name: importlib.metadata.version(name) for name in ("cloudpickle", "dill")}
+
+
+def _minimal_payload():
+    """What ``serialize_function`` reports for a function importing nothing
+    third-party: the serializers are not among what it imports."""
+    from clustrix.utils import serialize_function
+
+    def add(a, b):
+        return a + b
+
+    data = serialize_function(add, (1, 2), {})
+    assert "dill" not in data["required_packages"], data["required_packages"]
+    return data
+
+
+def test_an_unmirrored_environment_still_pins_the_serializers():
+    """With replicate_local_environment=False the build installed `dill`
+    unpinned: whatever the index had that day, not the version that wrote
+    the payload -- and dill's format is not stable across versions."""
+    from clustrix.executor_schedulers import SchedulerManager
+
+    config = ClusterConfig(cluster_type="ssh", replicate_local_environment=False)
+    manager = SchedulerManager(config, connection_manager=None)
+    requirements = manager._job_requirements(_minimal_payload())
+    script = environment_build_script("/w/job_1", "3.12", requirements, config)
+    print(script)
+
+    for name, version in _serializer_pins().items():
+        assert requirements.get(name) == version
+        assert f"{name}=={version}" in script
+    # The pins are part of what names the environment, so a caller with a
+    # different dill is not handed this one.
+    other = dict(requirements, dill="0.0.1")
+    assert _environment_key("3.12", requirements, config) != _environment_key(
+        "3.12", other, config
+    )
+
+
+def test_an_unmirrored_hf_job_still_pins_the_serializers():
+    from clustrix.hf_jobs import HFJobsManager
+
+    config = ClusterConfig(
+        cluster_type="huggingface", replicate_local_environment=False
+    )
+    packages = HFJobsManager(config)._extra_packages(
+        {}, _minimal_payload()["requirements"]
+    )
+    for name, version in _serializer_pins().items():
+        assert f"{name}=={version}" in packages, packages

@@ -921,6 +921,58 @@ class TestALinkedParentDoesNotHideACredential:
         assert {m.name for m in left_out["credential"]} == {"aws-prod", "config"}
 
 
+class TestManyInputs:
+    """Every probe named each path in one command. sshd passes a command to
+    the shell as one argument, which Linux caps at 128 KiB, and the shell is
+    then never started: the probe failed with exit 1 and no output. The
+    in-process server stops at the OS's whole-command limit (about 1 MB
+    here), so these use enough long paths to pass that."""
+
+    connected = TestOnACluster.connected
+
+    @pytest.fixture
+    def many(self, tmp_path):
+        folder = tmp_path / ("a_directory_with_a_long_name_" * 4)
+        folder.mkdir()
+        paths = []
+        for index in range(2500):
+            path = folder / f"input_{index:05d}_{'x' * 60}.csv"
+            path.write_text("a,b\n")
+            paths.append(str(path))
+        assert sum(map(len, paths)) * 6 > 2 * 1024 * 1024
+        return paths
+
+    def test_sizes_states_and_hashes_of_thousands_of_paths(self, connected, many):
+        connection, _, _ = connected
+
+        sizes = auto_stage._remote_sizes(connection, many)
+        states = auto_stage._remote_states(connection, many)
+        hashes = auto_stage._remote_hashes(connection, [(p, False) for p in many])
+        digests = auto_stage._remote_sample_digests(
+            connection, [(p, [0]) for p in many]
+        )
+
+        assert set(sizes.values()) == {4}
+        assert None not in states.values()
+        assert None not in hashes.values()
+        assert None not in digests
+
+    def test_thousands_of_links_into_a_job_directory(self, connected, many, tmp_path):
+        connection, _, _ = connected
+        job = tmp_path / "job"
+        job.mkdir()
+        links = [
+            (f"inputs/{index}/{os.path.basename(p)}", p) for index, p in enumerate(many)
+        ]
+
+        auto_stage.link_into_job_directory(connection, str(job), links)
+
+        assert all(
+            (job / relative).resolve() == Path(p) for relative, p in links[::250]
+        )
+        assert len(list((job / "inputs").iterdir())) == len(many)
+
+
 class TestTheSameDataNotJustTheSamePath:
     """S4. Against the in-process SSH server, which shares this disk, so
     every local path "exists on the cluster". What differs is produced the
@@ -980,6 +1032,70 @@ class TestTheSameDataNotJustTheSamePath:
             caplog.text
         )
         assert not (remote / "work" / auto_stage.STORE_DIRECTORY).exists()
+
+    def test_an_unchanged_copy_is_not_compared_twice(self, project, connected):
+        connection, config, _ = connected
+        table = project / "data" / "table.csv"
+        auto_stage.prepare(connection, config, takes_paths, (table,), {})
+
+        _, _, plan = auto_stage.prepare(connection, config, takes_paths, (table,), {})
+
+        assert plan.inputs[0].how == "in place"
+        assert "found to be the same earlier in this session" in plan.inputs[0].why
+
+    def test_a_copy_changed_on_the_cluster_is_compared_again(self, project, connected):
+        """C6. The verdict was cached by the local side alone, so a copy
+        replaced on the cluster by other data of the same size was used on
+        trust. One disk: the file is rewritten and its modification time put
+        back, so this side's key is unchanged and only the cluster's copy --
+        its change time and inode -- says anything happened."""
+        connection, config, _ = connected
+        table = project / "data" / "table.csv"
+        auto_stage.prepare(connection, config, takes_paths, (table,), {})
+        before = table.stat()
+        replacement = table.with_name("replacement.csv")
+        replacement.write_text("x,y\n3,4\n")
+        os.replace(replacement, table)
+        os.utime(table, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert table.stat().st_size == before.st_size
+        auto_stage._LOCAL_SHA256.clear()
+
+        _, _, plan = auto_stage.prepare(connection, config, takes_paths, (table,), {})
+
+        print(plan.inputs[0].why)
+        assert "found to be the same earlier" not in plan.inputs[0].why
+        assert "same size and sha256" in plan.inputs[0].why
+
+    @pytest.mark.parametrize("mode", [0o666, 0o664])
+    def test_a_copy_other_users_can_write_is_not_used_in_place(
+        self, project, connected, mode
+    ):
+        """S5. Identical now proves nothing about what the job reads later,
+        when someone else can replace it in between."""
+        connection, config, remote = connected
+        table = project / "data" / "table.csv"
+        table.chmod(mode)
+
+        _, _, plan = auto_stage.prepare(connection, config, takes_paths, (table,), {})
+
+        (staged,) = plan.inputs
+        print(staged)
+        assert staged.how != "in place"
+        assert "can be written by other users" in staged.why
+        assert (remote / "work" / auto_stage.STORE_DIRECTORY).exists()
+
+    def test_a_directory_other_users_can_write_is_not_used_in_place(
+        self, project, connected
+    ):
+        connection, config, _ = connected
+        (project / "data" / "subjects").chmod(0o777)
+
+        _, _, plan = auto_stage.prepare(
+            connection, config, takes_folder, (str(project / "data"),), {}
+        )
+
+        assert plan.inputs[0].how != "in place"
+        assert "subjects can be written by other users" in plan.inputs[0].why
 
     @pytest.fixture
     def small_blocks(self, monkeypatch):
@@ -1205,7 +1321,7 @@ class TestTheSameDataNotJustTheSamePath:
         tools.mkdir()
         for tool in ("sh", "find", "wc", "mkdir", "chmod", "stat", "touch", "mv"):
             (tools / tool).symlink_to(shutil.which(tool))
-        for tool in ("rm", "sleep", "cat", "ls", "test", "echo", "pwd", "printf"):
+        for tool in ("rm", "sleep", "cat", "ls", "test", "echo", "pwd", "printf", "id"):
             (tools / tool).symlink_to(shutil.which(tool))
         remote = tmp_path / "remote"
         remote.mkdir()
@@ -1319,7 +1435,7 @@ class TestNamesClustrixWritesItself:
 
         config = ClusterConfig(cluster_type="ssh", remote_work_dir="/w")
         # What a submission records once the job's environment is built.
-        config.venv_info = {
+        venv_info = {
             "venv1_path": "/w/envs/k/venv1_serialization",
             "venv2_path": "/w/envs/k/venv2_execution",
         }
@@ -1330,6 +1446,7 @@ class TestNamesClustrixWritesItself:
                 {"cores": 1, "memory": "1GB", "time": "00:01:00"},
                 "/w/job_1",
                 config,
+                venv_info=venv_info,
             )
             named |= set(re.findall(r"open\('([^'/]+)'", script))
             named |= {

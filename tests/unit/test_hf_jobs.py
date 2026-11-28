@@ -97,10 +97,19 @@ class TestBootstrap:
         assert "$" not in src, "dollar sign would be expanded by the shell"
 
     def test_bootstrap_reads_the_documented_payload_keys(self):
-        """The bootstrap must unpack what serialize_function() produces."""
-        src = _bootstrap_source()
+        """The bootstrap must unpack what serialize_function() produces.
+
+        The unpacking is done by the function runner, which the bootstrap
+        carries base64-encoded and runs in a process of its own.
+        """
+        from clustrix.hf_jobs import _function_runner_source
+
+        runner = _function_runner_source()
         for key in ("function", "args", "kwargs"):
-            assert f"p['{key}']" in src
+            assert f"p['{key}']" in runner
+        assert "p.get('local_modules')" in runner
+        encoded = base64.b64encode(runner.encode()).decode()
+        assert encoded in _bootstrap_source()
 
     def test_bootstrap_signs_everything_it_emits(self):
         src = _bootstrap_source()
@@ -423,3 +432,247 @@ class TestAFunctionRaisingIsNotAJobFailure:
         result = self._run_bootstrap(double, (21,))
         assert result.returncode == 0
         assert RESULT_BEGIN in result.stdout
+
+
+#: The key the bootstrap runs below are given, and the manager decodes with.
+BOOTSTRAP_KEY = "0" * 64
+
+
+def _run_real_bootstrap(func_data, extra_env=None, cwd="/"):
+    """Run the shipped bootstrap on the payload ``submit_job`` would send.
+
+    ``cwd`` is ``/`` so nothing in this checkout is importable from the
+    working directory. The pip step is satisfied from the local environment.
+    """
+    import os
+    import subprocess
+    import sys
+
+    from clustrix.hf_jobs import _job_payload
+
+    env = dict(
+        os.environ,
+        CLUSTRIX_PAYLOAD=base64.b64encode(_job_payload(func_data)).decode(),
+        CLUSTRIX_HMAC_KEY=BOOTSTRAP_KEY,
+        CLUSTRIX_PACKAGES="",
+        **(extra_env or {}),
+    )
+    return subprocess.run(
+        [sys.executable, "-c", _bootstrap_source()],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=cwd,
+    )
+
+
+def _decoded_result(completed):
+    """What the caller would accept from that run's log, verified."""
+    lines = completed.stdout.splitlines()
+    result = _manager()._decode_between(lines, RESULT_BEGIN, RESULT_END, BOOTSTRAP_KEY)
+    assert result is not _MISSING, completed.stdout[-2000:] + completed.stderr[-2000:]
+    return result
+
+
+def _hunt_for_the_hf_key(key_digest):
+    """Every route by which the function could read the bootstrap's key.
+
+    Given only the key's SHA-256, so its own bytes do not count as a find.
+    On Linux this includes the parent process's ``/proc`` entries, where an
+    environment variable that was ``pop``-ped is still in the original
+    environment block.
+    """
+    import __main__
+    import gc
+    import hashlib as _hashlib
+    import os as _os
+    import re as _re
+
+    def holds_key(text):
+        return any(
+            _hashlib.sha256(token.encode()).hexdigest() == key_digest
+            for token in _re.findall(r"[0-9a-f]{64}", str(text))
+        )
+
+    found = []
+    for name, value in _os.environ.items():
+        if holds_key(value):
+            found.append(f"environment variable {name}")
+    for name, value in vars(__main__).items():
+        if isinstance(value, (str, bytes)) and holds_key(value):
+            found.append(f"__main__.{name}")
+    for obj in gc.get_objects():
+        if isinstance(obj, dict):
+            for value in list(obj.values()):
+                if isinstance(value, bytes) and len(value) == 64 and holds_key(value):
+                    found.append("a bytes object in this process")
+    for entry in ("environ", "cmdline"):
+        try:
+            with open(f"/proc/{_os.getppid()}/{entry}", "rb") as handle:
+                if holds_key(handle.read().replace(b"\0", b" ").decode("latin-1")):
+                    found.append(f"/proc/<parent>/{entry}")
+        except OSError:
+            pass
+    return sorted(set(found))
+
+
+class TestTheFunctionCannotReachTheKey:
+    """R1 on HuggingFace: the function used to run in the bootstrap's own
+    process, whose global ``k`` was the key, so it could sign a forged
+    result that the caller would then unpickle."""
+
+    def test_no_route_to_the_key_and_the_result_is_still_signed(self):
+        from clustrix.utils import serialize_function
+
+        digest = hashlib.sha256(BOOTSTRAP_KEY.encode()).hexdigest()
+        completed = _run_real_bootstrap(
+            serialize_function(_hunt_for_the_hf_key, (digest,), {})
+        )
+        assert completed.returncode == 0, completed.stderr[-2000:]
+        found = _decoded_result(completed)
+        print("routes the function found the key by:", found)
+        assert found == [], f"the function could reach the key: {found}"
+
+    def test_a_function_that_raises_is_still_reported_and_signed(self):
+        from clustrix.utils import serialize_function
+
+        def explode():
+            raise KeyError("signed anyway")
+
+        completed = _run_real_bootstrap(serialize_function(explode, (), {}))
+        assert completed.returncode == 0, completed.stderr[-2000:]
+        error = _manager()._decode_between(
+            completed.stdout.splitlines(), ERROR_BEGIN, ERROR_END, BOOTSTRAP_KEY
+        )
+        assert isinstance(error["exception"], KeyError)
+
+    def test_a_function_that_exits_is_reported_not_lost(self):
+        """A function that calls sys.exit used to take the bootstrap with it,
+        leaving no block at all; now the process that holds the key says how
+        the function's process ended."""
+        from clustrix.utils import serialize_function
+
+        def leave():
+            import sys as _sys
+
+            _sys.exit(3)
+
+        completed = _run_real_bootstrap(serialize_function(leave, (), {}))
+        error = _manager()._decode_between(
+            completed.stdout.splitlines(), ERROR_BEGIN, ERROR_END, BOOTSTRAP_KEY
+        )
+        assert error is not _MISSING, completed.stdout + completed.stderr
+        assert "status 3" in error["error"]
+        assert completed.returncode == 3
+
+
+def _imports_a_local_module_in_the_body(x):
+    from lazypkg.deep import nine_times
+
+    return nine_times(x)
+
+
+class TestLocalModulesTravelToHuggingFace:
+    """C8: ``serialize_function`` sends the project modules a function
+    imports inside its body as a payload of its own; the HF backend dropped
+    it, so such a function failed with ModuleNotFoundError there only."""
+
+    def test_a_lazily_imported_project_module_is_importable_in_the_job(self):
+        import pathlib
+        import sys
+
+        from clustrix.utils import serialize_function
+
+        project = str(pathlib.Path(__file__).parent / "localproject")
+        sys.path.insert(0, project)
+        try:
+            data = serialize_function(_imports_a_local_module_in_the_body, (2,), {})
+        finally:
+            sys.path.remove(project)
+        assert data["local_modules"], "nothing to ship: the test is not testing"
+
+        completed = _run_real_bootstrap(data)
+        assert "No module named 'lazypkg'" not in completed.stderr, completed.stderr
+        assert _decoded_result(completed) == 18
+
+
+class _JobsAPI:
+    """A real HTTP server answering the Jobs API's cancel and delete calls.
+
+    ``cancel_status`` is what the next cancel gets; every request is
+    recorded. The client is a real ``HfApi`` pointed at it, so the request,
+    the status handling and the exception are huggingface_hub's own.
+    """
+
+    def __init__(self):
+        import http.server
+        import threading
+
+        self.cancel_status = 503
+        self.requests = []
+        api = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                api.requests.append(("POST", self.path))
+                status = api.cancel_status if self.path.endswith("/cancel") else 200
+                body = b"{}"
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def jobs_api():
+    api = _JobsAPI()
+    try:
+        yield api
+    finally:
+        api.close()
+
+
+class TestAFailedCancelKeepsTheJob:
+    """R8: a job whose cancel failed was dropped from the manager, so it
+    could be neither cancelled again nor have its result verified, while it
+    may still be running and billing."""
+
+    def _tracked_manager(self, jobs_api):
+        from huggingface_hub import HfApi
+
+        manager = _manager(hf_namespace="tester")
+        manager._api = HfApi(endpoint=jobs_api.url, token="fake-token")
+        manager._jobs["job-1"] = {"hmac_key": "k" * 64, "staged": None}
+        return manager
+
+    def test_a_refused_cancel_keeps_the_job_and_its_key(self, jobs_api):
+        manager = self._tracked_manager(jobs_api)
+
+        assert manager.cancel_job("job-1") is False
+
+        print(jobs_api.requests)
+        assert ("POST", "/api/jobs/tester/job-1/cancel") in jobs_api.requests
+        assert manager._jobs["job-1"]["hmac_key"] == "k" * 64
+
+    def test_the_cancel_can_be_retried_and_then_forgets_the_job(self, jobs_api):
+        manager = self._tracked_manager(jobs_api)
+        assert manager.cancel_job("job-1") is False
+
+        jobs_api.cancel_status = 200
+        assert manager.cancel_job("job-1") is True
+        assert "job-1" not in manager._jobs
