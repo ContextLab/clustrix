@@ -64,6 +64,8 @@ SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 SCRIPT_TOOLS = (
     "bash",
     "cat",
+    "chmod",
+    "ls",
     "cut",
     "grep",
     "gzip",

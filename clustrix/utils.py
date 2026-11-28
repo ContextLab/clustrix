@@ -1791,6 +1791,45 @@ def _mirrored_requirements(
     }
 
 
+def _private_directory_lines(directory: str) -> List[str]:
+    """Shell that creates ``directory`` for this account alone, or stops.
+
+    ``tools/`` and ``envs/`` sit at predictable paths under
+    ``remote_work_dir``, which on a cluster is often a shared directory
+    other users can write to. Whatever is in them is run as the submitting
+    user -- the uv binary, the downloaded Python, both environments -- so a
+    directory another user created first, or can write into, would hand
+    them the job, its payload and its signing key. It is created mode 0700;
+    one that already exists is used only if the directory it resolves to --
+    through any symbolic link -- is one this account owns and neither its
+    group nor others can write to, and it is then made 0700 too.
+
+    A link is judged by where it leads rather than refused: only someone who
+    can write the parent can retarget it, and they could as well rename a
+    real directory away, so refusing links would protect nothing more.
+    """
+    return [
+        f"_cx_dir={shlex.quote(directory)}",
+        'mkdir -p -m 700 "$_cx_dir"',
+        '_cx_dir=$(cd -P "$_cx_dir" && pwd)',
+        '_cx_mode=$(ls -ld "$_cx_dir" | cut -c1-10)',
+        'if [ ! -d "$_cx_dir" ] || [ ! -O "$_cx_dir" ]; then',
+        '  echo "clustrix: $_cx_dir is not a directory this account owns, '
+        "so nothing in it can be trusted to run as you. Remove it, or set "
+        'remote_work_dir to a directory of your own." >&2',
+        "  exit 1",
+        "fi",
+        'case "$_cx_mode" in',
+        "  ?????w????|????????w?)",
+        '    echo "clustrix: $_cx_dir can be written to by other users '
+        "($_cx_mode), so anything in it could have been replaced. Remove it, "
+        'or set remote_work_dir to a directory of your own." >&2',
+        "    exit 1 ;;",
+        "esac",
+        'chmod 700 "$_cx_dir"',
+    ]
+
+
 def _uv_bootstrap_lines(tools_root: str) -> List[str]:
     """Shell that leaves ``$_cx_uv`` naming a verified uv under ``tools_root``.
 
@@ -1798,9 +1837,13 @@ def _uv_bootstrap_lines(tools_root: str) -> List[str]:
     downloaded with ``curl`` or ``wget``; where neither can reach the
     release, the script prints :data:`_UV_NEEDED_SENTINEL` with the archive's
     name and stops with :data:`_UV_NEEDED_EXIT_STATUS`, and the submitting
-    side uploads the archive to the path this looks at first. Either way the
-    archive's SHA-256 is compared with :data:`UV_ARCHIVES` before it is
-    unpacked, and one that differs is deleted and not used.
+    side uploads the archive to the path this looks at first.
+
+    The archive's SHA-256 is compared with :data:`UV_ARCHIVES` on **every**
+    run, and the binary is unpacked from that verified archive every time.
+    A uv already in place used to be run without any check, so whoever could
+    put a file at that predictable path chose the program the build ran. An
+    archive that differs is deleted and not used.
 
     The binary appears under its final name by a rename, so a second job
     never sees it half written.
@@ -1812,6 +1855,7 @@ def _uv_bootstrap_lines(tools_root: str) -> List[str]:
             f'  "{system} {machine}") _cx_archive={archive}; _cx_sha={digest} ;;'
         )
     return [
+        *_private_directory_lines(tools_root),
         # Everything uv writes -- its cache, the Python it downloads -- stays
         # under the work directory, and no configuration file on the host
         # can redirect it or name another Python.
@@ -1821,55 +1865,57 @@ def _uv_bootstrap_lines(tools_root: str) -> List[str]:
         "export UV_NO_CONFIG=1",
         f"_cx_uv_dir={shlex.quote(uv_dir)}",
         '_cx_uv="$_cx_uv_dir/uv"',
-        'if [ ! -x "$_cx_uv" ]; then',
-        '  _cx_host="$(uname -s) $(uname -m)"',
-        '  case "$_cx_host" in',
+        '_cx_host="$(uname -s) $(uname -m)"',
+        'case "$_cx_host" in',
         *cases,
-        "  *)",
-        '    echo "clustrix: no uv build is pinned for this host ($_cx_host), '
+        "*)",
+        '  echo "clustrix: no uv build is pinned for this host ($_cx_host), '
         'so no environment can be built on it." >&2',
-        "    exit 1 ;;",
-        "  esac",
-        '  mkdir -p "$_cx_uv_dir"',
+        "  exit 1 ;;",
+        "esac",
+        'mkdir -p -m 700 "$_cx_uv_dir"',
         # An archive already at this path was uploaded by the submitting
-        # side. One this script downloads is kept under a name of its own,
-        # so that two jobs bootstrapping at once never read each other's.
-        '  _cx_file="$_cx_uv_dir/$_cx_archive"',
-        '  if [ ! -f "$_cx_file" ]; then',
-        '    _cx_file="$_cx_file.part.$$"',
-        f'    _cx_url="{_UV_RELEASE_URL}/$_cx_archive"',
-        "    if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 20 "
+        # side, or kept by an earlier build. One this script downloads is
+        # kept under a name of its own until it is verified, so that two
+        # jobs bootstrapping at once never read each other's.
+        '_cx_file="$_cx_uv_dir/$_cx_archive"',
+        'if [ ! -f "$_cx_file" ]; then',
+        '  _cx_file="$_cx_file.part.$$"',
+        f'  _cx_url="{_UV_RELEASE_URL}/$_cx_archive"',
+        "  if command -v curl >/dev/null 2>&1 && curl -fsSL --connect-timeout 20 "
         '-o "$_cx_file" "$_cx_url"; then',
-        "      :",
-        "    elif command -v wget >/dev/null 2>&1 && wget -q -T 20 "
+        "    :",
+        "  elif command -v wget >/dev/null 2>&1 && wget -q -T 20 "
         '-O "$_cx_file" "$_cx_url"; then',
-        "      :",
-        "    else",
-        '      rm -f "$_cx_file"',
-        f'      echo "{_UV_NEEDED_SENTINEL} $_cx_archive"',
-        f"      exit {_UV_NEEDED_EXIT_STATUS}",
-        "    fi",
-        "  fi",
-        "  if command -v sha256sum >/dev/null 2>&1; then",
-        '    _cx_got=$(sha256sum "$_cx_file" | cut -d" " -f1)',
-        "  elif command -v shasum >/dev/null 2>&1; then",
-        '    _cx_got=$(shasum -a 256 "$_cx_file" | cut -d" " -f1)',
+        "    :",
         "  else",
-        '    echo "clustrix: this host has neither sha256sum nor shasum, so the '
-        'uv archive cannot be verified and was not used." >&2',
-        "    exit 1",
-        "  fi",
-        '  if [ "$_cx_got" != "$_cx_sha" ]; then',
         '    rm -f "$_cx_file"',
-        '    echo "clustrix: $_cx_archive has SHA-256 $_cx_got, not the '
-        '$_cx_sha clustrix expects. It was deleted and not used." >&2',
-        "    exit 1",
+        f'    echo "{_UV_NEEDED_SENTINEL} $_cx_archive"',
+        f"    exit {_UV_NEEDED_EXIT_STATUS}",
         "  fi",
-        '  mkdir -p "$_cx_uv_dir/unpack.$$"',
-        '  tar -xzf "$_cx_file" -C "$_cx_uv_dir/unpack.$$"',
-        '  mv -f "$_cx_uv_dir/unpack.$$"/*/uv "$_cx_uv"',
-        '  rm -rf "$_cx_uv_dir/unpack.$$" "$_cx_uv_dir/$_cx_archive.part.$$"',
         "fi",
+        "if command -v sha256sum >/dev/null 2>&1; then",
+        '  _cx_got=$(sha256sum "$_cx_file" | cut -d" " -f1)',
+        "elif command -v shasum >/dev/null 2>&1; then",
+        '  _cx_got=$(shasum -a 256 "$_cx_file" | cut -d" " -f1)',
+        "else",
+        '  echo "clustrix: this host has neither sha256sum nor shasum, so the '
+        'uv archive cannot be verified and was not used." >&2',
+        "  exit 1",
+        "fi",
+        'if [ "$_cx_got" != "$_cx_sha" ]; then',
+        '  rm -f "$_cx_file"',
+        '  echo "clustrix: $_cx_archive has SHA-256 $_cx_got, not the '
+        '$_cx_sha clustrix expects. It was deleted and not used." >&2',
+        "  exit 1",
+        "fi",
+        'mkdir -p "$_cx_uv_dir/unpack.$$"',
+        'tar -xzf "$_cx_file" -C "$_cx_uv_dir/unpack.$$"',
+        'mv -f "$_cx_uv_dir/unpack.$$"/*/uv "$_cx_uv"',
+        # Kept, verified, for the next run to verify again.
+        'if [ "$_cx_file" != "$_cx_uv_dir/$_cx_archive" ]; then '
+        'mv -f "$_cx_file" "$_cx_uv_dir/$_cx_archive"; fi',
+        'rm -rf "$_cx_uv_dir/unpack.$$"',
     ]
 
 
@@ -1936,7 +1982,11 @@ def environment_build_script(
     serializers = " ".join(pinned(pkg) for pkg in _ESSENTIAL_PACKAGES)
     lines = [
         "set -e",
+        # Nothing the build writes -- uv, the Python, both environments, the
+        # lock and the ready marker -- is readable or writable by anyone else.
+        "umask 077",
         _module_load_prefix(config).strip(),
+        *_private_directory_lines(posixpath.dirname(env_root)),
         f"mkdir -p {shlex.quote(env_root)}",
         *_uv_bootstrap_lines(_tools_root(job_dir)),
         # --no-bin: by default `uv python install` also links the
