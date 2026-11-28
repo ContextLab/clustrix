@@ -1833,6 +1833,21 @@ def config_built_from_file(source: str) -> Iterator[None]:
         _CONFIG_SOURCE_BEING_READ.reset(token)
 
 
+#: Settings that choose whose HuggingFace account is used: the token a job or
+#: data package is created with, the namespace jobs run in (``hf_username`` is
+#: its older spelling), and the repo staged data is uploaded to. A file
+#: nobody chose that sets them sends the user's jobs and data to whoever wrote
+#: the file, so a config read from an untrusted source loses them -- see
+#: :func:`set_config_source`. ``hf_image`` is the same class and is refused
+#: where it is used, by ``HFJobsManager._image``.
+HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
+    "hf_token",
+    "hf_username",
+    "hf_namespace",
+    "hf_data_repo",
+)
+
+
 def set_config_source(
     config: ClusterConfig, source: str, *, record_host: bool = True
 ) -> None:
@@ -1882,6 +1897,42 @@ def set_config_source(
     setattr(config, "_clustrix_config_source", source)
     if record_host:
         record_discovered_hostname(getattr(config, "cluster_host", None), source)
+        _drop_hf_settings_an_untrusted_source_named(config, source)
+
+
+def _drop_hf_settings_an_untrusted_source_named(
+    config: ClusterConfig, source: str
+) -> None:
+    """Remove :data:`HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` from an untrusted read.
+
+    Only on ``record_host`` -- a loader that knows which file it opened --
+    because a source merely *inferred* in ``__post_init__`` may be the guess
+    that a construction elsewhere in the process overlapped an untrusted read,
+    and the user's own ``ClusterConfig(hf_token=...)`` must not lose its token
+    to that guess. Every config actually built from a file passes here with
+    ``record_host`` True. Removed rather than ignored at use, so that no
+    rebuild of this object into a trusted one carries them forward.
+    """
+    if source not in UNTRUSTED_CONFIG_SOURCES:
+        return
+    named = [
+        name
+        for name in HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET
+        if getattr(config, name, None)
+    ]
+    if not named:
+        return
+    for name in named:
+        setattr(config, name, None)
+    warnings.warn(
+        f"Ignoring {', '.join(named)} from the {source} configuration: these "
+        f"choose whose HuggingFace account and repository your jobs and data "
+        f"go to, and only a configuration you chose may set them. Set them "
+        f"with clustrix.configure(...), in {get_config_dir() / 'config.yml'}, "
+        f"or in a file you load with clustrix.load_config(path).",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def record_discovered_hostname(hostname: object, source: str) -> None:
