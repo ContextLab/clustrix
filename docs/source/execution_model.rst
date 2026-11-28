@@ -587,10 +587,10 @@ and ``_create_ssh_script``. Anything else raises
        module_loads=["python/3.9"],
        environment_variables={"OMP_NUM_THREADS": "4"},
    )
-   # A submission records the environments it built before it writes the
-   # script; without them create_job_script raises.
+   # A submission passes the environments it built to the script it
+   # writes; without them create_job_script raises.
    env = "/home/me/.clustrix/jobs/envs/py312_0123456789ab"
-   cfg.venv_info = {
+   venv_info = {
        "venv1_path": env + "/venv1_serialization",
        "venv2_path": env + "/venv2_execution",
    }
@@ -599,6 +599,7 @@ and ``_create_ssh_script``. Anything else raises
        {"cores": 8, "memory": "16GB", "time": "02:00:00"},
        "/home/me/.clustrix/jobs/job_1",
        cfg,
+       venv_info=venv_info,
    )
    print("\n".join(script.splitlines()[:7]))
 
