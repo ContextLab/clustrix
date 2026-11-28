@@ -118,6 +118,11 @@ class _CoresNotGiven(int):
     """
 
 
+#: The number of cores an ssh or slurm job asks for when nobody said. 0.1
+#: had the same default and wrote it into every file it saved.
+_SHIPPED_DEFAULT_CORES = 4
+
+
 def default_cores_were_given(config: "ClusterConfig") -> bool:
     """Whether ``config.default_cores`` is a number somebody chose.
 
@@ -213,7 +218,7 @@ class ClusterConfig:
     # Cores each ssh or slurm job asks for. On this machine it is the number
     # of worker processes a loop is divided among, and the value nobody set
     # means every CPU this process may use (see _CoresNotGiven).
-    default_cores: int = _CoresNotGiven(4)
+    default_cores: int = _CoresNotGiven(_SHIPPED_DEFAULT_CORES)
     default_memory: str = "8GB"
     default_time: str = "01:00:00"
     default_partition: Optional[str] = None
@@ -525,6 +530,12 @@ class ClusterConfig:
         # bookkeeping key from the caller's dict would make a second load of
         # the same content validate differently than the first.
         content = without_removed_saved_settings(mapping, where)
+        if _written_by_0_1(mapping) and _is_shipped_default_cores(
+            content.get("default_cores")
+        ):
+            # 0.1 wrote every default into every file, so its 4 says what
+            # its removed settings at their defaults say: nothing.
+            content["default_cores"] = _CoresNotGiven(_SHIPPED_DEFAULT_CORES)
         recorded = content.pop(CONFIG_SOURCES_KEY, None)
         effective = config_source_for_saved_entry(source, recorded)
         _validate_config_mapping(content, where)
@@ -658,6 +669,30 @@ REMOVED_SAVED_SETTINGS: Dict[str, Tuple[str, Any, str]] = {
 }
 
 
+#: Removed settings that 0.1.1's ``save_config`` (``asdict`` of the whole
+#: config) wrote into every file at ``None``. Left at ``None`` one says
+#: nothing and is dropped; any value is still refused by
+#: :func:`_removed_setting_reason`. Without this no file 0.1.1 saved loaded.
+_SAVED_AT_NONE_BY_0_1 = ("api_key",)
+
+
+def _written_by_0_1(mapping: Mapping[str, Any]) -> bool:
+    """Whether ``mapping`` is what 0.1's save wrote: every field, defaults too.
+
+    0.1.1's ``save_config`` wrote ``asdict`` of the configuration, so every
+    file it saved carries the settings of ``REMOVED_SAVED_SETTINGS``; no
+    save since writes them, because they are not fields. Their presence is
+    the evidence, not the version: a file without them that says
+    ``default_cores: 4`` cannot be told from somebody's 4, and is read as 4.
+    """
+    return any(name in mapping for name in REMOVED_SAVED_SETTINGS)
+
+
+def _is_shipped_default_cores(value: Any) -> bool:
+    # ``True == 1``; a bool is never a core count (see is_worker_count).
+    return type(value) is int and value == _SHIPPED_DEFAULT_CORES
+
+
 def without_removed_saved_settings(
     mapping: Mapping[str, Any], origin: str = ""
 ) -> Dict[str, Any]:
@@ -671,6 +706,9 @@ def without_removed_saved_settings(
         ValueError: when one is set to anything but its old default.
     """
     kept = dict(mapping)
+    for name in _SAVED_AT_NONE_BY_0_1:
+        if name in kept and kept[name] is None:
+            del kept[name]
     for name, (what, old_default, instead) in REMOVED_SAVED_SETTINGS.items():
         if name not in kept:
             continue
