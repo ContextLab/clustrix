@@ -285,6 +285,26 @@ class TestStatus:
         )
         assert "box.example.edu" not in captured.stdout
 
+    def test_a_backend_with_no_host_is_reported_as_the_call_would_fail(self, loaded):
+        """Status used to say ``local`` here while a call raised."""
+        from clustrix import cluster
+
+        configure(cluster_type="slurm", cluster_host=None, username=None)
+
+        @cluster(cores=1)
+        def double(x):
+            return 2 * x
+
+        with pytest.raises(ValueError) as raised:
+            double(2)
+        with capture_output() as captured:
+            loaded.run_line_magic("clustrix", "status")
+        print(captured.stdout)
+
+        assert captured.stdout.splitlines()[0] == (
+            f"backend      : none -- a call raises: {raised.value}"
+        )
+
     def test_a_backend_that_needs_no_host_is_not_called_local(self, loaded):
         configure(cluster_type="huggingface", cluster_host=None, username=None)
 

@@ -69,28 +69,32 @@ def _status_summary(config) -> str:
     """A few lines saying where ``@cluster`` runs a function right now.
 
     The first line is the backend *in effect*, which is not always
-    ``cluster_type``: with no ``cluster_host`` an ``ssh`` or ``slurm``
-    configuration runs the function in this process, and reporting
-    ``slurm`` for it described a cluster nothing would be sent to. The
+    ``cluster_type``: with ``prefer_local_parallel`` an ``ssh`` or ``slurm``
+    configuration runs the function in this process. With no
+    ``cluster_host`` such a configuration has no backend at all -- a call
+    raises -- and status says so with the call's own message. The
     decision is the decorator's own, asked for rather than restated; it
     depends on the configuration alone, so the function and arguments it is
     also handed are placeholders.
     """
     from .config import default_cores_were_given
-    from .decorator import _choose_execution_mode
+    from .decorator import _choose_execution_mode, _refuse_a_backend_with_no_host
     from .loop_workers import available_cpus
 
+    try:
+        # The same refusal a call makes, so status and a call cannot disagree.
+        _refuse_a_backend_with_no_host(config)
+    except ValueError as refusal:
+        return f"backend      : none -- a call raises: {refusal}"
     if config.cluster_type == "local":
         backend = "local"
     elif _choose_execution_mode(config, _status_summary, (), {}) == "remote":
         backend = config.cluster_type
     else:
-        why = (
-            "prefer_local_parallel is set"
-            if config.cluster_host
-            else "no cluster host set"
+        backend = (
+            "local (prefer_local_parallel is set; "
+            f"cluster_type is {config.cluster_type!r})"
         )
-        backend = f"local ({why}; cluster_type is {config.cluster_type!r})"
 
     lines = [f"backend      : {backend}"]
     remote = backend == config.cluster_type and backend != "local"
