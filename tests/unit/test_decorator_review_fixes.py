@@ -116,11 +116,17 @@ PASSWORD = "s3cret"
 
 
 def open_transports():
+    """Client connections still open. The in-process server keeps its own
+    side of each connection (``server_mode``) until it notices the client
+    went away, a moment later; counting that side made this test fail on
+    some runs and pass on others although the client had closed."""
     gc.collect()
     return [
         obj
         for obj in gc.get_objects()
-        if isinstance(obj, paramiko.Transport) and obj.is_active()
+        if isinstance(obj, paramiko.Transport)
+        and not obj.server_mode
+        and obj.is_active()
     ]
 
 
