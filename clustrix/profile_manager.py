@@ -12,8 +12,12 @@ from typing import Dict, Iterator, List, Optional, Any, Tuple
 
 try:
     import fcntl
-except ImportError:  # Windows: no advisory locks; see ProfileManager._store_lock
+except ImportError:  # Windows: msvcrt instead; see ProfileManager._store_lock
     fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # everywhere but Windows
+    msvcrt = None  # type: ignore[assignment]
 from dataclasses import asdict
 
 from .config import (
@@ -116,6 +120,12 @@ def _warn_if_too_wide(path: Path) -> None:
     :func:`_clustrix_owned`, which no longer yields them, because a warning
     that fires on every ordinary machine is one nobody reads.
     """
+    if os.name == "nt":
+        # Windows reports every directory as 0o777: access is decided by
+        # ACLs, which st_mode does not show, so the mode says nothing about
+        # who can reach the files and the warning would fire on every
+        # directory on every Windows machine.
+        return
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except OSError:
@@ -608,23 +618,42 @@ class ProfileManager:
     def _store_lock(self) -> Iterator[None]:
         """Hold the store for one read-merge-write, against other sessions.
 
-        An advisory ``flock`` on an empty file beside the store. The file
-        stays; the lock is released when the handle closes, so a crashed
-        session leaves nothing held. Where ``fcntl`` does not exist
-        (Windows) the merge still runs; it is then only as atomic as the
-        interval between its read and its write.
+        An advisory ``flock`` on an empty file beside the store; on Windows,
+        which has no ``fcntl``, ``msvcrt.locking`` on the file's first byte.
+        The file stays; the lock is released when the handle closes, so a
+        crashed session leaves nothing held.
+
+        Windows used to take no lock at all ("only as atomic as the interval
+        between its read and its write"), and that interval lost work: four
+        processes creating five profiles each on GitHub's Windows runner
+        left ten of the twenty missing.
         """
-        if fcntl is None:
-            yield
-            return
         lock_path = self.config_dir / self.LOCK_FILENAME
         # Appending nothing creates the file 0600 if it is missing and never
         # replaces one that is there -- replacing it would hand a second
         # session a different inode to lock.
         write_text_securely(lock_path, "", append=True)
         with open(lock_path, "r") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            yield
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                yield
+                return
+            # LK_LOCK retries for about ten seconds and then raises; a save
+            # waiting on another session's save waits for as long as it takes.
+            # Locking past the end of a file is allowed, so the file stays
+            # empty.
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
     def _merge_from_disk(self) -> None:
         """Fold in what another session saved since this one last looked.

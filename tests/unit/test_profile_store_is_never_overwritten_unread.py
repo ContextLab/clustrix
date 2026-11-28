@@ -9,6 +9,7 @@ was enough to lose every saved profile.
 Everything here is a real ``ProfileManager`` over a real directory.
 """
 
+import sys
 import warnings
 
 import pytest
@@ -88,7 +89,10 @@ def test_a_mutation_after_a_partial_restore_keeps_the_original_file(tmp_path):
     backups = _backups(store)
     assert len(backups) == 1, "exactly one backup, not one per save"
     assert backups[0].read_text() == original
-    assert (backups[0].stat().st_mode & 0o077) == 0
+    if sys.platform != "win32":
+        # Windows reports every file as 0o666 whatever its ACL says: there
+        # are no permission bits there to assert on.
+        assert (backups[0].stat().st_mode & 0o077) == 0
     assert any(str(backups[0]) in m for m in messages), messages
     # The new store is a readable one holding what the session could see.
     assert "box" in yaml.safe_load(store.read_text())["profiles"]
