@@ -78,11 +78,12 @@ jobs:
             -x \
             --tb=short \
             --maxfail=3
-        # Sized for the suite as it is now (~1,100 unit tests, several of
-        # which execute notebooks and real subprocesses): the old 5-minute
-        # step timeout was set when tests/unit held ~350 fast tests and cut
-        # the run at 60% regardless of what passed before it.
-        timeout-minutes: 15
+        # Sized for the suite as it is now (~1,700 test functions in
+        # tests/unit, several of which execute notebooks and real
+        # subprocesses). 15 minutes cut the run off on 2026-11-28 once the
+        # 0.2.0 review added its tests; 5 minutes had done the same when
+        # tests/unit held ~350 tests.
+        timeout-minutes: 30
 
   local-integration:
     name: Local Integration Test
