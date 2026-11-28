@@ -981,6 +981,70 @@ class TestTheSameDataNotJustTheSamePath:
         )
         assert not (remote / "work" / auto_stage.STORE_DIRECTORY).exists()
 
+    def test_an_unchanged_copy_is_not_compared_twice(self, project, connected):
+        connection, config, _ = connected
+        table = project / "data" / "table.csv"
+        auto_stage.prepare(connection, config, takes_paths, (table,), {})
+
+        _, _, plan = auto_stage.prepare(connection, config, takes_paths, (table,), {})
+
+        assert plan.inputs[0].how == "in place"
+        assert "found to be the same earlier in this session" in plan.inputs[0].why
+
+    def test_a_copy_changed_on_the_cluster_is_compared_again(self, project, connected):
+        """C6. The verdict was cached by the local side alone, so a copy
+        replaced on the cluster by other data of the same size was used on
+        trust. One disk: the file is rewritten and its modification time put
+        back, so this side's key is unchanged and only the cluster's copy --
+        its change time and inode -- says anything happened."""
+        connection, config, _ = connected
+        table = project / "data" / "table.csv"
+        auto_stage.prepare(connection, config, takes_paths, (table,), {})
+        before = table.stat()
+        replacement = table.with_name("replacement.csv")
+        replacement.write_text("x,y\n3,4\n")
+        os.replace(replacement, table)
+        os.utime(table, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert table.stat().st_size == before.st_size
+        auto_stage._LOCAL_SHA256.clear()
+
+        _, _, plan = auto_stage.prepare(connection, config, takes_paths, (table,), {})
+
+        print(plan.inputs[0].why)
+        assert "found to be the same earlier" not in plan.inputs[0].why
+        assert "same size and sha256" in plan.inputs[0].why
+
+    @pytest.mark.parametrize("mode", [0o666, 0o664])
+    def test_a_copy_other_users_can_write_is_not_used_in_place(
+        self, project, connected, mode
+    ):
+        """S5. Identical now proves nothing about what the job reads later,
+        when someone else can replace it in between."""
+        connection, config, remote = connected
+        table = project / "data" / "table.csv"
+        table.chmod(mode)
+
+        _, _, plan = auto_stage.prepare(connection, config, takes_paths, (table,), {})
+
+        (staged,) = plan.inputs
+        print(staged)
+        assert staged.how != "in place"
+        assert "can be written by other users" in staged.why
+        assert (remote / "work" / auto_stage.STORE_DIRECTORY).exists()
+
+    def test_a_directory_other_users_can_write_is_not_used_in_place(
+        self, project, connected
+    ):
+        connection, config, _ = connected
+        (project / "data" / "subjects").chmod(0o777)
+
+        _, _, plan = auto_stage.prepare(
+            connection, config, takes_folder, (str(project / "data"),), {}
+        )
+
+        assert plan.inputs[0].how != "in place"
+        assert "subjects can be written by other users" in plan.inputs[0].why
+
     @pytest.fixture
     def small_blocks(self, monkeypatch):
         """The limits lowered, instead of writing 256 MB: anything over 4
@@ -1205,7 +1269,7 @@ class TestTheSameDataNotJustTheSamePath:
         tools.mkdir()
         for tool in ("sh", "find", "wc", "mkdir", "chmod", "stat", "touch", "mv"):
             (tools / tool).symlink_to(shutil.which(tool))
-        for tool in ("rm", "sleep", "cat", "ls", "test", "echo", "pwd", "printf"):
+        for tool in ("rm", "sleep", "cat", "ls", "test", "echo", "pwd", "printf", "id"):
             (tools / tool).symlink_to(shutil.which(tool))
         remote = tmp_path / "remote"
         remote.mkdir()

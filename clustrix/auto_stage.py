@@ -221,8 +221,8 @@ _FIND_REMOTE_HASHER = (
 #: Inputs found identical to what the cluster has at the same path, for the
 #: rest of this process: a 1 GB file is hashed on both sides once, not once
 #: per call. The key includes the local sizes and modification times, so a
-#: file edited here is compared again; a copy changed *on the cluster*
-#: between two calls of one session is not noticed.
+#: file edited here is compared again, and a fingerprint of the cluster's
+#: copy (:func:`_remote_states`), so one changed there is compared again too.
 _SAME_IN_PLACE: Set[tuple] = set()
 
 #: SHA-256 of local files, by path, size and modification time.
@@ -513,6 +513,7 @@ def discover(
         add(os.fspath(item), "data=[...]", True)
 
     func = inspect.unwrap(func)
+    bound: Dict[str, Any]
     try:
         bound = inspect.signature(func).bind_partial(*args, **kwargs).arguments
     except (TypeError, ValueError):
@@ -812,6 +813,81 @@ def _remote_listing(
     return listings
 
 
+#: ``stat`` of every file and directory under the arguments, one line each:
+#: owner uid, permission bits (octal), size, inode, modification and change
+#: times, name. GNU ``stat -c`` first, BSD ``stat -f`` where that fails.
+_STAT_EACH = (
+    'sh -c \'stat -c "%u %a %s %i %Y %Z %n" "$@" 2>/dev/null '
+    '|| stat -f "%u %Lp %z %i %m %c %N" "$@"\' sh {} +'
+)
+
+
+def _remote_states(
+    connection, paths: Sequence[str]
+) -> Dict[str, Optional[Tuple[str, Optional[str]]]]:
+    """What each remote path is now, and whether anyone else can change it.
+
+    For each path, ``(fingerprint, objection)`` -- or ``None`` when the
+    cluster's answer could not be read. The fingerprint digests the owner,
+    mode, size, inode and modification and change times of the path and of
+    every file and directory under it, so any write there changes it: a
+    change time cannot be set back. ``objection`` is ``None`` when every
+    entry is owned by this account or by root and neither its group nor
+    others can write to it, and otherwise says which entry fails that.
+
+    The fingerprint is what lets an earlier "the same" verdict stand
+    (C6): keyed by the local side alone, a copy replaced on the cluster by
+    other data of the same size went on being used. The objection is what
+    keeps a path other users can write from being used in place at all
+    (S5): it could be replaced between the comparison and the job's read.
+    One round trip.
+    """
+    if not paths:
+        return {}
+    names = " -o ".join(
+        f"-name {shlex.quote(name)}" for name in sorted(_NEVER_STAGED_DIRECTORIES)
+    )
+    commands = [f"echo {_ANSWER_MARK} me $(id -u)"]
+    for index, path in enumerate(paths):
+        commands.append(
+            f"echo {_ANSWER_MARK} {index} BEGIN; "
+            f"find -H {shlex.quote(path)} -type d \\( {names} \\) -prune -o "
+            f"\\( -type f -o -type d \\) -exec {_STAT_EACH} 2>/dev/null; "
+            f"echo {_ANSWER_MARK} {index} END $?"
+        )
+    output, _ = connection.execute_remote_command("; ".join(commands))
+    me = re.search(rf"^{_ANSWER_MARK} me (\d+)$", output, re.MULTILINE)
+    answers = _answers(output)
+    states: Dict[str, Optional[Tuple[str, Optional[str]]]] = {}
+    for index, path in enumerate(paths):
+        lines, status = answers.get(index, ([], "missing"))
+        entries = [line.split(" ", 6) for line in lines]
+        if (
+            me is None
+            or status != "0"
+            or not entries
+            or any(
+                len(entry) != 7
+                or not entry[0].isdigit()
+                or not re.fullmatch(r"[0-7]+", entry[1])
+                for entry in entries
+            )
+        ):
+            states[path] = None
+            continue
+        objection = None
+        for uid, mode, *_, name in entries:
+            if uid not in (me.group(1), "0"):
+                objection = f"{name} belongs to another account (uid {uid})"
+            elif int(mode, 8) & 0o022:
+                objection = f"{name} can be written by other users (mode {mode})"
+            if objection:
+                break
+        fingerprint = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
+        states[path] = (fingerprint, objection)
+    return states
+
+
 def _remote_hashes(
     connection, paths: Sequence[Tuple[str, bool]]
 ) -> Dict[str, Optional[Dict[str, str]]]:
@@ -978,20 +1054,43 @@ def _compare_in_place(
     randomly chosen blocks are hashed on both sides
     (:func:`_choose_samples`). That finds a different version of a file; it
     does not find a small change inside a file that is otherwise the same,
-    and the reason given says how much was read. Four round trips at most,
-    however
-    many candidates there are, and none for an input already compared in
-    this process.
+    and the reason given says how much was read.
+
+    A copy that an account other than this one or root owns, or that its
+    group or others can write, is not used in place whatever it holds
+    (:func:`_remote_states`): it is uploaded to the private store instead.
+    Five round trips at most, however many candidates there are, and one --
+    to see that the cluster's copy is unchanged -- for an input already
+    found the same in this process.
     """
     where = _connection_key(connection)
     verdicts: Dict[Path, _Comparison] = {}
     keys: Dict[Path, tuple] = {}
+    states = _remote_states(connection, [str(c.path) for c, _, _ in candidates])
     for candidate, files, _ in candidates:
+        state = states[str(candidate.path)]
+        if state is None:
+            verdicts[candidate.path] = _Comparison(
+                None, "the cluster's copy could not be examined"
+            )
+            continue
+        fingerprint, objection = state
+        if objection is not None:
+            # The same now proves nothing about when the job reads it.
+            verdicts[candidate.path] = _Comparison(
+                None, f"it is not safe to read in place there: {objection}"
+            )
+            continue
         described = [
             (relative, file.stat().st_size, file.stat().st_mtime_ns)
             for relative, file in files
         ]
-        keys[candidate.path] = (where, str(candidate.path), tuple(described))
+        keys[candidate.path] = (
+            where,
+            str(candidate.path),
+            tuple(described),
+            fingerprint,
+        )
         if keys[candidate.path] in _SAME_IN_PLACE:
             verdicts[candidate.path] = _Comparison(
                 True, "found to be the same earlier in this session"
