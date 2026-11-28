@@ -136,6 +136,9 @@ def cluster(
             argument naming them; their content is part of the call key
             that lets a later identical ssh/slurm call take back a job whose
             result was never delivered (``clustrix.job_records``).
+            ``reuse_results=True`` also takes back an identical ssh/slurm
+            call's already *delivered* result -- its job directory is kept
+            for that -- instead of running it again.
             Any other keyword has no effect and is reported, except
             ``environment``, which is refused: it named an existing conda
             environment to run in, and that has been removed.
@@ -227,6 +230,11 @@ def cluster(
             # content goes into the call key (``job_records.call_key``).
             if "inputs" in kwargs:
                 job_config["inputs"] = [os.fspath(p) for p in kwargs["inputs"]]
+            # #183: reuse an already delivered result of an identical call.
+            # Never by default: the key cannot see what the function reads
+            # that no argument and no ``inputs`` entry names.
+            if kwargs.get("reuse_results"):
+                job_config["reuse_results"] = True
 
             # A silently ignored option is worse than a rejected one: the job
             # runs with settings the caller believes they changed.
@@ -234,7 +242,7 @@ def cluster(
                 set(kwargs)
                 - set(passthrough_params)
                 - set(INPUT_DATA_OPTIONS)
-                - {"inputs"}
+                - {"inputs", "reuse_results"}
             )
             if unknown_kwargs:
                 logger.warning(
@@ -242,7 +250,14 @@ def cluster(
                     "effect. Recognised extras: %s",
                     ", ".join(unknown_kwargs),
                     ", ".join(
-                        sorted([*passthrough_params, *INPUT_DATA_OPTIONS, "inputs"])
+                        sorted(
+                            [
+                                *passthrough_params,
+                                *INPUT_DATA_OPTIONS,
+                                "inputs",
+                                "reuse_results",
+                            ]
+                        )
                     ),
                 )
 
@@ -698,14 +713,18 @@ def _submit_or_adopt(
             key = None
         if key is not None:
             record = job_records.JobRecord.load(key, executor.config)
-            if record is not None and record.state == job_records.SUBMITTED:
-                job_id = executor.adopt(record)
+            reuse = bool(job_config.get("reuse_results"))
+            if record is not None:
+                job_id = executor.adopt(record, reuse=reuse)
             if job_id is None:
                 record = job_records.JobRecord.new(key, executor.config)
 
     # Submit job
     if job_id is None:
         job_id = executor.submit_job(func_data, job_config, record)
+    if job_config.get("reuse_results"):
+        # The result has to be there for the next call to reuse.
+        executor.keep_files(job_id)
     return job_id, record
 
 

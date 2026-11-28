@@ -8,7 +8,7 @@ one of them: ``@cluster`` runs it on this machine (``clustrix.loop_workers``).
 import shlex
 import time
 import logging
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence, Set
 
 import cloudpickle
 
@@ -69,6 +69,8 @@ class ClusterExecutor:
         # Jobs whose delivery waits for ``deliver``: job id -> the remote
         # directory once the result is loaded, "" until then.
         self.held: Dict[str, str] = {}
+        # Jobs whose directory outlives delivery (``keep_files``).
+        self.kept: Set[str] = set()
 
         # Connection will be established on-demand
 
@@ -139,8 +141,13 @@ class ClusterExecutor:
         if record is not None:
             self.records[job_id] = record
 
-    def adopt(self, record: JobRecord) -> Optional[str]:
+    def adopt(self, record: JobRecord, reuse: bool = False) -> Optional[str]:
         """Take back a job an earlier client submitted, from its record.
+
+        With ``reuse`` (``@cluster(reuse_results=True)``) a job whose result
+        was already delivered is taken back too, and its result downloaded
+        and verified again -- if its directory is still there, which it is
+        only when that call also asked for reuse (``keep_files``).
 
         Returns the job id to wait on -- the job finished, or is still
         running -- or ``None`` when there is nothing to take back and the
@@ -153,7 +160,8 @@ class ClusterExecutor:
         code that verifies a job this client submitted.
         """
         data = record.data
-        if record.state != SUBMITTED or not data.get("job_id"):
+        wanted = (SUBMITTED, DELIVERED) if reuse else (SUBMITTED,)
+        if record.state not in wanted or not data.get("job_id"):
             return None
         # Its target was checked against this configuration when it was
         # loaded (``JobRecord.load``); its directory is checked here, where
@@ -193,8 +201,13 @@ class ClusterExecutor:
             record.save(state=FAILED)
             return None
         logger.info(
-            "Resuming job %s, recorded for this call (status %s) instead of "
+            "%s job %s, recorded for this call (status %s) instead of "
             "submitting it again.",
+            (
+                "Reusing the delivered result of"
+                if record.state == DELIVERED
+                else "Resuming"
+            ),
             job_id,
             status,
         )
@@ -241,6 +254,10 @@ class ClusterExecutor:
         """
         self.held[job_id] = ""
 
+    def keep_files(self, job_id: str) -> None:
+        """Leave ``job_id``'s directory in place after delivery, for reuse."""
+        self.kept.add(job_id)
+
     def deliver(self, job_ids: Sequence[str]) -> None:
         """The held results of ``job_ids`` have reached the caller."""
         for job_id in job_ids:
@@ -256,7 +273,7 @@ class ClusterExecutor:
         record = self.records.pop(job_id, None)
         if record is not None:
             record.save(state=DELIVERED)
-        if self.config.cleanup_on_success:
+        if self.config.cleanup_on_success and job_id not in self.kept:
             self.connection_manager.execute_remote_command(
                 f"rm -rf {shlex.quote(remote_dir)}"
             )

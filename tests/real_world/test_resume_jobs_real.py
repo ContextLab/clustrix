@@ -307,3 +307,71 @@ def test_interrupted_divided_loop_reruns_only_the_missing_pieces(host_facts, tmp
         if mine:
             _remote("scancel " + " ".join(mine))
         _remote(f"rm -rf ~/{work}")
+
+
+REUSE_DRIVER = """
+import logging, sys
+from clustrix import cluster, configure
+
+logging.basicConfig(level=logging.INFO)
+
+kind, work, data = sys.argv[1:4]
+configure(cluster_type=kind, cluster_host={host!r}, cluster_port={port!r},
+          username={user!r}, key_file={key!r}, ssh_host_key_policy="auto_add",
+          remote_work_dir=work, replicate_local_environment=False,
+          job_poll_interval=1, cleanup_on_success=True, auto_stage=False)
+
+@cluster(cores=1, memory="200MB", time="00:10:00", parallel=False,
+         reuse_results=True, inputs=[data])
+def count(runs):
+    import os
+    with open(os.path.expanduser(runs), "a") as log:
+        log.write("ran\\n")
+    return 42
+
+print("RESULT", count(work + "/runs.log"), flush=True)
+"""
+
+
+@pytest.mark.parametrize("kind", ["slurm", "ssh"])
+def test_reuse_results_reuses_until_an_input_changes(kind, host_facts, tmp_path):
+    if kind == "slurm" and not host_facts["slurm"]:
+        pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
+    work = f"clustrix-reuse-{uuid.uuid4().hex[:10]}"
+    script = tmp_path / "reuse.py"
+    script.write_text(
+        textwrap.dedent(REUSE_DRIVER).format(host=HOST, port=PORT, user=USER, key=KEY)
+    )
+    data = tmp_path / "input.csv"
+    data.write_text("a,b\n1,2\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        **os.environ,
+        "PYTHONPATH": PACKAGE_ROOT,
+        "HOME": str(home),
+        "CLUSTRIX_CONFIG_DIR": str(home / ".clustrix"),
+    }
+    command = [sys.executable, str(script), kind, f"~/{work}", str(data)]
+
+    def call():
+        done = subprocess.run(
+            command, capture_output=True, text=True, env=env, timeout=300
+        )
+        print(done.stdout, done.stderr[-2000:])
+        assert done.returncode == 0, done.stderr
+        assert "RESULT 42" in done.stdout
+        return done.stderr
+
+    try:
+        assert "Reusing the delivered result" not in call()
+        assert _runs(work) == 1
+        assert "Reusing the delivered result" in call()
+        assert _runs(work) == 1, "a delivered result was not reused"
+        data.write_text("a,b\n1,3\n")  # the key covers inputs=[...] content
+        assert "Reusing the delivered result" not in call()
+        assert _runs(work) == 2
+        states = sorted(r["state"] for r in _records(home))
+        assert states == ["delivered", "delivered"]
+    finally:
+        _remote(f"rm -rf ~/{work}")
