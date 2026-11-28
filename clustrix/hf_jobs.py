@@ -816,12 +816,18 @@ class HFJobsManager:
 
         A False here means the job may still be running and still billing, so
         callers must not treat it as "cancelled" -- see executor_core.
+
+        A job whose cancellation failed is still tracked: it may still be
+        running, so its result key and staged payload are kept for a retry or
+        for collecting its result. It used to be forgotten either way, which
+        left a billing job nothing could cancel again or verify.
         """
         try:
             self.api.cancel_job(job_id=job_id, namespace=self._namespace())
         except Exception as e:
             logger.error("Could not cancel HuggingFace Job %s: %s", job_id, e)
             return False
-        finally:
-            self._jobs.pop(job_id, None)
+        tracked = self._jobs.pop(job_id, None)
+        if tracked:
+            self._unstage_payload(tracked.get("staged"))
         return True

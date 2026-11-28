@@ -647,3 +647,85 @@ class TestLocalModulesTravelToHuggingFace:
         completed = _run_real_bootstrap(data)
         assert "No module named 'lazypkg'" not in completed.stderr, completed.stderr
         assert _decoded_result(completed) == 18
+
+
+class _JobsAPI:
+    """A real HTTP server answering the Jobs API's cancel and delete calls.
+
+    ``cancel_status`` is what the next cancel gets; every request is
+    recorded. The client is a real ``HfApi`` pointed at it, so the request,
+    the status handling and the exception are huggingface_hub's own.
+    """
+
+    def __init__(self):
+        import http.server
+        import threading
+
+        self.cancel_status = 503
+        self.requests = []
+        api = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                api.requests.append(("POST", self.path))
+                status = api.cancel_status if self.path.endswith("/cancel") else 200
+                body = b"{}"
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def jobs_api():
+    api = _JobsAPI()
+    try:
+        yield api
+    finally:
+        api.close()
+
+
+class TestAFailedCancelKeepsTheJob:
+    """R8: a job whose cancel failed was dropped from the manager, so it
+    could be neither cancelled again nor have its result verified, while it
+    may still be running and billing."""
+
+    def _tracked_manager(self, jobs_api):
+        from huggingface_hub import HfApi
+
+        manager = _manager(hf_namespace="tester")
+        manager._api = HfApi(endpoint=jobs_api.url, token="hf_not_a_real_token")
+        manager._jobs["job-1"] = {"hmac_key": "k" * 64, "staged": None}
+        return manager
+
+    def test_a_refused_cancel_keeps_the_job_and_its_key(self, jobs_api):
+        manager = self._tracked_manager(jobs_api)
+
+        assert manager.cancel_job("job-1") is False
+
+        print(jobs_api.requests)
+        assert ("POST", "/api/jobs/tester/job-1/cancel") in jobs_api.requests
+        assert manager._jobs["job-1"]["hmac_key"] == "k" * 64
+
+    def test_the_cancel_can_be_retried_and_then_forgets_the_job(self, jobs_api):
+        manager = self._tracked_manager(jobs_api)
+        assert manager.cancel_job("job-1") is False
+
+        jobs_api.cancel_status = 200
+        assert manager.cancel_job("job-1") is True
+        assert "job-1" not in manager._jobs
