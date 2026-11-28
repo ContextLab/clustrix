@@ -463,8 +463,8 @@ Settings an untrusted configuration may not make
 Clustrix already refuses to hand a stored credential to a ``cluster_host``
 that came from somewhere nobody chose -- a ``./clustrix.yml`` that arrived
 with a ``git clone``, or a directory ``$CLUSTRIX_CONFIG_DIR`` was pointed
-at. Two other settings aim a secret just as directly, so they follow the
-same rule:
+at. The settings below aim a secret or choose code that runs just as
+directly, so they follow the same rule:
 
 ``ssh_host_key_policy``
    ``"auto_add"`` turns host key verification off. That is what stops a
@@ -481,7 +481,20 @@ same rule:
    token. From an untrusted configuration the compiled-in default image is
    used instead, with a warning.
 
-In both cases the fix is the same as for a refused credential: move the
+``cluster_packages``, ``venv_post_install_commands``, ``module_loads``, ``pre_execution_commands``, ``environment_variables``, ``plain_environment_variables``
+   These become commands on the cluster under your account: packages and
+   post-install commands in the environment build, module loads and
+   pre-execution commands in the job script. The environment variables are
+   exported before the job runs bash and Python, and some of them --
+   ``BASH_ENV``, ``LD_PRELOAD``, ``PYTHONPATH``, ``PATH`` -- choose what code
+   runs, so both variable settings are treated as commands too. From an
+   untrusted configuration each is removed when the file is read, with a
+   warning naming it, so no later rebuild of the configuration brings it
+   back. The HuggingFace account settings (``hf_token``, ``hf_namespace``,
+   ``hf_username``, ``hf_data_repo``, ``hf_allow_gpu_flavors``) are removed
+   the same way.
+
+In every case the fix is the same as for a refused credential: move the
 setting into ``~/.clustrix/config.yml``, pass it to ``configure()``, or name
 the file yourself with ``load_config(path)``.
 

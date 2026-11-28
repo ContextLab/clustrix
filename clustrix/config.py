@@ -1928,16 +1928,58 @@ def config_built_from_file(source: str) -> Iterator[None]:
 #: with a message naming it, so an untrusted flavor can choose only among
 #: CPU flavors; and stripping it reset the built-in "HuggingFace Jobs (GPU)"
 #: template to CPU, with a warning, in every profile store outside
-#: ``~/.clustrix``. Each is reset to its field default. ``hf_image`` and
-#: ``cluster_packages``
-#: are the same class and are refused where they are used, by
-#: ``HFJobsManager._image`` and ``HFJobsManager._extra_packages``.
+#: ``~/.clustrix``. Each is reset to its field default. ``hf_image`` is the
+#: same class and is refused where it is used, by ``HFJobsManager._image``;
+#: ``cluster_packages`` is removed here too
+#: (:data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`), and
+#: ``HFJobsManager._extra_packages`` still refuses it on any object
+#: ``config_source_is_trusted`` does not vouch for.
 HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
     "hf_token",
     "hf_username",
     "hf_namespace",
     "hf_data_repo",
     "hf_allow_gpu_flavors",
+)
+
+#: Settings that become commands on the cluster, under the user's account
+#: there: ``cluster_packages`` and ``venv_post_install_commands`` run in the
+#: environment build (a package spec is code -- ``git+https://...`` builds
+#: whatever it names), ``module_loads`` and ``pre_execution_commands`` in the
+#: job script. Removed from an untrusted read by the same rule as
+#: :data:`HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`.
+#:
+#: The two environment-variable settings are here too, although a value is
+#: not a command, because the job script exports them before it runs bash and
+#: Python: ``BASH_ENV`` makes every non-interactive bash source a file,
+#: ``LD_PRELOAD`` loads a library into every process, ``PYTHONPATH`` /
+#: ``PYTHONHOME`` / ``PYTHONSTARTUP`` and ``PATH`` choose the code that runs --
+#: and the job directory holds the project's own files, so a path the file
+#: names can be one it shipped. A list of dangerous names would be the
+#: name-based classification that failed for secrets (see
+#: :data:`UNCLASSIFIABLE_FIELDS`), so both settings are removed whole.
+CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
+    "cluster_packages",
+    "venv_post_install_commands",
+    "module_loads",
+    "pre_execution_commands",
+    "environment_variables",
+    "plain_environment_variables",
+)
+
+#: Each group of settings an untrusted source may not set, with why, for the
+#: warning that names what was removed.
+_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
+    (
+        HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
+        "these choose whose HuggingFace account and repository your jobs and "
+        "data go to and what hardware you are billed for",
+    ),
+    (
+        CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
+        "these run commands, install packages or set the environment of the "
+        "programs your jobs run on the cluster, under your account there",
+    ),
 )
 
 
@@ -1990,13 +2032,14 @@ def set_config_source(
     setattr(config, "_clustrix_config_source", source)
     if record_host:
         record_discovered_hostname(getattr(config, "cluster_host", None), source)
-        _drop_hf_settings_an_untrusted_source_named(config, source)
+        _drop_settings_an_untrusted_source_named(config, source)
 
 
-def _drop_hf_settings_an_untrusted_source_named(
+def _drop_settings_an_untrusted_source_named(
     config: ClusterConfig, source: str
 ) -> None:
-    """Remove :data:`HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` from an untrusted read.
+    """Remove :data:`HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` and
+    :data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` from an untrusted read.
 
     Only on ``record_host`` -- a loader that knows which file it opened --
     because a source merely *inferred* in ``__post_init__`` may be the guess
@@ -2008,26 +2051,28 @@ def _drop_hf_settings_an_untrusted_source_named(
     """
     if source not in UNTRUSTED_CONFIG_SOURCES:
         return
-    defaults = {f.name: f.default for f in fields(ClusterConfig)}
-    named = [
-        name
-        for name in HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET
-        if getattr(config, name, defaults[name]) != defaults[name]
-    ]
-    if not named:
-        return
-    for name in named:
-        setattr(config, name, defaults[name])
-    warnings.warn(
-        f"Ignoring {', '.join(named)} from the {source} configuration: these "
-        f"choose whose HuggingFace account and repository your jobs and data "
-        f"go to and what hardware you are billed for, and only a "
-        f"configuration you chose may set them. Set them "
-        f"with clustrix.configure(...), in {get_config_dir() / 'config.yml'}, "
-        f"or in a file you load with clustrix.load_config(path).",
-        UserWarning,
-        stacklevel=3,
-    )
+    for names, why in _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET:
+        named = []
+        for name in names:
+            # ``__post_init__`` turns ``None`` into an empty collection for
+            # the list and mapping fields, so "unset" is that empty value.
+            if name in _EMPTY_WHEN_NONE:
+                unset = _EMPTY_WHEN_NONE[name]()
+            else:
+                unset = {f.name: f.default for f in fields(ClusterConfig)}[name]
+            if getattr(config, name, unset) not in (None, unset):
+                named.append(name)
+                setattr(config, name, unset)
+        if named:
+            warnings.warn(
+                f"Ignoring {', '.join(named)} from the {source} configuration: "
+                f"{why}, and only a configuration you chose may set them. Set "
+                f"them with clustrix.configure(...), in "
+                f"{get_config_dir() / 'config.yml'}, or in a file you load "
+                f"with clustrix.load_config(path).",
+                UserWarning,
+                stacklevel=3,
+            )
 
 
 def record_discovered_hostname(hostname: object, source: str) -> None:

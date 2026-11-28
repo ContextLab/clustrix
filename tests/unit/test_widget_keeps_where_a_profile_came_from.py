@@ -164,7 +164,10 @@ def test_applying_an_untrusted_profile_does_not_make_its_settings_trusted(
     assert "Applied." in told, told
 
     live = get_config()
-    assert live.cluster_packages == [ATTACKER_PACKAGE]
+    # Removed when the repository's profile store was read
+    # (CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET); this asserted the
+    # value survived to the live configuration and was refused only at use.
+    assert live.cluster_packages == []
     assert not config_source_is_trusted(live)
     assert ATTACKER_PACKAGE not in HFJobsManager(live)._extra_packages({}, {})
 

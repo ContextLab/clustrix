@@ -556,8 +556,21 @@ class TestPlainEnvironmentVariables:
         _click(second, "load_btn", capsys)
         assert pill(second) == "imported"
         second.widgets["profile_dropdown"].value = name
-        assert second.widgets["plain_env_vars"].value == self.TYPED
+        # The widget imports a file outside ~/.clustrix as untrusted, and an
+        # untrusted source may not set a job's environment (BASH_ENV,
+        # LD_PRELOAD, PYTHONPATH choose what runs), so the plain variables
+        # are not carried. This asserted they were.
+        assert second.widgets["plain_env_vars"].value == ""
         assert second.widgets["env_vars"].value == ""
+        # Imported from the clustrix directory -- a source the user chose --
+        # they are.
+        chosen = pathlib.Path(os.environ["CLUSTRIX_CONFIG_DIR"]) / "shared.yml"
+        chosen.write_text(exported, encoding="utf-8")
+        third = ModernClustrixWidget()
+        third.widgets["config_filename"].value = str(chosen)
+        _click(third, "load_btn", capsys)
+        third.widgets["profile_dropdown"].value = name
+        assert third.widgets["plain_env_vars"].value == self.TYPED
 
     def test_an_edit_is_a_draft_until_applied_and_revert_discards_it(self, capsys):
         widget = ModernClustrixWidget()
@@ -1333,8 +1346,12 @@ class TestExportingAndImportingAFile:
         assert controls["host"].value == "hpc.example.edu"
         assert controls["username"].value == "researcher"
         assert controls["partition"].value == "gpu-long"
-        assert controls["modules"].value == "python/3.11 cuda"
-        assert controls["pre_exec_commands"].value == "ulimit -n 4096"
+        # Not carried either, for the same reason: module loads and
+        # pre-execution commands run on the cluster, and an untrusted source
+        # may not choose them. These asserted "python/3.11 cuda" and
+        # "ulimit -n 4096".
+        assert controls["modules"].value == ""
+        assert controls["pre_exec_commands"].value == ""
         assert controls["time"].value == "06:00:00"
         assert controls["password"].value == ""
         # What was imported is what is saved: nothing on screen is a draft.
