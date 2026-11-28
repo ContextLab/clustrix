@@ -217,21 +217,31 @@ class TestAsAScript:
 class TestInANotebookKernel:
     """``ipykernel`` has been imported: the environment is "notebook"."""
 
+    @pytest.mark.skipif(
+        sys.platform in ("darwin", "win32"),
+        reason="macOS and Windows always have a display, so the dialog would "
+        "really open on the developer's screen; this case is run on Linux",
+    )
     def test_with_no_display_and_no_frontend_there_is_no_password(self, tmp_path):
         """Neither notebook prompt can answer here, and neither one hangs.
 
-        With tkinter missing the dialog falls through to the ipywidgets
-        prompt, which builds its widgets and returns without waiting for
+        With no display (or no tkinter) the dialog cannot open and the
+        ipywidgets prompt builds its widgets and returns without waiting for
         anyone to press Submit. So the honest outcome in a kernel that has
-        no display is ``None``, promptly -- not a blocked process.
+        no display is ``None``, promptly -- not a blocked process. The child
+        gets no X11 or Wayland display, so a desktop Linux machine runs the
+        same headless case CI does.
         """
         pytest.importorskip("ipykernel")
         result_path = tmp_path / "result.json"
+        env = _child_env()
+        for name in ("DISPLAY", "WAYLAND_DISPLAY"):
+            env.pop(name, None)
 
         completed = _run_as_a_script(
             _probe_argv(result_path, preload="ipykernel"),
             "this-must-not-be-read-as-a-password\n",
-            _child_env(),
+            env,
         )
 
         assert completed.returncode == 0
