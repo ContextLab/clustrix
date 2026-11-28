@@ -27,6 +27,10 @@ def killed_job_log(tmp_path_factory):
     """stderr of a bash script whose multi-line ``python -c`` child is killed."""
     if shutil.which("bash") is None:
         pytest.skip("needs bash, which is what a job script is run by")
+    if sys.platform == "win32":
+        # shutil.which finds System32's bash.exe, the WSL
+        # launcher, which exits 1 where no distribution is installed.
+        pytest.skip("a job script runs under bash on a POSIX host, not WSL")
     filler = "\n".join(f"filler_{n} = {n}" for n in range(PROGRAM_LINES))
     script = tmp_path_factory.mktemp("job") / "job.sh"
     script.write_text(

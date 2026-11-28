@@ -296,6 +296,12 @@ def _virtualenv(path: Path, *, with_this_environments_packages: bool) -> Path:
 @pytest.fixture(scope="module")
 def environments(tmp_path_factory):
     """The two environments a job runs through, as real virtualenvs."""
+    if sys.platform == "win32":
+        pytest.skip(
+            "the job body is bash for a POSIX host (it runs <venv>/bin/python); "
+            "Windows' bash is the WSL launcher, which has no distribution on a "
+            "GitHub runner, and a Windows venv has Scripts\\python.exe"
+        )
     root = tmp_path_factory.mktemp("envs")
     return (
         _virtualenv(root / "venv1_serialization", with_this_environments_packages=True),
