@@ -46,7 +46,7 @@ from typing import Any, Dict, List, Optional
 
 from .config import config_source_is_trusted, get_config_source
 from .credential_release import HUGGINGFACE_ENDPOINT, huggingface_client_kwargs
-from .utils import local_module_registration_lines
+from .utils import local_module_registration_lines, serializer_requirements
 
 logger = logging.getLogger(__name__)
 
@@ -441,6 +441,14 @@ class HFJobsManager:
             for name, version in sorted((requirements or {}).items()):
                 if name.lower() not in excluded:
                     packages.append(f"{name}=={version}")
+        else:
+            # The serializers are pinned whatever else is installed: the
+            # payload was written by these versions, and the bootstrap's own
+            # unpinned `dill` would otherwise be whatever the index has.
+            packages += [
+                f"{name}=={version}"
+                for name, version in sorted(serializer_requirements().items())
+            ]
 
         declared = job_config.get("cluster_packages") or getattr(
             self.config, "cluster_packages", None

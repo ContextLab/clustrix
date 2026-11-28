@@ -1419,17 +1419,28 @@ def get_environment_requirements() -> Dict[str, str]:
             continue
         requirements[record["name"]] = record["version"]
 
-    for pkg in _ESSENTIAL_PACKAGES:
-        if pkg not in requirements:
-            try:
-                mod = importlib.import_module(pkg)
-            except ImportError:
-                continue
-            version = getattr(mod, "__version__", None)
-            if version:
-                requirements[pkg] = version
+    for pkg, version in serializer_requirements().items():
+        requirements.setdefault(pkg, version)
 
     return requirements
+
+
+def serializer_requirements() -> Dict[str, str]:
+    """The versions of dill and cloudpickle this process is running.
+
+    Every environment a job runs in is given exactly these, however little
+    else it is given: the payload was written by them, and dill's format is
+    not stable across versions. With ``replicate_local_environment=False``
+    the serializers were otherwise not pinned at all, and the build installed
+    whatever the index had that day.
+    """
+    pins: Dict[str, str] = {}
+    for pkg in _ESSENTIAL_PACKAGES:
+        try:
+            pins[pkg] = importlib_metadata.version(pkg)
+        except importlib_metadata.PackageNotFoundError:
+            continue
+    return pins
 
 
 def required_distributions(import_names: Set[str]) -> Dict[str, str]:

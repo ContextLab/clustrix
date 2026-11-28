@@ -29,6 +29,7 @@ from .utils import (
     create_job_script,
     process_tree_kill_command,
     refuse_uninstallable_imports,
+    serializer_requirements,
     setup_two_venv_environment,
 )
 from .auto_stage import link_into_job_directory
@@ -131,10 +132,16 @@ class SchedulerManager:
         shipped with it were found to import, closed over their dependencies
         -- a small environment that builds in seconds. That setting used to
         install nothing at all, so a function importing numpy could not run.
+
+        Either way the serializers are pinned at the versions that wrote the
+        payload (:func:`clustrix.utils.serializer_requirements`).
         """
         if getattr(self.config, "replicate_local_environment", True):
             return func_data["requirements"]
-        return func_data.get("required_packages") or {}
+        return {
+            **(func_data.get("required_packages") or {}),
+            **serializer_requirements(),
+        }
 
     def _setup_job_environment(self, remote_job_dir: str, func_data: Dict[str, Any]):
         """Build the Python environment the generated job script will activate.
