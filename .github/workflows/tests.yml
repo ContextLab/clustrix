@@ -22,8 +22,10 @@ jobs:
     # was cancelled mid-run, because process-spawning tests (the serialization
     # round-trips each start a fresh interpreter) are markedly slower there.
     # This is a bound on a genuinely longer job, not a relaxed check: every
-    # test still has to pass, and pytest's own --timeout=120 still bounds any
-    # individual test that wedges.
+    # test still has to pass, and --timeout=300 in the pytest step below
+    # bounds any individual test that wedges (a test's own
+    # @pytest.mark.timeout overrides it). This comment used to cite a
+    # --timeout=120 that nothing passed.
     timeout-minutes: 45
     strategy:
       # Show every platform's failures in one run. With the default
@@ -80,7 +82,10 @@ jobs:
         # real_world marker to everything under that directory, so
         # -m "not real_world" alone would already exclude it -- the --ignore
         # is kept anyway as a second, independent guard.
-        pytest tests/ -v --cov=clustrix --cov-report=xml --cov-report=html --cov-report=term-missing --cov-report=json -m "not real_world" --ignore=tests/real_world
+        #
+        # --timeout=300: five times Fast CI's 60s bound on tests/unit, for
+        # the slower runners and the modules outside tests/unit.
+        pytest tests/ -v --timeout=300 --cov=clustrix --cov-report=xml --cov-report=html --cov-report=term-missing --cov-report=json -m "not real_world" --ignore=tests/real_world
 
     - name: Update coverage badge
       if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' && github.ref == 'refs/heads/master'
@@ -148,8 +153,14 @@ jobs:
         
     - name: Run integration tests
       run: |
-        # Run only local integration tests that don't require external resources
-        pytest tests/ -k "integration and local and not (gpu or aws or azure or gcp or ssh or slurm or pbs or sge)" -v -x -m "not real_world"
+        # The end-to-end modules, named by path: @cluster calls answered by
+        # the local backend and by a real in-process SSH server, and the
+        # reference workflows. This was a -k expression ("integration and
+        # local and not (...)") that matched one test in the whole suite.
+        # Nothing here needs a cluster or credentials.
+        pytest tests/test_integration.py tests/comprehensive/ \
+          tests/test_reference_workflows.py \
+          -v -x --timeout=300 -m "not real_world"
         
     - name: Test example scripts
       run: |
