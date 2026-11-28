@@ -187,13 +187,34 @@ class TestTheWalkIsBounded:
     """This runs on every submission, so it must not be pathological."""
 
     def test_a_million_element_argument_is_cheap(self):
-        """Scalars cannot reference a module, so they are never enqueued."""
+        """Scalars cannot reference a module, so they are never enqueued.
+
+        Compared with a plain Python loop doing one ``isinstance`` per
+        element, timed on the same machine at the same moment: the walk must
+        not cost more than twice that. Measured at about a third of it; a
+        walk that enqueued each scalar does Python-level work per element
+        and cannot come in under it.
+        """
+        import statistics
         import time
 
         payload = list(range(1_000_000))
-        start = time.time()
-        _referenced_local_modules((payload,))
-        assert time.time() - start < 1.0
+
+        def timed(function):
+            runs = []
+            for _ in range(3):
+                start = time.perf_counter()
+                function()
+                runs.append(time.perf_counter() - start)
+            return statistics.median(runs)
+
+        def one_check_per_element():
+            for item in payload:
+                isinstance(item, (list, dict))
+
+        walk = timed(lambda: _referenced_local_modules((payload,)))
+        baseline = timed(one_check_per_element)
+        assert walk < 2 * baseline, f"walk {walk:.3f}s, baseline {baseline:.3f}s"
 
     def test_a_self_referential_argument_terminates(self):
         cycle: list = []

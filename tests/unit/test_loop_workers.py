@@ -83,14 +83,19 @@ def test_tasks_run_in_other_processes_and_come_back_in_order(pool):
 
 
 def test_work_really_overlaps(pool):
-    """Three half-second naps on three workers take about half a second."""
+    """Three one-second naps on three workers take well under three seconds.
+
+    Run in turn they cannot take less than 3s, however fast the machine: a
+    sleep never returns early. The bound is 2.5s, which no serial run can
+    meet and which leaves a loaded runner 1.5s for dispatch.
+    """
     pool.map(napping, [(0.0,)] * 3)  # workers started and warm
     started = time.perf_counter()
-    pids = pool.map(napping, [(0.5,)] * 3)
+    pids = pool.map(napping, [(1.0,)] * 3)
     elapsed = time.perf_counter() - started
 
     assert len(set(pids)) == 3
-    assert elapsed < 1.2, f"three 0.5s tasks took {elapsed:.2f}s: they ran in turn"
+    assert elapsed < 2.5, f"three 1s tasks took {elapsed:.2f}s: they ran in turn"
 
 
 def test_limit_caps_how_many_run_at_once(pool):
@@ -172,10 +177,36 @@ def test_workers_get_their_own_environment_by_position():
     assert {d for devices in by_pid.values() for d in devices} <= {"0", "1"}
 
 
-def test_timed_call_measures_the_work_not_the_trip(pool):
-    ((seconds, pid),) = pool.map(timed_call, [(napping, 0.2)])
+class SlowToArrive:
+    """Takes a second to unpickle: a trip whose cost is known."""
 
-    assert 0.2 <= seconds < 0.6
+    def __reduce__(self):
+        return (_arrive_slowly, ())
+
+
+def _arrive_slowly():
+    time.sleep(1.0)
+    return "arrived"
+
+
+def nap_with_baggage(seconds, baggage):
+    time.sleep(seconds)
+    return os.getpid(), baggage
+
+
+def test_timed_call_measures_the_work_not_the_trip(pool):
+    """The task naps 0.2s and its argument takes 1s to unpickle on arrival.
+
+    Counting the trip would report at least 1.2s, since neither sleep can
+    return early; counting the work alone reports about 0.2s. The bound is
+    the one that separates the two, not a guess at scheduler overshoot.
+    """
+    ((seconds, (pid, baggage)),) = pool.map(
+        timed_call, [(nap_with_baggage, 0.2, SlowToArrive())]
+    )
+
+    assert baggage == "arrived"
+    assert 0.2 <= seconds < 1.2, f"{seconds:.2f}s"
     assert pid != os.getpid()
 
 
