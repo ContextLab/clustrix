@@ -176,6 +176,10 @@ all = [
 include-package-data = true
 zip-safe = false
 
+[tool.setuptools.package-data]
+# The call tables loop division reads (clustrix/loop_calls.py).
+clustrix = ["library_calls.json"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["clustrix*"]

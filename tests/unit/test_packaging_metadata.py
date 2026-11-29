@@ -140,3 +140,24 @@ def test_the_source_distribution_ships_the_package_and_not_the_repository(tmp_pa
     assert tracked and set(tracked) <= shipped
     # ...and none of the test suite, in whole or in part.
     assert not [name for name in names if name.startswith("tests")]
+
+
+def test_the_wheel_ships_the_call_tables_loop_division_reads(tmp_path):
+    """``clustrix/library_calls.json`` is data, not a module: without a
+    package-data entry an installed clustrix would not have it, and every
+    loop would be refused the overlap witness."""
+    import zipfile
+
+    result = subprocess.run(
+        [sys.executable, "-m", "build", "--wheel", "--outdir", str(tmp_path), "."],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    print(result.stdout[-2000:], result.stderr[-2000:])
+    assert result.returncode == 0
+
+    (wheel,) = tmp_path.glob("clustrix-*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        assert "clustrix/library_calls.json" in archive.namelist()

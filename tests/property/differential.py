@@ -28,8 +28,10 @@ differential script points it at an old commit's tree to check that the
 harness finds what the reviews found there.
 """
 
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,10 @@ from tests.property.loop_cases import Case
 #: JSON object per line, and prints one JSON line per case.
 RUNNER = r"""
 import builtins, decimal, importlib, json, logging, os, random, sys, warnings
+
+# Nothing is imported from the working directory: PYTHONSAFEPATH keeps ''
+# off the path on 3.11 and later, and this on 3.10.
+sys.path[:] = [p for p in sys.path if p not in ("", os.getcwd())]
 
 mode = sys.argv[1]
 resetting = sys.argv[2] == "reset"
@@ -186,14 +192,6 @@ class StateLeaked(RuntimeError):
 LEAK_CASE = """
 import builtins, decimal, logging, os, random, sys, tempfile, warnings
 def f():
-    os.environ["CX_LEAKED"] = "1"
-    os.chdir(tempfile.gettempdir())
-    sys.path.append("/cx/leaked")
-    decimal.getcontext().prec = 3
-    warnings.simplefilter("ignore")
-    logging.root.setLevel(1)
-    builtins.cx_leaked = 1
-    random.random()
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -201,6 +199,16 @@ def f():
         plt.figure()
     except ImportError:
         pass
+    os.environ["CX_LEAKED"] = "1"
+    # A directory of its own, made inside the run's case directory (which
+    # is removed with it): never a shared one such as /tmp.
+    os.chdir(tempfile.mkdtemp(dir=os.path.dirname(__file__)))
+    sys.path.append("/cx/leaked")
+    decimal.getcontext().prec = 3
+    warnings.simplefilter("ignore")
+    logging.root.setLevel(1)
+    builtins.cx_leaked = 1
+    random.random()
 ARGS = lambda: ()
 observe = lambda: None
 """
@@ -227,6 +235,19 @@ def _with_canaries(cases: List[Case], shard: int) -> List[Case]:
             out.append(special("canary", position, CANARY_CASE))
     out.append(special("canary", len(cases) + 1, CANARY_CASE))
     return out
+
+
+_MATPLOTLIB_DIRECTORY: List[str] = []
+
+
+def _matplotlib_directory() -> str:
+    """This process's matplotlib configuration directory, made on first use
+    (``mkdtemp``: mode 0700) and removed when the process ends."""
+    if not _MATPLOTLIB_DIRECTORY:
+        made = tempfile.mkdtemp(prefix="cx_mplconfig_")
+        atexit.register(shutil.rmtree, made, True)
+        _MATPLOTLIB_DIRECTORY.append(made)
+    return _MATPLOTLIB_DIRECTORY[0]
 
 
 def _available(module: Optional[str]) -> bool:
@@ -273,9 +294,11 @@ def _run(
     environment["HOME"] = str(home)
     environment["CLUSTRIX_CONFIG_DIR"] = str(home / "config")
     environment["MPLBACKEND"] = "Agg"
-    # One font cache for every run: matplotlib builds it under a new HOME,
-    # in each interpreter and worker, which took longer than the cases.
-    environment["MPLCONFIGDIR"] = str(Path(tempfile.gettempdir()) / "cx_mplconfig")
+    # One font cache for every run of this process: matplotlib builds it
+    # under a new HOME, in each interpreter and worker, which took longer
+    # than the cases. A private directory, not a predictable shared path.
+    environment["MPLCONFIGDIR"] = _matplotlib_directory()
+    environment["PYTHONSAFEPATH"] = "1"
     lines = "".join(
         json.dumps(
             {
@@ -293,7 +316,9 @@ def _run(
         input=lines,
         capture_output=True,
         text=True,
-        cwd=str(directory),
+        # Not the case directory, which is on the path: the working
+        # directory is kept off it, and a case's own chdir is put back.
+        cwd=str(home),
         env=environment,
         timeout=timeout,
     )

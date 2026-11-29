@@ -19,6 +19,7 @@ from hypothesis import strategies as st
 
 from tests.property.differential import StateLeaked, _shards, run_cases
 from tests.property.loop_cases import (
+    Case,
     WHOLE_CASES,
     all_combinations,
     build_case,
@@ -29,9 +30,6 @@ from tests.property.loop_cases import (
 #: Routes that give a wrong answer at this commit, and the step of the plan
 #: that is to close each.
 OPEN_ROUTES = {
-    "frame_lookup": "step 3 (B) / step 4 (A: inspect is stateful)",
-    "logger_level": "step 3 (B) / step 4 (A: Logger.setLevel is stateful)",
-    "lru_cache_mutable": "step 3 (B: the overlap witness)",
     "pyplot_current_figure": "step 4 (A: pyplot is stateful)",
 }
 
@@ -165,3 +163,22 @@ def test_the_routes_listed_open_still_differ(route):
         pytest.skip(f"{route} needs {build_case(*combo, 0).needs}, not installed")
 
     assert differing, f"{route} no longer differs ({OPEN_ROUTES[route]}): close it"
+
+
+def test_the_case_interpreters_import_nothing_from_their_working_directory():
+    """A module planted in the directory an interpreter starts in, or one a
+    case changes into, must not be what ``import`` finds: neither '' nor the
+    working directory is on ``sys.path``, in both interpreters."""
+    source = (
+        "import os, sys\n"
+        "def f():\n"
+        "    return ('' in sys.path, os.getcwd() in sys.path)\n"
+        "ARGS = lambda: ()\n"
+        "observe = lambda: None\n"
+    )
+    case = Case("cx_case_path_probe", "pure", "-", "-", "-", source, None, None, "")
+
+    (outcome,) = run_cases([case])
+    print(outcome.direct, outcome.divided)
+
+    assert outcome.direct == outcome.divided == repr(((False, False), None))

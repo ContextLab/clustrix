@@ -139,7 +139,21 @@ import time
 import tokenize
 import types
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
+
+from . import loop_calls
+
+logger = logging.getLogger(__name__)
 
 #: Prefix of every name this module introduces into generated code.
 _P = "__cx_"
@@ -225,6 +239,10 @@ _CHEAP_METHODS = frozenset({"items", "keys", "values"})
 _ITEMS = "the items being looped over"
 #: The key of a piece's ``env`` that holds the caller's state digests.
 _HERE = f"{_P}here"
+#: The key of a piece's ``env`` that holds, for the overlap witness, each
+#: piece's first item keyed by the piece before it: ``[(length, digest of
+#: its first item, the next piece's first item)]``.
+_WITNESS = f"{_P}witness"
 _RNG = "the global random number generator"
 _STALE = (
     "a value it collected, after the write that collected it (a split "
@@ -330,6 +348,14 @@ class ParallelPlan:
     #: slurm that code is a job of its own, in its own directory, so the
     #: pieces would not see it: such a function runs as one job there.
     pre_changes_files: Optional[Tuple[int, str]] = None
+    #: The calls the loop's body makes (``loop_calls.sites``), the names it
+    #: binds (which hold nothing before it runs) and the functions and
+    #: classes it defines, and the names it binds only by importing: what ``run`` classifies against the loop's
+    #: variables to decide whether the overlap witness may run.
+    call_sites: Tuple[Any, ...] = ()
+    loop_locals: FrozenSet[str] = frozenset()
+    loop_definitions: FrozenSet[str] = frozenset()
+    loop_imports: Tuple[Tuple[str, Tuple[str, Optional[str]]], ...] = ()
 
     @property
     def parallelizable(self) -> bool:
@@ -3275,6 +3301,80 @@ def {_P}seal({_P}record, {_P}known):
     return digest.sha1.hexdigest()
 
 
+def {_P}silence():
+    # What the witness's iteration prints, logs or warns is thrown away: it
+    # ran once already, or will, in the piece it belongs to. Python's
+    # streams, file descriptors 1 and 2, logging and warnings, restored by
+    # ``speak``.
+    import logging
+    import os
+    import sys
+    import warnings
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    caught = warnings.catch_warnings(record=True)
+    caught.__enter__()
+    disabled = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    devnull = open(os.devnull, "w")
+    descriptors = []
+    for fd in (1, 2):
+        try:
+            descriptors.append((fd, os.dup(fd)))
+            os.dup2(devnull.fileno(), fd)
+        except OSError:
+            pass
+    streams = (sys.stdout, sys.stderr)
+    sys.stdout = sys.stderr = devnull
+    return streams, descriptors, devnull, caught, disabled
+
+
+def {_P}speak({_P}quiet):
+    import logging
+    import os
+    import sys
+    streams, descriptors, devnull, caught, disabled = {_P}quiet
+    try:
+        devnull.flush()
+    except Exception:
+        pass
+    sys.stdout, sys.stderr = streams
+    for fd, saved in descriptors:
+        os.dup2(saved, fd)
+        os.close(saved)
+    devnull.close()
+    logging.disable(disabled)
+    caught.__exit__(None, None, None)
+
+
+def {_P}witness_items({_P}table, {_P}items):
+    # The next piece's first item, as a list of one, for this piece to run
+    # once more after its own -- or None: no table (the loop's calls are not
+    # safe to repeat), the last piece, or a first item that cannot be told
+    # from another piece's. A copy: the witness must not touch what the
+    # next piece is handed.
+    if not {_P}table or not len({_P}items):
+        return None
+    try:
+        key = (len({_P}items), {_P}item_digest({_P}items[0]))
+    except Exception:
+        return None
+    found = [entry[2] for entry in {_P}table if (entry[0], entry[1]) == key]
+    if len(found) != 1:
+        return None
+    try:
+        from cloudpickle import dumps, loads
+    except ImportError:
+        from pickle import dumps, loads
+    try:
+        return [loads(dumps(found[0]))]
+    except Exception:
+        return None
+
+
 def {_P}note({_P}log, {_P}marks, {_P}known, {_P}record):
     {_P}log.append({_P}record)
     {_P}marks.append({_P}seal({_P}record, {_P}known))
@@ -3482,6 +3582,7 @@ def _generate(
     body_statements: List[ast.stmt] = _parse_statements(f"""
             {_P}env = dict({_P}env)
             {_P}here = {_P}env.pop({_HERE!r}, {{}})
+            {_P}witness = {_P}env.pop({_WITNESS!r}, None)
             """)
     body_statements.extend(_bind_from_env(body_names))
     body_statements.extend(_parse_statements(f"""
@@ -3504,6 +3605,7 @@ def _generate(
             {_P}unlike_here = {_P}unlike({_P}here, {_P}globals_before)
             {_P}log = []
             {_P}marks = []
+            {_P}first = None
             """))
     # The iteration that raises is recorded on the exception (``mark``), so
     # the caller is told which item it was; the piece's other results are
@@ -3525,13 +3627,22 @@ def _generate(
         ast.For(
             target=copy.deepcopy(loop.target),
             iter=ast.Name(id=f"{_P}items", ctx=ast.Load()),
-            body=[*_parse_statements(f"{_P}at += 1"), *logged_body],
+            body=[
+                *_parse_statements(f"""
+                    {_P}at += 1
+                    if {_P}at == 1 and {_P}witness is not None:
+                        {_P}first = {_P}state(list({_P}log))
+                    """),
+                *logged_body,
+            ],
             orelse=[],
         )
     ]
     body_statements.extend(guarded_loop)
     body_statements.extend(_parse_statements(f"""
             {_P}seconds = {_P}clock() - {_P}started
+            if {_P}first is None and {_P}at == 0 and {_P}witness is not None:
+                {_P}first = {_P}state(list({_P}log))
             {_P}after = {_P}fingerprint({_P}watched, {_P}names)
             {_P}changed = sorted(n for n in {_P}before if {_P}before[n] != {_P}after[n])
             {_P}changed.extend(
@@ -3565,7 +3676,58 @@ def _generate(
             )
             if {_P}problem is not None:
                 {_P}changed.append({_P}problem)
-            return ({_P}blob, {_P}changed, {_P}used, {_P}seconds, {_P}unlike_here)
+            {_P}witnessed = None
+            {_P}again = {_P}witness_items({_P}witness, {_P}items)
+            """))
+    # The overlap witness: the next piece's first iteration, run here after
+    # this piece's own, into a log of its own, its output thrown away. The
+    # caller compares what it wrote with what that iteration wrote as the
+    # first of its own piece: different, and an iteration depends on what
+    # earlier ones left in state no check reads (a cache, a module reached
+    # by name, a library's internals).
+    witness_copies: Dict[int, Any] = {}
+    witness_body = copy.deepcopy(loop.body, witness_copies)
+    witness_numbers = {
+        id(witness_copies[id(site.stmt)]): (number, site)
+        for number, site in enumerate(sites)
+    }
+    witness_loop = _parse_statements(f"""
+            if {_P}again is not None:
+                {_P}log, {_P}marks, {_P}known = [], [], {{}}
+                {_P}quiet = {_P}silence()
+                try:
+                    pass
+                except Exception as {_P}error:
+                    {_P}log.append((-1, type({_P}error).__qualname__))
+                finally:
+                    {_P}speak({_P}quiet)
+                {_P}witnessed = {_P}state({_P}log)
+            """)
+    witness_if = witness_loop[0]
+    assert isinstance(witness_if, ast.If)  # nosec B101 -- parsed just above
+    attempt = witness_if.body[2]
+    assert isinstance(attempt, ast.Try)  # nosec B101 -- parsed just above
+    attempt.body = [
+        ast.For(
+            target=copy.deepcopy(loop.target),
+            iter=ast.Name(id=f"{_P}again", ctx=ast.Load()),
+            body=[_LogWrites(witness_numbers).visit(stmt) for stmt in witness_body],
+            orelse=[],
+        )
+    ]
+    body_statements.extend(witness_loop)
+    body_statements.extend(_parse_statements(f"""
+            return (
+                {_P}blob,
+                {_P}changed,
+                {_P}used,
+                {_P}seconds,
+                {{
+                    "unlike": {_P}unlike_here,
+                    "first": {_P}first,
+                    "witness": {_P}witnessed,
+                }},
+            )
             """))
     body = _function(f"{_P}body", [f"{_P}env", f"{_P}items"], body_statements)
 
@@ -4165,6 +4327,19 @@ def plan(func: Callable) -> ParallelPlan:
             after, (own | _stored(before) | _stored([stmt])) - imported
         )
         result.pre_changes_files = _changes_files([*before, stmt.iter])
+        # A write to a collector is logged, not called: not among them.
+        result.call_sites = tuple(
+            site
+            for site in loop_calls.sites(stmt.body)
+            if not (
+                len(site.path) == 2
+                and site.path[0][0] == "name"
+                and site.path[0][1] in analysis.accumulators
+            )
+        )
+        result.loop_locals = frozenset(_stored([stmt]))
+        result.loop_definitions = frozenset(loop_calls.local_definitions(stmt.body))
+        result.loop_imports = tuple(sorted(loop_calls.local_imports(stmt.body).items()))
     return result
 
 
@@ -4370,6 +4545,51 @@ def _failed_iteration(
     return f"iteration {number} of {total}{later} ({_shown_item(item)})"
 
 
+def _witness_table(
+    chunks: List[Sequence[Any]], digest_of: Callable[[Any], str]
+) -> List[Tuple[int, str, Any]]:
+    """For the overlap witness: ``(length, digest of its first item, the
+    next piece's first item)`` for each piece but the last, which a piece
+    finds itself in by its own length and first item. Two pieces that
+    agree on both are left out: neither could tell which next item is its."""
+    keys: List[Tuple[int, str]] = []
+    for piece in chunks[:-1]:
+        try:
+            keys.append((len(piece), digest_of(piece[0])))
+        except Exception:
+            keys.append((len(piece), ""))
+    table = []
+    for key, following in zip(keys, chunks[1:]):
+        if key[1] and keys.count(key) == 1:
+            table.append((key[0], key[1], following[0]))
+    return table
+
+
+def _witness_disagrees(
+    chunks: List[Sequence[Any]], extras: List[Dict[str, Any]]
+) -> Optional[str]:
+    """Why the overlap witness says the iterations are not independent, or
+    None: piece k ran piece k+1's first item again after its own items, and
+    what that iteration wrote there is not what it wrote as the first of its
+    own piece."""
+    start = 0
+    for position, (extra, following) in enumerate(zip(extras, extras[1:])):
+        start += len(chunks[position])
+        again, first = extra.get("witness"), following.get("first")
+        if again is not None and first is not None and again != first:
+            return (
+                f"iteration {start + 1} gave a different result when run again "
+                f"after iterations {start - len(chunks[position]) + 1}-{start} "
+                "in their process than it did as the first of its own piece, "
+                "so an iteration depends on what earlier ones left in state "
+                "no check reads (a cache, a module reached by name, a "
+                "library's internals). That was found after the loop had been "
+                "run in pieces, so anything it does besides computing "
+                "happened in that attempt as well"
+            )
+    return None
+
+
 def _here(function: Callable, *arguments: Any) -> Any:
     return function(*arguments)
 
@@ -4522,7 +4742,10 @@ def run(
             None,
         )
 
-    if should_split is not None and not should_split(len(items)):
+    # One item is one piece: nothing would run beside it, and a worker would
+    # keep what it changes in its own process (a module global set through a
+    # frame, say) where no check looks. It runs here.
+    if len(items) < 2 or (should_split is not None and not should_split(len(items))):
         started = time.perf_counter()
         try:
             result = invoke(split.rest, env, items)
@@ -4538,6 +4761,21 @@ def run(
     if unkept is not None:
         return unsplit(unkept)
     body_env[_HERE] = caller_states
+    calls = loop_calls.classify(
+        parallel_plan.call_sites,
+        func,
+        env,
+        set(parallel_plan.loop_locals),
+        set(parallel_plan.loop_definitions),
+        dict(parallel_plan.loop_imports),
+    )
+    unwitnessed = calls.why_not_witnessed()
+    if unwitnessed is None:
+        body_env[_WITNESS] = _witness_table(
+            chunks, split.body.__globals__[f"{_P}item_digest"]
+        )
+    else:
+        logger.debug("%s: no overlap witness: %s", name, unwitnessed)
     try:
         results = map_chunks(split.body, body_env, chunks)
     except CannotShip as error:
@@ -4598,12 +4836,13 @@ def run(
     if on_divided is not None:
         on_divided(len(items), [result[3] for result in results])
     unlike: Set[str] = set()
-    for piece, (blob, changed, used, _seconds, different) in zip(chunks, results):
+    for piece, (blob, changed, used, _seconds, extra) in zip(chunks, results):
         blobs.append((blob, start))
         start += len(piece)
         modified.update(changed)
         named.update(used)
-        unlike.update(different)
+        unlike.update(extra["unlike"])
+    witnessed = _witness_disagrees(chunks, [result[4] for result in results])
     if unlike and not modified:
         # What the loop changed is the likelier cause when there is any: an
         # earlier piece in the same process leaves a later one a different
@@ -4621,6 +4860,8 @@ def run(
             "in pieces, so anything it does besides computing (writing a "
             "file, calling a service) happened in that attempt as well"
         )
+    if witnessed is not None:
+        return unsplit(witnessed)
 
     # ``post`` gets what it reads, and whatever the log names instead of
     # copying: an object that existed before the loop is put back as itself.

@@ -317,10 +317,10 @@ def labelled_reading_a_big_value(values):
 def test_what_a_piece_s_checks_cost_is_not_counted_as_its_iterations(caplog):
     """The time stored for the next call's decision was the whole piece's:
     the state digests before and after the iterations as well as the
-    iterations. Here the digests of a 64 MB array take far longer than
-    forty iterations that do nothing, so the loop was measured as worth
-    dividing and divided again. Only the ``for`` statement is timed now."""
-    pytest.importorskip("numpy")
+    iterations. Here the digests of a module holding 45000 one-item lists
+    (90000 objects to walk) take far longer than forty iterations that do
+    nothing, so the loop was measured as worth dividing and divided again.
+    Only the ``for`` statement is timed now."""
     decorated = cluster(cores=4)(labelled_reading_a_big_value)
     here = {os.getpid()}
 

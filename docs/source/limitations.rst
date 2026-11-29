@@ -58,6 +58,20 @@ Loop parallelisation
   library object its pickle leaves out (a ``logging.Logger`` travels as its
   name, so ``LOG.setLevel(...)`` in the loop is not seen), state held only
   by C code, a file, a database, a GPU's random state.
+* **The overlap witness catches some of that, after the pieces ran.** When
+  every call the loop makes is to your project's code or to a library
+  function clustrix lists as safe or stateful (``clustrix/library_calls.json``),
+  each piece runs the next piece's first item once more after its own, with
+  its output, logging and warnings thrown away, and the caller compares what
+  that iteration wrote with what it wrote as the first of its own piece. A
+  difference -- a list behind an ``lru_cache``, a global reached through
+  ``sys.modules`` or a frame, a logger's level -- runs the loop in order.
+  It looks at one iteration at each boundary between pieces: a dependence
+  that does not change that iteration's result is not seen. A loop that
+  calls something with effects outside the process (writes a file, opens a
+  socket, starts a process, uses a database), a function whose value
+  differs between processes or moments anyway (``os.getpid()``, a clock,
+  ``id()``), or a function clustrix does not know gets no witness.
 * **A worker imports your project's modules from their files.** A value you
   set on one before the call (``model.DT = 0.01``) is not what a helper
   reading ``model.DT`` sees in a worker. Each piece compares the state it

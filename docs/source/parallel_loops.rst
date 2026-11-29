@@ -623,6 +623,44 @@ effects once:
    WARNING clustrix.decorator: mutates_shared: not split -- the loop changed the items being looped over, which its iterations share. That was found after the loop had been run in pieces, so anything it does besides computing (writing a file, calling a service) happened in that attempt as well. The loop ran in order instead, so the result is the one a direct call gives. It will not be divided again in this session; pass parallel=False to say so in the code.
    [2, 2, 2, 2]
 
+The overlap witness
+~~~~~~~~~~~~~~~~~~~
+
+When every call the loop makes is to your project's code (read from its
+source, through helpers, methods, ``functools.partial`` and lambdas) or to a
+library function listed as safe or stateful in
+``clustrix/library_calls.json``, each piece runs the first item of the
+piece after it once more, after its own items. What that extra iteration
+prints, logs or warns is thrown away, and it writes to a log of its own.
+The caller compares what it wrote with what the same iteration wrote as the
+first of its own piece. If they differ, an iteration depends on what earlier
+ones left behind somewhere no digest reads, and the loop runs again in
+order::
+
+    @functools.lru_cache(maxsize=None)
+    def table():
+        return []
+
+    def count(x):
+        t = table()
+        t.append(x)
+        return len(t)
+
+    # out.append(count(x)) over 8 items in 4 pieces came back
+    # [1, 2, 1, 2, 1, 2, 1, 2]; now: "iteration 3 gave a different result
+    # when run again after iterations 1-2 in their process than it did as
+    # the first of its own piece", and the loop runs in order.
+
+It costs one iteration per piece. It is a sample, not a proof: one
+iteration at each boundary, compared by what it wrote. A loop that calls
+anything with effects outside the process, or a function clustrix does not
+know, gets no witness (``logging.DEBUG`` says why), because the extra
+iteration would happen for real; so does one that records a process id, a
+clock, an ``id()``, the working directory, an environment variable or the
+host name, which would differ between the two runs by itself (each ssh or
+slurm piece runs in its own job directory, with its own
+``CUDA_VISIBLE_DEVICES``).
+
 .. _parallel-loops-unseen:
 
 What no check can see
@@ -634,7 +672,8 @@ lives anywhere else:
 * a global reached through ``sys.modules[name]`` or a frame
   (``inspect.currentframe()``, ``sys._getframe()``), and the part of a
   library object its pickle leaves out (a ``logging.Logger`` travels as its
-  name, so ``LOG.setLevel(...)`` in the loop is not seen),
+  name, so ``LOG.setLevel(...)`` in the loop is not seen) -- except where
+  the overlap witness (above) sees the next iteration come out differently,
 * state the search above does not reach: a module of your project
   imported by a computed name (``import_module(name)``), the module
   globals, class attributes and caches of the standard library and of
