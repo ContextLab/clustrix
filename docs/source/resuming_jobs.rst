@@ -102,8 +102,9 @@ neither removes the other's directory and a Ctrl-C in one never cancels
 the other's job; ``clustrix.resume(key)`` refuses and says so. A record
 whose owner is on another machine is taken only by ``clustrix.resume``.
 Within one process, a call waiting for a job holds it; a job left
-behind by a timed-out wait or an interrupted call may be taken back by the
-next identical call. If another client collected a job anyway (two taking
+behind by a timed-out wait, a result over ``max_result_bytes`` or an
+interrupted call may be taken back by the next identical call or
+``clustrix.resume``. If another client collected a job anyway (two taking
 over the same job at the same moment), the wait says it was delivered
 elsewhere instead of failing obscurely.
 

@@ -409,6 +409,8 @@ class ClusterExecutor:
                     # record submitted: resume collects it under a larger
                     # limit.
                     record = self.records.get(job_id)
+                    if record is not None:
+                        record.release()  # for resume, in this process too
                     raise too_large.for_job(
                         f"HuggingFace Job {job_id}'s result",
                         None,
@@ -667,6 +669,8 @@ class ClusterExecutor:
                     # Left as it is -- not delivered, the directory kept --
                     # so its record can collect it under a larger limit.
                     record = self.records.get(job_id)
+                    if record is not None:
+                        record.release()  # for resume, in this process too
                     raise too_large.for_job(
                         what, remote_dir, record.key if record else None
                     ) from None
