@@ -59,6 +59,19 @@ an explicit load replaces the configuration and supersedes the search.
 Note item 4: a ``clustrix.yml`` in the current working directory is picked up
 automatically, at first use. Changing directory afterwards does not reload it.
 
+**One file, not a merge.** The search adopts the first file that exists and
+reads no other: a personal ``~/.clustrix/config.yml`` and a lab's committed
+``./clustrix.yml`` are not combined field by field, so with both present the
+lab file has no effect at all. Each existing file that was not read is logged
+at ``WARNING`` (``Not reading ./clustrix.yml: clustrix uses only the first
+configuration file it finds, and ~/.clustrix/config.yml came first``), and the
+file that was read is logged at ``INFO``. To use the lab file's settings, copy
+what you need into the file that is read, or load the lab file explicitly with
+``clustrix.config.load_config(path)``, which replaces the configuration
+wholesale (the trust rules below still apply to it). Layering one file under
+another is tracked in
+`#187 <https://github.com/ContextLab/clustrix/issues/187>`_.
+
 .. warning::
 
    **Items 4-6 are not trusted with your credentials.** Nobody chooses a
@@ -70,14 +83,32 @@ automatically, at first use. Changing directory afterwards does not reload it.
    a credential stored in ``~/.clustrix/.env`` that does not name a host of
    its own is **not** offered to a ``cluster_host`` that came from one.
 
-   Nothing else changes: every non-credential setting in a project-local
-   ``clustrix.yml`` takes effect as before. Two things make the credential
-   available again, and they are the only two:
+   Other settings in such a file are affected too. These are **removed**
+   when the file is read, each group with a ``UserWarning`` that names them
+   and why: ``cluster_packages``, ``venv_post_install_commands``,
+   ``module_loads``, ``pre_execution_commands``, ``environment_variables``,
+   ``plain_environment_variables`` (they run commands or set the
+   environment of your jobs), the HuggingFace account settings, and
+   ``remote_work_dir`` (reset to ``~/.clustrix/jobs``). ``key_file`` and
+   ``password`` stay in the configuration but are **not offered** to the
+   host the file names, and ``ssh_host_key_policy`` and ``hf_image`` are
+   ignored where they are used. Partition, resources, ports and the rest
+   take effect.
 
-   - Set ``SSH_HOST`` in the credential file (``~/.clustrix/.env``) to the
-     host that may receive the secret. That is you naming the recipient, in
-     a file only you can write, and it is checked before provenance is --
-     so it works whatever the hostname's provenance turns out to be.
+   Three things make the credential available again:
+
+   - Put ``SSH_HOST`` in ``~/.clustrix/.env``, beside the secret it vouches
+     for (``SSH_PASSWORD`` or ``SSH_PRIVATE_KEY_PATH``), and remove
+     ``key_file`` / ``password`` from the file that named the host, whose
+     refusal is otherwise the answer. That is you naming the recipient, in
+     a file only you can write. ``SSH_HOST`` counts only in
+     ``~/.clustrix/.env``: under ``CLUSTRIX_CONFIG_DIR`` the ``.env`` in the
+     redirected directory still supplies secrets, but its ``SSH_HOST`` names
+     no host, because it sits beside the file that named the host. Under a
+     redirect ``~/.clustrix/.env`` is read first.
+   - Name the host in ``clustrix.configure(cluster_host=...)`` as the first
+     clustrix call of the process, before anything reads the configuration
+     (see below).
    - Move the settings into ``~/.clustrix/config.yml``, delete the
      working-directory file, unset ``CLUSTRIX_CONFIG_DIR`` if it is set,
      and start a new process.
@@ -115,14 +146,44 @@ automatically, at first use. Changing directory afterwards does not reload it.
    it.
 
    That is why typing ``configure(cluster_host="the-same-host")`` yourself
-   does not lift the refusal either, even though you really did type it:
-   the widget's *Apply* button makes that exact call, with that exact
-   hostname, on a config it read out of the file. The two are the same call.
-   Clearing the record for one would clear it for the other, which is the
-   laundering route this rule exists to close, so the record is never
-   cleared and there is no API to clear it. ``load_config(path)`` on the
-   offending file is the same story: naming a path you did not write is not
-   choosing a host.
+   *after* the configuration was read does not lift the refusal either,
+   even though you really did type it: the widget's *Apply* button makes
+   that exact call, with that exact hostname, on a config it read out of the
+   file. The two are the same call. The record is never cleared and there is
+   no API to clear it. ``load_config(path)`` or
+   ``ClusterConfig.load_from_file(path)`` on a file at one of these
+   untrusted locations records its host the same way: naming a path you did
+   not write is not choosing a host.
+
+   **The exception: your script names the host first.** When
+   ``configure(cluster_host=...)`` is the first clustrix call -- before
+   ``get_config()``, the widget or anything else has read a file -- nothing in
+   the process can have produced that hostname but your own code. The live
+   configuration that call builds is then trusted for that host, even if
+   the search it runs next finds a redirected ``config.yml`` naming the same
+   one. The file still taints the hostname: every other object holding it,
+   and any later ``configure`` naming it, is refused as above. So under
+   ``CLUSTRIX_CONFIG_DIR`` this works:
+
+   .. code-block:: python
+
+      # cluster-required: needs an SSH host and a key
+      import clustrix
+
+      clustrix.configure(
+          cluster_type="slurm",
+          cluster_host="login.hpc.example.edu",
+          username="me",
+          key_file="~/.ssh/id_ed25519",
+      )
+
+   **A host vouches only for itself.** When ``configure(cluster_host=...)``
+   replaces the host of a configuration an untrusted file built, it resets
+   ``ssh_host_key_policy``, ``cluster_port``, ``username``, ``key_file``,
+   ``password``, ``use_env_password``, ``password_env_var`` and ``hf_image``
+   to their defaults unless the same call names them, with a ``UserWarning``
+   listing what was reset. Naming the host is not choosing the file's port,
+   account, key or host-key policy.
 
    **In the notebook widget**, typing your own hostname into the Host field
    and pressing Apply is you naming a host. Selecting, renaming, duplicating,
@@ -380,9 +441,16 @@ configuration trusted. ``import_profile`` and
 ``default_time`` and ``default_partition``; ``parallel`` overrides
 ``auto_parallel``. Any other keyword -- ``cluster_type``, ``queue``,
 ``hf_token`` or ``key_file`` among them -- is reported as having no effect;
-``environment=`` raises. See :doc:`api/decorator`.
+``environment=`` raises. ``cluster_type=`` is also told where to set the
+backend and where the call ran (``the backend is set with
+clustrix.configure(cluster_type=...); this call ran on this machine
+(cluster_type='local')``), and ``hf_flavor``/``hf_timeout`` on any other
+backend are reported as ignored. See :doc:`api/decorator`.
 
 **Effective precedence**
+
+Settings are not layered file over file: only the one file the search adopts
+is read (see *One file, not a merge* above).
 
 1. ``@cluster(...)`` arguments.
 2. ``clustrix.configure()`` / direct attribute assignment.
@@ -460,12 +528,21 @@ mode 0600 -- applied via
 ``os.open``'s mode argument and re-applied with ``fchmod`` before any content
 is written, so a newly created file never exists at wider permissions even
 momentarily, and overwriting a pre-existing looser file also tightens it.
+A file clustrix did not write may be wider: reading any configuration file
+that holds a secret field (``password``, a token) while other users can read
+it (any group or other permission bit) emits a ``UserWarning`` naming the
+fields, the mode and ``chmod 600 <path>``. The value is never shown, and the
+file is still read.
 Secret-bearing fields are **omitted by default**; pass ``include_secrets=True``
 to write them anyway. Which fields count as secret is derived from field
 *names* (``secret``, ``token``, ``password``, ``api_key``, ``access_key``,
 ``*_key``, ``client_id``, ``tenant_id``, ``subscription_id``), so a newly added
 credential field is covered automatically. ``environment_variables`` is
-filtered entry by entry with the same test.
+never written, whole: it is a mapping whose keys and values are yours, so
+clustrix cannot tell a setting from a token and does not guess (the mapping
+fields in ``config.UNCLASSIFIABLE_FIELDS``, with ``gpu_requirements`` and
+``venv_info``). Put values that are not secret in
+``plain_environment_variables``, which is saved.
 
 A save writes only the settings whose value differs from ``ClusterConfig()``'s
 (``config.without_defaults``), so a default that changes in a later release is

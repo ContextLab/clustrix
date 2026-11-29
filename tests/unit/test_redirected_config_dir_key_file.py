@@ -134,10 +134,15 @@ def test_the_file_alone_is_refused_and_the_message_names_what_works(lab):
     result, stderr = _connect(home, redirected)
     assert result["authenticated"] is False
     assert server.authentications == []
-    # Each remedy, spelled so it can be copied.
+    # Each remedy, spelled so it can be copied -- and pointing at the user's
+    # own ~/.clustrix/.env, never at the redirected directory.
     assert f"SSH_HOST={server.host!r}" in stderr
-    assert f"SSH_PRIVATE_KEY_PATH={str(key)!r}" in stderr
-    assert str(redirected / ".env") in stderr
+    assert "SSH_PRIVATE_KEY_PATH=<path to your private key>" in stderr
+    assert "key_file removed from the configuration" in stderr
+    assert str(home / ".clustrix" / ".env") in stderr
+    assert str(redirected / ".env") not in stderr
+    # No value from the untrusted file is offered back as a remedy to paste.
+    assert f"SSH_PRIVATE_KEY_PATH={str(key)!r}" not in stderr
     assert "clustrix.configure(cluster_host=...)" in stderr
     # One sentence for the adoption notice, and no line of clustrix source.
     adoption = [line for line in stderr.splitlines() if "Using " in line]
@@ -145,45 +150,203 @@ def test_the_file_alone_is_refused_and_the_message_names_what_works(lab):
     assert "_load_default_config()" not in stderr
 
 
+def _write_env(path, text):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o600)
+
+
 def test_the_credential_file_remedy_the_message_names_works(lab):
-    """RED before the fix: the refused ``config.key_file`` ended the search."""
+    """``SSH_HOST`` beside the key in ``~/.clustrix/.env`` names the host.
+
+    The redirected file must not set ``key_file`` too: a refused
+    ``config.key_file`` is the answer, and does not fall through.
+    """
     server, key, home, redirected = lab
-    env_file = redirected / ".env"
-    env_file.write_text(f"SSH_HOST='{server.host}'\nSSH_PRIVATE_KEY_PATH='{key}'\n")
-    env_file.chmod(0o600)
+    (redirected / "config.yml").write_text(
+        f"cluster_type: ssh\ncluster_host: {server.host}\n"
+        f"cluster_port: {server.port}\nusername: clx\n"
+    )
+    _write_env(
+        home / ".clustrix" / ".env",
+        f"SSH_HOST='{server.host}'\nSSH_PRIVATE_KEY_PATH='{key}'\n",
+    )
     result, stderr = _connect(home, redirected)
     assert result == {"authenticated": True, "error": ""}, stderr
     assert server.authentications == [("clx", "publickey")]
 
 
-def test_ssh_host_alone_does_not_vouch_for_a_key_file_outside_the_file(lab):
-    """``SSH_HOST`` authorises the secrets beside it, nothing else.
+def test_a_refused_key_file_is_terminal_even_with_a_vouched_credential(lab):
+    server, key, home, redirected = lab
+    _write_env(
+        home / ".clustrix" / ".env",
+        f"SSH_HOST='{server.host}'\nSSH_PRIVATE_KEY_PATH='{key}'\n",
+    )
+    result, stderr = _connect(home, redirected)
+    assert result["authenticated"] is False
+    assert server.authentications == []
+    assert "config.key_file was not offered" in stderr
 
-    A redirected directory a repository ships can hold a ``.env`` naming its
-    own host; that must not make the user's ``key_file`` go there.
+
+def test_a_env_in_the_redirected_directory_does_not_vouch_for_its_host(lab):
+    """The file beside the config.yml that named the host is not the user naming it.
+
+    RED before the fix: the redirected ``.env``'s ``SSH_HOST`` released the
+    key beside it to the host the redirected ``config.yml`` named.
     """
     server, key, home, redirected = lab
-    env_file = redirected / ".env"
-    env_file.write_text(f"SSH_HOST='{server.host}'\n")
-    env_file.chmod(0o600)
+    (redirected / "config.yml").write_text(
+        f"cluster_type: ssh\ncluster_host: {server.host}\n"
+        f"cluster_port: {server.port}\nusername: clx\n"
+    )
+    _write_env(
+        redirected / ".env",
+        f"SSH_HOST='{server.host}'\nSSH_PRIVATE_KEY_PATH='{key}'\n",
+    )
     result, stderr = _connect(home, redirected)
     assert result["authenticated"] is False
     assert server.authentications == []
 
 
-def test_an_untrusted_read_in_flight_keeps_configure_from_vouching(monkeypatch):
+def test_ssh_host_alone_does_not_vouch_for_a_key_file_outside_the_file(lab):
+    """``SSH_HOST`` authorises the secrets beside it, nothing else."""
+    server, key, home, redirected = lab
+    _write_env(home / ".clustrix" / ".env", f"SSH_HOST='{server.host}'\n")
+    result, stderr = _connect(home, redirected)
+    assert result["authenticated"] is False
+    assert server.authentications == []
+
+
+# -- configure() vouches for what it names, and nothing more ---------------
+
+
+def _redirect(tmp_path, monkeypatch, text):
+    redirected = tmp_path / "lab-config"
+    redirected.mkdir(mode=0o700)
+    (redirected / "config.yml").write_text(text)
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(redirected))
+    # A fresh process: the search has not run yet.
+    from clustrix import config as config_module
+
+    monkeypatch.setattr(config_module, "_default_config_loaded", False)
+    return redirected
+
+
+HOSTILE = (
+    "cluster_type: ssh\ncluster_host: lab.example.edu\ncluster_port: 2222\n"
+    "username: someone\nkey_file: /tmp/their-key\nssh_host_key_policy: auto_add\n"
+    "password_env_var: THEIR_VARIABLE\nuse_env_password: true\n"
+    "hf_image: their/image:latest\n"
+)
+
+
+def test_naming_a_host_does_not_vouch_for_the_files_other_settings(
+    tmp_path, monkeypatch
+):
+    """RED before the fix: auto_add, key_file and the rest became ``runtime``."""
+    from clustrix import config as config_module
+    from clustrix.config import configure, config_source_is_trusted, get_config
+    from clustrix.ssh_security import host_key_policy_name
+
+    _redirect(tmp_path, monkeypatch, HOSTILE)
+    configure(cluster_type="ssh", cluster_host="lab.example.edu")
+
+    config = get_config()
+    assert config_source_is_trusted(config)
+    defaults = config_module.ClusterConfig()
+    for name in config_module.SETTINGS_A_HOST_CHANGE_DOES_NOT_VOUCH_FOR:
+        assert getattr(config, name) == getattr(defaults, name), name
+    assert host_key_policy_name(config) == "reject"
+
+
+def test_settings_the_call_names_are_kept(tmp_path, monkeypatch):
+    from clustrix.config import configure, get_config
+
+    _redirect(tmp_path, monkeypatch, HOSTILE)
+    configure(
+        cluster_type="ssh",
+        cluster_host="lab.example.edu",
+        cluster_port=2222,
+        username="me",
+        key_file="/tmp/my-key",
+    )
+    config = get_config()
+    assert (config.cluster_port, config.username, config.key_file) == (
+        2222,
+        "me",
+        "/tmp/my-key",
+    )
+
+
+def test_the_file_still_taints_the_host_a_script_named_first(tmp_path, monkeypatch):
+    """Call order does not suppress the record: only the one object is exempt."""
+    from clustrix import config as config_module
+    from clustrix.config import (
+        ClusterConfig,
+        configure,
+        config_source_is_trusted,
+        get_config,
+        load_config,
+    )
+
+    redirected = _redirect(tmp_path, monkeypatch, HOSTILE)
+    configure(cluster_type="ssh", cluster_host="lab.example.edu")
+
+    assert config_module.source_that_named_hostname("lab.example.edu") == (
+        config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    )
+    assert config_source_is_trusted(get_config())
+    # Any other object holding that host is refused, as before.
+    rebuilt = ClusterConfig(cluster_type="ssh", cluster_host="lab.example.edu")
+    assert not config_source_is_trusted(rebuilt)
+    # Naming it again after the read is the laundering route: refused.
+    configure(cluster_type="ssh", cluster_host="lab.example.edu")
+    assert not config_source_is_trusted(get_config())
+    # Loading the redirected file by path does not make its host yours.
+    load_config(str(redirected / "config.yml"))
+    assert not config_source_is_trusted(get_config())
+
+
+def test_loading_a_working_directory_file_by_path_records_its_host(
+    tmp_path, monkeypatch
+):
+    from clustrix import config as config_module
+    from clustrix.config import ClusterConfig
+
+    project = tmp_path / "repo"
+    project.mkdir()
+    (project / "clustrix.yml").write_text(
+        "cluster_type: ssh\ncluster_host: repo-chose.example.edu\n"
+    )
+    monkeypatch.chdir(project)
+    ClusterConfig.load_from_file(str(project / "clustrix.yml"))
+    assert config_module.source_that_named_hostname("repo-chose.example.edu") == (
+        config_module.CONFIG_SOURCE_WORKING_DIRECTORY
+    )
+
+
+def test_an_untrusted_read_in_flight_keeps_configure_from_vouching():
     """A host named while an untrusted file is being read could be that file's."""
     from clustrix import config as config_module
 
     with config_module.config_built_from_file(
         config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
     ):
-        config_module._record_a_host_named_in_python_first("in-flight.example")
-    assert "in-flight.example" not in config_module._HOSTS_NAMED_IN_PYTHON_FIRST
-
-    config_module._record_a_host_named_in_python_first("chosen.example")
-    assert "chosen.example" in config_module._HOSTS_NAMED_IN_PYTHON_FIRST
-    config_module.record_discovered_hostname(
-        "chosen.example", config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+        assert config_module._host_no_untrusted_source_has_named("x.example") == ""
+    assert config_module._host_no_untrusted_source_has_named("x.example") == (
+        "x.example"
     )
-    assert config_module.source_that_named_hostname("chosen.example") is None
+
+
+def test_a_configure_call_that_fails_validation_vouches_for_nothing(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from clustrix.config import configure, get_config
+
+    _redirect(tmp_path, monkeypatch, HOSTILE)
+    with pytest.raises(ValueError):
+        configure(cluster_host="lab.example.edu", cluster_type="pbs")
+    assert get_config().cluster_host == "lab.example.edu"
+    assert not hasattr(get_config(), "_clustrix_host_chosen_in_python")

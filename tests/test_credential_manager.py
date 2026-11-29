@@ -88,23 +88,37 @@ class TestDotEnvCredentialSource:
             env_path.unlink()
 
     def test_get_ssh_credentials(self):
-        """Test that SSH credentials are read out of a real .env file."""
+        """SSH credentials are read out of a real ``~/.clustrix/.env``.
+
+        This used a ``.env`` in a temporary directory and expected its
+        ``SSH_HOST``. Only ``~/.clustrix/.env`` may name a host now: a file in
+        a directory ``$CLUSTRIX_CONFIG_DIR`` names sits where an inherited
+        variable chose, beside the config that names the host. Both halves
+        are asserted.
+        """
+        from clustrix.config import default_config_dir
+
+        text = "SSH_HOST=cluster.example.edu\nSSH_USERNAME=researcher\nSSH_PORT=2222\n"
+        own = default_config_dir() / ".env"
+        own.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        own.write_text(text)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".env", delete=False) as f:
-            f.write("SSH_HOST=cluster.example.edu\n")
-            f.write("SSH_USERNAME=researcher\n")
-            f.write("SSH_PORT=2222\n")
-            env_path = Path(f.name)
+            f.write(text)
+            elsewhere = Path(f.name)
 
         try:
-            source = DotEnvCredentialSource(env_path)
-            creds = source.get_credentials("ssh")
-
+            creds = DotEnvCredentialSource(own).get_credentials("ssh")
             assert creds is not None
             assert creds["host"] == "cluster.example.edu"
             assert creds["username"] == "researcher"
             assert creds["port"] == "2222"
+
+            creds = DotEnvCredentialSource(elsewhere).get_credentials("ssh")
+            assert creds is not None and "host" not in creds
+            assert creds["username"] == "researcher"
         finally:
-            env_path.unlink()
+            own.unlink()
+            elsewhere.unlink()
 
     @pytest.mark.parametrize(
         "provider", ["aws", "azure", "gcp", "kubernetes", "lambda_cloud"]

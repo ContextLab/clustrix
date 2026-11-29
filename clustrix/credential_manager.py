@@ -10,7 +10,14 @@ import logging
 from pathlib import Path
 from typing import Dict, Mapping, Optional, List, Any
 from abc import ABC, abstractmethod
-from .config import get_config_dir, write_text_securely  # noqa: F401
+from .config import (  # noqa: F401
+    CONFIG_SOURCE_USER_CONFIG_DIR,
+    config_dir_is_default,
+    config_source_for_discovered_path,
+    default_config_dir,
+    get_config_dir,
+    write_text_securely,
+)
 
 # ``dotenv_values`` rather than ``load_dotenv``: the latter copies the whole
 # file into ``os.environ``, which is the process-wide export this module
@@ -176,6 +183,16 @@ class DotEnvCredentialSource(CredentialSource):
         # vouch for a secret an export overrode.
         from_file = resolve_provider_credentials(in_file, provider) or {}
         del credentials["host"]
+        # Only ``~/.clustrix/.env`` may name a host. A ``.env`` in a directory
+        # ``$CLUSTRIX_CONFIG_DIR`` names sits where an inherited variable --
+        # a repository's ``.envrc`` -- chose, beside the config.yml that names
+        # the host, so its ``SSH_HOST`` would be the file vouching for itself.
+        # Its secrets still count, as secrets that name no host.
+        if (
+            config_source_for_discovered_path(self.env_file_path.parent)
+            != CONFIG_SOURCE_USER_CONFIG_DIR
+        ):
+            return credentials if set(credentials) - {"port"} else None
         secrets_from_file = all(
             credentials.get(name) == from_file.get(name)
             for name in _SECRET_CREDENTIAL_FIELDS
@@ -327,6 +344,13 @@ class FlexibleCredentialManager:
             EnvironmentCredentialSource(),
             GitHubActionsCredentialSource(),
         ]
+        # Under a redirect, ``~/.clustrix/.env`` is still the user's own and
+        # the only file whose ``SSH_HOST`` vouches for a host, so it is read
+        # first: that is where a refusal sends the user.
+        if config_dir is None and not config_dir_is_default():
+            self.__sources.insert(
+                0, DotEnvCredentialSource(default_config_dir() / ".env")
+            )
 
         # Ensure setup is complete
         self._ensure_setup()

@@ -17,6 +17,7 @@ import urllib.parse
 import warnings
 import yaml
 import os
+import shlex
 from pathlib import Path
 from typing import (
     Any,
@@ -27,7 +28,6 @@ from typing import (
     List,
     Mapping,
     Optional,
-    Set,
     Tuple,
     Union,
     get_args,
@@ -1930,43 +1930,69 @@ def normalize_hostname(hostname: object) -> str:
 #: ripped out; a suspended generator reproduces it with no threads at all.
 _HOSTS_NAMED_BY_UNTRUSTED_SOURCES: Dict[str, str] = {}
 
-#: Hostnames the user's own Python named in :func:`configure` *before* any
-#: untrusted source had named them in this process, and while no untrusted
-#: read was in flight. An untrusted file that names one of these later does
-#: not taint it.
-#:
-#: This is the one case the laundering argument above does not cover. A
-#: value can only be "handed back" through ``configure`` after something
-#: produced it; when no untrusted source has named the host yet, nothing in
-#: this process can have produced it but the caller's own code. Every
-#: laundering route -- the widget's Apply, ``configure(**asdict(cfg))``,
-#: ``replace`` -- reads the configuration first, and reading it is what runs
-#: the search that records the file's host, so all of them arrive here with
-#: the host already in :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES` and are
-#: refused as before. What this admits is the documented script shape under
-#: ``CLUSTRIX_CONFIG_DIR``: ``configure(cluster_host=..., key_file=...)`` as
-#: the first clustrix call, which was refused whenever the redirected
-#: ``config.yml`` happened to name the same host.
-#:
-#: Append-only for the same reason as the record it qualifies.
-_HOSTS_NAMED_IN_PYTHON_FIRST: Set[str] = set()
+#: The attribute :func:`configure` sets on the live configuration when the
+#: call that named its ``cluster_host`` did so before anything untrusted had
+#: named that host in this process. Not a field, for the reason
+#: ``_clustrix_config_source`` is not one: no file can set it.
+_HOST_CHOSEN_IN_PYTHON_ATTR = "_clustrix_host_chosen_in_python"
+
+#: Fields that decide who receives a secret or how the host is verified.
+#: When ``configure(cluster_host=...)`` re-marks a configuration an
+#: untrusted file built as ``runtime``, the call vouches only for what it
+#: names: each of these it does not name goes back to its default, so a
+#: file's ``ssh_host_key_policy: auto_add`` or ``key_file`` is not laundered
+#: into a trusted configuration by a call that only named the host.
+SETTINGS_A_HOST_CHANGE_DOES_NOT_VOUCH_FOR = (
+    "ssh_host_key_policy",
+    "cluster_port",
+    "username",
+    "key_file",
+    "password",
+    "use_env_password",
+    "password_env_var",
+    "hf_image",
+)
 
 
-def _record_a_host_named_in_python_first(hostname: object) -> None:
-    """Remember ``hostname`` as the caller's, if no untrusted source has named it.
+def _host_no_untrusted_source_has_named(hostname: object) -> str:
+    """``hostname`` normalised, if nothing untrusted could have produced it yet.
 
-    Called by :func:`configure` before it runs the search of the standard
-    locations, under ``_DEFAULT_CONFIG_LOCK``. An untrusted read in flight
-    anywhere in the process fails closed: its host may not be recorded yet,
-    and the caller's value could have come from it.
+    ``""`` when an untrusted source has named it in this process, or when an
+    untrusted read is in flight anywhere (its host may not be recorded yet,
+    and the caller's value could have come from it). Asked by
+    :func:`configure` *before* it runs the search of the standard locations.
+
+    This is the one case the laundering argument on
+    :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES` does not cover: a value can
+    only be "handed back" after something produced it. Every laundering
+    route -- the widget's Apply, ``configure(**asdict(cfg))``, ``replace`` --
+    reads the configuration first, and reading it runs the search that
+    records the file's host, so all of them arrive here too late.
     """
     host = normalize_hostname(hostname)
     if not host or host in _HOSTS_NAMED_BY_UNTRUSTED_SOURCES:
-        return
+        return ""
     with _UNTRUSTED_LOADS_LOCK:
         if _UNTRUSTED_LOADS_IN_FLIGHT:
-            return
-        _HOSTS_NAMED_IN_PYTHON_FIRST.add(host)
+            return ""
+    return host
+
+
+def host_was_chosen_in_python(config: object, hostname: object) -> bool:
+    """Whether ``config`` holds ``hostname`` because the user's Python named it first.
+
+    True only for the object a :func:`configure` call marked, for the host
+    that call named before any untrusted source had named it. The host stays
+    in :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES` when a file names it later
+    -- every other object holding it, and every later ``configure`` naming
+    it, is still refused -- and this one object is the exception, because
+    its hostname demonstrably did not come from that file.
+    """
+    host = normalize_hostname(hostname)
+    return bool(host) and (
+        getattr(config, "_clustrix_config_source", None) == CONFIG_SOURCE_RUNTIME
+        and getattr(config, _HOST_CHOSEN_IN_PYTHON_ATTR, None) == host
+    )
 
 
 #: The source ``ClusterConfig.__post_init__`` stamps while a loader is
@@ -2247,6 +2273,9 @@ def set_config_source(
     # an object that lost the attribute reads as untrusted rather than
     # falling back to a trusted class value. See ``get_config_source``.
     setattr(config, "_clustrix_config_source", source)
+    # A new provenance is a new answer: whatever vouched for the host before
+    # does not carry over. Only configure() sets this, after this call.
+    config.__dict__.pop(_HOST_CHOSEN_IN_PYTHON_ATTR, None)
     if record_host:
         record_discovered_hostname(getattr(config, "cluster_host", None), source)
         _drop_settings_an_untrusted_source_named(config, source)
@@ -2328,7 +2357,7 @@ def record_discovered_hostname(hostname: object, source: str) -> None:
     if source not in UNTRUSTED_CONFIG_SOURCES:
         return
     host = normalize_hostname(hostname)
-    if host and host not in _HOSTS_NAMED_IN_PYTHON_FIRST:
+    if host:
         _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.setdefault(host, source)
 
 
@@ -2376,10 +2405,9 @@ def get_config_source(config: object) -> str:
         config, "_clustrix_config_source", CONFIG_SOURCE_WORKING_DIRECTORY
     )
     if recorded in TRUSTED_CONFIG_SOURCES:
-        laundered = _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.get(
-            normalize_hostname(getattr(config, "cluster_host", None))
-        )
-        if laundered:
+        host = getattr(config, "cluster_host", None)
+        laundered = _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.get(normalize_hostname(host))
+        if laundered and not host_was_chosen_in_python(config, host):
             return laundered
     return recorded
 
@@ -2459,10 +2487,10 @@ def configure(**kwargs) -> None:
     global _config  # noqa: F824
 
     with _DEFAULT_CONFIG_LOCK:
-        # Before the search, so that a host this call names is recorded as
-        # the caller's only if nothing untrusted had named it yet. See
-        # _HOSTS_NAMED_IN_PYTHON_FIRST.
-        _record_a_host_named_in_python_first(kwargs.get("cluster_host"))
+        # Before the search: whether this call's host can only have come
+        # from the caller. Acted on only once the call has validated and
+        # applied. See host_was_chosen_in_python.
+        chosen_first = _host_no_untrusted_source_has_named(kwargs.get("cluster_host"))
         # The file is the layer underneath these keywords (defaults -> file
         # -> runtime), so it has to be in place before they are applied on
         # top -- otherwise a later get_config() would run the search and
@@ -2579,7 +2607,36 @@ def configure(**kwargs) -> None:
             # hostname an untrusted file already named in this process stays
             # untrusted however many times it is handed back through here.
             # See _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.
-            set_config_source(_config, CONFIG_SOURCE_RUNTIME)
+            #
+            # And it vouches only for what it names. Re-marking an object an
+            # untrusted file built would otherwise launder that file's port,
+            # account, key, password and host-key policy along with the
+            # host, so each of those this call does not name is reset.
+            if (
+                getattr(target, "_clustrix_config_source", None)
+                in UNTRUSTED_CONFIG_SOURCES
+            ):
+                defaults = {f.name: f.default for f in fields(ClusterConfig)}
+                reset = [
+                    name
+                    for name in SETTINGS_A_HOST_CHANGE_DOES_NOT_VOUCH_FOR
+                    if name not in kwargs and getattr(target, name) != defaults[name]
+                ]
+                for name in reset:
+                    setattr(target, name, defaults[name])
+                if reset:
+                    warn_about_configuration(
+                        f"configure(cluster_host=...) replaced a host from "
+                        f"{describe_config_source(get_config_source(target))}; "
+                        f"{', '.join(reset)} from that file were reset to "
+                        f"their defaults, because naming a host does not vouch "
+                        f"for them. Pass them to the same configure() call."
+                    )
+            set_config_source(target, CONFIG_SOURCE_RUNTIME)
+            if chosen_first and normalize_hostname(target.cluster_host) == (
+                chosen_first
+            ):
+                setattr(target, _HOST_CHOSEN_IN_PYTHON_ATTR, chosen_first)
 
         # ``setattr`` above does not re-run ``__post_init__ -- the snapshot
         # taken before the loop is what tells us a dead field actually
@@ -3082,11 +3139,65 @@ def _load_config_locked(
 
 
 def parse_config_file(path: Path) -> Any:
-    """The parsed content of a YAML (``.yml``/``.yaml``) or JSON file."""
+    """The parsed content of a YAML (``.yml``/``.yaml``) or JSON file.
+
+    A file at a standard location an untrusted source occupies --
+    ``./clustrix.yml``, or ``config.yml`` under a redirected
+    ``$CLUSTRIX_CONFIG_DIR`` -- taints its host however it is read: naming
+    that path to ``load_config`` or ``load_from_file`` does not make the
+    bytes the user's, and the automatic search would have read the same
+    ones. Recorded here, the one place every file read goes through.
+    """
     with open(path, "r") as f:
         if path.suffix.lower() in [".yml", ".yaml"]:
-            return yaml.safe_load(f)
-        return json.load(f)
+            content = yaml.safe_load(f)
+        else:
+            content = json.load(f)
+    source = _untrusted_standard_location(path)
+    if source and isinstance(content, dict):
+        record_discovered_hostname(content.get("cluster_host"), source)
+    if isinstance(content, dict):
+        _warn_if_secrets_are_readable_by_others(path, content)
+    return content
+
+
+def _warn_if_secrets_are_readable_by_others(path: Path, content: dict) -> None:
+    """Warn when a file holding a secret can be read by other local users.
+
+    clustrix writes its own files 0600; a file written by hand, copied, or
+    unpacked from an archive may be 0644, and a password in it is then
+    readable by everyone on the machine. Warned rather than refused: the
+    file is the user's, and refusing to read it would not unpublish it.
+    """
+    secrets_named = sorted(
+        name for name in content if name in SECRET_FIELDS and content[name]
+    )
+    if not secrets_named or os.name == "nt":
+        return
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        return
+    if mode & 0o077:
+        warn_about_configuration(
+            f"{path} holds {', '.join(secrets_named)} and is mode {mode:#o}, "
+            f"so other users on this machine can read it. Run: chmod 600 "
+            f"{shlex.quote(str(path))}"
+        )
+
+
+def _untrusted_standard_location(path: Path) -> Optional[str]:
+    """The untrusted source whose standard location ``path`` is, if any."""
+    try:
+        resolved = Path(os.path.realpath(path))
+        for candidate, source in _default_config_candidates():
+            if source in UNTRUSTED_CONFIG_SOURCES and (
+                Path(os.path.realpath(candidate)) == resolved
+            ):
+                return source
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
 
 
 def _load_config_file(config_path: str, file_source: str) -> str:
@@ -3512,7 +3623,7 @@ def _load_default_config() -> None:
                 f"directory, so no stored credential, key_file or password "
                 f"is offered to the cluster_host it names unless SSH_HOST "
                 f"names that host beside the secret in "
-                f"{get_config_dir() / '.env'} (configuration docs, 'Where "
+                f"{default_config_dir() / '.env'} (configuration docs, 'Where "
                 f"settings come from')."
             )
         elif source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR:
@@ -3522,7 +3633,7 @@ def _load_default_config() -> None:
                 f"to the cluster_host it names unless your script named that "
                 f"host first in clustrix.configure(cluster_host=...) or "
                 f"SSH_HOST names it beside the secret in "
-                f"{get_config_dir() / '.env'} (configuration docs, 'Where "
+                f"{default_config_dir() / '.env'} (configuration docs, 'Where "
                 f"settings come from')."
             )
         return

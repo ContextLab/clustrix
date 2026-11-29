@@ -76,3 +76,41 @@ def test_dropped_settings_are_named_with_a_place_that_can_set_them(
     assert str(redirected / "config.yml") not in dropped[0]
     # Said without a line of clustrix's own source under it.
     assert all(w.filename == "clustrix" and w.lineno == 0 for w in raised)
+
+
+def _load_warnings():
+    with warnings.catch_warnings(record=True) as raised:
+        warnings.simplefilter("always")
+        config_module._load_default_config()
+    return [str(w.message) for w in raised]
+
+
+def test_a_readable_file_holding_a_password_is_warned_about(tmp_path, monkeypatch):
+    """RED before the fix: a 0644 config.yml with a password said nothing."""
+    monkeypatch.chdir(tmp_path)
+    personal = default_config_dir() / "config.yml"
+    personal.write_text(
+        "cluster_type: ssh\ncluster_host: mine.example.edu\npassword: hunter2-x\n"
+    )
+    personal.chmod(0o644)
+
+    texts = _load_warnings()
+    print("\n".join(texts))
+    readable = [t for t in texts if "other users on this machine can read it" in t]
+    assert readable, texts
+    assert "password" in readable[0] and "hunter2" not in readable[0]
+    assert f"chmod 600 {personal}" in readable[0]
+
+
+def test_a_private_file_or_one_without_secrets_is_not(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    personal = default_config_dir() / "config.yml"
+    personal.write_text(
+        "cluster_type: ssh\ncluster_host: mine.example.edu\npassword: hunter2-x\n"
+    )
+    personal.chmod(0o600)
+    assert not [t for t in _load_warnings() if "can read it" in t]
+
+    personal.write_text("cluster_type: ssh\ncluster_host: mine.example.edu\n")
+    personal.chmod(0o644)
+    assert not [t for t in _load_warnings() if "can read it" in t]

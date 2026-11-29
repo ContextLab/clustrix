@@ -393,6 +393,11 @@ def test_no_credential_is_offered_to_a_host_a_url_named(served):
         print(attempt, "->", release.refusal)
         assert release.key_path is None and release.password is None
         assert release.refusal and "url" in release.refusal
+        # Said as what it is. The refusal used to explain every untrusted
+        # source as "chosen by where the process runs", which is the
+        # working-directory case and not true of a URL.
+        assert "fetched from a URL" in release.refusal
+        assert "where the process runs" not in release.refusal
         configure(cluster_host="url-named.example.invalid")
 
 
