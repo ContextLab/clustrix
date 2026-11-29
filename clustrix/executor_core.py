@@ -37,6 +37,22 @@ from .utils import (
 logger = logging.getLogger(__name__)
 
 
+def terminal_safe(text: str) -> str:
+    """``text`` with every non-printable character but newline and tab escaped.
+
+    For text from the remote side shown in a terminal or log: an escape
+    sequence in it would otherwise be acted on there.
+    """
+    return "".join(
+        (
+            ch
+            if ch.isprintable() or ch in "\n\t"
+            else ch.encode("unicode_escape").decode("ascii")
+        )
+        for ch in text
+    )
+
+
 #: The wait before the first status poll, and how fast later waits grow
 #: towards ``ClusterConfig.job_poll_interval``, which is their ceiling.
 FIRST_POLL_SECONDS = 1.0
@@ -336,37 +352,52 @@ class ClusterExecutor:
         if record is not None:
             record.save(state=DELIVERED)
         if self.config.cleanup_on_success and job_id not in self.kept:
-            # One command: name what the job itself wrote there, then remove
-            # it all. Files a job wrote beside its result -- checkpoints,
-            # plots -- used to go without a word. Links are staged inputs.
-            quoted = shlex.quote(remote_dir)
+            self._warn_of_files_written(job_id, remote_dir)
+            self.connection_manager.execute_remote_command(
+                f"rm -rf {shlex.quote(remote_dir)}"
+            )
+
+    def _warn_of_files_written(self, job_id: str, remote_dir: str) -> None:
+        """Name what a job wrote in the directory cleanup is about to remove.
+
+        Files a job wrote beside its result -- checkpoints, plots -- used to
+        go without a word. Best effort, and its own command: nothing it reads
+        can stand between the caller and a result already verified. Links
+        are staged inputs; the names are the remote side's, so they are
+        shown escaped (``repr``).
+        """
+        try:
             stdout, _ = self.connection_manager.execute_remote_command(
-                f"cd {quoted} && for f in * .[!.]*; do "
-                '[ -e "$f" ] && [ ! -L "$f" ] && printf "%s\\n" "$f"; done; '
-                f"cd / && rm -rf {quoted}"
+                f"cd {shlex.quote(remote_dir)} && for f in * .[!.]*; do "
+                '[ -e "$f" ] && [ ! -L "$f" ] && printf "%s\\n" "$f"; done',
+                errors="backslashreplace",
             )
             written = sorted(
                 name
                 for name in stdout.splitlines()
                 if name and not is_reserved_job_directory_name(name)
             )
-            if written:
-                shown = ", ".join(written[:10]) + (
-                    f" and {len(written) - 10} more" if len(written) > 10 else ""
-                )
-                logger.warning(
-                    "Job %s wrote %s in its directory %s, which has now been "
-                    "removed (cleanup_on_success). Only the return value comes "
-                    "back. To keep such files, configure(cleanup_on_success="
-                    "False), or have the function write them to an absolute "
-                    "path outside its job directory.",
-                    job_id,
-                    shown,
-                    remote_dir,
-                )
+        except Exception as error:  # noqa: BLE001 - only a courtesy
+            logger.debug("Could not list %s: %s", remote_dir, error)
+            return
+        if written:
+            shown = ", ".join(repr(name) for name in written[:10]) + (
+                f" and {len(written) - 10} more" if len(written) > 10 else ""
+            )
+            logger.warning(
+                "Job %s wrote %s in its directory %s, which is being "
+                "removed (cleanup_on_success). Only the return value comes "
+                "back. To keep such files, configure(cleanup_on_success="
+                "False), or have the function write them to an absolute "
+                "path outside its job directory.",
+                job_id,
+                shown,
+                remote_dir,
+            )
 
     #: How much of what a failed job printed is shown with its exception.
     PRINTED_TAIL_LINES = 20
+    PRINTED_TAIL_BYTES = 16384
 
     def _printed_tail(self, job_id: str, remote_dir: str) -> Optional[str]:
         """The last lines a job printed, said with where the rest is.
@@ -382,9 +413,11 @@ class ClusterExecutor:
         )
         path = f"{remote_dir}/{name}"
         try:
+            # Bounded in bytes on the far side: one huge line is still 16 kB.
             stdout, _ = self.connection_manager.execute_remote_command(
-                f"tail -n {self.PRINTED_TAIL_LINES} {shlex.quote(path)} "
-                "2>/dev/null || true"
+                f"tail -c {self.PRINTED_TAIL_BYTES} -- {shlex.quote(path)} "
+                f"2>/dev/null | tail -n {self.PRINTED_TAIL_LINES}",
+                errors="replace",
             )
         except Exception as error:  # noqa: BLE001 - the exception matters more
             logger.debug("Could not read %s: %s", path, error)
@@ -393,7 +426,7 @@ class ClusterExecutor:
             return None
         return (
             f"The last lines job {job_id} printed (all of it is in {path}):\n"
-            + stdout.rstrip()
+            + terminal_safe(stdout.rstrip())
         )
 
     def _verify_result_signature(
@@ -522,9 +555,9 @@ class ClusterExecutor:
             if deadline is not None and time.monotonic() >= deadline:
                 # The job is left alone deliberately: it may still be
                 # queued, and cancelling someone's allocation because the
-                # client got bored is not this function's decision. The
-                # remote directory is named so the result can be collected
-                # by hand.
+                # client got bored is not this function's decision. Its
+                # record (#183) is left submitted, so the result can be
+                # collected later with clustrix.resume.
                 #
                 # "unknown" has to read differently from every other status
                 # here, or moving the unmeasurable case off "running" bought
@@ -544,13 +577,22 @@ class ClusterExecutor:
                     )
                 else:
                     diagnosis = ""
+                record = self.records.get(job_id)
+                later = (
+                    f" `clustrix status {record.key}` shows it; once it has "
+                    f"finished, clustrix.resume({record.key!r}) or an "
+                    "identical call collects its result, and `clustrix "
+                    "cancel KEY` stops it."
+                    if record is not None
+                    else ""
+                )
                 raise TimeoutError(
                     f"Job {job_id} did not finish within "
                     f"{timeout}s (config.job_wait_timeout). Its last known "
                     f"status was {status!r}.{diagnosis} The job has NOT been "
                     f"cancelled; its files are at {remote_dir} on the "
-                    f"cluster. Raise job_wait_timeout, or set it to None to "
-                    f"wait indefinitely."
+                    f"cluster.{later} Raise job_wait_timeout, or set it to "
+                    f"None to wait indefinitely."
                 )
 
             # Wait before next poll

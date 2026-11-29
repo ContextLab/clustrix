@@ -554,8 +554,9 @@ def _sigterm_stops_the_call() -> Iterator[None]:
 
     A second SIGTERM during the clean-up ends the process at once.
     **SIGKILL cannot be caught**: after ``kill -9``, or a crash of the
-    interpreter, the jobs are still on the cluster and have to be cancelled
-    by hand (``scancel``, or ``kill`` on an ssh host).
+    interpreter, the jobs are still on the cluster: ``clustrix jobs`` lists
+    their records, ``clustrix cancel KEY`` stops them, and an identical call
+    or ``clustrix.resume(KEY)`` collects their results instead.
     """
     if (
         threading.current_thread() is not threading.main_thread()
@@ -1005,7 +1006,7 @@ def _run_split_remotely(
             # A job outlasted job_wait_timeout. As for a single job, nothing
             # is cancelled for that (``ClusterExecutor.wait_for_result``):
             # it may only be queued, and every job of the loop is left to
-            # finish, its result there to be collected by hand.
+            # finish; an identical call takes the results back (#183).
             raise
         except BaseException:
             # One chunk failed, or the caller interrupted. Every job whose

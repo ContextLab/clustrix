@@ -422,6 +422,10 @@ def test_a_result_too_large_is_collected_by_resume_under_a_larger_limit(
 def writes_a_checkpoint(n):
     with open("checkpoint.txt", "w") as f:
         f.write(str(n))
+    # A name that is not UTF-8 (Linux allows it). Listing it in the same
+    # command as the removal used to be able to raise between the verified
+    # result and the caller.
+    open(b"bad\xffname", "w").close()
     print("saved checkpoint", n)
     return n
 
@@ -457,7 +461,9 @@ def test_outputs_and_printed_lines_are_not_lost_silently(kind, host_facts, caplo
         ]
         print(warned)
         assert len(warned) == 1
-        assert "wrote checkpoint.txt in its directory" in warned[0]
+        assert "'checkpoint.txt'" in warned[0] and "in its directory" in warned[0]
+        # Decoded with backslashreplace, then shown with repr().
+        assert repr("bad\\xffname") in warned[0]
         # Only that file: clustrix's own files are not named.
         assert "result.pkl" not in warned[0] and "job.sh" not in warned[0]
 
