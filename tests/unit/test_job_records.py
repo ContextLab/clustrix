@@ -20,6 +20,7 @@ import pytest
 
 from clustrix import job_records
 from clustrix.config import ClusterConfig
+from tests.markers import requires_posix_modes
 
 SCRIPT = textwrap.dedent("""
     import sys
@@ -129,7 +130,22 @@ def _record_on_disk(key, config):
 SLURM = dict(cluster_type="slurm", cluster_host="h", username="u")
 
 
-def test_record_is_0600_holds_what_resume_needs():
+@requires_posix_modes
+def test_record_and_secret_are_0600_in_a_0700_directory():
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    secret = job_records.records_dir() / ".secret"
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    path = job_records.record_path(key)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    record.submitted("4242")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_record_holds_what_resume_needs():
     # conftest points CLUSTRIX_CONFIG_DIR at $HOME/.clustrix, the default.
     config = ClusterConfig(**SLURM)
     key = _key(_plain)
@@ -137,14 +153,15 @@ def test_record_is_0600_holds_what_resume_needs():
     record.staged("/remote/job_1_0123abcd", "k" * 64)
     path = job_records.record_path(key)
     assert path == Path.home() / ".clustrix" / "jobs" / f"{key}.json"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     data = json.loads(path.read_text())
     assert data["state"] == "staged" and data["job_id"] is None
     record.submitted("4242")
     data = json.loads(path.read_text())
     print(json.dumps({k: v for k, v in data.items() if k != "result_key"}))
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    # What every platform guarantees: a regular file, written whole, that
+    # passes the checks this platform can make (on Windows, what it is).
+    assert stat.S_ISREG(os.lstat(path).st_mode)
+    assert not job_records._not_private(os.lstat(path), False, job_records.POSIX_MODES)
     assert data["backend"] == "slurm"
     assert data["target"]["cluster_host"] == "h"
     assert data["job_id"] == "4242"
@@ -179,7 +196,8 @@ def test_a_record_for_another_target_or_key_is_refused():
     assert job_records.JobRecord.load(key, config) is None
 
 
-def test_a_record_others_could_have_written_is_refused(tmp_path):
+@requires_posix_modes
+def test_a_record_others_could_have_written_is_refused():
     config = ClusterConfig(**SLURM)
     key = _key(_plain)
     path = _record_on_disk(key, config)
@@ -192,14 +210,83 @@ def test_a_record_others_could_have_written_is_refused(tmp_path):
     path.parent.chmod(0o770)
     assert job_records.JobRecord.load(key, config) is None
     path.parent.chmod(0o700)
+    assert job_records.JobRecord.load(key, config) is not None
 
-    # A symlink in the record's place is not followed.
+
+def test_a_symlink_or_directory_in_a_record_s_place_is_not_followed(tmp_path):
+    """On every platform: on Windows, which has no ``O_NOFOLLOW``, it is
+    refused as ``os.lstat`` sees it."""
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    path = _record_on_disk(key, config)
     target = tmp_path / "elsewhere.json"
     target.write_text(path.read_text())
     target.chmod(0o600)
     path.unlink()
     path.symlink_to(target)
     assert job_records.JobRecord.load(key, config) is None
+    assert job_records.list_records() == []
+    path.unlink()
+    path.mkdir()
+    assert job_records.JobRecord.load(key, config) is None
+    path.rmdir()
+    # The secret too: a call key is never made with a secret read elsewhere
+    # (the call is then unkeyable, so it runs without a record).
+    secret = job_records.records_dir() / ".secret"
+    secret.unlink()
+    secret.symlink_to(target)
+    with pytest.raises(job_records.Unkeyable, match="it must be a regular file"):
+        _key(_plain)
+
+
+def test_without_posix_modes_only_what_a_file_is_is_checked(tmp_path):
+    """The Windows branch of the one platform decision, run here for real.
+
+    Windows has no owner or mode to check (``POSIX_MODES``), so a file
+    whose bits would be refused on POSIX passes; a symlink, or a directory
+    where a file belongs (and the reverse), is refused all the same."""
+    loose = tmp_path / "loose"
+    loose.write_text("x")
+    loose.chmod(0o646)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    folder.chmod(0o777)
+    link = tmp_path / "link"
+    link.symlink_to(loose)
+    check = job_records._not_private
+    assert check(os.lstat(loose), False, False) == ""
+    assert check(os.lstat(folder), True, False) == ""
+    assert check(os.lstat(link), False, False) == "must be a regular file"
+    assert check(os.lstat(folder), False, False) == "must be a regular file"
+    assert check(os.lstat(loose), True, False) == "must be a directory"
+    folder.chmod(0o700)
+
+
+@requires_posix_modes
+def test_with_posix_modes_owner_and_bits_are_checked_too(tmp_path):
+    """The POSIX branch of the same decision, on the same kinds of file."""
+    loose = tmp_path / "loose"
+    loose.write_text("x")
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(loose)
+    check = job_records._not_private
+    for mode in (0o640, 0o604, 0o610):
+        loose.chmod(mode)
+        assert "owned by you with mode 0600" in check(os.lstat(loose), False, True)
+    loose.chmod(0o600)
+    assert check(os.lstat(loose), False, True) == ""
+    for mode in (0o770, 0o702):
+        folder.chmod(mode)
+        assert "nobody else can write to" in check(os.lstat(folder), True, True)
+    folder.chmod(0o750)
+    assert check(os.lstat(folder), True, True) == ""
+    assert check(os.lstat(link), False, True) != ""
+    assert check(os.lstat(folder), False, True) != ""
+    # Owned by someone else: the superuser's root directory.
+    if os.getuid() != 0:
+        assert "owned by you" in check(os.lstat("/"), True, True)
 
 
 def test_no_records_in_a_redirected_config_dir(tmp_path, monkeypatch):
@@ -799,7 +886,8 @@ def test_a_secret_enters_the_key_only_as_a_keyed_digest():
         _plain, (1,), {}, config=config, job_config={}, requirements={}
     )
     secret = job_records.records_dir() / ".secret"
-    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+    # Its mode: test_record_and_secret_are_0600_in_a_0700_directory.
+    assert stat.S_ISREG(os.lstat(secret).st_mode)
     assert (
         job_records.call_key(
             _plain, (1,), {}, config=config, job_config={}, requirements={}

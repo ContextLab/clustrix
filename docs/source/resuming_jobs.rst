@@ -207,6 +207,16 @@ A record holds the key that authenticates the job's result, so:
 The record also names the host, user, job id and remote directory of the
 job.
 
+**On Windows** the mode and ownership checks above are not made, by the same
+rule clustrix applies to its configuration and credential files
+(:doc:`limitations`): NTFS decides access with ACLs, which a file's mode does
+not show, and clustrix sets no ACL. A record and ``.secret`` therefore inherit
+the ACL of ``%USERPROFILE%\.clustrix\jobs``. What is still checked there: the
+jobs directory is a directory, and a record or ``.secret`` is a regular file,
+not a symlink, as ``os.lstat`` sees it (Windows has no ``O_NOFOLLOW``, so a
+symlink swapped in between that check and the open is followed). Restrict the
+directory as :doc:`limitations` describes if other accounts can reach it.
+
 What is not covered
 -------------------
 

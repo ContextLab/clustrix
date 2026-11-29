@@ -360,6 +360,9 @@ On Linux and macOS, files that can hold credentials are created with mode
   ``clustrix.config.save_config`` (with ``include_secrets=True`` this file
   contains plaintext credentials);
 * ``~/.clustrix/.env``, the credential template and store;
+* the job records in ``~/.clustrix/jobs/``, each holding the key that
+  authenticates its job's result, and the ``.secret`` call keys are made
+  with (:doc:`resuming_jobs`);
 * the SSH keys and ``~/.ssh/config`` entries clustrix generates.
 
 **On Windows none of these files are restricted.** POSIX permission bits are a

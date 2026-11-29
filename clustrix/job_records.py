@@ -147,13 +147,54 @@ def owner_state(data: Dict[str, Any]) -> str:
         return "gone"
     if pid == os.getpid():
         return "this process" if data.get("key") in _CLAIMED else "gone"
+    return "live" if _process_is_running(pid) else "gone"
+
+
+def _process_is_running(pid: int) -> bool:
+    """Whether process ``pid`` on this host has not exited.
+
+    POSIX: signal 0, which checks without delivering anything; a process
+    of another user (``PermissionError``) is running. Windows has no
+    signal 0 -- ``os.kill(pid, 0)`` there sends CTRL_C_EVENT to the
+    process group ``pid`` -- so the process is opened for query and its
+    exit code read: running while it is ``STILL_ACTIVE``, and running if
+    it exists but cannot be opened (access denied), as on POSIX.
+    """
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = (
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        process_query_limited_information, still_active, access_denied = (
+            0x1000,
+            259,
+            5,
+        )
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == access_denied
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return "gone"
+        return False
     except PermissionError:
-        return "live"
-    return "live"
+        return True
+    return True
 
 
 def owner_name(data: Dict[str, Any]) -> str:
@@ -821,26 +862,61 @@ def _read_private_json(path: Path) -> Any:
     return json.loads(_read_private_text(path))
 
 
-def _read_private_text(path: Path) -> str:
-    """``path``'s text if it and its directory are this user's alone."""
-    uid = os.getuid()
-    folder = os.lstat(path.parent)
-    if (
-        not stat.S_ISDIR(folder.st_mode)
-        or folder.st_uid != uid
-        or folder.st_mode & 0o022
-    ):
-        raise PermissionError(
-            f"{path.parent} must be a directory owned by you that nobody else "
-            "can write to"
+#: Whether a file's mode and owner say who else can reach it. On Windows
+#: they do not: access is decided by ACLs, ``st_mode`` reports every
+#: directory as 0o777, ``st_uid`` is 0 and there is no ``os.getuid``. The
+#: same rule as for configuration and credential files
+#: (``config.write_text_securely``, ``profile_manager._warn_if_too_wide``,
+#: docs/source/limitations.rst): there a record inherits its directory's
+#: ACL, and only what a file *is* is checked, not who owns it.
+POSIX_MODES = os.name != "nt"
+
+
+def _not_private(info: os.stat_result, is_dir: bool, posix_modes: bool) -> str:
+    """What is wrong with a records directory or file ``info``, or ``""``.
+
+    Always: a directory must be a directory and a file a regular file (a
+    symlink is neither, as ``os.lstat`` reports it). With ``posix_modes``
+    (:data:`POSIX_MODES`), also owned by this user, the directory writable
+    by nobody else and the file with no group or other permissions.
+    """
+    kind, right_kind, too_wide, mode = (
+        (
+            "a directory",
+            stat.S_ISDIR(info.st_mode),
+            0o022,
+            "that nobody else can write to",
         )
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        if is_dir
+        else ("a regular file", stat.S_ISREG(info.st_mode), 0o077, "with mode 0600")
+    )
+    if not posix_modes:
+        return "" if right_kind else f"must be {kind}"
+    if right_kind and info.st_uid == os.getuid() and not info.st_mode & too_wide:
+        return ""
+    return f"must be {kind} owned by you {mode}"
+
+
+def _read_private_text(path: Path) -> str:
+    """``path``'s text if it and its directory are this user's alone.
+
+    Never through a symlink: refused as ``os.lstat`` sees it, and on POSIX
+    also by ``O_NOFOLLOW`` at the open itself. Windows has no
+    ``O_NOFOLLOW``, so there a symlink swapped in between the two calls is
+    followed -- by whoever can write the records directory, which on
+    Windows is whoever its ACL lets (:data:`POSIX_MODES`).
+    """
+    problem = _not_private(os.lstat(path.parent), True, POSIX_MODES)
+    if problem:
+        raise PermissionError(f"{path.parent} {problem}")
+    problem = _not_private(os.lstat(path), False, POSIX_MODES)
+    if problem:
+        raise PermissionError(f"it {problem}")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))  # not on Windows
     with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
-            raise PermissionError(
-                "it must be a regular file owned by you with mode 0600"
-            )
+        problem = _not_private(os.fstat(handle.fileno()), False, POSIX_MODES)
+        if problem:
+            raise PermissionError(f"it {problem}")
         return handle.read().decode()
 
 
