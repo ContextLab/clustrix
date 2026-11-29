@@ -53,6 +53,12 @@ def condense_error_log(text: str) -> List[str]:
 
     Returns at most :data:`ERROR_LOG_TAIL_LINES` lines, the last ones.
     """
+
+    def capped(line: str) -> str:
+        if len(line) <= ERROR_LOG_LINE_WIDTH:
+            return line
+        return line[:ERROR_LOG_LINE_WIDTH] + " ..."
+
     lines = text.rstrip().splitlines()
     kept: List[str] = []
     index = 0
@@ -64,21 +70,19 @@ def condense_error_log(text: str) -> List[str]:
             except ValueError:
                 end = -1
             if end > 0:
+                # The echo's first line is capped, not the fold after it:
+                # bash's report starts with the script's path and the
+                # interpreter's, which in a deep work directory alone pass
+                # the width, and cutting after them hid what was folded.
                 kept.append(
-                    f'{line.rstrip()}<the job program, {end - index - 1} lines>"'
+                    f"{capped(line.rstrip())}<the job program, "
+                    f'{end - index - 1} lines>"'
                 )
                 index = end + 1
                 continue
-        kept.append(line)
+        kept.append(capped(line))
         index += 1
-    return [
-        (
-            line
-            if len(line) <= ERROR_LOG_LINE_WIDTH
-            else line[:ERROR_LOG_LINE_WIDTH] + " ..."
-        )
-        for line in kept[-ERROR_LOG_TAIL_LINES:]
-    ]
+    return kept[-ERROR_LOG_TAIL_LINES:]
 
 
 class JobFailedError(RuntimeError):

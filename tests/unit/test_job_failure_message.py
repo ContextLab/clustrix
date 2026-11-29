@@ -25,6 +25,11 @@ PROGRAM_LINES = 60
 @pytest.fixture(scope="module")
 def killed_job_log(tmp_path_factory):
     """stderr of a bash script whose multi-line ``python -c`` child is killed."""
+    return killed_job_stderr(tmp_path_factory.mktemp("job"))
+
+
+def killed_job_stderr(directory):
+    """Run such a script from ``directory``; bash's report names its path."""
     if shutil.which("bash") is None:
         pytest.skip("needs bash, which is what a job script is run by")
     if sys.platform == "win32":
@@ -32,7 +37,7 @@ def killed_job_log(tmp_path_factory):
         # launcher, which exits 1 where no distribution is installed.
         pytest.skip("a job script runs under bash on a POSIX host, not WSL")
     filler = "\n".join(f"filler_{n} = {n}" for n in range(PROGRAM_LINES))
-    script = tmp_path_factory.mktemp("job") / "job.sh"
+    script = directory / "job.sh"
     script.write_text(
         "#!/bin/bash\n"
         "echo 'starting the long part' >&2\n"
@@ -67,6 +72,31 @@ def test_the_echoed_program_is_folded_into_the_line_that_reports_the_kill(
     assert len(condensed) == 2
     assert "Killed" in condensed[1]
     assert condensed[1].endswith(f'-c "<the job program, {PROGRAM_LINES + 2} lines>"')
+    assert "filler_" not in "\n".join(condensed)
+
+
+def test_the_fold_survives_a_job_directory_deep_enough_to_pass_the_width(
+    tmp_path,
+):
+    """Under ``pytest -n 8`` the temporary path grew by ``popen-gw2/`` and
+    bash's report -- script path, pid, interpreter path -- passed the width
+    before the fold, which the cut then removed. A long remote work
+    directory does the same on a real host."""
+    deep = tmp_path / ("work_directory_" * 4)
+    deep.mkdir()
+    log = killed_job_stderr(deep)
+    echo = next(line for line in log.splitlines() if line.endswith('-c "'))
+    assert len(echo) > ERROR_LOG_LINE_WIDTH, "the premise: the echo is too wide"
+
+    condensed = condense_error_log(log)
+    print("\n".join(condensed))
+
+    assert len(condensed) == 2
+    assert "Killed" in condensed[1]
+    assert condensed[1].endswith(f' ...<the job program, {PROGRAM_LINES + 2} lines>"')
+    assert len(condensed[1]) <= ERROR_LOG_LINE_WIDTH + len(
+        f' ...<the job program, {PROGRAM_LINES + 2} lines>"'
+    )
     assert "filler_" not in "\n".join(condensed)
 
 
