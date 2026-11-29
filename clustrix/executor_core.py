@@ -27,7 +27,9 @@ from .job_records import (
     is_generated_job_dir,
 )
 from .utils import (
+    JOB_STDOUT_NAME,
     ResultTooLargeError,
+    is_reserved_job_directory_name,
     loads_remote_payload,
     verify_signed_payload,
 )
@@ -334,9 +336,65 @@ class ClusterExecutor:
         if record is not None:
             record.save(state=DELIVERED)
         if self.config.cleanup_on_success and job_id not in self.kept:
-            self.connection_manager.execute_remote_command(
-                f"rm -rf {shlex.quote(remote_dir)}"
+            # One command: name what the job itself wrote there, then remove
+            # it all. Files a job wrote beside its result -- checkpoints,
+            # plots -- used to go without a word. Links are staged inputs.
+            quoted = shlex.quote(remote_dir)
+            stdout, _ = self.connection_manager.execute_remote_command(
+                f"cd {quoted} && for f in * .[!.]*; do "
+                '[ -e "$f" ] && [ ! -L "$f" ] && printf "%s\\n" "$f"; done; '
+                f"cd / && rm -rf {quoted}"
             )
+            written = sorted(
+                name
+                for name in stdout.splitlines()
+                if name and not is_reserved_job_directory_name(name)
+            )
+            if written:
+                shown = ", ".join(written[:10]) + (
+                    f" and {len(written) - 10} more" if len(written) > 10 else ""
+                )
+                logger.warning(
+                    "Job %s wrote %s in its directory %s, which has now been "
+                    "removed (cleanup_on_success). Only the return value comes "
+                    "back. To keep such files, configure(cleanup_on_success="
+                    "False), or have the function write them to an absolute "
+                    "path outside its job directory.",
+                    job_id,
+                    shown,
+                    remote_dir,
+                )
+
+    #: How much of what a failed job printed is shown with its exception.
+    PRINTED_TAIL_LINES = 20
+
+    def _printed_tail(self, job_id: str, remote_dir: str) -> Optional[str]:
+        """The last lines a job printed, said with where the rest is.
+
+        Its standard output is ``slurm-<job id>.out`` on SLURM and
+        ``job.out`` on an ssh host, in the job directory, which a failed job
+        keeps. Text only: nothing in it is loaded.
+        """
+        name = (
+            f"slurm-{job_id}.out"
+            if self.config.cluster_type == "slurm"
+            else JOB_STDOUT_NAME
+        )
+        path = f"{remote_dir}/{name}"
+        try:
+            stdout, _ = self.connection_manager.execute_remote_command(
+                f"tail -n {self.PRINTED_TAIL_LINES} {shlex.quote(path)} "
+                "2>/dev/null || true"
+            )
+        except Exception as error:  # noqa: BLE001 - the exception matters more
+            logger.debug("Could not read %s: %s", path, error)
+            return None
+        if not stdout.strip():
+            return None
+        return (
+            f"The last lines job {job_id} printed (all of it is in {path}):\n"
+            + stdout.rstrip()
+        )
 
     def _verify_result_signature(
         self, job_id: str, remote_dir: str, payload: bytes
@@ -448,6 +506,9 @@ class ClusterExecutor:
                 )
 
                 if original_exception:
+                    printed = self._printed_tail(job_id, remote_dir)
+                    if printed and hasattr(original_exception, "add_note"):
+                        original_exception.add_note(printed)  # Python 3.11+
                     # Re-raise the original exception
                     raise original_exception
                 else:

@@ -417,3 +417,57 @@ def test_a_result_too_large_is_collected_by_resume_under_a_larger_limit(
         assert clustrix.jobs()[0]["state"] == "delivered"
     finally:
         _remote(f"rm -rf ~/{work}")
+
+
+def writes_a_checkpoint(n):
+    with open("checkpoint.txt", "w") as f:
+        f.write(str(n))
+    print("saved checkpoint", n)
+    return n
+
+
+def prints_then_fails(n):
+    print("epoch", n, "loss 0.5")
+    raise ValueError("diverged")
+
+
+@pytest.mark.parametrize("kind", ["slurm", "ssh"])
+def test_outputs_and_printed_lines_are_not_lost_silently(kind, host_facts, caplog):
+    """A file the job wrote is named before cleanup removes it; a failed
+    job's exception carries what it printed and where the rest is."""
+    import logging
+
+    from clustrix import cluster, configure
+    from tests.real_world.test_job_status_real import _target
+
+    if kind == "slurm" and not host_facts["slurm"]:
+        pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
+    work = f"clustrix-outputs-{uuid.uuid4().hex[:10]}"
+    configure(**_target(kind, work))
+    try:
+        with caplog.at_level(logging.WARNING, logger="clustrix"):
+            assert (
+                cluster(parallel=False, cores=1, memory="200MB")(writes_a_checkpoint)(7)
+                == 7
+            )
+        warned = [
+            r.getMessage()
+            for r in caplog.records
+            if "cleanup_on_success" in r.getMessage()
+        ]
+        print(warned)
+        assert len(warned) == 1
+        assert "wrote checkpoint.txt in its directory" in warned[0]
+        # Only that file: clustrix's own files are not named.
+        assert "result.pkl" not in warned[0] and "job.sh" not in warned[0]
+
+        with pytest.raises(ValueError, match="diverged") as raised:
+            cluster(parallel=False, cores=1, memory="200MB")(prints_then_fails)(3)
+        notes = "\n".join(getattr(raised.value, "__notes__", []))
+        print(notes)
+        if sys.version_info >= (3, 11):
+            assert "epoch 3 loss 0.5" in notes
+            expected = "slurm-" if kind == "slurm" else "job.out"
+            assert "all of it is in" in notes and expected in notes
+    finally:
+        _remote(f"rm -rf ~/{work}")
