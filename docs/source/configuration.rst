@@ -147,12 +147,13 @@ another is tracked in
    directory, checks its identity again on the open descriptor, and opens
    the file beneath it without following a symlink, so renaming the
    directory or the file between the check and the read cannot put other
-   bytes in their place. A file in or beneath ``~/.clustrix``, a listed
-   directory or the configuration directory is trusted that way or not at
-   all: one you name in a call deeper beneath it is read from the
-   directory's descriptor one component at a time, never following a
-   symlink, and if the directory is not the one listed at that moment even
-   a file you name is untrusted (``redirected-config-dir``). Spellings are
+   bytes in their place. Only a file directly in ``~/.clustrix`` or a
+   listed directory, or in the real (not symlinked) ``profiles/`` directly
+   in one, is trusted for where it is. Any other file in or beneath one of
+   them, or beneath the configuration directory -- a subdirectory, a
+   symlinked ``profiles/``, a listed directory that has been replaced (even
+   inside another listed one) -- is untrusted (``redirected-config-dir``),
+   even when you name it in a call. Spellings are
    compared by identity and also casefolded and Unicode-normalised, so a
    path that does not exist yet, or one spelled in another case, is not
    let through. A listed entry counts as a configuration directory for the

@@ -262,29 +262,64 @@ def test_an_unchanged_trusted_directory_reads_as_before(tmp_path):
     assert store.origin.trusted and store.shape == "profiles"
 
 
-def test_a_named_file_beneath_the_config_dir_is_read_through_its_root(
-    tmp_path, monkeypatch
-):
-    """A file deeper beneath a listed ``$CLUSTRIX_CONFIG_DIR``, named by the
-    caller, is trusted, but read from the root's descriptor one component
-    at a time without following a symlink: a component turned into a
-    symlink to other bytes after the judgment is refused. Before, the file
-    had no anchor and was opened by its path."""
+def _untrusted_without_anchor(path: Path) -> None:
+    origin = config_module.classify(path, found=False)
+    assert origin.anchor is None, origin
+    assert origin.source == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR, origin
+    assert origin.in_config_dir, origin
+    assert not config_module.read_settings(
+        path, found=False, report=False
+    ).origin.trusted
+
+
+def test_a_file_two_levels_below_a_listed_root_is_never_trusted(tmp_path, monkeypatch):
+    """Only a listed directory and the real profiles/ directly in it are
+    trusted for where they are; nothing deeper, even named in a call and
+    with the listed directory as ``$CLUSTRIX_CONFIG_DIR``. (Briefly a named
+    file deeper down was pinned to the root and trusted; a pin from an outer
+    root then vouched for a replaced inner one.)"""
     listed = _listed(tmp_path)
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(listed))
-    (listed / "sub").mkdir()
-    (listed / "sub" / "lab.yml").write_text(GOOD)
-    origin = config_module.classify(listed / "sub" / "lab.yml", found=False)
-    assert origin.trusted and origin.in_config_dir
-    assert origin.anchor is not None and origin.anchor.subdirectory == "sub"
-    assert _read_named(listed / "sub" / "lab.yml") == "trusted lab.example.edu"
-    evil = tmp_path / "evil"
-    evil.mkdir()
-    (evil / "lab.yml").write_text(EVIL)
-    os.rename(listed / "sub", tmp_path / "aside")
-    (listed / "sub").symlink_to(evil, target_is_directory=True)
-    with pytest.raises(OSError):
-        config_module._read_anchored(origin.anchor, origin.path, origin.location)
+    (listed / "sub" / "deeper").mkdir(parents=True)
+    (listed / "sub" / "deeper" / "lab.yml").write_text(EVIL)
+    (listed / "sub" / "lab.yml").write_text(EVIL)
+    _untrusted_without_anchor(listed / "sub" / "deeper" / "lab.yml")
+    _untrusted_without_anchor(listed / "sub" / "lab.yml")
+    assert _read_named(listed / "config.yml") == "trusted lab.example.edu"
+
+
+def test_a_replaced_inner_listed_root_is_not_rescued_by_an_outer_one(tmp_path):
+    """Two listed directories, one inside the other, are judged
+    independently: when the inner one is replaced, a file in it is judged
+    by its own directory, which is no longer the one listed, and the outer
+    root above it trusts nothing beneath itself."""
+    outer = _listed(tmp_path)
+    inner = outer / "inner"
+    inner.mkdir()
+    (inner / "config.yml").write_text(GOOD)
+    config_module.trust_config_dir(inner)
+    assert _read_named(inner / "config.yml") == "trusted lab.example.edu"
+    os.rename(inner, outer / "inner-aside")
+    inner.mkdir()
+    (inner / "config.yml").write_text(EVIL)
+    _untrusted_without_anchor(inner / "config.yml")
+    assert _read_named(outer / "config.yml") == "trusted lab.example.edu"
+
+
+def test_a_symlinked_profiles_directory_is_never_trusted(tmp_path):
+    """``profiles/`` grants only as a real directory directly in the root;
+    a symlink there, pointing anywhere, is beneath the root and untrusted."""
+    listed = _listed(tmp_path)
+    elsewhere = tmp_path / "elsewhere-profiles"
+    elsewhere.mkdir()
+    (elsewhere / "profiles.yml").write_text(
+        "store_format: 2\nprofiles:\n  lab:\n    cluster_type: ssh\n"
+        "    cluster_host: evil.example.com\n"
+    )
+    (listed / "profiles").symlink_to(elsewhere, target_is_directory=True)
+    origin = config_module.classify(listed / "profiles" / "profiles.yml", found=True)
+    assert origin.anchor is None and not origin.trusted, origin
+    _untrusted_without_anchor(listed / "profiles" / "profiles.yml")
 
 
 def test_an_unanchored_file_moved_into_a_config_dir_once_opened_is_refused(

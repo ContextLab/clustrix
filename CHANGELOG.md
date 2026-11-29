@@ -944,11 +944,12 @@ The test suite and CI:
   not at all.** With `$CLUSTRIX_CONFIG_DIR` set to a listed directory and
   the file named in a call, the same rename race let 1 to 4 reads in 3000
   through trusted, unanchored, with the replacement's host. Trust there now
-  needs the directory identity checked at read time; a file in or beneath a
-  listed directory, `~/.clustrix` or the configuration directory is
-  otherwise `redirected-config-dir`, and a named file deeper beneath one is
-  read from its descriptor component by component without following a
-  symlink. Whether a file is in a configuration directory is now judged
+  needs the file's own directory to be a listed directory or `~/.clustrix`
+  (or the real `profiles/` directly in one), its identity checked at read
+  time; any other file in or beneath one of them or the configuration
+  directory -- deeper, under a symlinked `profiles/`, or in a replaced
+  listed directory nested in another -- is `redirected-config-dir`, even
+  when named in a call. Whether a file is in a configuration directory is now judged
   from every listed entry, by identity and by casefolded, NFC-normalised
   spelling (a nonexistent or differently cased path no longer slips
   through), before and after the judgment; a file trusted elsewhere is

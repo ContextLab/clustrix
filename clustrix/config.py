@@ -2557,10 +2557,8 @@ class Anchor:
     ``dev``/``ino`` the identity it must still have when the file is read --
     for a listed directory the identity that was listed, for ``~/.clustrix``
     the one it had when judged. ``subdirectory`` is ``"profiles"`` when the
-    file is in the root's ``profiles/``, the ``/``-joined components between
-    the root and the file's directory when it is deeper (a named file the
-    read is pinned to the root for; see :func:`_anchor_beneath`), else
-    ``None``. Each component is opened without following a symlink.
+    file is in the root's ``profiles/``, else ``None``. Nothing deeper has
+    an anchor.
     """
 
     root: str
@@ -2771,18 +2769,14 @@ def classify(
         )
         if answer is not None
     ]
-    # A file deeper beneath a trusted root is not trusted for its place
-    # (only the root and its profiles/ are), but when it is trusted because
-    # a caller named it, it is read beneath that root all the same.
-    if anchor is None:
-        try:
-            anchor = _anchor_beneath(path, roots)
-        except (OSError, ValueError):
-            anchor = None
     restricting += _restricting_directories()
     spellings = (spelled, path)
-    # A file in or beneath a configuration directory (or its profiles/) is
-    # trusted through its anchor or not at all: never trusted, unanchored.
+    # Only a file directly in a trusted root, or in the real profiles/
+    # directly in one, has an anchor. Any other file in or beneath a
+    # configuration directory -- deeper, or under a root that is no longer
+    # the one listed -- is redirected-config-dir: never trusted, unanchored.
+    # Nested listed roots are independent; a file is judged by its own
+    # directory alone.
     beneath = any(
         _directly_in(spelling, directory) or _beneath(spelling, directory)
         for spelling in spellings
@@ -2804,22 +2798,6 @@ def classify(
         anchor,
         in_config_dir,
     )
-
-
-def _anchor_beneath(path: Path, roots: _Roots) -> Optional[Anchor]:
-    """An :class:`Anchor` pinning the read of ``path`` (resolved) to a trusted
-    root above its directory, with the components between them, or ``None``.
-    It grants nothing: :func:`classify` decides trust from the directory
-    alone, and this only makes the read go through the root's descriptor."""
-    parent = path.parent
-    for root, dev, ino in roots:
-        if (dev, ino) == (-1, -1):
-            continue
-        for ancestor in parent.parents:
-            if _same_directory(ancestor, root):
-                parts = parent.relative_to(ancestor).parts
-                return Anchor(root, dev, ino, "/".join(parts))
-    return None
 
 
 #: A directory a file in which is restricted (:func:`_restricting_directories`):
@@ -3669,8 +3647,8 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
     """``path``'s bytes, read beneath ``anchor``'s directory.
 
     Where ``os.open`` takes ``dir_fd``: the root is opened and its identity
-    compared with the anchor's, each component of ``subdirectory`` opened
-    beneath the last without following a symlink, and the file opened
+    compared with the anchor's, ``profiles/`` (when that is where the file
+    is) opened beneath it without following a symlink, and the file opened
     beneath that without following one -- so the bytes are those of a file
     in the directory that was judged, whatever is renamed meanwhile.
     Elsewhere :func:`_read_then_recheck`. Raises ``ValueError`` when the
@@ -3682,9 +3660,9 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
     try:
         if not _same_identity(os.fstat(directory), anchor.dev, anchor.ino):
             raise _changed_while_read(location)
-        for component in _components(anchor):
+        if anchor.subdirectory is not None:
             inner = os.open(
-                component,
+                anchor.subdirectory,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                 dir_fd=directory,
             )
@@ -3774,13 +3752,6 @@ def _opened_in_a_config_dir(path: Path, opened: os.stat_result) -> bool:
         os.close(directory)
 
 
-def _components(anchor: Anchor) -> List[str]:
-    """The directories between ``anchor``'s root and the file, in order."""
-    if not anchor.subdirectory:
-        return []
-    return anchor.subdirectory.split("/")
-
-
 def _read_descriptor(descriptor: int) -> bytes:
     """Everything ``descriptor`` holds, read to the end; it is closed."""
     chunks: List[bytes] = []
@@ -3802,10 +3773,8 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     :func:`_read_anchored` does."""
     shown = location or str(path)
     directory = Path(anchor.root)
-    between = []
-    for component in _components(anchor):
-        directory = directory / component
-        between.append(directory)
+    if anchor.subdirectory is not None:
+        directory = directory / anchor.subdirectory
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         opened = os.fstat(descriptor)
@@ -3818,7 +3787,6 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         root = os.stat(anchor.root)
         here = os.lstat(directory)
         held = os.lstat(directory / path.name)
-        components = [os.lstat(each) for each in between]
     except OSError:
         raise _changed_while_read(shown) from None
     if not (
@@ -3826,7 +3794,6 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         and _same_identity(held, opened.st_dev, opened.st_ino)
         and _same_identity(root, anchor.dev, anchor.ino)
         and stat.S_ISDIR(here.st_mode)
-        and all(stat.S_ISDIR(each.st_mode) for each in components)
     ):
         raise _changed_while_read(shown)
     return body
