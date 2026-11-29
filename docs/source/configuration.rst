@@ -319,18 +319,20 @@ another is tracked in
    exactly as it is, however often you run it. Look at the list first; a
    profile you do not recognise is the thing this is protecting you from.
 
-   **What** ``load_config(path)`` **does and does not mean.** It is trusted:
-   it is a call in your own Python naming a file, it is not reachable by
-   handing a config back through a function, and distrusting *relative*
-   paths would be theatre, since
-   ``load_config(os.path.abspath("clustrix.yml"))`` is the same act. What
-   it is not is a check on the file's contents. Clustrix cannot tell a
-   configuration file you wrote from one that arrived with a checkout, so
-   ``load_config`` on a repository-shipped file trusts that repository's
-   ``cluster_host`` -- and it does so whether or not the automatic search
-   would also have found it, which it does not when the file is named
-   anything but ``clustrix.{yml,yaml,json}`` or you are running from
-   another directory. Point ``load_config`` at files you wrote.
+   **What** ``load_config(path)`` **does and does not mean.** A file named
+   in a call -- ``load_config(path)``, ``ClusterConfig.from_file``,
+   ``ProfileManager.load_from_file`` -- is trusted, because the call is code
+   you run, and that code could as easily call
+   ``configure(cluster_host=...)`` itself: naming a path adds no power. What
+   clustrix guards against is configuration *picked up without being asked
+   for* -- a ``clustrix.yml`` in the working directory, a directory a
+   repository's ``.envrc`` points ``CLUSTRIX_CONFIG_DIR`` at, a ``.env``, a
+   bundle the widget finds, a URL. So ``./clustrix.yml`` (or a ``config.yml``
+   in an unlisted ``CLUSTRIX_CONFIG_DIR``) stays untrusted even when named
+   to ``load_config`` or ``ClusterConfig.from_file``, by any spelling of its
+   path, since the search would read the same bytes.
+   Trust is not a check on the contents: ``load_config`` on a file shipped
+   under any other name trusts it. Point ``load_config`` at files you wrote.
 
 **At runtime.** ``clustrix.configure(**kwargs)`` sets fields on the existing
 instance. ``load_config(path)`` -- imported from ``clustrix.config``, not
