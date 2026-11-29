@@ -2295,7 +2295,7 @@ def process_tree_kill_command(pid: int) -> str:
     return (
         '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
         '_clustrix_tree "$_c"; done; }; '
-        f"kill -TERM $(_clustrix_tree {int(pid)}) 2>/dev/null; true"
+        f"kill -TERM -- $(_clustrix_tree {int(pid)}) 2>/dev/null; true"
     )
 
 

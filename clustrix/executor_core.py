@@ -25,6 +25,7 @@ from .job_records import (
     SUBMITTED,
     JobRecord,
     is_generated_job_dir,
+    recorded_ids_problem,
 )
 from .utils import (
     JOB_STDOUT_NAME,
@@ -296,6 +297,9 @@ class ClusterExecutor:
         job_id = record.data.get("job_id")
         if not job_id:
             raise ValueError("the record was never given a job id")
+        problem = recorded_ids_problem(record.data)
+        if problem is not None:
+            raise ValueError(f"the job record {record.key[:12]} is refused: {problem}")
         if not self._recorded_dir_is_ours(record.data.get("remote_dir")):
             raise ValueError("the record names a directory clustrix did not make")
         return job_id
@@ -327,6 +331,14 @@ class ClusterExecutor:
             return None
         if self.config.cluster_type == "huggingface":
             return self._adopt_hf(record)
+        problem = recorded_ids_problem(data)
+        if problem is not None:
+            logger.warning(
+                "Ignoring a job record: the job record %s is refused: %s.",
+                record.key[:12],
+                problem,
+            )
+            return None
         remote_dir = data["remote_dir"]
         if not self._recorded_dir_is_ours(remote_dir):
             return None

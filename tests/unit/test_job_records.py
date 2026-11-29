@@ -658,3 +658,27 @@ def test_a_tampered_huggingface_record_is_refused(field, job_id, staged, caplog)
         outcome["outcome"].startswith("not cancelled")
         and "is refused" in outcome["outcome"]
     )
+
+
+def test_input_tree_digest_follows_a_symlinked_directory(tmp_path):
+    """A job reads through a symlinked subdirectory, so the key must too.
+
+    ``Path.rglob`` did not descend into one: editing a file under it left
+    the key unchanged, and an undelivered job was resumed for the old data.
+    A link back up the tree is named once, not walked for ever.
+    """
+    data = tmp_path / "data"
+    shared = tmp_path / "shared"
+    data.mkdir()
+    shared.mkdir()
+    (shared / "values.csv").write_text("1,2,3\n")
+    (data / "linked").symlink_to(shared, target_is_directory=True)
+    before = job_records.path_digest(data)
+    (shared / "values.csv").write_text("4,5,6\n")
+    after = job_records.path_digest(data)
+    print(before, after)
+    assert after != before
+    (shared / "loop").symlink_to(data, target_is_directory=True)
+    looped = job_records.path_digest(data)
+    assert looped not in (before, after)
+    assert job_records.path_digest(data) == looped

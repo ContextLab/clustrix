@@ -380,7 +380,6 @@ class TestAsyncOverSSH:
         with pytest.raises(ValueError, match="raised on the far side") as raised:
             handle.get_result(timeout=120)
 
-        print(repr(raised.value.__cause__))
         assert "raised on the far side" in str(raised.value.__cause__)
         assert handle.get_status() == "failed"
 

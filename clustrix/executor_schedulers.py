@@ -372,8 +372,9 @@ class SchedulerManager:
     def cancel_job(self, job_id: str):
         """Cancel a running job."""
         if self.config.cluster_type == "slurm":
+            # "--": an id is never read as an option, whatever it says.
             self.connection_manager.execute_remote_command(
-                f"scancel {shlex.quote(str(job_id))}", check=True
+                f"scancel -- {shlex.quote(str(job_id))}", check=True
             )
         elif self.config.cluster_type == "ssh":
             pid = (self.active_jobs.get(job_id) or {}).get("pid")
@@ -384,15 +385,26 @@ class SchedulerManager:
                 )
             # The recorded pid is the wrapper shell; job.sh and the Python
             # running the function are under it. It was started in the job
-            # directory, so where /proc can say, a pid whose working
-            # directory is anything else is a recycled one and not killed.
+            # directory, and a pid whose working directory is anything else
+            # is a recycled one and not killed. Without /proc that cannot be
+            # checked, so nothing is killed: a recycled pid may be anyone's.
             remote_dir = shlex.quote(self.active_jobs[job_id]["remote_dir"])
-            self.connection_manager.execute_remote_command(
-                f"if [ -d /proc/{int(pid)} ] && "
-                f'[ "$(readlink /proc/{int(pid)}/cwd)" != {remote_dir} ]; '
-                "then true; else "
-                f"{process_tree_kill_command(pid)}; fi"
+            pid = int(pid)
+            stdout, _ = self.connection_manager.execute_remote_command(
+                "if [ ! -d /proc/self ]; then echo noproc; "
+                f"elif [ ! -d /proc/{pid} ]; then echo gone; "
+                f'elif [ "$(readlink /proc/{pid}/cwd)" = {remote_dir} ]; then '
+                f"{process_tree_kill_command(pid)}; echo killed; "
+                "else echo recycled; fi"
             )
+            if stdout.strip() == "noproc":
+                raise RuntimeError(
+                    f"Not cancelled: {self.config.cluster_host} has no /proc, so "
+                    f"clustrix cannot check that process {pid} is still job "
+                    f"{job_id} and not a recycled pid belonging to something "
+                    "else. Stop it yourself if it is: its directory is "
+                    f"{self.active_jobs[job_id]['remote_dir']}."
+                )
 
         if job_id in self.active_jobs:
             del self.active_jobs[job_id]

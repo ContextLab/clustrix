@@ -352,14 +352,73 @@ def path_digest(path: Any) -> str:
         frame(h, file_digest(root))
         return h.hexdigest()
     frame(h, b"tree")
-    for item in sorted(root.rglob("*")):
-        frame(h, item.relative_to(root).as_posix().encode("utf-8", "surrogateescape"))
-        if item.is_file():
-            frame(h, b"f")
+    for name, kind, item in _tree_entries(root):
+        frame(h, name.encode("utf-8", "surrogateescape"))
+        frame(h, kind)
+        if kind == b"f":
             frame(h, file_digest(item))
-        else:
-            frame(h, b"d" if item.is_dir() else b"o")
     return h.hexdigest()
+
+
+def _tree_entries(root: Path) -> List[Tuple[str, bytes, Path]]:
+    """Every entry under ``root`` as ``(relative name, kind, path)``, sorted.
+
+    A symlinked directory is followed, as the job would read through it
+    (``Path.rglob`` did not, so editing a file under one left the key
+    unchanged). A directory met again -- a link back up the tree -- is
+    named as a cycle (kind ``c``) instead of walked for ever. Kinds: ``f``
+    file, ``d`` directory, ``o`` anything else (a dangling link, a socket).
+    """
+    entries: List[Tuple[str, bytes, Path]] = []
+    seen = set()
+
+    def walk(directory: Path, prefix: str) -> None:
+        info = directory.stat()
+        if (info.st_dev, info.st_ino) in seen:
+            entries.append((prefix, b"c", directory))
+            return
+        seen.add((info.st_dev, info.st_ino))
+        if prefix:
+            entries.append((prefix, b"d", directory))
+        for child in sorted(directory.iterdir(), key=lambda c: c.name):
+            name = f"{prefix}/{child.name}" if prefix else child.name
+            if child.is_dir():
+                walk(child, name)
+            elif child.is_file():
+                entries.append((name, b"f", child))
+            else:
+                entries.append((name, b"o", child))
+
+    walk(root, "")
+    return sorted(entries, key=lambda entry: entry[0])
+
+
+#: A SLURM job id (an array task's is ``<job>_<task>``).
+SLURM_JOB_ID = re.compile(r"[0-9]+(_[0-9]+)?")
+#: The id ``SchedulerManager.submit_ssh_job`` gives a job: its directory's.
+SSH_JOB_ID = re.compile(r"ssh_[0-9]+_[0-9a-f]{8}")
+#: A process id.
+PID = re.compile(r"[0-9]+")
+
+
+def recorded_ids_problem(data: Dict[str, Any]) -> Optional[str]:
+    """Why a ssh/slurm record's job id or pid cannot be trusted, if so.
+
+    They are put on a command line -- ``scancel ID``, ``kill PID`` -- so
+    a record saying ``--user=me`` must not become ``scancel --user=me``.
+    """
+    job_id = data.get("job_id")
+    backend = data.get("backend")
+    pattern = {"slurm": SLURM_JOB_ID, "ssh": SSH_JOB_ID}.get(str(backend))
+    if pattern is None:
+        return None
+    if not isinstance(job_id, str) or not pattern.fullmatch(job_id):
+        return f"{job_id!r} is not a {backend} job id"
+    pid = data.get("pid")
+    if backend == "ssh" and pid is not None:
+        if isinstance(pid, bool) or not PID.fullmatch(str(pid)):
+            return f"{pid!r} is not a process id"
+    return None
 
 
 def target_of(config) -> Dict[str, Any]:
