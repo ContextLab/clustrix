@@ -4002,13 +4002,13 @@ def read_settings(
     except (_UnrecognisedShape, _WronglyTyped) as e:
         problem = _parse_problem(e)
         named = e.args[0] if isinstance(e, _WronglyTyped) else []
-        found = e.args[0] if isinstance(e, _UnrecognisedShape) and e.args else None
+        type_found = e.args[0] if isinstance(e, _UnrecognisedShape) and e.args else None
     # Outside the ``except``: no context, so nothing of the document rides
     # along. The names are clustrix's settings and a type's name, never the
     # document's text.
     suffix = f" ({', '.join(named)})" if named else ""
-    if found:
-        suffix = f" (expected a mapping of settings, found {found})"
+    if type_found:
+        suffix = f" (expected a mapping of settings, found {type_found})"
     raise ValueError(f"{origin.location} holds {problem}{suffix}")
 
 
