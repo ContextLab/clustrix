@@ -131,10 +131,8 @@ import builtins
 import copy
 import dis
 import functools
-import hashlib
 import inspect
 import logging
-import pickle  # only to digest an item; nothing pickled here is loaded
 import re
 import textwrap
 import time
@@ -814,23 +812,17 @@ def _mutation_root(stmt: ast.stmt) -> Optional[str]:
     return None
 
 
-#: Methods taken to read their object, not change it. Any other method
-#: called on a value counts as changing it: an object whose pickle leaves
-#: out its state (an optimizer, a counter in a Random subclass) would
-#: otherwise be sent to every piece unchanged and the change lost.
-_READING_METHODS = frozenset(
+#: The methods of the built-in containers that change them. Read from
+#: source, only these count as a change made by calling a method: any other
+#: method may or may not change its object, which the run-time checks see
+#: (the value's pickle and its state are compared around each piece, and a
+#: value whose pickle does not keep its state is refused before dividing).
+_MUTATING_METHODS = frozenset(
     (
-        "get keys values items copy count index find rfind startswith endswith "
-        "lower upper strip lstrip rstrip split rsplit join format encode decode "
-        "replace isdigit isalpha isnumeric partition splitlines "
-        "mean sum std var min max prod any all argmax argmin argsort cumsum "
-        "cumprod nonzero round astype reshape ravel flatten transpose dot "
-        "tolist item tobytes squeeze unsqueeze view clone detach cpu numpy "
-        "size dim norm abs exp log sqrt to_numpy describe head tail "
-        "iterrows itertuples isna isnull notna groupby agg apply sort_values "
-        "predict predict_proba predict_log_proba decision_function score "
-        "issubset issuperset union intersection difference isdisjoint "
-        "__len__ __getitem__ __contains__ __iter__ __repr__ __str__ __format__"
+        "append extend insert pop remove clear update setdefault add discard "
+        "sort reverse popitem appendleft popleft extendleft rotate "
+        "difference_update intersection_update symmetric_difference_update "
+        "__setitem__ __delitem__ __iadd__"
     ).split()
 )
 
@@ -887,10 +879,12 @@ def _changes_through(
 ) -> Dict[str, int]:
     """{root: first line} for every change ``statements`` may make to an
     object reached from one of ``aliases``: an attribute or item stored,
-    deleted or augmented (``o.n += 1``, ``o += 1``, ``vars(o)[k] = v``),
-    ``setattr``/``delattr`` on it, or a method called on it anywhere in an
-    expression (``return o.step()``, ``v = o.step()``) other than one in
-    ``_READING_METHODS``.
+    deleted or augmented (``o.n += 1``, ``vars(o)[k] = v``),
+    ``setattr``/``delattr`` on it, or one of the built-in containers'
+    mutating methods (``_MUTATING_METHODS``) called on it anywhere in an
+    expression (``x = o.pop()``, ``p = o; p.append(v)``), or any method
+    called as a statement of its own, its result discarded (``o.step()``,
+    ``p = o; p.zero_grad()``): called for what it does to its object.
 
     With ``statement_level_seen`` (the loop body, which ``_analyse_loop``
     has read already), a change written as its own statement directly on
@@ -927,21 +921,16 @@ def _changes_through(
                     node.ctx, (ast.Store, ast.Del)
                 ):
                     note(node.value, stmt.lineno, top=True)
-            if isinstance(stmt, ast.AugAssign) and isinstance(target, ast.Name):
-                # ``o += 1``: in place for a list, an array, a tensor.
-                note(target, stmt.lineno, top=True)
         for node in ast.walk(stmt) if not isinstance(stmt, _COMPOUND) else _head(stmt):
             if not isinstance(node, ast.Call):
                 continue
             name = _dotted(node.func)
             if name in ("setattr", "delattr") and node.args:
                 note(node.args[0], node.lineno)
-            elif (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr not in _READING_METHODS
-            ):
+            elif isinstance(node.func, ast.Attribute):
                 top = isinstance(stmt, ast.Expr) and stmt.value is node
-                note(node.func.value, node.lineno, top=top)
+                if top or node.func.attr in _MUTATING_METHODS:
+                    note(node.func.value, node.lineno, top=top)
     return changes
 
 
@@ -1060,6 +1049,9 @@ class _HelperFacts:
     #: Where it, or a function it calls, reaches a global by a computed
     #: name (``globals()[name]``, ``getattr(module, name)``).
     dynamic: Optional[str] = None
+    #: Where it, or a function it calls, changes a module global: (where,
+    #: the global's name).
+    global_change: Optional[Tuple[str, str]] = None
 
 
 #: Calls that create, change or remove files, or change directory, by a
@@ -1123,6 +1115,53 @@ def _is_absolute_path_literal(node: ast.expr) -> bool:
 _DYNAMIC_LOOKUPS = frozenset(
     ("globals", "vars", "getattr", "__dict__", "eval", "exec", "__import__")
 )
+
+
+def _global_changes(node: ast.FunctionDef) -> Optional[Tuple[int, str]]:
+    """The first change ``node``'s source shows to a module global: one it
+    declares ``global`` and assigns, or a name it never binds whose
+    attribute or item it stores, deletes or augments (``STATE["n"] += 1``),
+    on which it calls a built-in container's mutating method
+    (``CACHE.append(v)``), or that it passes to ``next`` (``next(COUNTER)``):
+    (line, name)."""
+    local = set(_parameter_names(node.args)) | _stored(node.body)
+    declared: Set[str] = set()
+    for stmt in _statements(node.body):
+        if isinstance(stmt, ast.Global):
+            declared.update(stmt.names)
+    local -= declared
+    found: List[Tuple[int, str]] = []
+    for stmt in node.body:
+        for child in _in_scope(stmt):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                if child.id in declared:
+                    found.append((child.lineno, child.id))
+            elif isinstance(child, (ast.Attribute, ast.Subscript)) and isinstance(
+                child.ctx, (ast.Store, ast.Del)
+            ):
+                root = _chain_root(child.value)
+                if root is not None and root not in local:
+                    found.append((child.lineno, root))
+            elif isinstance(child, ast.Call):
+                if (
+                    isinstance(child.func, ast.Attribute)
+                    and child.func.attr in _MUTATING_METHODS
+                ):
+                    root = _chain_root(child.func.value)
+                    if root is not None and root not in local:
+                        found.append((child.lineno, root))
+                elif _dotted(child.func) == "next" and child.args:
+                    root = _chain_root(child.args[0])
+                    if root is not None and root not in local:
+                        found.append((child.lineno, root))
+            elif isinstance(child, ast.AugAssign) and isinstance(
+                child.target, ast.Name
+            ):
+                if child.target.id in declared:
+                    found.append((child.lineno, child.target.id))
+    builtin_names = set(dir(builtins))
+    found = [(line, name) for line, name in found if name not in builtin_names]
+    return min(found) if found else None
 
 
 def _dynamic_lookups(statements: Sequence[ast.stmt]) -> List[int]:
@@ -1244,6 +1283,9 @@ def _helper(
     dynamic = _dynamic_lookups(node.body)
     if dynamic:
         facts.dynamic = f"{where} {dynamic[0]}"
+    changed = _global_changes(node)
+    if changed is not None:
+        facts.global_change = (f"{where} {changed[0]}", changed[1])
     calls = _global_rng_calls(node.body)
     if calls:
         facts.rng = (f"{where} {calls[0][0]}", calls[0][2])
@@ -1258,6 +1300,8 @@ def _helper(
                 facts.rng = inner.rng
             if facts.dynamic is None and inner.dynamic is not None:
                 facts.dynamic = inner.dynamic
+            if facts.global_change is None and inner.global_change is not None:
+                facts.global_change = inner.global_change
             for parameter, value in _arguments_of(call, inner):
                 root = _chain_root(value)
                 if root is not None and root in aliases:
@@ -1316,6 +1360,16 @@ def _helper_blockers(func: Callable, loop: ast.For, outer: Set[str]) -> List[Blo
                         call.lineno,
                         f"{called}() calls {name}() ({where}), which "
                         + _shared_generator_advice(name),
+                    )
+                )
+            if facts.global_change is not None:
+                where, changed = facts.global_change
+                blockers.append(
+                    Blocker(
+                        call.lineno,
+                        f"{called}() changes the module global {changed} "
+                        f"({where}), which every iteration shares; a piece "
+                        "would change its own copy",
                     )
                 )
             if facts.dynamic is not None:
@@ -1837,9 +1891,11 @@ def _bind_from_env(names: Sequence[str]) -> List[ast.stmt]:
 #: without clustrix can still run them.
 _HELPERS_SOURCE = f"""
 def {_P}fingerprint({_P}env, {_P}names, {_P}known=None):
-    # A digest of each value's pickle. With ``known``, also records every
-    # object those pickles contain -- {{id: (number, object)}} -- which is
-    # the pickler's own bookkeeping, so it costs nothing extra.
+    # A digest of each value's pickle and of its state (``state``): a value
+    # whose pickle leaves its state out changes unseen by its pickle. With
+    # ``known``, also records every object those pickles contain -- {{id:
+    # (number, object)}} -- which is the pickler's own bookkeeping, so it
+    # costs nothing extra.
     import hashlib
     import pickle
     try:
@@ -1867,8 +1923,183 @@ def {_P}fingerprint({_P}env, {_P}names, {_P}known=None):
         except Exception:
             prints[name] = None
         else:
-            prints[name] = digest.sha1.hexdigest()
+            prints[name] = (digest.sha1.hexdigest(), {_P}state({_P}env[name]))
     return prints
+
+
+def {_P}libraries(_found=[]):
+    # (library(filename), library_class(cls)): whether code is the standard
+    # library's or an installed package's, which the checks do not enter.
+    # Worked out once per process: the paths do not change, and a piece's
+    # checks run it for every value.
+    if _found:
+        return _found[0]
+    import os
+    import site
+    import sys
+    import sysconfig
+    paths = sysconfig.get_paths()
+    roots = {{paths.get(k) for k in ("stdlib", "platstdlib", "purelib", "platlib")}}
+    try:
+        roots.update(site.getsitepackages())
+        roots.add(site.getusersitepackages())
+    except Exception:
+        pass
+    # clustrix's own code too, wherever it is installed from: a loop that
+    # calls a decorated function reaches the decorator's bookkeeping.
+    own = sys.modules.get("clustrix")
+    if own is not None and getattr(own, "__file__", None):
+        roots.add(os.path.dirname(own.__file__))
+    roots = tuple(os.path.realpath(p) + os.sep for p in roots if p)
+    verdicts = {{}}
+
+    def library(filename):
+        if filename not in verdicts:
+            verdicts[filename] = filename.startswith("<frozen") or (
+                os.path.realpath(filename).startswith(roots)
+            )
+        return verdicts[filename]
+
+    def library_class(cls):
+        if cls.__module__ in ("__main__", "builtins"):
+            return cls.__module__ == "builtins"
+        module = sys.modules.get(cls.__module__)
+        filename = getattr(module, "__file__", None)
+        return bool(filename) and library(filename)
+
+    _found.append((library, library_class))
+    return _found[0]
+
+
+def {_P}state({_P}value, {_P}limit=100000):
+    # A digest of what a value holds, independent of where it lives:
+    # containers (subclasses too) by their contents, arrays and tensors by
+    # their data, a torch module or optimizer by its state_dict() (and the
+    # public attributes a subclass of this project adds), an instance of a
+    # class of this project by its __dict__ and slots (and, for one built on
+    # a C type, its pickle too), anything else -- numbers, strings, objects
+    # of installed libraries -- by its pickle. A library object's __dict__
+    # is not compared: its pickle may rebuild private attributes
+    # differently (torch's Adam drops some), which is not a change. Two values with the same state digest the
+    # same in any process, so comparing a value with its own pickled copy
+    # shows whether its pickle keeps its state, and comparing it before and
+    # after a piece shows a change its pickle would not. Past ``limit``
+    # objects the rest is not looked at (the pickle digest still is). None
+    # when it cannot be computed.
+    import hashlib
+    import sys
+    import types
+    try:
+        from cloudpickle import dumps
+    except ImportError:
+        from pickle import dumps
+    numpy = sys.modules.get("numpy")
+    ndarray = numpy.ndarray if numpy is not None else ()
+    torch = sys.modules.get("torch")
+    tensor = torch.Tensor if torch is not None else ()
+    stateful = (torch.nn.Module, torch.optim.Optimizer) if torch is not None else ()
+    library, library_class = {_P}libraries()
+    code = (types.ModuleType, type, types.FunctionType, types.BuiltinFunctionType,
+            types.MethodType)
+    atoms = (int, float, complex, str, bytes, bool, type(None))
+    memo = {{}}
+    budget = [{_P}limit]
+
+    def one(v):
+        kind = type(v)
+        if kind in atoms:
+            return hashlib.sha1(repr(v).encode()).hexdigest()
+        if id(v) in memo:
+            return "@%d" % memo[id(v)][0]
+        memo[id(v)] = (len(memo), v)  # kept alive: an id is unique only while it lives
+        budget[0] -= 1
+        if budget[0] < 0:
+            return "..."
+        h = hashlib.sha1(kind.__qualname__.encode())
+        if isinstance(v, code):
+            h.update(str(getattr(v, "__qualname__", getattr(v, "__name__", ""))).encode())
+            return h.hexdigest()
+        container = True
+        if isinstance(v, (list, tuple)):
+            for e in v:
+                h.update(one(e).encode())
+        elif isinstance(v, (set, frozenset)):
+            for d in sorted(one(e) for e in v):
+                h.update(d.encode())
+        elif isinstance(v, dict):
+            for k, e in v.items():
+                h.update(one(k).encode())
+                h.update(one(e).encode())
+            h.update(one(getattr(v, "default_factory", None)).encode())
+        elif ndarray and isinstance(v, ndarray):
+            h.update(repr((v.dtype.str, v.shape)).encode())
+            if v.dtype.hasobject:
+                for e in v.flat:
+                    h.update(one(e).encode())
+            else:
+                h.update(numpy.ascontiguousarray(v).tobytes())
+        elif tensor and isinstance(v, tensor):
+            data = v.detach().cpu()
+            h.update(repr((str(data.dtype), tuple(data.shape), v.requires_grad)).encode())
+            h.update(data.contiguous().view(-1).view(torch.uint8).numpy().tobytes())
+        else:
+            container = False
+        if container:
+            own = getattr(v, "__dict__", None)
+            if kind.__flags__ & 512 and type(own) is dict:
+                h.update(one(own).encode())
+        elif stateful and isinstance(v, stateful):
+            h.update(one(v.state_dict()).encode())
+            if not library_class(kind):
+                public = {{
+                    k: e for k, e in vars(v).items()
+                    if not k.startswith("_") and k != "training"
+                }}
+                h.update(one(public).encode())
+        elif not (kind.__flags__ & 512) or library_class(kind):
+            h.update(dumps(v))
+        else:
+            own = getattr(v, "__dict__", None)
+            if type(own) is dict:
+                h.update(one(own).encode())
+            for cls in kind.__mro__:
+                slots = cls.__dict__.get("__slots__", ())
+                for slot in (slots,) if isinstance(slots, str) else slots:
+                    if slot not in ("__dict__", "__weakref__") and hasattr(v, slot):
+                        h.update(slot.encode())
+                        h.update(one(getattr(v, slot)).encode())
+            for base in kind.__mro__[1:]:
+                if base is not object and not (base.__flags__ & 512):
+                    # Built on a C type (a Random, a dict subclass): that
+                    # part of its state is only in its pickle.
+                    h.update(dumps(v))
+                    break
+        return h.hexdigest()
+
+    try:
+        return one({_P}value)
+    except Exception:
+        return None
+
+
+def {_P}unkept({_P}values):
+    # The first value whose pickle does not keep its state: the copy a piece
+    # is sent is not the value, so a change to it there could not be seen.
+    # Checked in the caller before anything is divided. A value that cannot
+    # be pickled at all is left to the backend, which says so.
+    try:
+        from cloudpickle import dumps, loads
+    except ImportError:
+        from pickle import dumps, loads
+    for label, value in {_P}values:
+        try:
+            copy = loads(dumps(value))
+        except Exception:
+            continue
+        here = {_P}state(value)
+        if here is None or here != {_P}state(copy):
+            return label
+    return None
 
 
 def {_P}rng_state():
@@ -2399,7 +2630,7 @@ def {_P}torch_rng({_P}load):
         return bytes(state.tolist())
 
 
-def {_P}generators({_P}names, {_P}env, {_P}attributes):
+def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None):
     # Every random generator object the loop can reach without naming it:
     # {{id: (where it was found, digest of its state)}}, or None when there
     # was too much to search. The process-wide generators are rng_state's
@@ -2418,13 +2649,17 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes):
     # library and of installed packages are not entered: their internal
     # state is listed among what no check sees. Only the bit generator's
     # state is read, never the object pickled.
+    #
+    # With ``shared``, the module globals that the functions it enters name
+    # and that are data (not modules, functions, classes, or a function's
+    # cache wrapper) are put there too, {{"module.name": value}}: the caller
+    # fingerprints them around a piece, which sees ``STATE["n"] += 1``,
+    # ``next(COUNTER)`` and ``global X; X += 1`` in a helper.
     import gc
     import hashlib
     import os
     import random
-    import site
     import sys
-    import sysconfig
     import types
     import weakref
     proxies = (weakref.ProxyType, weakref.CallableProxyType)
@@ -2443,29 +2678,9 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes):
     kinds = tuple(kinds)
     atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
     sequences = (list, tuple, set, frozenset)
-    paths = sysconfig.get_paths()
-    roots = {{paths.get(k) for k in ("stdlib", "platstdlib", "purelib", "platlib")}}
-    try:
-        roots.update(site.getsitepackages())
-        roots.add(site.getusersitepackages())
-    except Exception:
-        pass
-    roots = tuple(os.path.realpath(p) + os.sep for p in roots if p)
-    verdicts = {{}}
-
-    def library(filename):
-        if filename not in verdicts:
-            verdicts[filename] = filename.startswith("<frozen") or (
-                os.path.realpath(filename).startswith(roots)
-            )
-        return verdicts[filename]
-
-    def library_class(cls):
-        if cls.__module__ in ("__main__", "builtins"):
-            return cls.__module__ == "builtins"
-        module = sys.modules.get(cls.__module__)
-        filename = getattr(module, "__file__", None)
-        return bool(filename) and library(filename)
+    library, library_class = {_P}libraries()
+    code = (types.ModuleType, type, types.FunctionType, types.BuiltinFunctionType,
+            types.MethodType)
 
     def used(code):
         names = set(code.co_names)
@@ -2518,12 +2733,17 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes):
                 space = obj.__globals__
                 if names & dynamic:
                     # It reaches globals by a computed name: all of them.
+                    reached = list(space)
                     names = True
-                    stack.extend((label, e, True) for e in list(space.values()))
                 else:
-                    stack.extend(
-                        (label, space[n], names) for n in names if n in space
-                    )
+                    reached = [n for n in names if n in space]
+                stack.extend((label, space[n], names) for n in reached)
+                if {_P}shared is not None:
+                    module = space.get("__name__", "?")
+                    for n in reached:
+                        v = space[n]
+                        if not isinstance(v, code) and type(v).__module__ != "functools":
+                            {_P}shared.setdefault(module + "." + n, v)
                 for cell in obj.__closure__ or ():
                     try:
                         stack.append((label, cell.cell_contents, names))
@@ -2692,17 +2912,28 @@ def {_P}mark({_P}error, {_P}at, {_P}items):
     # caller holds the items and describes the one that failed. Never
     # raises: a failed description must not hide the error.
     import hashlib
-    import pickle
     if {_P}at < 0:
         return
     try:
-        digest = hashlib.sha256(pickle.dumps({_P}items[{_P}at], 4)).hexdigest()
+        digest = {_P}item_digest({_P}items[{_P}at])
     except Exception:
         digest = None
     try:
         {_P}error._clustrix_iteration = ({_P}at, len({_P}items), digest)
     except Exception:
         pass
+
+
+def {_P}item_digest({_P}item):
+    # cloudpickle, as the item was sent: stdlib pickle cannot pickle a
+    # class of __main__ (or a lambda) in a worker, and the item would go
+    # unidentified. The caller digests its own items the same way.
+    import hashlib
+    try:
+        from cloudpickle import dumps
+    except ImportError:
+        from pickle import dumps
+    return hashlib.sha256(dumps({_P}item, 4)).hexdigest()
 
 
 def {_P}whole({_P}func, {_P}args, {_P}kwargs):
@@ -2867,7 +3098,13 @@ def _generate(
             {_P}known = {{}}
             {_P}before = {_P}fingerprint({_P}watched, {_P}names, {_P}known)
             {_P}rng_before = ({_P}rng_state(), {_P}torch_rng({loads_torch!r}))
-            {_P}generators_before = {_P}generators({outer_names!r}, {_P}env, {attributes!r})
+            {_P}shared_before = {{}}
+            {_P}generators_before = {_P}generators(
+                {outer_names!r}, {_P}env, {attributes!r}, {_P}shared_before
+            )
+            {_P}globals_before = {_P}fingerprint(
+                {_P}shared_before, sorted({_P}shared_before)
+            )
             {_P}log = []
             {_P}marks = []
             """))
@@ -2906,11 +3143,23 @@ def _generate(
             )
             if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
                 {_P}changed.append({_RNG!r})
+            {_P}shared_after = {{}}
             {_P}changed.extend({_P}moved(
                 {_P}generators_before,
-                {_P}generators({outer_names!r}, {_P}env, {attributes!r}),
+                {_P}generators(
+                    {outer_names!r}, {_P}env, {attributes!r}, {_P}shared_after
+                ),
                 {_P}changed,
             ))
+            {_P}globals_after = {_P}fingerprint(
+                {_P}shared_after, sorted({_P}shared_after)
+            )
+            {_P}changed.extend(
+                "the global " + key.rsplit(".", 1)[1] + " of " + key.rsplit(".", 1)[0]
+                for key in sorted(set({_P}globals_before) | set({_P}globals_after))
+                if {_P}globals_before.get(key) != {_P}globals_after.get(key)
+                and key.rsplit(".", 1)[1] not in {_P}changed
+            )
             if {_P}stale({_P}log, {_P}marks, {_P}known):
                 {_P}changed.append({_STALE!r})
             {_P}blob, {_P}used, {_P}problem = {_P}dump(
@@ -2971,8 +3220,22 @@ def _generate(
     rest_statements.extend(copy.deepcopy(stmt) for stmt in after)
     rest = _function(f"{_P}rest", [f"{_P}env", f"{_P}items"], rest_statements)
 
+    # -- keeps: whether every value a piece is sent keeps its state ----------
+    keeps_statements = _parse_statements(f"""
+            {_P}shared = {{}}
+            {_P}generators({outer_names!r}, {_P}env, {attributes!r}, {_P}shared)
+            {_P}values = [(n, {_P}env[n]) for n in {body_names!r} if n in {_P}env]
+            {_P}values.extend(sorted({_P}outside({outer_names!r}, {_P}env).items()))
+            {_P}values.extend(
+                ("the global " + k.rsplit(".", 1)[1], v)
+                for k, v in sorted({_P}shared.items())
+            )
+            return {_P}unkept({_P}values)
+            """)
+    keeps = _function(f"{_P}keeps", [f"{_P}env"], keeps_statements)
+
     module = ast.Module(
-        body=[*_parse_statements(_HELPERS_SOURCE), pre, body, post, rest],
+        body=[*_parse_statements(_HELPERS_SOURCE), pre, body, post, rest, keeps],
         type_ignores=[],
     )
     ast.fix_missing_locations(module)
@@ -3523,6 +3786,9 @@ class SplitFunctions:
     kinds: Callable[..., Optional[str]]
     #: ``whole(func, args, kwargs)``: the function called undivided.
     whole: Callable[..., Any]
+    #: ``keeps(env)``: the first value a piece would be sent whose pickle
+    #: does not keep its state, or None.
+    keeps: Callable[[Dict[str, Any]], Optional[str]]
 
 
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
@@ -3553,6 +3819,7 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
         aliases=namespace[f"{_P}aliases"],
         kinds=namespace[f"{_P}kinds"],
         whole=namespace[f"{_P}whole"],
+        keeps=namespace[f"{_P}keeps"],
     )
 
 
@@ -3630,7 +3897,7 @@ def _shown_item(item: Any) -> str:
 
 
 def _failed_iteration(
-    error: BaseException, chunks: List[Sequence[Any]]
+    error: BaseException, chunks: List[Sequence[Any]], digest_of: Callable[[Any], str]
 ) -> Optional[str]:
     """Which iteration raised ``error`` -- "iteration 8 of 20 (item 7)" --
     from what the piece recorded on it (``__cx_mark``), or None when no
@@ -3640,8 +3907,12 @@ def _failed_iteration(
     The piece knows its position, its length and a digest of its item; the
     piece is the one among ``chunks`` that agrees on all three. A digest
     can differ across processes (a set's pickle), so failing that, on
-    position and length. When more than one piece agrees, the earliest is
-    named and the note says a later one is possible."""
+    position and length. When more than one piece agrees by digest (equal
+    items), the earliest is named and the note says a later one is
+    possible. When pieces agree only by position, the iterations they could
+    be are named and no item is kept: it might be the wrong one.
+    ``digest_of`` is the generated ``__cx_item_digest``, which the piece
+    used."""
     mark = getattr(error, "_clustrix_iteration", None)
     if not (isinstance(mark, tuple) and len(mark) == 3):
         return None
@@ -3656,7 +3927,7 @@ def _failed_iteration(
             by_position.append((start + at + 1, item))
             if digest is not None:
                 try:
-                    same = hashlib.sha256(pickle.dumps(item, 4)).hexdigest() == digest
+                    same = digest_of(item) == digest
                 except Exception:
                     same = False
                 if same:
@@ -3665,6 +3936,12 @@ def _failed_iteration(
     candidates = by_digest or by_position
     if not candidates:
         return "an iteration"
+    if not by_digest and len(by_position) > 1:
+        numbers = [str(number) for number, _ in by_position]
+        return (
+            f"iteration {', '.join(numbers[:-1])} or {numbers[-1]} of {total} "
+            "(which one could not be told)"
+        )
     number, item = candidates[0]
     try:
         error._clustrix_failed_item = item  # type: ignore[attr-defined]
@@ -3837,6 +4114,12 @@ def run(
         return result
 
     body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
+    unkept = split.keeps(body_env)
+    if unkept is not None:
+        return unsplit(
+            f"the pickle of {unkept} does not keep its state, so a change to "
+            "it in a piece could not be seen"
+        )
     chunks = chunk(items, jobs)
     try:
         results = map_chunks(split.body, body_env, chunks)
@@ -3868,7 +4151,9 @@ def run(
             # which error comes first is still only known by running the
             # loop in order -- where the rest of the work runs.
             return invoke(split.rest, env, items)
-        where = _failed_iteration(error, chunks)
+        where = _failed_iteration(
+            error, chunks, split.body.__globals__[f"{_P}item_digest"]
+        )
         if where is not None and hasattr(error, "add_note"):
             # Only for an error an iteration raised: a job that could not be
             # set up, or one that outlasted its timeout, is not about one.

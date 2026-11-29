@@ -2672,13 +2672,36 @@ def test_a_module_level_object_is_collected_as_itself():
 def changes_module_level_data_through_a_helper(n):
     out = []
     for i in range(n):
-        bump_settings()
+        bump_settings()  # noqa: F821 -- defined by the exec below
         out.append(SETTINGS["calls"])
     return out
 
 
-def bump_settings():
+# Changes a module global. Compiled from a string, so its source cannot be
+# read: with source the change is refused before anything runs (below), and
+# the test that uses this one is about the run-time check behind that.
+exec("def bump_settings():\n    SETTINGS['calls'] += 1\n")
+
+
+def bump_settings_in_sight():
     SETTINGS["calls"] += 1
+
+
+def changes_module_level_data_in_sight(n):
+    out = []
+    for i in range(n):
+        bump_settings_in_sight()
+        out.append(SETTINGS["calls"])
+    return out
+
+
+def test_a_helper_whose_source_changes_a_module_global_is_refused():
+    explanation = parallelize.explain(changes_module_level_data_in_sight)
+    print(explanation)
+    assert not parallelize.plan(changes_module_level_data_in_sight).parallelizable
+    assert "bump_settings_in_sight() changes the module global SETTINGS" in (
+        explanation
+    )
 
 
 def reads_module_level_data(n):
@@ -2689,7 +2712,7 @@ def reads_module_level_data(n):
 
 
 def test_module_level_data_the_body_names_is_watched_for_changes():
-    """Only what the body names: a helper's own globals are out of sight."""
+    """What the body names, and the globals of the helpers it calls."""
     SETTINGS["calls"] = 0
     how, result = outcome_of(reads_module_level_data, 4)
     assert (how, result) == ("split", [0, 1, 2, 3])
@@ -2793,3 +2816,88 @@ def test_an_itertools_walker_over_a_generator_still_runs_in_order():
 
     assert how == "fallback"
     assert result == [1, 2, 3]
+
+
+_COMMON_METHODS = (
+    "match search findall sub fullmatch merge join query drop filter take "
+    "evaluate forward transform fit_transform embed encode_batch similarity "
+    "compute run invoke lookup read_text exists is_file resolve with_suffix "
+    "relative_to strftime isoformat total_seconds tolist dropna fillna rename "
+    "pivot_table value_counts unique nunique to_dict astype sum"
+).split()
+
+
+@pytest.mark.parametrize("method", _COMMON_METHODS)
+def test_a_method_whose_result_the_body_uses_does_not_refuse_the_loop(method, tmp_path):
+    """A second review counted the loops the reading-method allowlist of
+    6470b22 refused: regex, pandas, numpy, Path, datetime, model calls. A
+    method whose result is used may only read its object; if it does change
+    it, the run-time comparison of state around each piece sees it."""
+    import importlib.util
+
+    path = tmp_path / f"calls_{method}.py"
+    path.write_text(
+        "def f(obj, xs):\n"
+        "    out = []\n"
+        "    for x in xs:\n"
+        f"        out.append(obj.{method}(x))\n"
+        "    return out\n"
+    )
+    spec = importlib.util.spec_from_file_location(f"calls_{method}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    plan = parallelize.plan(module.f)
+
+    assert plan.parallelizable, plan.explain()
+
+
+def fails_for_the_seventh(values):
+    out = []
+    for value in values:
+        if value(0) == 6:
+            raise ValueError("diverged")
+        out.append(value(0))
+    return out
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_an_item_stdlib_pickle_cannot_digest_is_still_identified():
+    """Two pieces of four: by position alone the third item of either may be
+    the one that raised, and the earlier one was named and kept -- the wrong
+    item. A lambda pickles with cloudpickle, as it was sent, not with pickle."""
+    values = [(lambda i: lambda _: i)(i) for i in range(8)]
+
+    with pytest.raises(ValueError, match="diverged") as raised:
+        split_run(fails_for_the_seventh, values, jobs=2, backend=in_worker_processes)
+
+    notes = "\n".join(raised.value.__notes__)
+    print(notes)
+    assert "Raised in iteration 7 of 8 (a function)" in notes
+    assert raised.value._clustrix_failed_item is values[6]
+
+
+def fails_for_the_big_set(values):
+    out = []
+    for value in values:
+        if len(value) == 60:
+            raise ValueError("diverged")
+        out.append(len(value))
+    return out
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_an_item_that_cannot_be_matched_names_the_iterations_it_could_be():
+    """A set of strings pickles in its own process's order, so its digest
+    from a worker matches nothing here. Two pieces agree by position: both
+    are named, and no item is kept rather than perhaps the wrong one."""
+    values = [{f"s{j}-{i}" for j in range(40)} for i in range(8)]
+    values[6] = {f"s{j}" for j in range(60)}
+
+    with pytest.raises(ValueError, match="diverged") as raised:
+        split_run(fails_for_the_big_set, values, jobs=2, backend=in_worker_processes)
+
+    notes = "\n".join(raised.value.__notes__)
+    print(notes)
+    assert "Raised in iteration 3 or 7 of 8 (which one could not be told)" in notes
+    assert not hasattr(raised.value, "_clustrix_failed_item")

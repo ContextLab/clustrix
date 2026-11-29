@@ -27,8 +27,21 @@ def plain_noise(a):
     return a + PLAIN.random()
 
 
-def lazily_seeded(a):
-    """Creates its generator on first use: before a piece runs there is none."""
+# Creates its generator on first use: before a piece runs there is none.
+# Compiled from a string, so its source cannot be read: with source, its
+# ``global _LAZY`` assignment refuses the loop before anything runs
+# (``lazily_seeded_in_sight``), and the test that uses this one is about the
+# run-time check behind that.
+exec(
+    "def lazily_seeded(a):\n"
+    "    global _LAZY\n"
+    "    if _LAZY is None:\n"
+    "        _LAZY = np.random.default_rng(7)\n"
+    "    return a + _LAZY.normal()\n"
+)
+
+
+def lazily_seeded_in_sight(a):
     global _LAZY
     if _LAZY is None:
         _LAZY = np.random.default_rng(7)

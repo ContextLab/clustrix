@@ -35,13 +35,20 @@ Loop parallelisation
 * Run-time checks catch a shared value being modified, the global random
   state moving, and any other ``random.Random``, NumPy ``Generator`` /
   ``RandomState`` or (when torch is loaded) ``torch.Generator`` the loop can
-  reach being drawn from -- through the globals, defaults and closures of
-  the project functions it calls -- and fall back to the sequential loop.
-* **No check sees state outside the values the loop was handed**: a
-  module-level cache, a file, a database, a GPU's random state, a random
-  generator kept inside an installed library. Side effects of that kind
-  happen once per iteration, in an unspecified order, and locally in a
-  worker process rather than in the caller.
+  reach being drawn from, or module-level data changed -- through the
+  globals, defaults and closures of the project functions it calls -- and
+  fall back to the sequential loop. A value whose pickle does not keep its
+  state is not divided. A project function whose source changes a module
+  global (``global X``, ``STATE["n"] += 1``, ``next(COUNTER)``) refuses the
+  loop before it runs.
+* **No check sees state outside the values the loop was handed and the
+  module-level data its functions name**: data of another module reached
+  through ``module.attribute`` in code whose source is not read, a
+  function's cache (``functools.lru_cache``, treated as code), a file, a
+  database, a GPU's random state, a random generator or other state kept
+  inside an installed library. Side effects of that kind happen once per
+  iteration, in an unspecified order, and locally in a worker process rather
+  than in the caller.
 * There are no SLURM job arrays. Each piece of a divided loop is a separate
   ``sbatch`` submission, at most ``max_parallel_jobs`` at once. A job costs
   seconds of submission and start-up whatever it does; a divided run whose

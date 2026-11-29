@@ -10,6 +10,8 @@ Nothing is simulated. "It ran somewhere else" is established by the loop
 recording ``os.getpid()``; "it ran here" likewise.
 """
 
+import contextlib
+import functools
 import inspect
 import logging
 import os
@@ -1564,25 +1566,231 @@ def stepped_in_the_body(o, k):
 
 @needs_two_cpus
 @pytest.mark.parametrize(
-    "func",
+    "func, found",
     [
-        stepped_by_setattr,
-        stepped_by_returned_step,
-        stepped_by_assigned_step,
-        stepped_by_augmented,
-        stepped_by_alias,
-        stepped_by_vars,
-        stepped_by_a_helper_s_return,
-        stepped_in_the_body,
+        (stepped_by_setattr, "from source"),
+        (stepped_by_alias, "from source"),
+        (stepped_by_vars, "from source"),
+        # A method whose result is used may only read its object (regex
+        # match, a pandas query); reading these from source refused correct
+        # loops by the dozen. The change is seen at run time instead: the
+        # state of what each piece was sent is compared around it.
+        (stepped_by_returned_step, "at run time"),
+        (stepped_by_assigned_step, "at run time"),
+        (stepped_by_augmented, "at run time"),
+        (stepped_by_a_helper_s_return, "at run time"),
+        (stepped_in_the_body, "at run time"),
     ],
-    ids=lambda f: f.__name__,
+    ids=lambda value: getattr(value, "__name__", value),
 )
-def test_a_change_to_an_argument_the_pickle_does_not_carry_is_not_lost(func):
+def test_a_change_to_an_argument_the_pickle_does_not_carry_is_not_lost(
+    func, found, caplog
+):
     expected = func(Stepper(), 8)
     assert expected == list(range(1, 9))
 
-    assert cluster(cores=4)(func)(Stepper(), 8) == expected
-    assert not explain(func).count("SPLIT"), explain(func)
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        assert cluster(cores=4)(func)(Stepper(), 8) == expected
+
+    print(explain(func), caplog.text)
+    if found == "from source":
+        assert not explain(func).count("SPLIT"), explain(func)
+    else:
+        assert "not split -- the loop changed o" in caplog.text
+
+
+class Remembers:
+    """Its pickle drops what it remembers: a copy starts empty."""
+
+    def __init__(self, seen=()):
+        self.seen = list(seen)
+
+    def __reduce__(self):
+        return (Remembers, ())
+
+
+def counts_what_it_remembers(memory, k):
+    out = []
+    for i in range(k):
+        out.append(len(memory.seen) + i)
+    return out
+
+
+@needs_two_cpus
+def test_a_value_whose_pickle_drops_its_state_is_not_divided(caplog):
+    """A piece would be sent an empty copy and answer from it."""
+    memory = Remembers([1, 2, 3])
+    expected = counts_what_it_remembers(memory, 8)
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(counts_what_it_remembers)(memory, 8)
+
+    assert result == expected
+    assert (
+        "the pickle of memory does not keep its state, so a change to it in a "
+        "piece could not be seen" in caplog.text
+    )
+
+
+@needs_two_cpus
+def test_the_values_of_common_libraries_keep_their_state_and_are_divided():
+    """The pickle check must not refuse what pickles faithfully."""
+    import datetime
+    import pathlib
+    import re
+    from fractions import Fraction
+
+    import numpy as np
+
+    values = {
+        "pattern": re.compile(r"a+b"),
+        "path": pathlib.Path("/tmp/x.txt"),
+        "when": datetime.datetime(2026, 1, 2, 3, 4, 5),
+        "array": np.arange(12.0).reshape(3, 4),
+        "fraction": Fraction(1, 3),
+        "nested": {"a": [1, 2, {3, 4}], "b": (np.float64(2.5), None)},
+        "generator": np.random.default_rng(3),
+    }
+
+    def uses_them(values, k):
+        out = []
+        for i in range(k):
+            out.append((bool(values["pattern"].match("aab")), i, os.getpid()))
+        return out
+
+    result = cluster(cores=4)(uses_them)(values, 8)
+
+    assert [r[:2] for r in result] == [(True, i) for i in range(8)]
+    assert os.getpid() not in {r[2] for r in result}, "it was divided"
+
+
+def _library_value(which):
+    if which == "pandas":
+        pd = pytest.importorskip("pandas")
+        return pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+    if which == "sklearn":
+        np = pytest.importorskip("numpy")
+        linear = pytest.importorskip("sklearn.linear_model")
+        return linear.LogisticRegression().fit(np.random.rand(20, 3), [0, 1] * 10)
+    torch = pytest.importorskip("torch")
+    net = torch.nn.Sequential(torch.nn.Linear(3, 2), torch.nn.BatchNorm1d(2))
+    opt = torch.optim.Adam(net.parameters())
+    net(torch.rand(4, 3)).sum().backward()
+    opt.step()  # an optimizer with state: its pickle rebuilds private fields
+    return {"net": net, "opt": opt, "tensor": torch.arange(6.0)}
+
+
+def reads_a_library_value(value, k):
+    out = []
+    for i in range(k):
+        out.append((type(value).__name__, i, os.getpid()))
+    return out
+
+
+@needs_two_cpus
+@pytest.mark.parametrize("which", ["pandas", "sklearn", "torch"])
+def test_a_library_value_that_pickles_faithfully_is_divided(which):
+    """Comparing a value with its pickled copy must not refuse a trained
+    torch optimizer (whose pickle drops private attributes it rebuilds), a
+    DataFrame or a fitted estimator."""
+    value = _library_value(which)
+
+    result = cluster(cores=4)(reads_a_library_value)(value, 8)
+
+    assert [r[1] for r in result] == list(range(8))
+    assert os.getpid() not in {r[2] for r in result}, "it was divided"
+
+
+exec("def counts_in_state():\n" "    STATE['n'] += 1\n" "    return STATE['n']\n")
+STATE = {"n": 0}
+
+
+def counts_through_a_helper_without_source(k):
+    out = []
+    for _ in range(k):
+        out.append(counts_in_state())  # noqa: F821 -- defined by the exec above
+    return out
+
+
+def counts_in_sight():
+    STATE["n"] += 1
+    return STATE["n"]
+
+
+def counts_through_a_helper(k):
+    out = []
+    for _ in range(k):
+        out.append(counts_in_sight())
+    return out
+
+
+COUNTER = __import__("itertools").count()
+
+
+def takes_a_number():
+    return next(COUNTER)
+
+
+def numbers(k):
+    out = []
+    for _ in range(k):
+        out.append(takes_a_number())
+    return out
+
+
+TOTAL = 0
+
+
+def adds_one():
+    global TOTAL
+    TOTAL += 1
+    return TOTAL
+
+
+def totals(k):
+    out = []
+    for _ in range(k):
+        out.append(adds_one())
+    return out
+
+
+def reset_module_globals():
+    global COUNTER, TOTAL
+    STATE["n"] = 0
+    COUNTER = __import__("itertools").count()
+    TOTAL = 0
+
+
+@needs_two_cpus
+@pytest.mark.parametrize(
+    "func, found",
+    [
+        (counts_through_a_helper, "from source"),
+        (numbers, "from source"),
+        (totals, "from source"),
+        (counts_through_a_helper_without_source, "at run time"),
+    ],
+    ids=lambda value: getattr(value, "__name__", value),
+)
+def test_a_helper_that_changes_a_module_global_gives_the_sequential_answer(
+    func, found, caplog
+):
+    """Divided, each piece counted from its own copy: [1, 2, 1, 2, ...]."""
+    reset_module_globals()
+    expected = func(8)
+    assert len(set(expected)) == 8, expected
+    reset_module_globals()
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(func)(8)
+
+    reset_module_globals()
+    print(explain(func), caplog.text)
+    assert result == expected
+    if found == "from source":
+        assert "changes the module global" in explain(func)
+    else:
+        assert "the loop changed the global STATE" in caplog.text
 
 
 class CountingIterator:
@@ -1697,3 +1905,63 @@ def test_a_generator_behind_a_weak_reference_gives_the_sequential_draws(func):
 
     HELD.r.seed(2)
     assert result == expected
+
+
+RESULTS = []
+
+
+def get_results():
+    return RESULTS
+
+
+@contextlib.contextmanager
+def opened(target):
+    yield target
+
+
+def record(n):
+    for i in range(n):
+        with opened(get_results()) as results:
+            results.append(i)
+    return len(RESULTS)
+
+
+@needs_two_cpus
+def test_a_module_list_a_helper_hands_the_body_is_watched(caplog):
+    """The documented example of what no check saw: a direct call returns
+    8, the divided one returned 0 -- each worker appended to its own copy.
+    The globals the called functions name are now fingerprinted too."""
+    RESULTS.clear()
+    expected = record(8)
+    RESULTS.clear()
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(record)(8)
+
+    print(caplog.text)
+    RESULTS.clear()
+    assert result == expected == 8
+    assert "the loop changed the global RESULTS" in caplog.text
+
+
+@functools.lru_cache(maxsize=None)
+def slow_square(x):
+    return x * x
+
+
+def squares_cached(values):
+    out = []
+    for value in values:
+        out.append((slow_square(value), os.getpid()))
+    return out
+
+
+@needs_two_cpus
+def test_a_function_cache_is_treated_as_code_and_does_not_stop_division():
+    """lru_cache's cache fills in each worker and is not compared: what it
+    returns is what the function computes, cached or not."""
+    slow_square.cache_clear()
+    result = cluster(cores=4)(squares_cached)(list(range(8)))
+
+    assert [r[0] for r in result] == [v * v for v in range(8)]
+    assert os.getpid() not in {r[1] for r in result}, "it was divided"

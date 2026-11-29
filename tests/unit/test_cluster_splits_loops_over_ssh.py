@@ -11,6 +11,7 @@ Functions are defined inside the tests so that they travel by value: the
 "remote" interpreter cannot import this module.
 """
 
+import glob
 import logging
 import os
 import sys
@@ -297,6 +298,58 @@ def test_a_piece_that_cannot_be_sent_starts_no_job_for_the_others(
     assert result == expected
     with open(log) as fh:
         assert len(fh.readlines()) == 4, "each iteration ran once"
+
+
+def test_what_the_loop_reads_is_not_pickled_for_every_piece_before_the_first_is_sent(
+    ssh, tmp_path
+):
+    """A second review: every piece's payload, each holding a pickle of
+    what the loop reads, was built before the first job was submitted -- a
+    1 GB array was in memory once per piece. Each is now built as it is
+    sent. Recorded here: how many jobs had been submitted each time the
+    value was pickled in this process."""
+    configure(max_parallel_jobs=4)
+    origin = os.getpid()
+    # Recorded in a file, counted from the job directories on disk: what
+    # the class's methods close over is copied when it is sent by value.
+    record = str(tmp_path / "pickled.txt")
+    jobs_dir = ssh.jobs_dir
+
+    def rebuilt(data):
+        return Weighed(data)
+
+    class Weighed:
+        def __init__(self, data):
+            self.data = data
+
+        def __reduce__(self):
+            import glob
+
+            if os.getpid() == origin:
+                with open(record, "a") as fh:
+                    fh.write(f"{len(glob.glob(os.path.join(jobs_dir, 'job_*')))}\n")
+            return (rebuilt, (self.data,))
+
+    def scales(values, weights):
+        out = []
+        for value in values:
+            out.append(value * len(weights.data))
+        return out
+
+    weights = Weighed(list(range(1000)))
+    already = len(glob.glob(os.path.join(jobs_dir, "job_*")))
+    before = len(ssh.commands)
+    result = cluster(cores=1)(scales)(list(range(8)), weights)
+
+    with open(record) as fh:
+        seen = [int(line) for line in fh]
+    pieces = jobs_submitted(ssh, before)
+    print(seen, already, pieces)
+    assert result == [value * 1000 for value in range(8)]
+    assert pieces >= 2, "it was divided"
+    # Pickled for the payload of piece k once k - 1 jobs were submitted.
+    for k in range(1, pieces):
+        assert already + k in seen, seen
 
 
 def test_a_loop_too_short_to_divide_that_cannot_be_sent_runs_whole(ssh, caplog):

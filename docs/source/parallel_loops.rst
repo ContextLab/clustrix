@@ -173,22 +173,31 @@ trigger it.
        create one per iteration and pass it as generator=, e.g. g =
        torch.Generator().manual_seed(seed + i); torch.rand(3,
        generator=g)``
-   * - A value passed to a function of your project that may change it:
-       any method called on the parameter, or on a name bound to it or to
-       part of it (``p = o; p.step()``, ``return o.step()``), other than a
-       short list of reading methods (``get``, ``items``, ``mean``,
-       ``predict``, ...); an attribute or item assigned, deleted or
-       augmented (``o.n += 1``, ``o += 1``, ``vars(o)[k] = v``);
-       ``setattr``/``delattr`` on it -- there or in a function it passes
-       the value on to. A method that only reads is refused too unless it
-       is on that list: the check cannot tell, and an object whose pickle
-       leaves out its state (``__reduce__`` returning a fresh one) would be
-       changed unseen in every piece
+   * - A value passed to a function of your project that changes it: a
+       method called as a statement of its own, its result unused, on the
+       parameter or on a name bound to it or to part of it (``o.step()``,
+       ``p = o; p.zero_grad()``); a built-in container's changing method
+       anywhere in an expression (``x = o.pop()``, ``o.append(v)``,
+       ``o.update(...)``, ...); an attribute or item assigned, deleted or
+       augmented (``o.n += 1``, ``vars(o)[k] = v``); ``setattr``/``delattr``
+       on it -- there or in a function it passes the value on to. Any other
+       method whose result is used (``pattern.match(s)``, ``df.query(q)``,
+       ``model.predict(X)``) is not taken to change its object: if it does,
+       the run-time comparison of state below sees it
      - ``opt is passed to train_epoch, which changes it (opt, line 19), so
        an iteration can see what an earlier one did``
-   * - The same in the body itself, where the change is not a statement of
-       its own (``out.append(opt.step())``) or is made through a name bound
-       in the body (``p = opt; p.step()``)
+   * - A module global changed by a function of your project the body
+       calls: one it declares ``global`` and assigns, an attribute or item
+       of a module-level name stored or augmented (``STATE["n"] += 1``), a
+       built-in container's changing method called on one
+       (``CACHE.append(v)``), or ``next()`` on one (``next(COUNTER)``)
+     - ``bump() changes the module global STATE (bump, line 4), which every
+       iteration shares; a piece would change its own copy``
+   * - The same in the body itself, where the change is a built-in
+       container's changing method inside an expression
+       (``out.append(state.setdefault(k, 0))``) or is made through a name
+       bound in the body (``p = opt; p.step()``). ``out.append(opt.step())``
+       is left to the run-time checks
      - ``the loop changes opt (a method called on it, or on a name bound to
        it, inside an expression), so an iteration can see what an earlier
        one did``
@@ -454,8 +463,32 @@ Mutation
    Each piece fingerprints the values it reads and the items it was given,
    before and after it runs. A difference means an iteration changed something
    the others share. Module-level data and enclosing-function variables that
-   the loop body *names* are included; other data a called function reads
-   from its own module is not (random generators excepted, below).
+   the loop body *names* are included, and so is the module-level data that
+   the functions it calls name in their code, found by the same search as
+   random generators (below): a helper without readable source that does
+   ``STATE["n"] += 1`` is seen this way. Modules, functions, classes and a
+   function's cache (``functools.lru_cache``, ``functools.cache``) count as
+   code, not data: a cache fills in each worker and is not compared, which
+   changes nothing a cached function returns.
+
+   A fingerprint is two digests: of the value's pickle and of its state --
+   containers by their contents, arrays and tensors by their data, a torch
+   module or optimizer by its ``state_dict()``, an instance of a class of
+   your project by its attributes and slots, anything else by its pickle.
+   The second sees a change to an object whose pickle leaves out what
+   changed.
+
+Values whose pickle loses their state
+   Each piece is sent a pickled copy. Before anything is divided, every
+   value the body reads, and the module-level data its functions name, is
+   compared with a pickled copy of itself by the state digest above. One
+   that differs (a ``__reduce__`` that returns a fresh object, a
+   ``__getstate__`` that drops a counter) is not divided: a piece would
+   start from an empty copy, and a change made to it there could not be
+   seen. The message says ``the pickle of memory does not keep its state,
+   so a change to it in a piece could not be seen``. A DataFrame, a NumPy
+   array, a fitted scikit-learn estimator and a trained torch model and
+   optimizer pass this check.
 
 Hidden randomness
    The state of the global ``random`` and NumPy generators, and of torch's
@@ -536,32 +569,14 @@ What no check can see
 The checks cover the values the loop was handed. They do not cover state that
 lives anywhere else:
 
-* a module-level cache or counter that a called function updates (a
-  random generator there is checked: see `What is checked while the loop
-  runs`_), or that the body updates under a name a call gave it. In this
-  shape, from an adversarial review, a direct call returns 8 and the divided
-  one 0, because each worker appends to its own copy of ``RESULTS``:
-
-  .. code-block:: python
-
-     RESULTS = []
-
-     def get_results():
-         return RESULTS
-
-     @contextlib.contextmanager
-     def opened(target):
-         yield target
-
-     def record(n):
-         for i in range(n):
-             with opened(get_results()) as results:
-                 results.append(i)
-         return len(RESULTS)
-
-  ``results`` is bound inside the iteration, so it looks private to it.
-  Pass ``parallel=False``, or collect into a list the function creates and
-  extend ``RESULTS`` after the loop,
+* module-level data that a called function changes when neither its
+  source nor the search above reaches it: data of another module reached
+  through ``module.attribute`` in code whose source is not read, data of an
+  installed package, a function's cache (counted as code, above). The
+  module-level data the body's functions name is fingerprinted, which
+  covers ``RESULTS.append(i)`` on a list a helper returned -- a shape from
+  an adversarial review in which a direct call returned 8 and the divided
+  one 0, each worker appending to its own copy,
 * a library's internal state, a random generator inside an installed
   library included, and a function's effects that its source does not show
   (a method called on an object whose type is not known before it runs,
@@ -586,8 +601,9 @@ lives anywhere else:
   workers inherit it, but a set rebuilt from a pickle can still iterate in
   a different order from the one it was copied from,
 * ``sys.argv`` and other state of the interpreter that started the program,
-* an object whose pickle leaves its state out (a custom ``__getstate__``):
-  pickling is how a change is noticed.
+* a change to the part of an installed library's object that its pickle
+  leaves out (the state of such an object is its pickle); an object of
+  your project whose pickle leaves its state out is refused (above).
 
 Such side effects still happen once per iteration, but in an unspecified
 order across pieces, and in a different process from the caller. In a local
@@ -788,6 +804,13 @@ host the variable is read from the environment a job would start in.
 
 Random state on a GPU is outside what the run-time checks can see; seed it
 per iteration, as with any generator.
+
+Sources of randomness that keep no state in the process -- ``secrets``,
+``os.urandom``, ``uuid.uuid4``, ``random.SystemRandom`` -- are not checked
+and not refused. They read the operating system's random source on every
+call, so a divided loop draws from the same distribution as a sequential
+one; there is no seed whose sequence dividing would repeat or reorder. The
+values themselves differ from run to run, divided or not.
 
 Turning it off
 --------------

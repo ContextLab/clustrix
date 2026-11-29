@@ -993,14 +993,23 @@ def _run_split_remotely(
             len(chunks),
             max(len(chunk) for chunk in chunks),
         )
-        # Every piece is pickled before any is submitted: a piece that cannot
-        # be sent makes the loop run another way, and jobs already started
-        # for the others would have run their iterations as well.
-        payloads = [shipped(body, (env, chunk)) for chunk in chunks]
+        # Every piece is known to pickle before any is submitted: a piece
+        # that cannot be sent makes the loop run another way, and jobs
+        # already started for the others would have run their iterations as
+        # well. What the loop reads (``env``) is in every payload, so the
+        # payloads are not all held at once -- a large array would be in
+        # memory once per piece. The first payload checks ``env`` and its
+        # piece; each other piece is checked alone, and its payload is
+        # built when it is submitted.
+        payload = shipped(body, (env, chunks[0]))
+        for later in chunks[1:]:
+            shipped(body, (None, later))
         job_ids: List[str] = []
         results: list = []
         try:
-            for position, payload in enumerate(payloads):
+            for position in range(len(chunks)):
+                if position:
+                    payload = shipped(body, (env, chunks[position]))
                 chunk_config = job_config
                 if device_groups is not None:
                     chunk_config = {
