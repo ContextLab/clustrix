@@ -880,7 +880,8 @@ def _changes_through(
     """{root: first line} for every change ``statements`` may make to an
     object reached from one of ``aliases``: an attribute or item stored,
     deleted or augmented (``o.n += 1``, ``vars(o)[k] = v``),
-    ``setattr``/``delattr`` on it, or one of the built-in containers'
+    ``setattr``/``delattr`` on it, passed as ``out=`` (``np.add(a, 1,
+    out=a)``), or one of the built-in containers'
     mutating methods (``_MUTATING_METHODS``) called on it anywhere in an
     expression (``x = o.pop()``, ``p = o; p.append(v)``), or any method
     called as a statement of its own, its result discarded (``o.step()``,
@@ -925,6 +926,10 @@ def _changes_through(
             if not isinstance(node, ast.Call):
                 continue
             name = _dotted(node.func)
+            for keyword in node.keywords:
+                # ``np.add(a, 1, out=a)``: written into ``a``.
+                if keyword.arg == "out":
+                    note(keyword.value, node.lineno)
             if name in ("setattr", "delattr") and node.args:
                 note(node.args[0], node.lineno)
             elif isinstance(node.func, ast.Attribute):
@@ -1117,18 +1122,26 @@ _DYNAMIC_LOOKUPS = frozenset(
 )
 
 
-def _global_changes(node: ast.FunctionDef) -> Optional[Tuple[int, str]]:
-    """The first change ``node``'s source shows to a module global: one it
-    declares ``global`` and assigns, or a name it never binds whose
-    attribute or item it stores, deletes or augments (``STATE["n"] += 1``),
-    on which it calls a built-in container's mutating method
-    (``CACHE.append(v)``), or that it passes to ``next`` (``next(COUNTER)``):
-    (line, name)."""
+def _global_changes(
+    node: ast.FunctionDef, func: Any = None
+) -> Optional[Tuple[int, str, str]]:
+    """The first change ``node``'s source shows to a module global or to a
+    variable of an enclosing function: one it declares ``global`` or
+    ``nonlocal`` and assigns, or a name it never binds whose attribute or
+    item it stores, deletes or augments (``STATE["n"] += 1``), on which it
+    calls a built-in container's mutating method (``CACHE.append(v)``), or
+    that it passes to ``next`` (``next(COUNTER)``): (line, name, what it
+    is). A name that ``func`` finds to be a module (``np.add(...)``) is
+    not data."""
+    closed = set(getattr(getattr(func, "__code__", None), "co_freevars", ()))
+    space = getattr(func, "__globals__", {})
     local = set(_parameter_names(node.args)) | _stored(node.body)
     declared: Set[str] = set()
     for stmt in _statements(node.body):
-        if isinstance(stmt, ast.Global):
+        if isinstance(stmt, (ast.Global, ast.Nonlocal)):
             declared.update(stmt.names)
+            if isinstance(stmt, ast.Nonlocal):
+                closed.update(stmt.names)
     local -= declared
     found: List[Tuple[int, str]] = []
     for stmt in node.body:
@@ -1160,8 +1173,23 @@ def _global_changes(node: ast.FunctionDef) -> Optional[Tuple[int, str]]:
                 if child.target.id in declared:
                     found.append((child.lineno, child.target.id))
     builtin_names = set(dir(builtins))
-    found = [(line, name) for line, name in found if name not in builtin_names]
-    return min(found) if found else None
+    found = [
+        (line, name)
+        for line, name in found
+        if name not in builtin_names
+        and not (name not in closed and isinstance(space.get(name), types.ModuleType))
+    ]
+    if not found:
+        return None
+    line, name = min(found)
+    if name in closed:
+        enclosing = getattr(func, "__qualname__", "").rsplit(".<locals>.", 1)[0]
+        return (
+            line,
+            name,
+            f"the variable {name} of {enclosing or 'its enclosing function'}",
+        )
+    return line, name, f"the module global {name}"
 
 
 def _dynamic_lookups(statements: Sequence[ast.stmt]) -> List[int]:
@@ -1283,9 +1311,9 @@ def _helper(
     dynamic = _dynamic_lookups(node.body)
     if dynamic:
         facts.dynamic = f"{where} {dynamic[0]}"
-    changed = _global_changes(node)
+    changed = _global_changes(node, func)
     if changed is not None:
-        facts.global_change = (f"{where} {changed[0]}", changed[1])
+        facts.global_change = (f"{where} {changed[0]}", changed[2])
     calls = _global_rng_calls(node.body)
     if calls:
         facts.rng = (f"{where} {calls[0][0]}", calls[0][2])
@@ -1367,9 +1395,9 @@ def _helper_blockers(func: Callable, loop: ast.For, outer: Set[str]) -> List[Blo
                 blockers.append(
                     Blocker(
                         call.lineno,
-                        f"{called}() changes the module global {changed} "
-                        f"({where}), which every iteration shares; a piece "
-                        "would change its own copy",
+                        f"{called}() changes {changed} ({where}), which "
+                        "every iteration shares; a piece would change its "
+                        "own copy",
                     )
                 )
             if facts.dynamic is not None:
@@ -1915,6 +1943,10 @@ def {_P}fingerprint({_P}env, {_P}names, {_P}known=None):
         if name not in {_P}env:
             continue
         digest = Digest()
+        # The state first: reading it can make an object's empty __dict__
+        # (a StringIO's), which its pickle then holds -- after the piece,
+        # not before, if the pickle came first.
+        state = {_P}state({_P}env[name])
         try:
             pickler = Pickler(digest, protocol=4)
             pickler.dump({_P}env[name])
@@ -1923,7 +1955,7 @@ def {_P}fingerprint({_P}env, {_P}names, {_P}known=None):
         except Exception:
             prints[name] = None
         else:
-            prints[name] = (digest.sha1.hexdigest(), {_P}state({_P}env[name]))
+            prints[name] = (digest.sha1.hexdigest(), state)
     return prints
 
 
@@ -1971,21 +2003,24 @@ def {_P}libraries(_found=[]):
     return _found[0]
 
 
-def {_P}state({_P}value, {_P}limit=100000):
+def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):
     # A digest of what a value holds, independent of where it lives:
-    # containers (subclasses too) by their contents, arrays and tensors by
-    # their data, a torch module or optimizer by its state_dict() (and the
-    # public attributes a subclass of this project adds), an instance of a
-    # class of this project by its __dict__ and slots (and, for one built on
-    # a C type, its pickle too), anything else -- numbers, strings, objects
-    # of installed libraries -- by its pickle. A library object's __dict__
-    # is not compared: its pickle may rebuild private attributes
-    # differently (torch's Adam drops some), which is not a change. Two values with the same state digest the
-    # same in any process, so comparing a value with its own pickled copy
-    # shows whether its pickle keeps its state, and comparing it before and
-    # after a piece shows a change its pickle would not. Past ``limit``
+    # containers (subclasses too) by their contents, arrays by their data,
+    # tensors by their data and, with ``grads``, their .grad; a torch module
+    # by its parameters, buffers (non-persistent ones too) and submodules,
+    # plus every attribute a subclass of this project adds; an optimizer by
+    # its state_dict(); an instance of a class of this project by its
+    # __dict__ and slots (and, for one built on a C type, its pickle too);
+    # anything else -- numbers, strings, objects of installed libraries --
+    # by its pickle. A library object's __dict__ is not compared: its
+    # pickle may rebuild private attributes differently (torch's Adam drops
+    # some), which is not a change. Two values with the same state digest
+    # the same in any process, so comparing a value with its own pickled
+    # copy shows whether its pickle keeps its state, and comparing it before
+    # and after a piece shows a change its pickle would not. Past ``limit``
     # objects the rest is not looked at (the pickle digest still is). None
-    # when it cannot be computed.
+    # when it cannot be computed: an object that cannot be pickled (a lock,
+    # a queue, an open file) cannot be read.
     import hashlib
     import sys
     import types
@@ -1997,7 +2032,7 @@ def {_P}state({_P}value, {_P}limit=100000):
     ndarray = numpy.ndarray if numpy is not None else ()
     torch = sys.modules.get("torch")
     tensor = torch.Tensor if torch is not None else ()
-    stateful = (torch.nn.Module, torch.optim.Optimizer) if torch is not None else ()
+    module_base = frozenset(vars(torch.nn.Module())) if torch is not None else ()
     library, library_class = {_P}libraries()
     code = (types.ModuleType, type, types.FunctionType, types.BuiltinFunctionType,
             types.MethodType)
@@ -2042,20 +2077,24 @@ def {_P}state({_P}value, {_P}limit=100000):
             data = v.detach().cpu()
             h.update(repr((str(data.dtype), tuple(data.shape), v.requires_grad)).encode())
             h.update(data.contiguous().view(-1).view(torch.uint8).numpy().tobytes())
+            if {_P}grads and v.is_leaf:
+                # backward() accumulates here, which the pickle leaves out.
+                h.update(one(v.grad).encode())
         else:
             container = False
         if container:
             own = getattr(v, "__dict__", None)
             if kind.__flags__ & 512 and type(own) is dict:
                 h.update(one(own).encode())
-        elif stateful and isinstance(v, stateful):
-            h.update(one(v.state_dict()).encode())
+        elif torch is not None and isinstance(v, torch.nn.Module):
+            h.update(one(v._parameters).encode())
+            h.update(one(v._buffers).encode())
+            h.update(one(v._modules).encode())
             if not library_class(kind):
-                public = {{
-                    k: e for k, e in vars(v).items()
-                    if not k.startswith("_") and k != "training"
-                }}
-                h.update(one(public).encode())
+                own = {{k: e for k, e in vars(v).items() if k not in module_base}}
+                h.update(one(own).encode())
+        elif torch is not None and isinstance(v, torch.optim.Optimizer):
+            h.update(one(v.state_dict()).encode())
         elif not (kind.__flags__ & 512) or library_class(kind):
             h.update(dumps(v))
         else:
@@ -2082,23 +2121,37 @@ def {_P}state({_P}value, {_P}limit=100000):
         return None
 
 
-def {_P}unkept({_P}values):
-    # The first value whose pickle does not keep its state: the copy a piece
-    # is sent is not the value, so a change to it there could not be seen.
-    # Checked in the caller before anything is divided. A value that cannot
-    # be pickled at all is left to the backend, which says so.
+def {_P}unkept({_P}values, {_P}reached=(), {_P}grads=False):
+    # Why a piece could not be checked, or None: the first value whose
+    # pickle does not keep its state (the copy a piece is sent is not the
+    # value, so a change to it there could not be seen), or the first state
+    # the loop can reach (``reached``: what its functions' globals, closures,
+    # defaults, classes and modules hold) that cannot be read at all. Checked
+    # in the caller before anything is divided. A value the body names that
+    # cannot be pickled is left to the backend, which says so. A tensor's
+    # .grad is compared only when the code reads one (``grads``): torch does
+    # not pickle it, and a model fresh from backward() is sent without it.
     try:
         from cloudpickle import dumps, loads
     except ImportError:
         from pickle import dumps, loads
-    for label, value in {_P}values:
+    for label, value in {_P}reached:
+        if {_P}state(value) is None:
+            return (
+                "%s (a %s) cannot be read, so a change to it in a piece could "
+                "not be seen" % (label, type(value).__name__)
+            )
+    for label, value in [*{_P}values, *{_P}reached]:
         try:
             copy = loads(dumps(value))
         except Exception:
             continue
-        here = {_P}state(value)
-        if here is None or here != {_P}state(copy):
-            return label
+        here = {_P}state(value, {_P}grads={_P}grads)
+        if here is None or here != {_P}state(copy, {_P}grads={_P}grads):
+            return (
+                "the pickle of %s does not keep its state, so a change to it "
+                "in a piece could not be seen" % label
+            )
     return None
 
 
@@ -2201,9 +2254,38 @@ def {_P}walk({_P}roots, {_P}through_code, {_P}seen, {_P}stop):
     return None
 
 
+def {_P}memory(objects):
+    # [(start, end)] of the memory each NumPy array and torch tensor among
+    # ``objects`` uses: an array's byte bounds, a tensor's whole storage.
+    # Two objects that share memory need not reach each other --
+    # ``torch.from_numpy(a)``, ``t.numpy()``, ``np.frombuffer`` -- so this
+    # is how a view of a collector is found.
+    import sys
+    numpy = sys.modules.get("numpy")
+    torch = sys.modules.get("torch")
+    ranges = []
+    for obj in objects:
+        try:
+            if numpy is not None and isinstance(obj, numpy.ndarray):
+                if obj.nbytes:
+                    bounds = getattr(numpy, "byte_bounds", None)
+                    if bounds is None:
+                        from numpy.lib.array_utils import byte_bounds as bounds
+                    ranges.append(bounds(obj))
+            elif torch is not None and isinstance(obj, torch.Tensor):
+                storage = obj.untyped_storage()
+                start = storage.data_ptr()
+                if start and storage.nbytes():
+                    ranges.append((start, start + storage.nbytes()))
+        except Exception:
+            continue
+    return ranges
+
+
 def {_P}aliases({_P}env, {_P}written, {_P}read, {_P}items=None):
     # Pairs (what the body reads, what the loop collects into) where the
-    # first can reach an object the second can also reach. The body does not
+    # first can reach an object the second can also reach, or an array or
+    # tensor whose memory overlaps one the second holds. The body does not
     # perform its writes, so anything it could read them back through would
     # show it stale data.
     import types
@@ -2211,25 +2293,43 @@ def {_P}aliases({_P}env, {_P}written, {_P}read, {_P}items=None):
                      types.BuiltinFunctionType, types.MethodType,
                      types.MethodWrapperType)
     targets = {{}}
+    owned = {{}}
     try:
         for name in {_P}written:
             if name in {_P}env:
                 reached = {{}}
                 {_P}walk([{_P}env[name]], False, reached, None)
+                owned[name] = list(reached.values())
                 for key, obj in reached.items():
                     if not isinstance(obj, never_written):
                         targets.setdefault(key, name)
         if not targets:
             return []
+        held = [
+            (start, end, name)
+            for name, objects in owned.items()
+            for start, end in {_P}memory(objects)
+        ]
         readers = [(name, {_P}env[name]) for name in {_P}read if name in {_P}env]
         if {_P}items is not None:
             readers.append(({_ITEMS!r}, {_P}items))
         found = []
         seen = {{}}
         for name, value in readers:
+            first = len(seen)
             hit = {_P}walk([value], True, seen, targets)
             if hit is not None:
                 found.append((name, targets[hit]))
+                continue
+            if held:
+                new = list(seen.values())[first:]
+                for start, end in {_P}memory(new):
+                    owner = next(
+                        (o for s, e, o in held if start < e and s < end), None
+                    )
+                    if owner is not None:
+                        found.append((name, owner))
+                        break
         return found
     except OverflowError:
         return [(None, sorted({_P}written)[0])]
@@ -2249,7 +2349,7 @@ def {_P}outside({_P}names, {_P}env):
     }}
 
 
-def {_P}lazy({_P}items, {_P}env, {_P}read):
+def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
     # Why the items cannot be listed before the loop starts, or None.
     # A list, a dict, an array can be: looping over one twice gives the same
     # items. A generator cannot in general: it may read what the loop
@@ -2272,10 +2372,25 @@ def {_P}lazy({_P}items, {_P}env, {_P}read):
         itertools.zip_longest,
     }}
     reason = (
-        "it runs over a %s, which produces its items as the loop goes; "
+        "it runs over %s, which produces its items as the loop goes; "
         "wrap it in list(...) if they can all be produced before the first "
         "iteration"
     )
+    import types
+
+    def named(obj):
+        # What the loop runs over, as the code wrote it: the object asked
+        # for its iterator (``df.columns``, a tqdm bar), or a library's
+        # generator by its function (``DataFrame.iterrows()``), not the
+        # generator inside either.
+        if obj is {_P}items and {_P}source is not None and {_P}source is not obj:
+            obj = {_P}source
+        kind = type(obj).__name__
+        if isinstance(obj, types.GeneratorType):
+            library, _ = {_P}libraries()
+            if library(obj.gi_code.co_filename):
+                return "%s(), a generator" % obj.__qualname__
+        return ("an %s" if kind[:1].lower() in "aeiou" else "a %s") % kind
     # Listing runs the iterator to its end before the first iteration, so it
     # is sound only when nothing it will pull from runs code of its own:
     # every source is a walker above or a plain container, and so on down.
@@ -2317,7 +2432,7 @@ def {_P}lazy({_P}items, {_P}env, {_P}read):
             elif kind in plain:
                 pending.extend((element, False) for element in obj)  # a dict: its keys
             else:
-                return reason % kind.__name__
+                return reason % named(obj)
         elif kind in plain:
             continue  # iterating it runs nothing; its elements are items
         elif kind in walkers:
@@ -2342,7 +2457,7 @@ def {_P}lazy({_P}items, {_P}env, {_P}read):
                 else:
                     pending.append((r, sources))
         else:
-            return reason % kind.__name__
+            return reason % named(obj)
     # Listable -- unless the body can reach the iterator and advance it.
     for name in {_P}read:
         if name in {_P}env:
@@ -2444,12 +2559,40 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
     numpy = sys.modules.get("numpy")
     ndarray = numpy.ndarray if numpy is not None else ()
     arrays = {{}}
+    # Under copy-on-write (always, from pandas 3), a frame or series that
+    # shares memory with another is not a view anyone can write through:
+    # sent as a copy, it is the same. One without object columns holds no
+    # object the loop was handed, so it is pickled whole, and the arrays
+    # inside it are not taken for views (``d.assign(z=...)`` shares d's).
+    pandas = sys.modules.get("pandas")
+    frames = ()
+    if pandas is not None:
+        try:
+            if int(pandas.__version__.split(".")[0]) >= 3:
+                frames = (pandas.DataFrame, pandas.Series)
+        except ValueError:
+            pass
+
+    try:
+        from cloudpickle import dumps as whole
+    except ImportError:
+        from pickle import dumps as whole
+
+    def plain_frame(obj):
+        if not frames or type(obj) not in frames or id(obj) in known:
+            return False
+        dtypes = [obj.dtype] if isinstance(obj, pandas.Series) else list(obj.dtypes)
+        return not any(dtype == object for dtype in dtypes) and (
+            obj.index.dtype != object
+        )
 
     class Tokens(base):
         def persistent_id(self, obj):
             kind = type(obj)
             if kind in atomic:
                 return None
+            if plain_frame(obj):
+                return whole(obj)
             if isinstance(obj, ndarray):
                 # Sent by value unless it turns out to be one of ``known``.
                 arrays[id(obj)] = obj
@@ -2542,6 +2685,11 @@ def {_P}load({_P}blobs, {_P}env, {_P}items):
         start = 0
 
         def persistent_load(self, path):
+            if isinstance(path, bytes):
+                # A pandas object pickled on its own (``dump``), inside the
+                # same blob as the rest of the log, which reached here only
+                # after its job's result passed HMAC verification.
+                return pickle.loads(path)
             return resolve(path, self.start)
 
     log = []
@@ -2630,7 +2778,8 @@ def {_P}torch_rng({_P}load):
         return bytes(state.tolist())
 
 
-def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None):
+def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
+                   {_P}reads=None):
     # Every random generator object the loop can reach without naming it:
     # {{id: (where it was found, digest of its state)}}, or None when there
     # was too much to search. The process-wide generators are rng_state's
@@ -2650,11 +2799,19 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None):
     # state is listed among what no check sees. Only the bit generator's
     # state is read, never the object pickled.
     #
-    # With ``shared``, the module globals that the functions it enters name
-    # and that are data (not modules, functions, classes, or a function's
-    # cache wrapper) are put there too, {{"module.name": value}}: the caller
-    # fingerprints them around a piece, which sees ``STATE["n"] += 1``,
-    # ``next(COUNTER)`` and ``global X; X += 1`` in a helper.
+    # With ``shared``, the state the loop can reach other than what the body
+    # names is put there too, {{description: value}}: of every function of
+    # this project it enters, the module globals its code names that are
+    # data (not modules, functions, classes, or a function's cache wrapper),
+    # its closure cells, its defaults and keyword defaults and its own
+    # attributes; of every class of this project it reaches (the class of
+    # each value it reaches among them), the data in the class's __dict__;
+    # of every module of this project those functions import (``import m``,
+    # ``from m import x``, ``importlib.import_module("m")``), its data
+    # globals. The caller fingerprints them around a piece, which sees
+    # ``STATE["n"] += 1``, ``type(self).n += 1``, ``nonlocal n; n += 1``,
+    # ``seen=[]`` filled as a default, ``m.counter += 1``. With ``reads``,
+    # every name the code of those functions uses is added to it.
     import gc
     import hashlib
     import os
@@ -2680,7 +2837,20 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None):
     sequences = (list, tuple, set, frozenset)
     library, library_class = {_P}libraries()
     code = (types.ModuleType, type, types.FunctionType, types.BuiltinFunctionType,
-            types.MethodType)
+            types.MethodType, classmethod, staticmethod, property)
+    import dis
+    import importlib
+    import importlib.util
+    shared = {_P}shared
+    body_names = frozenset({_P}names)
+    here = globals()
+
+    def data(v):
+        return not isinstance(v, code) and type(v).__module__ != "functools"
+
+    def hold(label, v):
+        if shared is not None and data(v):
+            shared.setdefault(label, v)
 
     def used(code):
         names = set(code.co_names)
@@ -2688,6 +2858,86 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None):
             if isinstance(const, types.CodeType):
                 names |= used(const)
         return names
+
+    def source_tree(function):
+        import ast
+        import inspect
+        import textwrap
+        try:
+            return ast.parse(textwrap.dedent(inspect.getsource(function)))
+        except Exception:
+            return None
+
+    def looks_up_by_name(function, names):
+        # Whether it reaches globals by a computed name. From its source
+        # when there is one -- ``getattr(self, "n", 0)`` names its attribute
+        # -- else from the names its code uses.
+        if not names & dynamic:
+            return False
+        tree = source_tree(function)
+        if tree is None:
+            return True
+        import ast
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "getattr":
+                if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
+                    return True
+            elif isinstance(node, ast.Name) and node.id in dynamic - {{"getattr"}}:
+                return True
+            elif isinstance(node, ast.Attribute) and node.attr == "__dict__":
+                return True
+        return False
+
+    def imported(function):
+        # The modules a function's code imports, by name: ``import m`` and
+        # ``from m import x`` from its bytecode, ``import_module("m")`` with
+        # a literal from its source.
+        found = set()
+
+        def statements(code):
+            for instruction in dis.get_instructions(code):
+                if instruction.opname == "IMPORT_NAME":
+                    found.add(instruction.argval)
+            for const in code.co_consts:
+                if isinstance(const, types.CodeType):
+                    statements(const)
+
+        statements(function.__code__)
+        if "import_module" in used(function.__code__):
+            import ast
+            tree = source_tree(function)
+            for node in ast.walk(tree) if tree is not None else ():
+                if (
+                    isinstance(node, ast.Call)
+                    and getattr(node.func, "attr", getattr(node.func, "id", None))
+                    == "import_module"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    found.add(node.args[0].value)
+        return found
+
+    def project_module(name):
+        # The module, imported if it is not yet (it would be, by the first
+        # iteration that runs the import), when it is of this project.
+        module = sys.modules.get(name)
+        if module is None:
+            try:
+                spec = importlib.util.find_spec(name)
+            except Exception:
+                return None
+            origin = getattr(spec, "origin", None)
+            if not origin or library(origin):
+                return None
+            try:
+                module = importlib.import_module(name)
+            except Exception:
+                return None
+        filename = getattr(module, "__file__", None)
+        if not filename or library(filename):
+            return None
+        return module
 
     dynamic = frozenset({_DYNAMIC_LOOKUPS!r})
     stack = []
@@ -2720,39 +2970,60 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None):
             if not atomic.issuperset(map(type, obj)):
                 stack.extend((label, e, None) for e in obj)
         elif isinstance(obj, types.ModuleType):
+            filename = getattr(obj, "__file__", None)
+            project = bool(filename) and not library(filename)
+            space = vars(obj)
             if names is True:
-                filename = getattr(obj, "__file__", None)
-                if filename and not library(filename):
-                    stack.extend((label, e, True) for e in list(vars(obj).values()))
+                reached = list(space) if project else []
             elif names:
-                space = vars(obj)
-                stack.extend((label, space[n], names) for n in names if n in space)
+                reached = [n for n in names if n in space]
+            else:
+                reached = []
+            stack.extend((label, space[n], names) for n in reached)
+            if project:
+                for n in reached:
+                    hold("the global %s of %s" % (n, obj.__name__), space[n])
         elif isinstance(obj, types.FunctionType):
             if not library(obj.__code__.co_filename):
                 names = used(obj.__code__)
                 space = obj.__globals__
-                if names & dynamic:
+                if looks_up_by_name(obj, names):
                     # It reaches globals by a computed name: all of them.
                     reached = list(space)
                     names = True
                 else:
                     reached = [n for n in names if n in space]
                 stack.extend((label, space[n], names) for n in reached)
-                if {_P}shared is not None:
-                    module = space.get("__name__", "?")
-                    for n in reached:
-                        v = space[n]
-                        if not isinstance(v, code) and type(v).__module__ != "functools":
-                            {_P}shared.setdefault(module + "." + n, v)
-                for cell in obj.__closure__ or ():
+                if {_P}reads is not None:
+                    {_P}reads.update(used(obj.__code__))
+                qualname = obj.__qualname__
+                module = space.get("__name__", "?")
+                for n in reached:
+                    if not (space is here and n in body_names):
+                        hold("the global %s of %s" % (n, module), space[n])
+                enclosing = qualname.rsplit(".<locals>.", 1)[0]
+                for var, cell in zip(obj.__code__.co_freevars, obj.__closure__ or ()):
                     try:
-                        stack.append((label, cell.cell_contents, names))
+                        contents = cell.cell_contents
                     except ValueError:
-                        pass
-                stack.extend((label, e, names) for e in obj.__defaults__ or ())
-                stack.extend(
-                    (label, e, names) for e in (obj.__kwdefaults__ or {{}}).values()
-                )
+                        continue
+                    stack.append((label, contents, names))
+                    hold("the variable %s of %s" % (var, enclosing), contents)
+                if obj.__defaults__:
+                    stack.extend((label, e, names) for e in obj.__defaults__)
+                    hold("the default values of %s" % qualname, obj.__defaults__)
+                if obj.__kwdefaults__:
+                    stack.extend(
+                        (label, e, names) for e in obj.__kwdefaults__.values()
+                    )
+                    hold("the keyword defaults of %s" % qualname, obj.__kwdefaults__)
+                own = getattr(obj, "__dict__", None)
+                if own and any(k != "__wrapped__" for k in own):
+                    hold("the attributes of %s" % qualname, dict(own))
+                for name in sorted(imported(obj)):
+                    module = project_module(name)
+                    if module is not None:
+                        stack.append((label, module, True))
         elif isinstance(obj, types.MethodType):
             stack.append((label, obj.__func__, names))
             stack.append((label, obj.__self__, None))
@@ -2763,6 +3034,10 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None):
             if obj.__flags__ & 512 and not library_class(obj):
                 stack.extend((label, e, None) for e in vars(obj).values())
                 stack.extend((label, e, None) for e in obj.__bases__)
+                for key, value in vars(obj).items():
+                    if not (key.startswith("__") and key.endswith("__")):
+                        hold("the class attribute %s of %s" % (key, obj.__qualname__),
+                             value)
         elif isinstance(obj, ndarray):
             if obj.dtype.hasobject:
                 stack.extend((label, e, None) for e in obj.flat)
@@ -3028,7 +3303,8 @@ def _generate(
         )
     )
     pre_body.extend(_parse_statements(f"""
-            {_P}items = {_P}opened({ast.unparse(loop.iter)})
+            {_P}source = {ast.unparse(loop.iter)}
+            {_P}items = {_P}opened({_P}source)
             {_P}scope = locals()
             {_P}found = {{{_P}n: {_P}scope[{_P}n] for {_P}n in {env_names!r} if {_P}n in {_P}scope}}
             {_P}outer = {_P}outside({outer_names!r}, {_P}found)
@@ -3037,7 +3313,8 @@ def _generate(
             {_P}reads = {body_names!r} + tuple(sorted({_P}outer))
             # Decided before the items are listed: listing a generator uses
             # it up, and may run code that belongs between iterations.
-            {_P}shared = {_P}lazy({_P}items, {_P}readable, {_P}reads)
+            {_P}shared = {_P}lazy({_P}items, {_P}readable, {_P}reads, {_P}source)
+            del {_P}source
             if not {_P}shared:
                 {_P}shared = {_P}kinds({_P}found, {guarded_writes!r})
             if not {_P}shared:
@@ -3155,10 +3432,11 @@ def _generate(
                 {_P}shared_after, sorted({_P}shared_after)
             )
             {_P}changed.extend(
-                "the global " + key.rsplit(".", 1)[1] + " of " + key.rsplit(".", 1)[0]
+                key
                 for key in sorted(set({_P}globals_before) | set({_P}globals_after))
                 if {_P}globals_before.get(key) != {_P}globals_after.get(key)
-                and key.rsplit(".", 1)[1] not in {_P}changed
+                or {_P}globals_before.get(key) is None
+                or {_P}globals_before[key][1] is None
             )
             if {_P}stale({_P}log, {_P}marks, {_P}known):
                 {_P}changed.append({_STALE!r})
@@ -3223,14 +3501,15 @@ def _generate(
     # -- keeps: whether every value a piece is sent keeps its state ----------
     keeps_statements = _parse_statements(f"""
             {_P}shared = {{}}
-            {_P}generators({outer_names!r}, {_P}env, {attributes!r}, {_P}shared)
+            {_P}reads = set({attributes!r})
+            {_P}generators(
+                {outer_names!r}, {_P}env, {attributes!r}, {_P}shared, {_P}reads
+            )
             {_P}values = [(n, {_P}env[n]) for n in {body_names!r} if n in {_P}env]
             {_P}values.extend(sorted({_P}outside({outer_names!r}, {_P}env).items()))
-            {_P}values.extend(
-                ("the global " + k.rsplit(".", 1)[1], v)
-                for k, v in sorted({_P}shared.items())
+            return {_P}unkept(
+                {_P}values, sorted({_P}shared.items()), "grad" in {_P}reads
             )
-            return {_P}unkept({_P}values)
             """)
     keeps = _function(f"{_P}keeps", [f"{_P}env"], keeps_statements)
 
@@ -3786,8 +4065,9 @@ class SplitFunctions:
     kinds: Callable[..., Optional[str]]
     #: ``whole(func, args, kwargs)``: the function called undivided.
     whole: Callable[..., Any]
-    #: ``keeps(env)``: the first value a piece would be sent whose pickle
-    #: does not keep its state, or None.
+    #: ``keeps(env)``: why a piece could not be checked -- a value whose
+    #: pickle does not keep its state, or state the loop reaches that
+    #: cannot be read -- or None.
     keeps: Callable[[Dict[str, Any]], Optional[str]]
 
 
@@ -4116,10 +4396,7 @@ def run(
     body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
     unkept = split.keeps(body_env)
     if unkept is not None:
-        return unsplit(
-            f"the pickle of {unkept} does not keep its state, so a change to "
-            "it in a piece could not be seen"
-        )
+        return unsplit(unkept)
     chunks = chunk(items, jobs)
     try:
         results = map_chunks(split.body, body_env, chunks)

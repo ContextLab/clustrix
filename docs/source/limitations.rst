@@ -32,23 +32,30 @@ Loop parallelisation
   it in place (``train_epoch(model, opt, X, y)`` calling ``opt.step()``) is
   not read-only either. :func:`clustrix.explain` names the line and the
   reason.
-* Run-time checks catch a shared value being modified, the global random
-  state moving, and any other ``random.Random``, NumPy ``Generator`` /
-  ``RandomState`` or (when torch is loaded) ``torch.Generator`` the loop can
-  reach being drawn from, or module-level data changed -- through the
-  globals, defaults and closures of the project functions it calls -- and
-  fall back to the sequential loop. A value whose pickle does not keep its
-  state is not divided. A project function whose source changes a module
-  global (``global X``, ``STATE["n"] += 1``, ``next(COUNTER)``) refuses the
-  loop before it runs.
-* **No check sees state outside the values the loop was handed and the
-  module-level data its functions name**: data of another module reached
-  through ``module.attribute`` in code whose source is not read, a
-  function's cache (``functools.lru_cache``, treated as code), a file, a
-  database, a GPU's random state, a random generator or other state kept
-  inside an installed library. Side effects of that kind happen once per
-  iteration, in an unspecified order, and locally in a worker process rather
-  than in the caller.
+* Run-time checks fingerprint, around each piece, the values the loop
+  reads and all the state it can reach through the functions of your
+  project it calls: their module globals, closure cells, defaults and
+  keyword defaults, own attributes, the modules they import (``import m``,
+  ``from m import x``, ``import_module("m")`` with a literal name), and the
+  ``__dict__`` of every class of your project reached (the class of each
+  value reached among them); tensors with their ``.grad``. A change, a
+  moved random generator (``random.Random``, NumPy ``Generator`` /
+  ``RandomState``, ``torch.Generator`` when torch is loaded, the global
+  ones), or an array or tensor sharing memory with what the loop collects
+  into, falls back to the sequential loop. State that cannot be read (a
+  queue, a lock, an open file: anything that cannot be pickled) keeps the
+  loop in order, naming it, as does a value whose pickle does not keep its
+  state. A project function whose source changes a module global or a
+  closure variable (``global X``, ``nonlocal n``, ``STATE["n"] += 1``,
+  ``next(COUNTER)``) refuses the loop before it runs.
+* **No check sees state the search does not reach**: a project module
+  imported by a computed name, the internals of the standard library and of
+  installed packages (their module globals, class attributes, caches and
+  random generators), a function's cache (``functools.lru_cache``, treated
+  as code), state held only by C code, a file, a database, a GPU's random
+  state. Side effects of that kind happen once per iteration, in an
+  unspecified order, and locally in a worker process rather than in the
+  caller.
 * There are no SLURM job arrays. Each piece of a divided loop is a separate
   ``sbatch`` submission, at most ``max_parallel_jobs`` at once. A job costs
   seconds of submission and start-up whatever it does; a divided run whose

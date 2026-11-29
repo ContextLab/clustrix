@@ -13,8 +13,11 @@ recording ``os.getpid()``; "it ran here" likewise.
 import contextlib
 import functools
 import inspect
+import io
 import logging
 import os
+import pathlib
+import queue
 import random
 import subprocess
 import sys
@@ -23,6 +26,7 @@ import time
 import traceback
 import weakref
 
+import _reachable_state_model
 import pytest
 
 import clustrix
@@ -1965,3 +1969,477 @@ def test_a_function_cache_is_treated_as_code_and_does_not_stop_division():
 
     assert [r[0] for r in result] == [v * v for v in range(8)]
     assert os.getpid() not in {r[1] for r in result}, "it was divided"
+
+
+# --------------------------------------------------------------------------
+# A third adversarial review: state the loop reaches other than by name
+# --------------------------------------------------------------------------
+
+
+class CountsOnItsClass:
+    n = 0
+
+    def bump(self, x):
+        type(self).n += 1
+        return x * 100 + type(self).n
+
+
+ON_ITS_CLASS = CountsOnItsClass()
+
+
+def bumps_a_class_attribute(xs):
+    out = []
+    for x in xs:
+        out.append(ON_ITS_CLASS.bump(x))
+    return out
+
+
+class CountsStatically:
+    n = 0
+
+    @staticmethod
+    def bump():
+        CountsStatically.n += 1
+        return CountsStatically.n
+
+
+def bumps_through_a_staticmethod(xs):
+    out = []
+    for x in xs:
+        out.append(CountsStatically.bump() * 100 + x)
+    return out
+
+
+class RegistersHere:
+    items: list = []
+
+    @classmethod
+    def register(cls, x):
+        cls.items.append(x)
+        return len(cls.items)
+
+
+def registers_through_a_classmethod(xs):
+    out = []
+    for x in xs:
+        out.append(RegistersHere.register(x))
+    return out
+
+
+def registers_in_another_module(xs):
+    out = []
+    for x in xs:
+        out.append(_reachable_state_model.Registry.register(x))
+    return out
+
+
+def _counting_closure():
+    count = 0
+
+    def counted(x):
+        nonlocal count
+        count += 1
+        return x * 100 + count
+
+    return counted
+
+
+COUNTED = _counting_closure()
+
+
+def counts_in_a_closure(xs):
+    out = []
+    for x in xs:
+        out.append(COUNTED(x))
+    return out
+
+
+# The same, compiled from a string: no source to read the nonlocal from,
+# so only the run-time digest of its closure can see the change.
+exec(
+    "def _unseen_counting_closure():\n"
+    "    count = 0\n"
+    "    def counted(x):\n"
+    "        nonlocal count\n"
+    "        count += 1\n"
+    "        return x * 100 + count\n"
+    "    return counted\n"
+)
+UNSEEN_COUNTED = _unseen_counting_closure()  # noqa: F821 -- defined by the exec
+
+
+def counts_in_an_unseen_closure(xs):
+    out = []
+    for x in xs:
+        out.append(UNSEEN_COUNTED(x))
+    return out
+
+
+def remembers_in_a_default(x, seen=[]):  # noqa: B006 -- the case under test
+    seen.append(x)
+    return len(seen)
+
+
+def fills_a_default(xs):
+    out = []
+    for x in xs:
+        out.append(remembers_in_a_default(x))
+    return out
+
+
+def remembers_in_a_keyword_default(x, *, seen={}):  # noqa: B006
+    seen[x] = len(seen)
+    return len(seen)
+
+
+def fills_a_keyword_default(xs):
+    out = []
+    for x in xs:
+        out.append(remembers_in_a_keyword_default(x))
+    return out
+
+
+def counts_in_a_module_it_imports(x):
+    import _reachable_state_model as model
+
+    model.counter += 1
+    return model.counter
+
+
+def imports_then_counts(xs):
+    out = []
+    for x in xs:
+        out.append(counts_in_a_module_it_imports(x))
+    return out
+
+
+def counts_in_a_module_it_loads(x):
+    import importlib
+
+    model = importlib.import_module("_reachable_state_model")
+    model.counter += 1
+    return model.counter
+
+
+def loads_then_counts(xs):
+    out = []
+    for x in xs:
+        out.append(counts_in_a_module_it_loads(x))
+    return out
+
+
+def _reset_reachable_state():
+    CountsOnItsClass.n = 0
+    CountsStatically.n = 0
+    RegistersHere.items.clear()
+    _reachable_state_model.reset()
+    COUNTED.__closure__[0].cell_contents = 0
+    UNSEEN_COUNTED.__closure__[0].cell_contents = 0
+    remembers_in_a_default.__defaults__[0].clear()
+    remembers_in_a_keyword_default.__kwdefaults__["seen"].clear()
+
+
+@needs_two_cpus
+@pytest.mark.parametrize(
+    "func, changed",
+    [
+        (bumps_a_class_attribute, "the class attribute n of CountsOnItsClass"),
+        (bumps_through_a_staticmethod, "the class attribute n of CountsStatically"),
+        (registers_through_a_classmethod, "the class attribute items of RegistersHere"),
+        (registers_in_another_module, "the class attribute items of Registry"),
+        (counts_in_an_unseen_closure, "the variable count of _unseen_counting_closure"),
+        (fills_a_default, "the default values of remembers_in_a_default"),
+        (
+            fills_a_keyword_default,
+            "the keyword defaults of remembers_in_a_keyword_default",
+        ),
+        (imports_then_counts, "the global counter of _reachable_state_model"),
+        (loads_then_counts, "the global counter of _reachable_state_model"),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_state_a_called_function_reaches_is_watched(func, changed, caplog):
+    """Divided, each piece counted from its own copy: [1, 2, 1, 2, ...]. The
+    state digest covers what the functions the body calls reach -- their
+    classes, closures, defaults and the modules they import -- not only the
+    globals they name."""
+    _reset_reachable_state()
+    expected = func(list(range(8)))
+    assert len(set(expected)) == 8, expected
+    _reset_reachable_state()
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(func)(list(range(8)))
+
+    _reset_reachable_state()
+    print(caplog.text)
+    assert result == expected
+    assert f"the loop changed {changed}" in caplog.text
+
+
+def test_a_closure_variable_a_helper_changes_is_named_as_one():
+    """It was called "the module global count"."""
+    explanation = explain(counts_in_a_closure)
+    print(explanation)
+    assert "COUNTED() changes the variable count of _counting_closure" in explanation
+    assert "module global" not in explanation
+
+
+JOBS = queue.Queue()
+for _job in range(100):
+    JOBS.put(_job)
+
+
+def takes_a_job():
+    return JOBS.get()
+
+
+def takes_jobs(xs):
+    out = []
+    for x in xs:
+        out.append(takes_a_job() * 100 + x)
+    return out
+
+
+@needs_two_cpus
+def test_state_that_cannot_be_read_keeps_the_loop_in_order(caplog):
+    """A queue cannot be pickled, so neither its state nor a change to it
+    can be read: each worker took jobs 0, 1 from its own copy."""
+    left = JOBS.qsize()
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(takes_jobs)(list(range(8)))
+
+    print(caplog.text)
+    first = 100 - left
+    assert result == [(first + i) * 100 + i for i in range(8)]
+    assert (
+        f"the global JOBS of {__name__} (a Queue) cannot be read, so a change "
+        "to it in a piece could not be seen" in caplog.text
+    )
+
+
+def accumulates_a_gradient(xs):
+    torch = __import__("torch")
+    w = torch.ones(1, requires_grad=True)
+    out = []
+    for x in xs:
+        (w * x).sum().backward()
+        out.append(float(w.grad))
+    return out
+
+
+def accumulates_into_an_argument(w, xs):
+    out = []
+    for x in xs:
+        (w * x).sum().backward()
+        out.append(float(w.grad))
+    return out
+
+
+@needs_two_cpus
+@pytest.mark.parametrize("handed", [False, True], ids=["made-here", "argument"])
+def test_a_gradient_backward_accumulates_is_a_change(handed, caplog):
+    torch = pytest.importorskip("torch")
+    expected = [float(sum(range(i + 1))) for i in range(8)]
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        if handed:
+            result = cluster(cores=4)(accumulates_into_an_argument)(
+                torch.ones(1, requires_grad=True), list(range(8))
+            )
+        else:
+            result = cluster(cores=4)(accumulates_a_gradient)(list(range(8)))
+
+    print(caplog.text)
+    assert result == expected
+    assert "the loop changed w" in caplog.text
+
+
+def reads_through_a_tensor_of_its_array(n):
+    import numpy as np
+
+    torch = __import__("torch")
+    out = np.zeros(n)
+    t = torch.from_numpy(out)
+    for i in range(n):
+        out[i] = (float(t[i - 1]) + 1) if i else 1.0
+    return out.tolist()
+
+
+def reads_through_an_array_of_its_tensor(n):
+    torch = __import__("torch")
+    out = torch.zeros(n)
+    v = out.numpy()
+    for i in range(n):
+        out[i] = (float(v[i - 1]) + 1) if i else 1.0
+    return out.tolist()
+
+
+def reads_through_a_view_of_its_tensor(n):
+    torch = __import__("torch")
+    out = torch.zeros(n)
+    v = out.view(-1)
+    for i in range(n):
+        out[i] = (float(v[i - 1]) + 1) if i else 1.0
+    return out.tolist()
+
+
+@needs_two_cpus
+@pytest.mark.parametrize(
+    "func, reader",
+    [
+        (reads_through_a_tensor_of_its_array, "t"),
+        (reads_through_an_array_of_its_tensor, "v"),
+        (reads_through_a_view_of_its_tensor, "v"),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_a_tensor_or_array_sharing_a_collectors_memory_is_not_read_only(
+    func, reader, caplog
+):
+    """torch.from_numpy, .numpy() and .view share memory without reaching
+    each other: each piece read zeros where the loop had written."""
+    pytest.importorskip("torch")
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(func)(8)
+
+    print(caplog.text)
+    assert result == [float(i + 1) for i in range(8)]
+    assert f"{reader} can reach an object out collects into" in caplog.text
+
+
+SCRATCH = io.StringIO()
+
+
+class Tally(dict):
+    def bump(self):
+        self.n = getattr(self, "n", 0) + 1
+        return self.n
+
+
+TALLY = Tally(a=1)
+
+
+def peeks_and_bumps():
+    return SCRATCH.tell() + TALLY.bump()
+
+
+def tallies(xs):
+    out = []
+    for x in xs:
+        out.append(peeks_and_bumps() + x * 100)
+    return out
+
+
+@needs_two_cpus
+def test_a_value_left_alone_is_not_named_as_changed(caplog):
+    """Reading a StringIO's state makes its empty __dict__, which its pickle
+    then holds: the untouched SCRATCH was named as changed with TALLY."""
+    TALLY.n = 0
+    expected = tallies(list(range(8)))
+    TALLY.n = 0
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(tallies)(list(range(8)))
+
+    TALLY.n = 0
+    print(caplog.text)
+    assert result == expected
+    assert "the loop changed the global TALLY" in caplog.text
+    assert "SCRATCH" not in caplog.text
+
+
+def _frame():
+    import numpy as np
+
+    pd = pytest.importorskip("pandas")
+    return pd.DataFrame({"k": list("aabbccdd"), "v": range(8), "w": np.arange(8.0)})
+
+
+def over_columns(df):
+    out = {}
+    for col in df.columns:
+        out[col] = str(df[col].iloc[0])
+    return out
+
+
+def over_rows(df):
+    out = []
+    for _, row in df.iterrows():
+        out.append(row["v"] * 2)
+    return out
+
+
+def over_files(d):
+    out = []
+    for p in pathlib.Path(d).glob("*.txt"):
+        out.append(p.name)
+    return sorted(out)
+
+
+def over_a_bar(xs):
+    tqdm = pytest.importorskip("tqdm").tqdm
+    out = []
+    for x in tqdm(xs, disable=True):
+        out.append(x * x)
+    return out
+
+
+@needs_two_cpus
+@pytest.mark.parametrize(
+    "which, named",
+    [
+        ("columns", "it runs over an Index, which"),
+        ("rows", "it runs over DataFrame.iterrows(), a generator, which"),
+        ("files", "it runs over Path.glob(), a generator, which"),
+        ("bar", "it runs over a tqdm, which"),
+    ],
+)
+def test_what_a_loop_runs_over_is_named_by_its_type(which, named, caplog, tmp_path):
+    """Each was reported as "it runs over a generator": the generator is
+    what the object handed out, not what the code wrote."""
+    for i in range(3):
+        (tmp_path / f"f{i}.txt").write_text("x")
+    func, args = {
+        "columns": (over_columns, lambda: (_frame(),)),
+        "rows": (over_rows, lambda: (_frame(),)),
+        "files": (over_files, lambda: (str(tmp_path),)),
+        "bar": (over_a_bar, lambda: (list(range(8)),)),
+    }[which]
+    expected = func(*args())
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(func)(*args())
+
+    print(caplog.text)
+    assert result == expected
+    assert named in caplog.text
+    assert "a generator, which" not in caplog.text.replace(named, "")
+
+
+def assigns_to_parts(dfs):
+    pd = pytest.importorskip("pandas")
+    parts = []
+    for d in dfs:
+        parts.append(d.assign(z=d["v"] * 2))
+    return pd.concat(parts).to_dict()
+
+
+@needs_two_cpus
+def test_a_frame_that_shares_memory_under_copy_on_write_is_divided(caplog):
+    """d.assign(...) shares d's arrays, which looked like a view of an
+    array the loop was handed; under copy-on-write nothing can write
+    through it. The loop fell back having changed nothing."""
+    pd = pytest.importorskip("pandas")
+    if int(pd.__version__.split(".")[0]) < 3:
+        pytest.skip("copy-on-write is always on only from pandas 3")
+    frame = _frame()
+    dfs = [frame.iloc[i : i + 2].copy() for i in range(0, 8, 2)]
+    expected = assigns_to_parts(dfs)
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(assigns_to_parts)(dfs)
+
+    print(caplog.text)
+    assert result == expected
+    assert "not split" not in caplog.text

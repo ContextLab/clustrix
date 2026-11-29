@@ -2901,3 +2901,27 @@ def test_an_item_that_cannot_be_matched_names_the_iterations_it_could_be():
     print(notes)
     assert "Raised in iteration 3 or 7 of 8 (which one could not be told)" in notes
     assert not hasattr(raised.value, "_clustrix_failed_item")
+
+
+def adds_one_in_place(a):
+    import numpy as np
+
+    np.add(a, 1, out=a)
+    return float(a.sum())
+
+
+def scales_with(base, xs):
+    out = []
+    for x in xs:
+        out.append(adds_one_in_place(base) + x)
+    return out
+
+
+def test_an_array_written_through_out_is_named_as_changed():
+    """``np.add(a, 1, out=a)`` was read as a change to the module ``np``."""
+    explanation = parallelize.explain(scales_with)
+    print(explanation)
+    assert "base is passed to adds_one_in_place, which changes it (a, line" in (
+        explanation
+    )
+    assert "module global np" not in explanation

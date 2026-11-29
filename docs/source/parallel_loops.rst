@@ -432,10 +432,13 @@ Aliasing
    Before any piece is sent, everything the body reads -- its values, the
    items, and a generator it loops over -- is searched for any object that
    can also be reached from what the loop collects into (``seen = out``
-   followed by ``out.append(f(seen, x))``). The search follows containers,
-   attributes, closures, classes and NumPy object arrays. It visits at most
-   five million objects; beyond that the loop runs in order, because an
-   unfinished search has shown nothing.
+   followed by ``out.append(f(seen, x))``), and for any NumPy array or torch
+   tensor whose memory overlaps an array or tensor the loop collects into:
+   ``torch.from_numpy(out)``, ``out.numpy()``, ``out.view(-1)`` and
+   ``np.frombuffer(out)`` share memory without reaching each other. The
+   search follows containers, attributes, closures, classes and NumPy
+   object arrays. It visits at most five million objects; beyond that the
+   loop runs in order, because an unfinished search has shown nothing.
 
 Items produced as the loop goes
    A list, a dict, an array, a ``range`` and iterators that only walk those
@@ -460,23 +463,48 @@ Items produced as the loop goes
    reach the iterator it runs over (``next(it)`` inside ``for x in it``).
 
 Mutation
-   Each piece fingerprints the values it reads and the items it was given,
-   before and after it runs. A difference means an iteration changed something
-   the others share. Module-level data and enclosing-function variables that
-   the loop body *names* are included, and so is the module-level data that
-   the functions it calls name in their code, found by the same search as
-   random generators (below): a helper without readable source that does
-   ``STATE["n"] += 1`` is seen this way. Modules, functions, classes and a
-   function's cache (``functools.lru_cache``, ``functools.cache``) count as
-   code, not data: a cache fills in each worker and is not compared, which
-   changes nothing a cached function returns.
+   Each piece fingerprints, before and after it runs, the values it reads,
+   the items it was given, and all the state the loop can reach other than
+   its own variables. A difference means an iteration changed something the
+   others share, and the loop runs in order. That state is found by the same
+   search as random generators (below), starting from what the body names
+   and following calls, attributes, bound methods, classes, closures and
+   defaults, through every function of your project it reaches:
+
+   * the module-level data each such function's code names;
+   * its closure cells (``nonlocal count; count += 1``), its defaults and
+     keyword-only defaults (``def f(x, seen=[])``) and its own attributes
+     (``f.calls += 1``);
+   * every module of your project it imports -- ``import m``, ``from m
+     import x``, ``importlib.import_module("m")`` with the name written out
+     -- all of that module's data (``m.counter += 1``); a module reached as
+     ``m.attribute`` contributes the attributes the code names;
+   * the data in the ``__dict__`` of every class of your project it
+     reaches, the class of every value it reaches among them
+     (``type(self).n += 1``, ``K.n += 1`` in a ``staticmethod``,
+     ``cls.items.append(x)`` in a ``classmethod``, a class in another
+     module).
+
+   Modules, functions, classes and a function's cache
+   (``functools.lru_cache``, ``functools.cache``) count as code, not data: a
+   cache fills in each worker and is not compared, which changes nothing a
+   cached function returns.
 
    A fingerprint is two digests: of the value's pickle and of its state --
-   containers by their contents, arrays and tensors by their data, a torch
-   module or optimizer by its ``state_dict()``, an instance of a class of
-   your project by its attributes and slots, anything else by its pickle.
-   The second sees a change to an object whose pickle leaves out what
-   changed.
+   containers by their contents, arrays by their data, tensors by their data
+   and ``.grad`` (``backward()`` accumulates there, which a tensor's pickle
+   leaves out), a torch module by its parameters, buffers and submodules
+   (and every attribute a subclass of your project adds), an optimizer by
+   its ``state_dict()``, an instance of a class of your project by its
+   attributes and slots, anything else by its pickle. The second sees a
+   change to an object whose pickle leaves out what changed.
+
+   State that cannot be read -- an object that cannot be pickled, such as a
+   ``queue.Queue``, a lock, an open file or a socket -- makes the loop run in
+   order before anything is divided, with the reason naming it: ``the global
+   JOBS of tasks (a Queue) cannot be read, so a change to it in a piece could
+   not be seen``. What the loop collects into is the only state exempt, as
+   described above.
 
 Values whose pickle loses their state
    Each piece is sent a pickled copy. Before anything is divided, every
@@ -569,14 +597,15 @@ What no check can see
 The checks cover the values the loop was handed. They do not cover state that
 lives anywhere else:
 
-* module-level data that a called function changes when neither its
-  source nor the search above reaches it: data of another module reached
-  through ``module.attribute`` in code whose source is not read, data of an
-  installed package, a function's cache (counted as code, above). The
-  module-level data the body's functions name is fingerprinted, which
-  covers ``RESULTS.append(i)`` on a list a helper returned -- a shape from
-  an adversarial review in which a direct call returned 8 and the divided
-  one 0, each worker appending to its own copy,
+* state the search above does not reach: a module of your project
+  imported by a computed name (``import_module(name)``), the module
+  globals, class attributes and caches of the standard library and of
+  installed packages (their functions and classes are not entered), a
+  function's cache (counted as code, above), and anything held only by C
+  code. The reachable state that is fingerprinted covers ``RESULTS.append(i)``
+  on a list a helper returned -- a shape from an adversarial review in which
+  a direct call returned 8 and the divided one 0, each worker appending to
+  its own copy,
 * a library's internal state, a random generator inside an installed
   library included, and a function's effects that its source does not show
   (a method called on an object whose type is not known before it runs,
