@@ -209,3 +209,73 @@ def test_each_shape_holds_every_name_before_the_read(shape):
     text = yaml.safe_dump(_shaped(shape, {**KEPT, **payload}, 2))
     for name in RESTRICTED_NAMES:
         assert _sentinel(name) in text
+
+
+# -- effective_trust: every combination ---------------------------------------
+
+_RECORDS = (
+    None,
+    "runtime",
+    "explicit-file",
+    "user-config-dir",
+    "working-directory",
+    "redirected-config-dir",
+    "url",
+    "unrecorded-provenance",
+    "not-a-source",
+    ["not", "a", "string"],
+)
+
+
+def _kept(trust) -> frozenset:
+    """The restricted settings an answer lets through now."""
+    return frozenset(config_module.SETTINGS_ONLY_A_TRUSTED_SOURCE) - trust.removes()
+
+
+def _origins():
+    for source in sorted(
+        config_module.TRUSTED_CONFIG_SOURCES | config_module.UNTRUSTED_CONFIG_SOURCES
+    ):
+        yield config_module.Origin("x", Path("/x/profiles.yml"), source)
+
+
+def test_effective_trust_is_monotone_in_every_combination():
+    """Exhaustive over (origin, store record, its mark, the entry's own
+    record, its mark, whether a record is required): adding a record never
+    lets more through, an entry's own record never lets more through than
+    the store's answer alone, and a pending adoption is never cleared by a
+    record."""
+    import itertools
+
+    checked = 0
+    for origin, store, store_mark, own, own_mark, required in itertools.product(
+        _origins(), _RECORDS, (False, True), _RECORDS, (False, True), (False, True)
+    ):
+        entry = {"cluster_host": "h"}
+        if own is not None:
+            entry[config_module.CONFIG_SOURCES_KEY] = own
+        if own_mark:
+            entry[config_module.CHECKED_AT_READ_KEY] = True
+        answer = config_module.effective_trust(
+            entry, store, origin, store_checked=store_mark, record_required=required
+        )
+        alone = config_module.effective_trust(
+            {"cluster_host": "h"},
+            store,
+            origin,
+            store_checked=store_mark,
+            record_required=required,
+        )
+        assert _kept(answer) <= _kept(alone), (origin, store, own, answer, alone)
+        assert answer.needs_adoption >= alone.needs_adoption
+        if not origin.trusted:
+            assert _kept(answer) == frozenset() and not answer.needs_adoption
+        # The store's own record against none: never more through.
+        if store is not None:
+            silent = config_module.effective_trust(
+                {"cluster_host": "h"}, None, origin, record_required=False
+            )
+            assert _kept(alone) <= _kept(silent)
+        checked += 1
+    print(checked, "combinations")
+    assert checked == 7 * 10 * 2 * 10 * 2 * 2

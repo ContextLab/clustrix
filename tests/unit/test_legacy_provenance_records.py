@@ -175,11 +175,12 @@ def test_a_store_with_records_applies_each_and_withholds_the_unknown(
         }, entry
 
 
-def test_an_entrys_own_untrusted_record_beats_the_store_marker(
+def test_an_entrys_own_untrusted_record_is_kept_through_adoption(
     isolate_config_dir, caplog
 ):
-    """Two records, two answers: the most restrictive wins, so adopting the
-    store cannot give back what the entry's own record took away."""
+    """Two records: what each removes is combined. The store's marker
+    withholds the profile until adoption; the entry's own record removed
+    its restricted settings for good, so adopting cannot give them back."""
     path = _store(
         isolate_config_dir,
         {
@@ -190,14 +191,62 @@ def test_an_entrys_own_untrusted_record_beats_the_store_marker(
             PROFILE_SOURCES_KEY: {"lab": MARKED, "other": MARKED},
         },
     )
-    manager, _ = _restored(caplog)
-    assert _lost_restricted(manager.profiles["lab"])
+    manager, messages = _restored(caplog)
+    assert "lab" not in manager.profiles
+    assert any(COMMAND in m and "lab" in m for m in messages)
 
-    assert adopt_profile_store() == ["other"]
+    assert adopt_profile_store() == ["lab", "other"]
     confirmed, _ = _restored(caplog)
     assert _lost_restricted(confirmed.profiles["lab"])
     # What the adoption wrote is the entry as read, the untrusted settings gone.
     assert "sentinel" not in path.read_text(encoding="utf-8")
+
+
+def test_an_entry_cannot_vouch_for_itself(isolate_config_dir, caplog):
+    """A record written inside the entry it describes only lowers trust: a
+    legacy store entry saying ``config_sources: runtime`` still needs
+    adoption."""
+    path = _store(
+        isolate_config_dir,
+        {"profiles": {"lab": dict(HOSTILE, **{CONFIG_SOURCES_KEY: "runtime"})}},
+    )
+    manager, messages = _restored(caplog)
+    assert "lab" not in manager.profiles
+    assert any(COMMAND in m and "lab" in m for m in messages)
+    _still_withheld(path, "lab")
+
+
+def test_a_marker_and_a_checked_untrusted_record_drop_everything_until_adoption(
+    isolate_config_dir, caplog
+):
+    """Not a total order: "needs adoption" and "an untrusted source, host
+    dropped" are different removals, and both apply. Until adoption every
+    restricted setting is withheld and the command is named; after it, the
+    host the record removed stays removed."""
+    path = _store(
+        isolate_config_dir,
+        {
+            "profiles": {
+                "lab": dict(
+                    HOSTILE,
+                    **{
+                        CONFIG_SOURCES_KEY: "working-directory",
+                        CHECKED_AT_READ_KEY: True,
+                    },
+                )
+            },
+            PROFILE_SOURCES_KEY: {"lab": MARKED},
+        },
+    )
+    manager, messages = _restored(caplog)
+    assert "lab" not in manager.profiles
+    assert any(COMMAND in m and "lab" in m for m in messages)
+    assert "sentinel-host" not in path.read_text(encoding="utf-8")
+
+    assert adopt_profile_store() == ["lab"]
+    confirmed, _ = _restored(caplog)
+    assert confirmed.profiles["lab"].cluster_host is None
+    assert confirmed.profiles["lab"].username == "sentinel-user"
 
 
 def test_the_marker_survives_restarts_and_saves_until_adoption(

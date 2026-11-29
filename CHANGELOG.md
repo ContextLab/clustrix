@@ -148,7 +148,16 @@ Backends and configuration:
   `ClusterConfig.from_file_content(mapping, *, origin)` takes no source.
   Saves, exports and the profile store write no `config_sources`,
   `profile_sources` or `settings_checked_at_read` key; one an earlier
-  development version wrote is applied once when read. A stored
+  development version wrote is applied when read, by
+  `config.effective_trust` alone (what each record removes is combined, and
+  a profile's own record can only remove more, never vouch for itself). **Upgrade note:** an existing `~/.clustrix` profile
+  store needs `clustrix adopt-profiles` once after upgrading. A profile
+  recorded `unrecorded-provenance`, or any profile of a store without
+  `store_format: 2`, is withheld -- not loaded, kept in the file, its name
+  reserved -- until `clustrix adopt-profiles` (`adopt_profile_store()`)
+  confirms it; `remove_profile(name)` discards one. Stores are written with
+  `store_format: 2`; the original is kept as
+  `profiles.yml.before-store-format-2.bak` (or `.before-adoption.bak`). A stored
   credential that names no host is released to the configuration's own
   `cluster_host` and to no other host; `hf_image`, `cluster_packages` and
   `ssh_host_key_policy: auto_add` are honoured as configured, since an

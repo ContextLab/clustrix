@@ -207,8 +207,11 @@ another is tracked in
    profile holds nothing an untrusted source set, so a save, an export or
    the profile store writes the settings and nothing about their source;
    ``config_sources``, ``profile_sources`` and ``settings_checked_at_read``
-   keys an earlier development version wrote are applied once when read
-   (``config._apply_legacy_record``) and not written again.
+   keys an earlier development version wrote are applied when read
+   (``config.effective_trust``, the one function that reads them; a
+   profile's own record can only remove more than the store's says, never
+   vouch for itself) and not
+   written again. A profile store clustrix writes says ``store_format: 2``.
 
    Every way of reading a file -- the automatic search,
    ``load_config(path)``, ``ClusterConfig.load_from_file(path)``,
@@ -232,43 +235,37 @@ another is tracked in
    ``clustrix trust-config-dir``, or name the host in your own script as
    above.
 
-   **A profile with no recorded source.** A profile store that says nothing
-   about where a profile came from is not trusted for it, and clustrix does
-   not guess: working the source out from where the store sits would give
-   ``~/.clustrix``, which is trusted, and so would protect nobody whose
-   store had already been written into. Silence fails closed.
+   **A profile with no recorded source.** An earlier development version of
+   clustrix wrote ``unrecorded-provenance`` for a profile whose source it did
+   not know, and a profile store older still records nothing at all. Nothing
+   says who put such a profile there -- a profile a repository supplied was
+   copied into ``~/.clustrix`` by the very buttons users press -- and
+   clustrix does not guess: working the source out from where the store sits
+   would give ``~/.clustrix``, which is trusted, and so would protect nobody
+   whose store had already been written into. Silence fails closed.
 
-   What you see the first time you open such a store is a warning naming the
-   profiles concerned, and, if you go on to use one with a stored credential
-   that names no host, a refusal explaining the same thing. Nothing is
-   deleted and every profile still loads with every field: a store in
-   ``~/.clustrix`` or a listed directory is your own save in your own
-   directory, and dropping its settings would silently break every
-   upgrader's profiles. That is the **accepted residual**, and it is made
-   visible: the first read also logs a ``WARNING`` naming each setting only
-   a trusted source may set that each such profile holds, saying the store
-   predates provenance records and that re-saving a profile records it.
-   clustrix then writes ``unrecorded-provenance`` for those profiles into
-   the store's ``profile_sources``, so the warning is given once and the
-   credential is still refused. Every other way of connecting --
-   SSH keys, a credential that names its host, ``configure()`` in your own
-   Python -- is unaffected.
+   So such a profile is **withheld**: it is not loaded, and a warning names
+   it and the command below. It stays in the store exactly as written,
+   still marked, through every save; no new profile can take its name, and
+   ``ProfileManager.remove_profile(name)`` discards it unread. A profile the
+   store records as coming from an untrusted source is not withheld: it
+   loads without the settings only a trusted source may set.
 
-   Two things clear it. ``SSH_HOST=<host>`` in the credential file is
-   authorisation for that one host, as always. Or, once you have looked at
-   the list in the warning and recognise every profile on it:
+   **After upgrading, run this once** if the warning names profiles you
+   recognise -- every one of them; a profile you do not recognise is the
+   thing this is protecting you from:
 
-   .. code-block:: python
+   .. code-block:: console
 
-      import clustrix
-      clustrix.adopt_profile_store()   # then start a new process
+      $ clustrix adopt-profiles
 
-   That records, for each profile the store had no answer for, that you named
-   the store yourself -- the same thing passing a path to
-   ``ProfileManager.load_from_file`` has always meant. It is not a way to
-   grant trust: a profile the store *does* record as untrusted is left
-   exactly as it is, however often you run it. Look at the list first; a
-   profile you do not recognise is the thing this is protecting you from.
+   It rewrites the store (``~/.clustrix/profiles/profiles.yml``, or
+   ``--store PATH``) with those profiles confirmed, keeping the file as it
+   was beside it as ``profiles.yml.before-adoption.bak``. From Python:
+   ``clustrix.adopt_profile_store()``. Adopting never gives back a setting
+   a record said an untrusted source set. The first time clustrix opens a
+   store it can read in full, it also rewrites it in its own format, keeping
+   the original as ``profiles.yml.before-store-format-2.bak``.
 
    **What** ``load_config(path)`` **does and does not mean.** A file named
    in a call -- ``load_config(path)``, ``ClusterConfig.load_from_file``,

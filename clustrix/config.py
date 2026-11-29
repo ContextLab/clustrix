@@ -2721,7 +2721,7 @@ class Settings:
     (:data:`STORE_FORMAT_KEY`).
 
     ``held_back`` is the profiles *withheld* pending ``clustrix
-    adopt-profiles`` (:data:`NEEDS_ADOPTION`): each name with its entry
+    adopt-profiles`` (``Trust.needs_adoption``): each name with its entry
     exactly as written, records removed. They are **not** in
     :attr:`profiles` -- nothing is built from them, and nothing keeps them
     in memory. They exist for the two writers of a store: a save, which
@@ -2934,36 +2934,56 @@ def _parse_document(body: bytes, name: str, *, dotenv: bool, no_aliases: bool) -
     return yaml.load(text, Loader=_NoAliasesLoader if no_aliases else _BoundedLoader)
 
 
-#: What :func:`effective_trust` can answer, least restrictive first.
-TRUSTED = "trusted"
-#: Nobody knows who wrote it: withheld until ``clustrix adopt-profiles``.
-NEEDS_ADOPTION = "needs-adoption"
-#: An untrusted source, checked at that read: only its host was left.
-UNTRUSTED_HOST = "untrusted-host"
-UNTRUSTED = "untrusted"
-_TRUST_ORDER = (TRUSTED, NEEDS_ADOPTION, UNTRUSTED_HOST, UNTRUSTED)
+#: What a record that says "an untrusted source, checked at that read"
+#: removes: that version had dropped everything else and kept the host.
+_HOST_SETTINGS = frozenset({"cluster_host"})
 
 
 class Trust(NamedTuple):
-    """:func:`effective_trust`'s answer, and -- unless it is trusted -- the
-    source the warnings name for what it removes."""
+    """:func:`effective_trust`'s answer about one settings mapping.
 
-    level: str
+    ``dropped`` is the restricted settings removed for good (a record said an
+    untrusted source set them; adopting does not bring them back).
+    ``needs_adoption`` says nobody knows who wrote it, so until ``clustrix
+    adopt-profiles`` confirms it *every* restricted setting is withheld too.
+    ``said_by`` is the source the warnings name. Answers combine by union
+    (:func:`_combined`), so there is no order of "levels" to get wrong:
+    adding a record can only remove more.
+    """
+
+    dropped: FrozenSet[str] = frozenset()
+    needs_adoption: bool = False
     said_by: Optional[str] = None
+
+    def removes(self) -> FrozenSet[str]:
+        """What is removed now: everything while adoption is pending."""
+        if self.needs_adoption:
+            return frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE)
+        return self.dropped
+
+
+def _combined(first: Trust, second: Trust) -> Trust:
+    said_by = second.said_by if second.dropped - first.dropped else None
+    return Trust(
+        first.dropped | second.dropped,
+        first.needs_adoption or second.needs_adoption,
+        said_by or first.said_by or second.said_by,
+    )
 
 
 def _trust_of_record(record: Any, checked: bool) -> Trust:
     if record == CONFIG_SOURCE_UNRECORDED_PROVENANCE:
-        return Trust(NEEDS_ADOPTION, CONFIG_SOURCE_UNRECORDED_PROVENANCE)
+        return Trust(needs_adoption=True, said_by=CONFIG_SOURCE_UNRECORDED_PROVENANCE)
     if isinstance(record, str) and record in TRUSTED_CONFIG_SOURCES:
-        return Trust(TRUSTED)
+        return Trust()
     # Unrecognised fails closed, as the source nobody has thought of yet.
     said_by = (
         record
         if isinstance(record, str) and record in UNTRUSTED_CONFIG_SOURCES
         else CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
     )
-    return Trust(UNTRUSTED_HOST if checked else UNTRUSTED, said_by)
+    dropped = _HOST_SETTINGS if checked else frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE)
+    return Trust(dropped, False, said_by)
 
 
 def effective_trust(
@@ -2978,34 +2998,31 @@ def effective_trust(
     trusted. **The only reader of a provenance record**: every path that
     turns configuration bytes into settings consumes this answer.
 
-    An untrusted ``origin`` decides alone: records it carries are its own
-    words. From a trusted one, the records an earlier development version
-    wrote -- ``store_record`` (the bundle's ``profile_sources`` entry, with
-    ``store_checked`` its ``settings_checked_at_read`` mark) and the entry's
-    own ``config_sources`` (with its own mark) -- each give an answer, and
-    the most restrictive wins: one record cannot vouch for what the other
-    says came from an untrusted source, so adopting never gives back what a
-    record said an untrusted source set. ``unrecorded-provenance`` is
-    :data:`NEEDS_ADOPTION`; so is no record at all where one is required
-    (``record_required``: a store in the configuration directory that
-    predates :data:`STORE_FORMAT_KEY`). No record elsewhere is trusted.
+    An untrusted ``origin`` decides alone (everything restricted goes):
+    records it carries are its own words. From a trusted one the answer
+    starts from the store's: ``store_record`` (the bundle's
+    ``profile_sources`` entry, ``store_checked`` its
+    ``settings_checked_at_read`` mark) -- or, with none, "needs adoption"
+    where a record is required (``record_required``: a store in the
+    configuration directory that predates :data:`STORE_FORMAT_KEY`) and
+    trusted elsewhere. The entry's own ``config_sources`` (with its own
+    mark) is then combined in. It is written inside the entry it vouches
+    for, so it can only **lower** trust, never raise it: union of what each
+    removes, "needs adoption" if either says so.
     """
     if not origin.trusted:
-        return Trust(UNTRUSTED, origin.source)
+        return Trust(frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE), False, origin.source)
+    if store_record is not None:
+        answer = _trust_of_record(store_record, store_checked)
+    elif record_required:
+        answer = _trust_of_record(CONFIG_SOURCE_UNRECORDED_PROVENANCE, False)
+    else:
+        answer = Trust()
     own = entry.get(CONFIG_SOURCES_KEY) if isinstance(entry, dict) else None
-    own_checked = isinstance(entry, dict) and entry.get(CHECKED_AT_READ_KEY) is True
-    answers = [
-        _trust_of_record(record, checked)
-        for record, checked in ((store_record, store_checked), (own, own_checked))
-        if record is not None
-    ]
-    if not answers:
-        return (
-            _trust_of_record(CONFIG_SOURCE_UNRECORDED_PROVENANCE, False)
-            if record_required
-            else Trust(TRUSTED)
-        )
-    return max(answers, key=lambda answer: _TRUST_ORDER.index(answer.level))
+    if own is not None:
+        own_checked = entry.get(CHECKED_AT_READ_KEY) is True
+        answer = _combined(answer, _trust_of_record(own, own_checked))
+    return answer
 
 
 def _store_record(document: Dict[str, Any], name: Any) -> Tuple[Any, bool]:
@@ -3043,21 +3060,23 @@ def _entry_settings(value: Any, trust: Trust, origin: "Origin", report: bool) ->
     directory = origin.path.parent if origin.path is not None else None
     if isinstance(value, dict):
         value = {k: v for k, v in value.items() if k not in _SETTINGS_RECORD_KEYS}
-    if trust.level in (UNTRUSTED, NEEDS_ADOPTION):
+    removes = trust.removes()
+    said_by = trust.said_by or origin.source
+    if removes >= frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE):
         # The one untrusted path, old names (``ssh_port``) translated first.
-        said_by = trust.said_by or origin.source
         return _settings_mapping(value, said_by, directory, True, report)
     mapping = _settings_mapping(value, origin.source, directory, False, report)
-    if trust.level == TRUSTED or not isinstance(mapping, dict):
+    if not removes or not isinstance(mapping, dict):
         return mapping
-    # That version dropped everything else at the untrusted read and kept
-    # only the host, so the host goes.
     kept = dict(mapping)
-    if kept.pop("cluster_host", None) not in (None, "") and report:
-        why = dict(_restricted_groups())[("cluster_host",)]
-        _warn_settings_ignored(
-            ["cluster_host"], why, trust.said_by or origin.source, directory
-        )
+    for alias, name in DEPRECATED_SETTING_ALIASES.items():
+        if name in removes:
+            kept.pop(alias, None)
+    gone = {name for name in removes if kept.pop(name, None) not in (None, "")}
+    if report:
+        for names, why in _restricted_groups():
+            hit = [name for name in names if name in gone]
+            _warn_settings_ignored(hit, why, said_by, directory)
     return kept
 
 
@@ -3131,17 +3150,19 @@ def _canonical(document: Any, origin: Origin, *, dotenv: bool, report: bool) -> 
                 store_checked=store_checked,
                 record_required=record_required,
             )
-            if trust.level == NEEDS_ADOPTION and isinstance(value, dict):
-                held_back.append(
-                    (
-                        str(name),
-                        {
-                            k: v
-                            for k, v in value.items()
-                            if k not in _SETTINGS_RECORD_KEYS
-                        },
+            if trust.needs_adoption and isinstance(value, dict):
+                # As written, less only what a record removed for good:
+                # adopting it confirms who wrote it, nothing more.
+                try:
+                    entry = _entry_settings(
+                        value, trust._replace(needs_adoption=False), origin, False
                     )
-                )
+                except _WronglyTyped:
+                    entry = None
+                if isinstance(entry, dict):
+                    held_back.append((str(name), entry))
+                else:
+                    built.append((name, None))
             else:
                 built.append((name, profile_of(value, trust)))
         return (
@@ -3906,7 +3927,7 @@ def _load_default_config() -> None:
                 "The clustrix configuration file %s holds %d named profile(s) "
                 "(%s), not a flat configuration, so none of them was adopted; "
                 "its settings are NOT in effect. Load one with %%clustrix "
-                "config <name> in a notebook, or ProfileManager().get_profile"
+                "config <name> in a notebook, or ProfileManager().load_profile"
                 "(<name>) followed by clustrix.configure(...).",
                 path,
                 count,
