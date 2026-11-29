@@ -1400,7 +1400,7 @@ def {_P}rng_state():
     # loop whose first iteration imports it (directly, or through PyTorch)
     # would otherwise have no NumPy state before and one after, and be
     # refused for moving a generator nobody had drawn from. Through
-    # ``importlib`` for the reason given in torch_rng: an import statement
+    # ``importlib`` for the reason given in torch_watch: an import statement
     # here made NumPy a requirement of every divided loop on a cluster.
     numpy = sys.modules.get("numpy")
     if numpy is None:
@@ -1828,33 +1828,9 @@ def {_P}shared_view({_P}arrays, {_P}known):
     return None
 
 
-def {_P}torch_rng({_P}load):
-    # The state of torch's process-wide CPU generator, when torch is loaded.
-    # Its CUDA generators are not read: that would initialise CUDA.
-    # torch is imported here only when the loop's own code imports it
-    # (``load``, decided from the loop body's source): a loop whose first
-    # iteration imports it would otherwise have no state before and one
-    # after, and be refused for moving a generator nobody had drawn from.
-    # (torch seeds that generator at random on import, so a state recorded
-    # later cannot stand in.) Otherwise torch is read only if it is already
-    # loaded. Importing it whenever it was installed cost every local worker
-    # of a pure-Python loop 227 MB. Torch first loaded during a chunk by
-    # code the body calls still shows as a change, so that loop runs in
-    # order: never a wrong answer.
-    # ``importlib.import_module``, not an import statement: dependency
-    # detection reads import statements from the code that travels
-    # (``utils._body_imports``), and this one put torch and its nine
-    # dependencies into the cluster environment of a pandas-only loop.
-    import importlib
-    import sys
-    torch = sys.modules.get("torch")
-    if torch is None:
-        if not {_P}load:
-            return None
-        try:
-            torch = importlib.import_module("torch")
-        except Exception:
-            return None
+def {_P}torch_state(torch):
+    # torch's process-wide CPU generator. Its CUDA generators are not read:
+    # that would initialise CUDA.
     try:
         state = torch.random.get_rng_state()
     except Exception:
@@ -1863,6 +1839,72 @@ def {_P}torch_rng({_P}load):
         return state.numpy().tobytes()
     except Exception:
         return bytes(state.tolist())
+
+
+def {_P}torch_watch():
+    # What torch_moved compares against at the end of the chunk. torch is
+    # never imported here: importing it whenever it was installed cost every
+    # local worker of a pure-Python loop 227 MB, and an import statement
+    # here put torch and nine dependencies into the cluster environment of a
+    # pandas-only loop (dependency detection reads import statements from
+    # the code that travels, ``utils._body_imports``).
+    # Loaded already: its state now. Not loaded: torch seeds its generator
+    # at random on import, so no state recorded now could stand in for it.
+    # A finder is put first on sys.meta_path instead; if anything in the
+    # chunk imports torch -- the body, a library, importlib -- the state is
+    # recorded the moment the import finishes, before any of the chunk's
+    # code can draw from it or seed it.
+    import importlib.util
+    import sys
+    sys.meta_path[:] = [
+        finder for finder in sys.meta_path
+        if type(finder).__name__ != "{_P}AfterTorchImport"
+    ]
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        return [{_P}torch_state(torch)]
+    seen = []
+    # Bound here: inside the class body a name starting with two
+    # underscores would be mangled to the class's.
+    state_of = {_P}torch_state
+
+    class {_P}AfterTorchImport:
+        def find_spec(self, name, path=None, target=None):
+            if name != "torch":
+                return None
+            if self in sys.meta_path:
+                sys.meta_path.remove(self)
+            spec = importlib.util.find_spec("torch")
+            loader = getattr(spec, "loader", None)
+            if loader is None or not hasattr(loader, "exec_module"):
+                return spec
+            run = loader.exec_module
+
+            def exec_module(module):
+                run(module)
+                seen.append(state_of(module))
+
+            loader.exec_module = exec_module
+            return spec
+
+    hook = {_P}AfterTorchImport()
+    sys.meta_path.insert(0, hook)
+    return [None, hook, seen]
+
+
+def {_P}torch_moved(watch):
+    # Whether the chunk moved torch's generator. torch loaded in a way the
+    # finder did not see counts as moved: the loop then runs in order.
+    import sys
+    torch = sys.modules.get("torch")
+    if watch[0] is not None:
+        return torch is None or {_P}torch_state(torch) != watch[0]
+    hook, seen = watch[1], watch[2]
+    if hook in sys.meta_path:
+        sys.meta_path.remove(hook)
+    if torch is None:
+        return False
+    return not seen or {_P}torch_state(torch) != seen[0]
 
 
 def {_P}seal({_P}record, {_P}known):
@@ -2036,21 +2078,6 @@ def _generate(
         id(copies[id(site.stmt)]): (number, site) for number, site in enumerate(sites)
     }
     logged_body = [_LogWrites(numbers).visit(stmt) for stmt in body_copy]
-    # Whether the loop's own code imports torch: only then does the RNG
-    # check import it before the first iteration (``torch_rng``).
-    loads_torch = any(
-        (
-            isinstance(node, ast.Import)
-            and any(alias.name.split(".")[0] == "torch" for alias in node.names)
-        )
-        or (
-            isinstance(node, ast.ImportFrom)
-            and not node.level
-            and (node.module or "").split(".")[0] == "torch"
-        )
-        for stmt in loop.body
-        for node in ast.walk(stmt)
-    )
     body_statements: List[ast.stmt] = _bind_from_env(body_names)
     body_statements.extend(_parse_statements(f"""
             {_P}outer = {_P}outside({outer_names!r}, {_P}env)
@@ -2061,7 +2088,7 @@ def _generate(
             {_P}names = ({_ITEMS!r},) + {body_names!r} + tuple(sorted({_P}outer))
             {_P}known = {{}}
             {_P}before = {_P}fingerprint({_P}watched, {_P}names, {_P}known)
-            {_P}rng_before = ({_P}rng_state(), {_P}torch_rng({loads_torch!r}))
+            {_P}rng_before = ({_P}rng_state(), {_P}torch_watch())
             {_P}log = []
             {_P}marks = []
             """))
@@ -2080,7 +2107,8 @@ def _generate(
                 n + ", which could not be checked for changes"
                 for n in sorted({_P}before) if {_P}before[n] is None
             )
-            if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
+            if ({_P}rng_state() != {_P}rng_before[0]
+                    or {_P}torch_moved({_P}rng_before[1])):
                 {_P}changed.append({_RNG!r})
             if {_P}stale({_P}log, {_P}marks, {_P}known):
                 {_P}changed.append({_STALE!r})

@@ -2212,3 +2212,76 @@ def test_an_environment_build_failure_is_raised_as_is_and_not_retried_in_order()
     print(getattr(raised.value, "__notes__", None), ran_in_order)
     assert not getattr(raised.value, "__notes__", None)
     assert not [f for f in ran_in_order if "rest" in getattr(f, "__name__", "")]
+
+
+_INDIRECT_TORCH_MODULE = """
+import importlib
+
+
+def loads_torch_by_name(n):
+    out = []
+    for i in range(n):
+        torch = importlib.import_module("torch")
+        out.append(int(torch.tensor(i) * 3))
+    return out
+
+
+def seed_only():
+    import torch
+
+    torch.manual_seed(1234)
+    return 0
+
+
+def seeds_torch_without_drawing(n):
+    out = []
+    for i in range(n):
+        out.append(seed_only() + i)
+    return out
+"""
+
+
+def test_torch_first_loaded_mid_chunk_by_name_divides_and_a_bare_seed_is_caught(
+    tmp_path,
+):
+    """The check decided from the loop body's text whether to import torch
+    first, so a body that loads torch by name, or through a library, always
+    ran in order even when it never drew from torch's generator. The state
+    is now recorded the moment torch's import finishes, wherever it was
+    started from; a helper that only *seeds* the generator (no draw, so a
+    comparison against a fresh seed's state would miss it) is still caught."""
+    pytest.importorskip("torch")
+    import json
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "first_import.py").write_text(_INDIRECT_TORCH_MODULE)
+    runner = (
+        _FIRST_IMPORT_RUNNER.replace('"numpy" in sys.modules', '"torch" in sys.modules')
+        .replace("numpy_loaded_at_start", "torch_loaded_at_start")
+        .replace("imports_numpy_in_the_loop", "loads_torch_by_name")
+        .replace("seeds_numpy_through_a_helper", "seeds_torch_without_drawing")
+    )
+    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    finished = subprocess.run(
+        [sys.executable, "-c", runner],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), root])},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert finished.returncode == 0, finished.stderr
+    report = json.loads(finished.stdout.strip().splitlines()[-1])
+    print(json.dumps(report, indent=2))
+
+    assert report["torch_loaded_at_start"] is False, "the test proves nothing"
+    by_name = report["loads_torch_by_name"]
+    assert by_name["split"] and by_name["reasons"] == []
+    assert by_name["result"] == [0, 3, 6, 9, 12, 15]
+    seeds = report["seeds_torch_without_drawing"]
+    assert seeds["split"]
+    assert len(seeds["reasons"]) == 1
+    assert "random number generator" in seeds["reasons"][0]
+    assert seeds["result"] == [0, 1, 2, 3, 4, 5]
