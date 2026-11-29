@@ -262,8 +262,11 @@ omit = [
 # 2311 missing), two points under it so an ordinary version-to-version
 # difference across the 3.10/3.11/3.12 matrix cannot turn a green run red,
 # while a real regression still does. With branch coverage on (#101) the
-# same selection measured 77.9% on 2026-11-29 (macOS, Python 3.12; 9759
-# statements, 1941 missing, 3572 branches, 504 partial).
+# serial run measured 85.5% on 2026-11-29 (macOS, Python 3.12; 9837
+# statements, 1294 missing, 3596 branches, 376 partial). An earlier 77.9%
+# was a test clearing coverage's tracer (sys.settrace(None)); the autouse
+# fixture keep_the_coverage_tracer in tests/conftest.py now fails such a
+# test. The floor was not raised here.
 #
 # It is deliberately NOT 90. The previous `fail_under = 90` was set against
 # a coverage number nobody could reproduce, so it was removed -- and then
