@@ -72,8 +72,9 @@ WORKER = textwrap.dedent("""
 class SubprocessJobRunner:
     """A real executor: serialises to disk, runs in a fresh interpreter.
 
-    Implements only what ``_execute_single`` calls -- ``submit_job`` and
-    ``wait_for_result`` -- and implements them for real. ``submitted`` keeps
+    Implements only what ``_execute_single`` and the divided-loop path
+    call -- ``submit_job``, ``wait_for_result``, ``hold_delivery`` and
+    ``deliver`` -- and implements them for real. ``submitted`` keeps
     every payload it was handed so a test can inspect what was actually put on
     the wire.
     """
@@ -82,6 +83,7 @@ class SubprocessJobRunner:
         self.workdir = workdir
         self.submitted = []
         self._jobs = {}
+        self.held = set()
         # What ``_execute_single`` reads to decide whether a call keeps a
         # job record (#183): ssh and slurm do; this runner is neither.
         self.config = ClusterConfig()
@@ -95,6 +97,15 @@ class SubprocessJobRunner:
             pickle.dump(func_data, fh)
         self._jobs[job_id] = payload_path
         return job_id
+
+    def hold_delivery(self, job_id):
+        # A divided loop's pieces are held until every one has come back
+        # (#183). This runner keeps no records and no remote files, so
+        # holding only notes which are outstanding.
+        self.held.add(job_id)
+
+    def deliver(self, job_ids):
+        self.held.difference_update(job_ids)
 
     def wait_for_result(self, job_id):
         payload_path = self._jobs[job_id]

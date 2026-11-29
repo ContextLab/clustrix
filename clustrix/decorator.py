@@ -694,11 +694,7 @@ def _submit_or_adopt(
     # is taken back rather than run again. ssh, slurm and HuggingFace Jobs.
     record = None
     job_id = None
-    if executor.config.cluster_type in (
-        "ssh",
-        "slurm",
-        "huggingface",
-    ) and job_records.records_are_trusted(executor.config):
+    if _keeps_records(executor):
         try:
             key: Optional[str] = job_records.call_key(
                 func,
@@ -752,6 +748,15 @@ def _submit_or_adopt(
         # The result has to be there for the next call to reuse.
         executor.keep_files(job_id)
     return job_id, record
+
+
+def _keeps_records(executor: ClusterExecutor) -> bool:
+    """Whether calls through ``executor`` keep job records (#183)."""
+    return executor.config.cluster_type in (
+        "ssh",
+        "slurm",
+        "huggingface",
+    ) and job_records.records_are_trusted(executor.config)
 
 
 def _belongs_to_a_live_client(record: job_records.JobRecord) -> bool:
@@ -1041,7 +1046,12 @@ def _run_split_remotely(
         )
         job_ids: List[str] = []
         results: list = []
-        group = job_records.group_key(executor.config, body, env, chunks)
+        # Keyed with the records secret, so only where records are kept.
+        group = (
+            job_records.group_key(executor.config, body, env, chunks)
+            if _keeps_records(executor)
+            else None
+        )
         try:
             for position, chunk in enumerate(chunks):
                 chunk_config = job_config
