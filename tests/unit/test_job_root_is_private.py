@@ -83,8 +83,41 @@ def test_an_existing_job_root_of_ones_own_is_made_private(scheduler, tmp_path):
     assert _mode(work) == 0o700
 
 
+def _primary_group_is_private() -> bool:
+    """What clustrix.work_root decides for this account, found independently.
+
+    The account's primary group is its own -- trusted for group write on the
+    job root -- when ``getent group`` succeeds and names a group called as
+    the account with the same gid and no member listed. On GitHub's Ubuntu
+    runners ``runner`` is such a group; on macOS there is no ``getent``.
+    """
+    import pwd
+    import shutil
+    import subprocess
+
+    if shutil.which("getent") is None:
+        return False
+    found = subprocess.run(
+        ["getent", "group", str(os.getgid())], capture_output=True, text=True
+    )
+    entry = found.stdout.strip().split(":")
+    return (
+        found.returncode == 0
+        and len(entry) == 4
+        and entry[0] == pwd.getpwuid(os.getuid()).pw_name
+        and entry[2] == str(os.getgid())
+        and entry[3] == ""
+    )
+
+
 @pytest.mark.parametrize("mode", [0o777, 0o775, 0o1777])
 def test_a_job_root_others_can_write_to_is_refused(scheduler, tmp_path, mode):
+    if mode == 0o775 and _primary_group_is_private():
+        pytest.skip(
+            "group write here is this account's own private group, which is "
+            "trusted; test_a_job_root_writable_only_by_ones_private_group_is_used "
+            "covers that case"
+        )
     work = tmp_path / "served" / "shared"
     work.mkdir()
     work.chmod(mode)
@@ -96,6 +129,22 @@ def test_a_job_root_others_can_write_to_is_refused(scheduler, tmp_path, mode):
     assert "can be written to by other users" in str(refused.value)
     assert not _job_dirs(work), "a job directory was made anyway"
     assert _mode(work) == mode, "the refused root was changed"
+
+
+@pytest.mark.skipif(
+    not _primary_group_is_private(),
+    reason="this account's primary group is shared (or getent is absent), so "
+    "group write on the job root is refused; the test above covers that",
+)
+def test_a_job_root_writable_only_by_ones_private_group_is_used(scheduler, tmp_path):
+    work = tmp_path / "served" / "private-group"
+    work.mkdir()
+    work.chmod(0o775)
+
+    job_dir = scheduler._prepare_job_dir(str(work))
+
+    print(job_dir)
+    assert _job_dirs(work), "no job directory was made"
 
 
 def test_a_link_to_a_shared_job_root_is_judged_by_where_it_leads(scheduler, tmp_path):
