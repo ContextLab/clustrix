@@ -974,7 +974,10 @@ CLASSIFIER_TABLE = [
     ("listed/config.yml", "{listed}/config.yml", True, "user-config-dir"),
     ("listed/config.yml", "{listed}/config.yml", False, "explicit-file"),
     ("listed/sub/x.yml", "{listed}/sub/x.yml", True, "redirected-config-dir"),
-    ("listed/sub/x.yml", "{listed}/sub/x.yml", False, "explicit-file"),
+    # Changed deliberately: only a listed directory and its real profiles/
+    # are trusted for where they are; a file beneath one is untrusted even
+    # when named (it used to be explicit-file, read unanchored).
+    ("listed/sub/x.yml", "{listed}/sub/x.yml", False, "redirected-config-dir"),
     ("elsewhere/mine.yml", "{elsewhere}/mine.yml", False, "explicit-file"),
     ("elsewhere/mine.yml", "{elsewhere}/mine.yml", True, "redirected-config-dir"),
 ]

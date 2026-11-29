@@ -81,9 +81,23 @@ def test_any_old_store_inside_the_configuration_directory_is_held_back(
     copy = directory / "renamed-anything.yml"
     copy.write_text(yaml.safe_dump(OLD_STORE), encoding="utf-8")
     settings = read_settings(copy, found=False, report=False)
-    print(settings.origin, settings.held_back)
-    assert [name for name, _ in settings.held_back] == ["silent"]
-    assert [name for name, _ in settings.profiles] == ["mine"]
+    print(settings.origin, settings.held_back, settings.profiles)
+    if where == "the configuration directory":
+        assert [name for name, _ in settings.held_back] == ["silent"]
+        assert [name for name, _ in settings.profiles] == ["mine"]
+    else:
+        # Beneath the configuration directory rather than directly in it, a
+        # file is untrusted even when named (redirected-config-dir): no
+        # restricted setting of any profile is read, so there is nothing
+        # left to adopt -- the host never loads either way.
+        assert not settings.origin.trusted and settings.origin.in_config_dir
+        assert settings.held_back == ()
+        loaded = dict(settings.profiles)
+        assert "cluster_host" not in loaded["silent"]
+        assert "username" not in loaded["silent"]
+    assert not any(
+        "sentinel" in str(values) for _, values in settings.profiles
+    ), settings.profiles
 
 
 def test_an_old_bundle_outside_any_configuration_directory_still_loads(
