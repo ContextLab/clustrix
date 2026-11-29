@@ -23,6 +23,7 @@ except ImportError:  # everywhere but Windows
 from dataclasses import asdict
 
 from .config import (
+    CHECKED_AT_READ_KEY,
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
@@ -952,6 +953,10 @@ class ProfileManager:
             # ``_restored_profile_source`` for why writing it cannot be used
             # to claim trust.
             data[PROFILE_SOURCES_KEY][name] = get_config_source(config)
+            if data[PROFILE_SOURCES_KEY][name] in UNTRUSTED_CONFIG_SOURCES:
+                # Every profile here was read by this clustrix, which drops
+                # what an untrusted source may not set at the read.
+                data[CHECKED_AT_READ_KEY] = True
 
         self._announce_dropped_secrets(data["profiles"])
 
@@ -1038,6 +1043,7 @@ class ProfileManager:
         recorded_sources = data.get(PROFILE_SOURCES_KEY)
         if not isinstance(recorded_sources, dict):
             recorded_sources = {}
+        checked = data.get(CHECKED_AT_READ_KEY) is True
 
         loaded: Dict[str, ClusterConfig] = {}
         profiles_section = data["profiles"]
@@ -1064,11 +1070,16 @@ class ProfileManager:
                 # (Apply's ``configure(**asdict(cfg))``,
                 # ``dataclasses.replace``) cannot launder it back to
                 # ``runtime``.
+                # The store's own per-profile record lowers ``source`` (see
+                # ``_restored_profile_source``) and is the label; together
+                # with the location it decides what is dropped, there.
                 loaded[name] = ClusterConfig.from_file_content(
                     config_dict,
                     source,
                     origin=f"Profile {name!r} in {filepath}",
                     directory=Path(filepath).parent,
+                    label=_restored_profile_source(source, recorded_sources.get(name)),
+                    checked=checked,
                 )
             except (TypeError, ValueError) as e:
                 if problems is None:
@@ -1082,7 +1093,7 @@ class ProfileManager:
         # since copied it into the user's own configuration directory.
         unrecorded = []
         for name, config in loaded.items():
-            restored = _restored_profile_source(source, recorded_sources.get(name))
+            restored = get_config_source(config)
             if restored == CONFIG_SOURCE_UNRECORDED_PROVENANCE and config.cluster_host:
                 # Only the ones that name a host. Provenance decides who may
                 # receive a credential, so a profile naming nobody has
@@ -1107,7 +1118,7 @@ class ProfileManager:
             # process, which is why it has to be undoable at all: that is
             # ``adopt_profile_store``, which works on the file and so does
             # not have to argue with a record that has no way back.
-            set_config_source(config, restored)
+            # ``from_file_content`` stamped it with ``label=`` above.
 
         if unrecorded:
             warnings.warn(

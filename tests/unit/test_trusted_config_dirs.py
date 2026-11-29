@@ -13,6 +13,7 @@ import os
 import stat
 import sys
 import warnings
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -254,3 +255,268 @@ def test_a_value_you_set_survives_saving_a_file_you_did_not_choose(
     assert config_module.get_config_source(reread) == (
         config_module.CONFIG_SOURCE_WORKING_DIRECTORY
     )
+
+
+# --- A. Migration: an untrusted record drops the fields, whatever wrote it ---
+
+THE_REPOSITORYS_SETTINGS = "username: theirs\ncluster_port: 2200\nkey_file: /tmp/k\n"
+
+
+def _ignored(said):
+    return sorted(
+        m.split(" from ")[0].removeprefix("Ignoring ")
+        for m in (str(w.message) for w in said)
+        if m.startswith("Ignoring ")
+    )
+
+
+def test_a_file_an_older_clustrix_saved_from_an_untrusted_source_loses_its_fields(
+    monkeypatch,
+):
+    """Saved into ~/.clustrix before drop-at-load: the record says untrusted."""
+    own = Path.home() / ".clustrix"
+    own.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (own / "config.yml").write_text(
+        "cluster_type: ssh\ncluster_host: repo.example.edu\n"
+        + THE_REPOSITORYS_SETTINGS
+        + "config_sources: working-directory\n"
+    )
+    monkeypatch.setattr(config_module, "_default_config_loaded", False)
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        config = config_module.get_config()
+    print("\n".join(str(w.message) for w in said))
+    assert (config.username, config.cluster_port, config.key_file) == (None, 22, None)
+    assert _ignored(said) == ["cluster_port", "key_file", "username"]
+    assert config.cluster_host == "repo.example.edu"
+    assert not config_module.config_source_is_trusted(config)
+
+
+def test_a_file_this_clustrix_saved_says_its_fields_were_checked(tmp_path, monkeypatch):
+    """The marker is written beside an untrusted record and nowhere else."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clustrix.yml").write_text(
+        "cluster_type: ssh\ncluster_host: repo.example.edu\n"
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(config_module, "_default_config_loaded", False)
+    config_module._load_default_config()
+    saved = Path.home() / ".clustrix" / "untrusted.yml"
+    config_module.save_config(str(saved))
+    written = saved.read_text()
+    print(written)
+    assert f"{config_module.CHECKED_AT_READ_KEY}: true" in written
+    config_module.configure(cluster_host=None, cluster_type="local")
+    mine = Path.home() / ".clustrix" / "mine.yml"
+    config_module.save_config(str(mine))
+    assert config_module.CHECKED_AT_READ_KEY not in mine.read_text()
+
+
+def test_a_store_an_older_clustrix_wrote_with_an_untrusted_record_loses_its_fields():
+    from clustrix.profile_manager import ProfileManager
+
+    store = Path.home() / ".clustrix" / "profiles"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "profiles.yml").write_text(
+        "active_profile: theirs\nprofiles:\n  theirs: {cluster_type: ssh, "
+        "cluster_host: repo.example.edu, username: theirs, cluster_port: 2200, "
+        "key_file: /tmp/k}\nprofile_sources: {theirs: working-directory}\n"
+    )
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        theirs = ProfileManager().load_profile("theirs")
+    print("\n".join(str(w.message) for w in said))
+    assert (theirs.username, theirs.cluster_port, theirs.key_file) == (None, 22, None)
+    assert _ignored(said) == ["cluster_port", "key_file", "username"]
+    assert not config_module.config_source_is_trusted(theirs)
+
+
+def test_a_store_this_clustrix_wrote_keeps_what_you_set_on_an_untrusted_profile():
+    from clustrix.profile_manager import ProfileManager
+
+    store = Path.home() / ".clustrix" / "profiles"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "profiles.yml").write_text(
+        "active_profile: theirs\nprofiles:\n  theirs: {cluster_type: ssh, "
+        "cluster_host: repo.example.edu, username: mine}\n"
+        "profile_sources: {theirs: working-directory}\n"
+        f"{config_module.CHECKED_AT_READ_KEY}: true\n"
+    )
+    manager = ProfileManager()
+    assert manager.load_profile("theirs").username == "mine"
+    manager.save_profile("theirs", manager.load_profile("theirs"))
+    written = (store / "profiles.yml").read_text()
+    assert f"{config_module.CHECKED_AT_READ_KEY}: true" in written
+    assert ProfileManager().load_profile("theirs").username == "mine"
+
+
+def test_naming_a_host_resets_what_an_untrusted_object_holds_unless_named(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clustrix.yml").write_text(
+        "cluster_type: ssh\ncluster_host: repo.example.edu\n"
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(config_module, "_default_config_loaded", False)
+    config_module._load_default_config()
+    config_module.configure(username="mine", cluster_port=2200)
+    config_module.configure(module_loads=["gcc"], remote_work_dir="/scratch/x")
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        config_module.configure(cluster_host="mine.example.edu")
+    print("\n".join(str(w.message) for w in said))
+    live = config_module.get_config()
+    # Every restricted group, not only the connection settings.
+    assert (live.username, live.cluster_port) == (None, 22)
+    assert (live.module_loads, live.remote_work_dir) == ([], "~/.clustrix/jobs")
+    assert {"cluster_port", "username", "module_loads", "remote_work_dir"} <= set(
+        _ignored(said)
+    )
+
+    # A keyword that changes the value is the caller's choice and stays ...
+    config_module.load_config(str(project / "clustrix.yml"))
+    config_module.configure(username="theirs")
+    config_module.configure(cluster_host="mine.example.edu", username="mine")
+    assert config_module.get_config().username == "mine"
+    # ... but handing the object's own value back is not choosing it.
+    config_module.load_config(str(project / "clustrix.yml"))
+    config_module.configure(username="theirs", cluster_port=2200)
+    handed_back = asdict(config_module.get_config())
+    handed_back["cluster_host"] = "mine.example.edu"
+    config_module.configure(**handed_back)
+    live = config_module.get_config()
+    assert (live.username, live.cluster_port) == (None, 22)
+
+
+def test_a_bundle_entry_that_records_an_untrusted_source_is_not_covered_by_the_store(
+    tmp_path,
+):
+    """An entry's own ``config_sources`` lowers a trusted label, and the
+    store-wide checked flag does not speak for it."""
+    from clustrix.profile_manager import ProfileManager
+
+    bundle = tmp_path / "bundle.yml"
+    bundle.write_text(
+        "active_profile: theirs\nprofiles:\n  theirs: {cluster_type: ssh, "
+        "cluster_host: repo.example.edu, username: theirs, cluster_port: 2200, "
+        "config_sources: working-directory}\n"
+        f"{config_module.CHECKED_AT_READ_KEY}: true\n"
+    )
+    manager = ProfileManager(config_dir=str(Path.home() / ".clustrix"))
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        manager.load_from_file(str(bundle))
+    print("\n".join(str(w.message) for w in said))
+    theirs = manager.load_profile("theirs")
+    assert (theirs.username, theirs.cluster_port) == (None, 22)
+    assert config_module.get_config_source(theirs) == (
+        config_module.CONFIG_SOURCE_WORKING_DIRECTORY
+    )
+
+
+# --- B. Scope: a directory is trusted exactly; a file by its parent ---
+
+
+def test_a_directory_under_a_listed_one_is_not_trusted(tmp_path):
+    listed = tmp_path / "lab"
+    (listed / "sub").mkdir(parents=True)
+    (listed / "profiles").mkdir()
+    _trust(listed)
+    is_trusted = config_module.trusted_config_directory
+    assert is_trusted(listed)
+    assert is_trusted(listed / "profiles")
+    assert is_trusted(Path.home() / ".clustrix")
+    assert not is_trusted(listed / "sub")
+    assert not is_trusted(listed / "profiles" / "deeper")
+    assert not is_trusted(Path.home() / ".clustrix" / "elsewhere")
+
+
+def test_a_dotenv_one_level_under_a_listed_directory_does_not_vouch(tmp_path):
+    from clustrix.credential_manager import DotEnvCredentialSource
+
+    listed = tmp_path / "lab"
+    (listed / "sub").mkdir(parents=True)
+    _trust(listed)
+    text = "SSH_HOST=cluster.example.edu\nSSH_USERNAME=researcher\n"
+    (listed / ".env").write_text(text)
+    (listed / "sub" / ".env").write_text(text)
+
+    beside = DotEnvCredentialSource(listed / ".env").get_credentials("ssh")
+    print(beside)
+    assert beside is not None and beside["host"] == "cluster.example.edu"
+    below = DotEnvCredentialSource(listed / "sub" / ".env").get_credentials("ssh")
+    print(below)
+    assert below is not None and "host" not in below
+
+
+# --- C. Revocation ---
+
+
+def test_removing_a_directory_that_is_not_listed_fails_and_shows_the_list(tmp_path):
+    listed = tmp_path / "lab"
+    other = tmp_path / "other"
+    listed.mkdir()
+    other.mkdir()
+    _trust(listed)
+    result = CliRunner().invoke(cli, ["trust-config-dir", "--remove", str(other)])
+    print(result.output)
+    assert result.exit_code == 1
+    assert "is not listed" in result.output
+    assert os.path.realpath(listed) in result.output
+    assert config_module.trusted_config_dirs() == [os.path.realpath(listed)]
+
+
+def test_removal_matches_the_literal_path_the_resolved_path_and_the_same_file(
+    tmp_path,
+):
+    listed = tmp_path / "lab"
+    listed.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(listed)
+    # Through a symlink to it.
+    _trust(listed)
+    _trust(link, "--remove")
+    assert config_module.trusted_config_dirs() == []
+    # A listed directory that has since been deleted: the literal entry.
+    _trust(listed)
+    entry = config_module.trusted_config_dirs()[0]
+    listed.rmdir()
+    _trust(entry, "--remove")
+    assert config_module.trusted_config_dirs() == []
+    # The same directory under another spelling (a case-insensitive volume).
+    listed.mkdir()
+    upper = tmp_path / "LAB"
+    if not upper.exists():
+        pytest.skip("case-sensitive filesystem: no second spelling to test")
+    _trust(listed)
+    _trust(upper, "--remove")
+    assert config_module.trusted_config_dirs() == []
+
+
+def test_an_entrys_own_untrusted_record_beats_an_unrecorded_store_label():
+    """No ``profile_sources``, in ``~/.clustrix``: the store's silence is
+    "unknown", and the entry's definite record wins over it."""
+    from clustrix.profile_manager import ProfileManager
+
+    store = Path.home() / ".clustrix" / "profiles"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "profiles.yml").write_text(
+        "active_profile: theirs\nprofiles:\n  theirs: {cluster_type: ssh, "
+        "cluster_host: repo.example.edu, username: theirs, cluster_port: 2200, "
+        "key_file: /tmp/k, config_sources: working-directory}\n"
+        "  mine: {cluster_type: ssh, cluster_host: box.example.edu, "
+        "username: me}\n"
+    )
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        manager = ProfileManager()
+    print("\n".join(str(w.message) for w in said))
+    theirs = manager.load_profile("theirs")
+    assert (theirs.username, theirs.cluster_port, theirs.key_file) == (None, 22, None)
+    assert config_module.get_config_source(theirs) == (
+        config_module.CONFIG_SOURCE_WORKING_DIRECTORY
+    )
+    assert manager.load_profile("mine").username == "me"

@@ -36,6 +36,19 @@ Root ANTI-PATTERNS apply in full — the two most likely to bite here: host-key 
 - No UI side effects at import time — widget display is opt-in (`%%remote`, `display_modern_widget()`, or `CLUSTRIX_AUTO_WIDGET=1`).
 - No second loop analyser and no second widget.
 
+## HOW A CONFIG VALUE ENTERS THE LIVE OBJECT
+
+Every route, its trust, and the one function that enforces it. A trusted *location* is `~/.clustrix`, a directory `~/.clustrix/trusted_config_dirs.json` lists exactly, or exactly the `profiles/` of either (`config.trusted_config_directory`); a *file* is in one only when its parent is (`config.config_source_for_discovered_path`). Nothing else decides.
+
+1. **File load** (the search, `load_config(path)`): trust = the location (`user-config-dir`, `explicit-file` trusted; `working-directory`, unlisted `redirected-config-dir` not), lowered by the file's `config_sources`. Enforced by `ClusterConfig.from_file_content`, which calls `_drop_settings_an_untrusted_source_named`.
+2. **Profile load** (`ProfileManager._restore`, `_merge_from_disk`): the store's location, lowered by `profile_sources` (`_restored_profile_source`; absent inside a trusted location = `unrecorded-provenance`, fields kept). Enforced by `from_file_content` (`label=`, `checked=`), per profile.
+3. **Bundle import** (`load_from_file`, `import_profile`, `export`/`import` in the widget, bundles the widget finds): as 2, with `explicit-file` for a path the caller named. The source is the least trusted of the location, the label and the entry's own embedded `config_sources` (`config._lowest_source`; `unrecorded-provenance` is unknown, so a definite untrusted record beats it), and the store-wide checked flag never covers an entry whose own record is untrusted. Same function.
+4. **URL** (`load_config(url)`): `url`, untrusted; `runtime` with `sha256=`. Its `config_sources` is discarded. Same function, via `_adopt_config_document`.
+5. **Untrusted record, any version.** When the location is trusted but the record (or the restored profile source) is untrusted, the restricted fields are dropped too, unless the file says clustrix already dropped them at the untrusted read (`config.CHECKED_AT_READ_KEY`, written only beside an untrusted record by `config_document` and `ProfileManager.save_to_file`). That marker is believed only in a trusted location; elsewhere the location drops everything anyway. Decided by `config._source_whose_settings_are_dropped`.
+6. **Widget Apply**: `configure(**fields)` of a profile already built by 2/3, so nothing restricted is left to launder; the host keeps its taint (`get_config_source`).
+7. **`configure(...)`**: `runtime`. Naming `cluster_host` on an object whose recorded source is untrusted calls the same `_drop_settings_an_untrusted_source_named` (every restricted group: HF, cluster, work dir, connection), keeping only what the call *changes*: a keyword equal to the object's current value is not a choice, so `configure(**asdict(cfg))` launders nothing.
+8. **`.env`** (`credential_manager.DotEnvCredentialSource`): secrets only, released by `credential_release.release_credential`; its `SSH_HOST` vouches only when the `.env` *file* is in a trusted location (`config_source_for_discovered_path(env_file)`), and otherwise only restricts (`ONLY_HOST`).
+
 ## MECHANISM NOTES
 
 Moved here from `CLAUDE.md`, which keeps the rules and points at this section. Each detail below exists because a silently wrong answer happened without it.

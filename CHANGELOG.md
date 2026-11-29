@@ -79,8 +79,13 @@ Backends and configuration:
   at use. Its `cluster_host` is still applied and still refused a stored
   credential. *Migration:* set them in `clustrix.configure(...)` or
   `~/.clustrix/config.yml`. A file in `~/.clustrix` or a listed directory
-  keeps every field, including one whose `config_sources` record says it
-  came from an untrusted source.
+  keeps every field, unless it records an untrusted source and was written
+  before this check: such a file or profile store (no
+  `settings_checked_at_read: true` beside the record) has those settings
+  removed when read. `configure(cluster_host=...)` on a configuration
+  recorded as untrusted removes every restricted setting the call does not
+  change. `clustrix trust-config-dir --remove` of a path not on the list exits
+  1 and prints the list.
 - **`ssh` and `slurm` jobs always run in an environment clustrix builds
   itself, from a Python of the submitting interpreter's minor version that
   it downloads; the settings that chose another are removed.** No Python,

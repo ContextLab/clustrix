@@ -22,6 +22,7 @@ import shlex
 from pathlib import Path
 from typing import (
     Any,
+    Collection,
     Dict,
     FrozenSet,
     Iterable,
@@ -513,6 +514,8 @@ class ClusterConfig:
         *,
         origin: Optional[str] = None,
         directory: Optional[Path] = None,
+        label: Optional[str] = None,
+        checked: bool = False,
     ) -> "ClusterConfig":
         """The only supported way to build a config out of parsed file bytes.
 
@@ -544,12 +547,18 @@ class ClusterConfig:
         warning tells the user to list with ``clustrix trust-config-dir``
         (default: the configuration directory).
 
-        **Where the file is decides which settings it may supply**; the
-        record it carries only labels the result. So a file in a trusted
-        location keeps every field even when it records an untrusted source
-        -- clustrix wrote those fields itself, after the untrusted read
-        dropped what that read supplied, and what is left is what the user
-        set -- while the label still keeps a stored credential from the host.
+        ``label`` is a source recorded *beside* the content rather than in
+        it -- a profile store's ``profile_sources`` entry, already lowered by
+        ``_restored_profile_source`` -- and ``checked`` that store's
+        :data:`CHECKED_AT_READ_KEY`.
+
+        **What is dropped** is decided once, by
+        :func:`_source_whose_settings_are_dropped`: everything only a trusted
+        source may set, when the location is untrusted, or when the record is
+        untrusted and the file does not say this clustrix already dropped
+        them at the untrusted read. So a file an older clustrix saved from a
+        repository's configuration loses the repository's port, account and
+        key, and one this clustrix saved keeps what the user set since.
         """
         where = origin or f"the {source} configuration"
         if not isinstance(mapping, collections_abc.Mapping):
@@ -567,7 +576,15 @@ class ClusterConfig:
         if _written_by_0_1(mapping):
             _without_0_1_defaults(content, where)
         recorded = content.pop(CONFIG_SOURCES_KEY, None)
-        effective = config_source_for_saved_entry(source, recorded)
+        checked_here = content.pop(CHECKED_AT_READ_KEY, None) is True
+        effective = _lowest_source(source, label, recorded)
+        own_record_is_untrusted = recorded is not None and (
+            config_source_for_saved_entry(CONFIG_SOURCE_EXPLICIT_FILE, recorded)
+            in UNTRUSTED_CONFIG_SOURCES
+        )
+        # The store's flag speaks for the store's record, not for a record the
+        # entry carries itself; that one needs its own.
+        checked = checked_here if own_record_is_untrusted else checked_here or checked
         _validate_config_mapping(content, where)
         if content.get("cluster_host") and (
             content.get("cluster_type") == DEFAULT_CLUSTER_TYPE
@@ -581,7 +598,9 @@ class ClusterConfig:
         # which infers -- may write the hostname into the process-wide
         # record. See ``set_config_source``.
         set_config_source(config, effective)
-        _drop_settings_an_untrusted_source_named(config, source, directory)
+        dropped_for = _source_whose_settings_are_dropped(source, effective, checked)
+        if dropped_for is not None:
+            _drop_settings_an_untrusted_source_named(config, dropped_for, directory)
         return config
 
 
@@ -1417,6 +1436,7 @@ def config_document(config: "ClusterConfig", include_secrets: bool = False) -> d
     source = get_config_source(config)
     if source in UNTRUSTED_CONFIG_SOURCES:
         config_data[CONFIG_SOURCES_KEY] = source
+        config_data[CHECKED_AT_READ_KEY] = True
     return config_data
 
 
@@ -1778,6 +1798,16 @@ def describe_config_source(source: Optional[str]) -> str:
 #: keeps the refusal that goes with it. Preserving the configuration and *why
 #: it is refused* is the honest pair.
 CONFIG_SOURCES_KEY = "config_sources"
+
+#: Written beside an untrusted ``config_sources`` (or a profile store's
+#: ``profile_sources``) record by this clustrix, which drops what an untrusted
+#: source may not set when it *reads* one: what such a file still holds was
+#: set afterwards, by the user. A file without it -- written by an older
+#: clustrix, which kept the untrusted source's port, account and key -- has
+#: them dropped when read (:func:`_source_whose_settings_are_dropped`).
+#: Believed only in a trusted location; anywhere else the location drops
+#: everything anyway, so a repository gains nothing by writing it.
+CHECKED_AT_READ_KEY = "settings_checked_at_read"
 
 
 def config_name_from_document(key: Any) -> str:
@@ -2287,8 +2317,63 @@ def set_config_source(
         record_discovered_hostname(getattr(config, "cluster_host", None), source)
 
 
+#: Every name :func:`_drop_settings_an_untrusted_source_named` may remove.
+_SETTINGS_ONLY_A_TRUSTED_SOURCE = (
+    "cluster_host",
+    *(name for names, _ in _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET for name in names),
+    *CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
+)
+
+
+def _lowest_source(location: str, label: Optional[str], recorded: Any) -> str:
+    """The least trusted of a file's location, its label and its own record.
+
+    ``label`` is a record kept beside the entry (a profile store's
+    ``profile_sources``, already lowered by ``_restored_profile_source``) and
+    ``recorded`` the entry's own ``config_sources``. Neither may raise the
+    other (:func:`config_source_for_saved_entry`). ``unrecorded-provenance``
+    means *unknown*: it is never the answer when the entry's own record
+    definitely names an untrusted source, and never trusted when it names a
+    trusted one.
+    """
+    effective = config_source_for_saved_entry(label or location, recorded)
+    if effective == CONFIG_SOURCE_UNRECORDED_PROVENANCE and recorded is not None:
+        definite = config_source_for_saved_entry(location, recorded)
+        if definite in UNTRUSTED_CONFIG_SOURCES:
+            return definite
+    return effective
+
+
+def _source_whose_settings_are_dropped(
+    location: str, label: str, checked: bool
+) -> Optional[str]:
+    """Whose rules a file read from ``location`` and labelled ``label`` gets.
+
+    The location's, when it is untrusted: nothing in the file is believed.
+    Otherwise the label's, when it is untrusted and the file does not carry
+    :data:`CHECKED_AT_READ_KEY` -- an older clustrix copied an untrusted
+    source's settings in whole. ``unrecorded-provenance`` (a store in a
+    trusted location that predates the record) is not a verdict that anything
+    untrusted supplied the fields, so the location vouches for them; its
+    label still keeps a stored credential from the host. ``None``: keep all.
+    """
+    if location in UNTRUSTED_CONFIG_SOURCES:
+        return location
+    if (
+        label in UNTRUSTED_CONFIG_SOURCES
+        and label != CONFIG_SOURCE_UNRECORDED_PROVENANCE
+        and not checked
+    ):
+        return label
+    return None
+
+
 def _drop_settings_an_untrusted_source_named(
-    config: ClusterConfig, source: str, directory: Optional[Path] = None
+    config: ClusterConfig,
+    source: str,
+    directory: Optional[Path] = None,
+    *,
+    keep: Collection[str] = (),
 ) -> None:
     """Remove the settings only a trusted source may set from an untrusted read.
 
@@ -2296,12 +2381,16 @@ def _drop_settings_an_untrusted_source_named(
     :data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` and
     :data:`WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`.
 
-    Called by :meth:`ClusterConfig.from_file_content` with the source of the
-    file's *location*, and nowhere else: stamping a source on an object
-    (:func:`set_config_source`) removes nothing, so a host the user set at
-    run time survives a save, and a store restored from a trusted location
-    keeps what clustrix wrote there. Removed rather than ignored at use, so
-    that no rebuild of this object into a trusted one carries them forward.
+    ``keep`` names settings the caller chose itself, which stay.
+
+    Called by :meth:`ClusterConfig.from_file_content`, with the source
+    :func:`_source_whose_settings_are_dropped` names, and by
+    :func:`configure` when it replaces the host of an object recorded as
+    untrusted; nowhere else:
+    stamping a source on an object (:func:`set_config_source`) removes
+    nothing, so a host the user set at run time survives a save. Removed
+    rather than ignored at use, so that no rebuild of this object into a
+    trusted one carries them forward.
     """
     if source not in UNTRUSTED_CONFIG_SOURCES:
         return
@@ -2321,6 +2410,8 @@ def _drop_settings_an_untrusted_source_named(
     for names, why in groups:
         named = []
         for name in names:
+            if name in keep:
+                continue
             # ``__post_init__`` turns ``None`` into an empty collection for
             # the list and mapping fields, so "unset" is that empty value.
             if name in _EMPTY_WHEN_NONE:
@@ -2613,6 +2704,13 @@ def configure(**kwargs) -> None:
             for key in kwargs
             if key in DEAD_BUT_ACCEPTED_FIELDS
         }
+        # Before any assignment: the object's own record, which a round trip
+        # (``configure(**asdict(get_config()))``) would otherwise re-stamp
+        # ``runtime`` before the reset below could see it.
+        recorded_before = getattr(target, "_clustrix_config_source", None)
+        restricted_before = {
+            name: getattr(target, name) for name in _SETTINGS_ONLY_A_TRUSTED_SOURCE
+        }
         for key, value in kwargs.items():
             setattr(target, key, value)
 
@@ -2626,6 +2724,23 @@ def configure(**kwargs) -> None:
             # hostname an untrusted file already named in this process stays
             # untrusted however many times it is handed back through here.
             # See _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.
+            #
+            # And it vouches only for what it names. A file read now has
+            # nothing restricted left (``from_file_content`` dropped it), so
+            # this is the second lock: on an object recorded as untrusted,
+            # every setting only a trusted source may set goes back to unset,
+            # by the same function the read uses, unless this call changes
+            # it. Passing the value the object already holds is not choosing
+            # it -- that is ``configure(**asdict(cfg))`` handing it back.
+            if recorded_before in UNTRUSTED_CONFIG_SOURCES:
+                chosen = {"cluster_host"} | {
+                    name
+                    for name, before in restricted_before.items()
+                    if name in kwargs and kwargs[name] != before
+                }
+                _drop_settings_an_untrusted_source_named(
+                    target, recorded_before, keep=chosen
+                )
             set_config_source(target, CONFIG_SOURCE_RUNTIME)
             if chosen_first and normalize_hostname(target.cluster_host) == (
                 chosen_first
@@ -2793,7 +2908,11 @@ def config_document_from_url(
     """
     document = read_config_url(url, sha256=sha256, ssl_context=ssl_context)
     if isinstance(document, dict):
-        document = {k: v for k, v in document.items() if k != CONFIG_SOURCES_KEY}
+        document = {
+            k: v
+            for k, v in document.items()
+            if k not in (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
+        }
     return document, (CONFIG_SOURCE_RUNTIME if sha256 else CONFIG_SOURCE_URL)
 
 
@@ -3324,13 +3443,16 @@ def config_source_for_discovered_path(path: Any) -> str:
     """The provenance of a configuration file clustrix *found* on its own.
 
     For files nobody named: the automatic search of the standard locations,
-    and the profile store, which ``ProfileManager`` reloads by itself at
-    construction. A path a caller passed in is ``explicit-file`` instead --
-    naming it is the choice -- so this is not the classifier for
-    :func:`load_config`.
+    the profile store, which ``ProfileManager`` reloads by itself at
+    construction, and a ``.env``. **A file** -- never a directory: a file is
+    trusted only when its parent is a :func:`trusted_config_directory`. A
+    path a caller passed in is ``explicit-file`` instead -- naming it is the
+    choice -- so this is not the classifier for :func:`load_config`.
 
-    Inside ``~/.clustrix`` is ``user-config-dir``, because putting a file
-    there is a deliberate act by the person whose home directory it is.
+    In ``~/.clustrix`` (or its ``profiles/``) is ``user-config-dir``,
+    because putting a file there is a deliberate act by the person whose
+    home directory it is; so is one in a listed directory or its
+    ``profiles/``.
     **Everywhere else is** ``redirected-config-dir``, untrusted, and that
     includes a directory a ``ProfileManager(config_dir=...)`` caller chose:
     over-distrusting a directory costs a refusal the message explains, while
@@ -3343,9 +3465,8 @@ def config_source_for_discovered_path(path: Any) -> str:
     directory, at which point provenance is not the problem. ``..``, ``//``
     and a trailing slash resolve away for the same reason.
     """
-    if _default_config_dir_relation(path) in ("same", "inside"):
-        return CONFIG_SOURCE_USER_CONFIG_DIR
-    if _inside_a_trusted_config_dir(path):
+    resolved = _resolved(path)
+    if resolved is not None and trusted_config_directory(Path(resolved).parent):
         return CONFIG_SOURCE_USER_CONFIG_DIR
     return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
 
@@ -3399,21 +3520,24 @@ def config_dir_is_trusted(path: Any) -> bool:
     return resolved is not None and resolved in trusted_config_dirs()
 
 
-def _inside_a_trusted_config_dir(path: Any) -> bool:
-    """``path`` is a listed directory, or a file in one or in its ``profiles/``.
+def trusted_config_directory(path: Any) -> bool:
+    """Whether the *directory* ``path`` is one whose files clustrix trusts.
 
-    Never deeper, and never because an ancestor is listed: listing a
-    directory vouches for the configuration clustrix keeps there, not for
-    every file under it.
+    Exactly ``~/.clustrix``, exactly a directory ``~/.clustrix`` lists, or
+    exactly the ``profiles/`` of either, compared by resolved path. Never a
+    directory under one: listing a directory vouches for the configuration
+    clustrix keeps there, not for everything beneath it.
     """
     resolved = _resolved(path)
     if resolved is None:
         return False
+    try:
+        roots = [os.path.realpath(default_config_dir())]
+    except (OSError, RuntimeError, KeyError):
+        roots = []
+    roots += trusted_config_dirs()
     candidate = Path(resolved)
-    places = [candidate, candidate.parent]
-    if candidate.parent.name == "profiles":
-        places.append(candidate.parent.parent)
-    return any(config_dir_is_trusted(place) for place in places)
+    return any(candidate in (Path(root), Path(root) / "profiles") for root in roots)
 
 
 def _unlistable_characters(text: str) -> bool:
@@ -3429,7 +3553,9 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
 
     Writes only ``~/.clustrix/trusted_config_dirs.json`` (0600, in a
     directory created 0700 when absent), never anything in ``path``. Returns
-    the resolved path recorded or removed. Refuses a path with control or
+    the resolved path recorded or removed. A removal matches an entry by the
+    literal absolute path, the resolved path, or (when both exist) the same
+    directory, and raises when nothing matches. Refuses a path with control or
     line-separator characters or surrounding whitespace, and refuses to list
     ``/``, ``$HOME`` or any directory that contains ``$HOME``.
     """
@@ -3450,36 +3576,31 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
                 f"{resolved} is your home directory or contains it; list the "
                 "configuration directory itself"
             )
-    kept = [listed for listed in trusted_config_dirs() if listed != str(resolved)]
-    if not remove:
+    listed_now = trusted_config_dirs()
+    if remove:
+        literal = os.path.abspath(given)
+
+        def names_it(entry: str) -> bool:
+            if entry in (literal, str(resolved)):
+                return True
+            try:
+                return os.path.exists(entry) and os.path.samefile(entry, given)
+            except OSError:
+                return False
+
+        kept = [entry for entry in listed_now if not names_it(entry)]
+        if len(kept) == len(listed_now):
+            raise ValueError(
+                f"{given} is not listed in {trusted_config_dirs_path()}; listed: "
+                + (", ".join(listed_now) if listed_now else "(nothing)")
+            )
+    else:
+        kept = [entry for entry in listed_now if entry != str(resolved)]
         kept.append(str(resolved))
     target = trusted_config_dirs_path()
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_text_securely(target, json.dumps(kept, indent=2) + "\n")
     return resolved
-
-
-def _default_config_dir_relation(path: Any) -> str:
-    """``"same"``, ``"inside"`` or ``"outside"`` ``~/.clustrix``.
-
-    The single symlink-resolving comparison behind both
-    :func:`config_source_for_discovered_path` and
-    :func:`config_dir_is_default`; a second spelling of "is this the default
-    directory" would be a second answer to it.
-    """
-    try:
-        default = Path(os.path.realpath(default_config_dir()))
-        resolved = Path(os.path.realpath(path))
-    except (OSError, RuntimeError, TypeError, ValueError):
-        # Path.home() raises when there is no home directory to compare
-        # against. Unable to establish that the path is the default one is
-        # not the same as having established that it is.
-        return "outside"
-    if resolved == default:
-        return "same"
-    if default in resolved.parents:
-        return "inside"
-    return "outside"
 
 
 def config_dir_is_default() -> bool:
@@ -3490,8 +3611,14 @@ def config_dir_is_default() -> bool:
     way routinely. A *subdirectory* of ``~/.clustrix`` is not the default
     directory, even though a file discovered inside one is still the user's
     own -- these are different questions and this is the narrower.
+    Compared after resolving symlinks; a comparison that cannot be made (no
+    home directory) answers no.
     """
-    return _default_config_dir_relation(get_config_dir()) == "same"
+    try:
+        default = os.path.realpath(default_config_dir())
+        return os.path.realpath(get_config_dir()) == default
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def get_config() -> ClusterConfig:

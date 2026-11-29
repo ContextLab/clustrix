@@ -245,7 +245,15 @@ is written into the directory listed.
 It refuses ``/``, ``$HOME`` and any directory containing ``$HOME``, and a
 path with whitespace around it or any part of it or a control or
 line-separator character. A listed directory vouches for itself and its
-``profiles/`` subdirectory, and for nothing under them. See
+``profiles/`` subdirectory, and for nothing under them. ``--remove`` matches
+the path as given, its resolved path, or the same directory; a path that
+matches nothing on the list exits 1:
+
+.. code-block:: console
+
+   $ clustrix trust-config-dir --remove /home/researcher/elsewhere
+   Error: /home/researcher/elsewhere is not listed in /home/researcher/.clustrix/trusted_config_dirs.json; listed: /home/researcher/lab-config
+ See
 :doc:`configuration`.
 
 ``clustrix status``

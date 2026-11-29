@@ -150,8 +150,13 @@ another is tracked in
    line-separator character. A directory is listed by its resolved path, so
    a symlink counts while it points at the listed directory and stops
    counting when it is re-aimed. Listing it vouches for that directory and
-   its ``profiles/`` subdirectory only: not for anything deeper, and not
-   for a directory under it.
+   its ``profiles/`` subdirectory only: a file is trusted when the directory
+   it is in is ``~/.clustrix``, a listed directory, or the ``profiles/`` of
+   one, and never because a directory further up is listed -- that includes
+   a ``.env``, whose ``SSH_HOST`` names a host only from such a directory.
+   ``--remove`` matches the path as given, its resolved path, or (while it
+   exists) the same directory under another name, and exits 1, printing the
+   list, when nothing on the list matches.
 
    A listed directory loads everything, like ``~/.clustrix``. An **unlisted**
    one still loads, but without ``cluster_host`` and the connection settings
@@ -208,8 +213,12 @@ another is tracked in
 
    **A host vouches only for itself.** The connection settings an untrusted
    file may not set were removed when it was read, so naming the host with
-   ``configure(cluster_host=...)`` brings none of them back: set the port,
-   account and key in the same call.
+   ``configure(cluster_host=...)`` brings none of them back. On a
+   configuration recorded as untrusted, that call also removes every
+   setting listed below that it does not change, with the same warnings --
+   passing the value the configuration already holds, as
+   ``configure(**asdict(cfg))`` does, does not count as choosing it. Set the
+   port, account and key in the same call.
 
    **In the notebook widget**, typing your own hostname into the Host field
    and pressing Apply is you naming a host. Selecting, renaming, duplicating,
@@ -220,11 +229,15 @@ another is tracked in
    decision one restart later, so a configuration that came from an untrusted
    source is saved with a top-level ``config_sources`` key recording that.
    The record can only ever *lower* trust: a file claiming ``runtime`` for
-   itself is ignored. It labels the configuration -- a stored credential is
-   still not offered to the host -- but removes nothing: which settings a
-   file may supply is decided by where it is read from, so a file saved into
-   ``~/.clustrix`` or a listed directory keeps the port, account or key you
-   set after the untrusted read.
+   itself is ignored. The record keeps a stored credential from the host.
+   Beside it clustrix writes ``settings_checked_at_read: true``
+   (``config.CHECKED_AT_READ_KEY``): the untrusted read already removed what
+   that source could not set, so what the file holds was set by you, and a
+   file saved into ``~/.clustrix`` or a listed directory keeps the port,
+   account or key you set after the untrusted read. A file or profile store
+   recording an untrusted source **without** it -- written by a clustrix
+   from before this check, which kept the source's settings -- has them
+   removed when it is read, with the same warnings.
 
    **Every writer of a configuration file does this.**
    ``ClusterConfig.save_to_file(path)``, ``clustrix.config.save_config(path)``,
@@ -742,11 +755,15 @@ brings it back. They are listed in
 ``$CLUSTRIX_CONFIG_DIR`` (or a bundle the widget found) also loses
 ``cluster_host``; the other untrusted sources keep it, recorded as untrusted.
 
-The source of a file's *location* decides what it may supply. A
-``config_sources`` record inside a file in ``~/.clustrix`` or a listed
-directory labels the configuration as untrusted -- no stored credential goes
-to its host -- but removes nothing, because clustrix wrote that file itself
-after the untrusted read had already removed what that read supplied.
+An untrusted *location* removes them whatever the file says. In a trusted
+location, a ``config_sources`` (or ``profile_sources``) record naming an
+untrusted source removes them too, unless the file also carries
+``settings_checked_at_read: true``, which this clustrix writes because it
+removed them at the untrusted read. A profile store in ``~/.clustrix`` or a
+listed directory that records nothing about a profile keeps every field,
+unless the profile's own entry carries a ``config_sources`` naming an
+untrusted source: the least trusted of the location, the store's record
+and the entry's own record is the one that counts.
 
 ``username``, ``cluster_port``, ``key_file``, ``password``, ``use_env_password``, ``password_env_var``
    They decide which account logs in, on which port, with which key or
