@@ -59,6 +59,16 @@ FIRST_POLL_SECONDS = 1.0
 POLL_BACKOFF = 1.5
 
 
+class JobWaitTimeout(TimeoutError):
+    """A job outlasted ``job_wait_timeout``: this client stopped waiting.
+
+    The job is not cancelled for it, alone or as a piece of a divided loop:
+    it may only be queued. Every other ``TimeoutError`` -- the environment
+    build's ``venv_setup_timeout``, a socket, one the function raised -- is
+    a failure, and a divided loop cancels its other pieces for it.
+    """
+
+
 class ClusterExecutor:
     """Handles execution of jobs on various cluster types.
 
@@ -117,7 +127,7 @@ class ClusterExecutor:
             job_config: Job configuration parameters
             record: The call's job record (#183), written before the job is
                 submitted and marked delivered once its result is loaded.
-                ssh and slurm only; HuggingFace Jobs do not keep one yet.
+                ssh, slurm and HuggingFace Jobs.
 
         Returns:
             Job ID for tracking
@@ -137,7 +147,8 @@ class ClusterExecutor:
         # to SSH into, and calling connect() here would fail on a config that
         # is perfectly valid for this backend.
         if self.config.cluster_type == "huggingface":
-            job_id = self.hf_jobs_manager.submit_job(func_data, job_config)
+            job_id = self.hf_jobs_manager.submit_job(func_data, job_config, record)
+            self._track_record(job_id, record)
             self.active_jobs[job_id] = {"manager": "huggingface", "job_id": job_id}
             return job_id
 
@@ -202,6 +213,8 @@ class ClusterExecutor:
             ValueError: the record has no job id, or names a directory that
                 is not a job directory clustrix made in the work root.
         """
+        if self.config.cluster_type == "huggingface":
+            return self.hf_jobs_manager.get_job_status(self._recorded_hf_id(record))
         job_id = self._recorded_job_id(record)
         self.scheduler_manager.active_jobs[job_id] = record.job_info()
         try:
@@ -215,10 +228,53 @@ class ClusterExecutor:
         Nothing is waited for or collected. Raises as
         :meth:`recorded_job_status` does.
         """
+        if self.config.cluster_type == "huggingface":
+            return self._track_hf(record, record.data.get("hf_staged"))
         job_id = self._recorded_job_id(record)
         self.scheduler_manager.active_jobs[job_id] = record.job_info()
         self.active_jobs[job_id] = {"manager": "scheduler", "job_id": job_id}
         self.records[job_id] = record
+        return job_id
+
+    def _recorded_hf_id(self, record: JobRecord) -> str:
+        job_id = record.data.get("job_id")
+        if not job_id:
+            raise ValueError("the record was never given a job id")
+        return str(job_id)
+
+    def _track_hf(self, record: JobRecord, staged: Optional[Dict[str, str]]) -> str:
+        job_id = self._recorded_hf_id(record)
+        self.hf_jobs_manager.track(job_id, record.data["result_key"], staged)
+        self.active_jobs[job_id] = {"manager": "huggingface", "job_id": job_id}
+        self.records[job_id] = record
+        return job_id
+
+    def _adopt_hf(self, record: JobRecord) -> Optional[str]:
+        """:meth:`adopt` for HuggingFace Jobs: no directory, only the API.
+
+        The job's logs, where its signed result is, outlast the job, so a
+        delivered result can be reused as long as HuggingFace keeps them.
+        """
+        job_id = self._recorded_hf_id(record)
+        status = self.hf_jobs_manager.get_job_status(job_id)
+        if status == "failed":
+            logger.info(
+                "The HuggingFace Job recorded for this call (%s) failed or was "
+                "cancelled; submitting it again.",
+                job_id,
+            )
+            record.save(state=FAILED)
+            return None
+        delivered = record.state == DELIVERED
+        # A delivered job's staged payload was removed when it was delivered.
+        self._track_hf(record, None if delivered else record.data.get("hf_staged"))
+        logger.info(
+            "%s HuggingFace Job %s, recorded for this call (status %s) instead "
+            "of submitting it again.",
+            "Reusing the delivered result of" if delivered else "Resuming",
+            job_id,
+            status,
+        )
         return job_id
 
     def _recorded_job_id(self, record: JobRecord) -> str:
@@ -254,6 +310,8 @@ class ClusterExecutor:
         if data["job_id"] in self.active_jobs:
             # Already this call's: one job is never two pieces' result.
             return None
+        if self.config.cluster_type == "huggingface":
+            return self._adopt_hf(record)
         remote_dir = data["remote_dir"]
         if not self._recorded_dir_is_ours(remote_dir):
             return None
@@ -308,8 +366,25 @@ class ClusterExecutor:
             manager_type = self.active_jobs[job_id]["manager"]
 
             if manager_type == "huggingface":
-                result = self.hf_jobs_manager.wait_for_result(job_id)
+                try:
+                    result = self.hf_jobs_manager.wait_for_result(job_id)
+                except ResultTooLargeError as too_large:
+                    # Its signed result stays in the job's logs, and its
+                    # record submitted: resume collects it under a larger
+                    # limit.
+                    record = self.records.get(job_id)
+                    raise too_large.for_job(
+                        f"HuggingFace Job {job_id}'s result",
+                        None,
+                        record.key if record else None,
+                    ) from None
+                except Exception:
+                    self._record_hf_failure(job_id)
+                    raise
                 del self.active_jobs[job_id]
+                record = self.records.pop(job_id, None)
+                if record is not None:
+                    record.save(state=DELIVERED)
                 return result
             elif manager_type == "scheduler":
                 # For scheduler jobs, delegate to wait_for_scheduler_result
@@ -320,6 +395,28 @@ class ClusterExecutor:
         # Fallback for jobs not in our tracking
         # This handles backward compatibility
         return self._wait_for_scheduler_result(job_id)
+
+    def _record_hf_failure(self, job_id: str) -> None:
+        """Record a HuggingFace Job as failed -- only if HuggingFace says so.
+
+        Anything else that stopped the wait (the network, a result over
+        ``max_result_bytes``) leaves the record submitted, so the result can
+        still be collected. Never over a cancellation.
+        """
+        record = self.records.get(job_id)
+        if record is None:
+            return
+        try:
+            status = self.hf_jobs_manager.get_job_status(job_id)
+        except Exception as error:  # noqa: BLE001 - the wait's error matters more
+            logger.info("Could not ask for %s's status: %s", job_id, error)
+            return
+        if status != "failed":
+            return
+        self.records.pop(job_id, None)
+        now = JobRecord.load(record.key, self.config)
+        if now is None or now.state != CANCELLED:
+            record.save(state=FAILED)
 
     def hold_delivery(self, job_id: str) -> None:
         """Keep ``job_id``'s record undelivered and its files until ``deliver``.
@@ -586,7 +683,7 @@ class ClusterExecutor:
                     if record is not None
                     else ""
                 )
-                raise TimeoutError(
+                raise JobWaitTimeout(
                     f"Job {job_id} did not finish within "
                     f"{timeout}s (config.job_wait_timeout). Its last known "
                     f"status was {status!r}.{diagnosis} The job has NOT been "

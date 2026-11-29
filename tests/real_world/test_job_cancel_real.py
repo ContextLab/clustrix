@@ -204,7 +204,10 @@ def test_exit_says_what_it_waits_for_and_cancel_key_ends_it(host_facts, tmp_path
             "slurm job still being submitted (`clustrix jobs` lists its key" in out
             or f"slurm job {record['job_id']}, key {key}" in out
         )
-        assert "Press Ctrl-C to cancel them" in out and "clustrix cancel KEY" in out
+        assert (
+            "Press Ctrl-C (or send SIGTERM) to cancel them" in out
+            and "clustrix cancel KEY" in out
+        )
         # A job cancelled by someone else is not recorded as failed over it.
         assert _record(key)["state"] == "cancelled"
     finally:
@@ -220,12 +223,20 @@ def test_exit_says_what_it_waits_for_and_cancel_key_ends_it(host_facts, tmp_path
         _remote(f"rm -rf ~/{work}")
 
 
-@pytest.mark.parametrize("waiting_in", ["exit", "get_result"])
-def test_ctrl_c_cancels_an_outstanding_async_job(waiting_in, host_facts, tmp_path):
+@pytest.mark.parametrize(
+    "waiting_in, signame",
+    [("exit", "SIGINT"), ("get_result", "SIGINT"), ("exit", "SIGTERM")],
+)
+def test_ctrl_c_cancels_an_outstanding_async_job(
+    waiting_in, signame, host_facts, tmp_path
+):
     """Ctrl-C stops the job on the cluster, as it does a waiting call's.
 
     It used to end the wait and leave the job running (at exit), or not end
-    the wait at all until the job finished (in ``get_result``).
+    the wait at all until the job finished (in ``get_result``). SIGTERM --
+    ``kill``, a batch system's time limit -- during the wait at exit left a
+    HuggingFace job billing until it was cancelled by hand; it now cancels
+    too, and the process still ends by SIGTERM.
     """
     import signal
 
@@ -265,11 +276,13 @@ def test_ctrl_c_cancels_an_outstanding_async_job(waiting_in, host_facts, tmp_pat
         time.sleep(2)  # into the wait
 
         interrupted = time.monotonic()
-        driver.send_signal(signal.SIGINT)
+        driver.send_signal(getattr(signal, signame))
         out, _ = driver.communicate(timeout=60)
         took = time.monotonic() - interrupted
-        print(f"after Ctrl-C ({took:.1f}s):", out[-3000:])
-        assert took < 20, "Ctrl-C did not end the wait promptly"
+        print(f"after {signame} ({took:.1f}s):", out[-3000:])
+        assert took < 20, f"{signame} did not end the wait promptly"
+        if signame == "SIGTERM":
+            assert driver.returncode == -signal.SIGTERM, driver.returncode
         if waiting_in == "exit":
             # Caught by the exit hook, which cancels and lets Python exit.
             assert "Cancelled async_" in out and f", {record['job_id']}" in out
@@ -282,6 +295,69 @@ def test_ctrl_c_cancels_an_outstanding_async_job(waiting_in, host_facts, tmp_pat
         if driver.poll() is None:
             driver.kill()
             driver.communicate()
+        listed = _remote("squeue -h -u $(id -un) -o '%i %Z'").stdout
+        mine = [
+            line.split()[0] for line in listed.splitlines() if f"/{work}/" in line + "/"
+        ]
+        if mine:
+            _remote("scancel " + " ".join(mine))
+        _remote(f"rm -rf ~/{work}")
+
+
+# -- a failing piece of a divided loop ----------------------------------------
+
+
+def _piece(value, error_name):
+    import time
+
+    if value == 0:
+        raise {"TimeoutError": TimeoutError, "ValueError": ValueError}[error_name](
+            f"piece {value} failed"
+        )  # a literal mapping: the piece is pickled by value
+    time.sleep(240)
+    return value
+
+
+ERRORS = {"TimeoutError": TimeoutError, "ValueError": ValueError}
+
+
+def _all_pieces(values, error_name):
+    out = []
+    for value in values:
+        out.append(_piece(value, error_name))
+    return out
+
+
+@pytest.mark.parametrize("error_name", ["TimeoutError", "ValueError"])
+def test_a_failing_piece_cancels_the_loop_s_other_jobs(error_name, host_facts):
+    """One piece fails; the loop's other pieces must leave the queue.
+
+    Any ``TimeoutError`` -- the environment build's ``venv_setup_timeout``,
+    a socket's, or this one, which the function raised -- used to be
+    re-raised with every other piece left running on the cluster. Only
+    ``job_wait_timeout`` (``JobWaitTimeout``) leaves them, as it leaves a
+    single job.
+    """
+    if not host_facts["slurm"]:
+        pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
+    work = f"clustrix-loopfail-{uuid.uuid4().hex[:10]}"
+    configure(**_target("slurm", work), max_parallel_jobs=4)
+    run = cluster(cores=1, memory="200MB", time="00:10:00")(_all_pieces)
+    try:
+        with pytest.raises(ERRORS[error_name]) as raised:
+            run([0, 1, 2, 3], error_name)
+        notes = getattr(raised.value, "__notes__", [])
+        print(type(raised.value).__name__, raised.value, notes)
+        pieces = [e for e in clustrix.jobs() if e.get("group")]
+        print([(e["job_id"], e["piece"], e["state"]) for e in pieces])
+        assert len(pieces) == 4, pieces
+        others = [e for e in pieces if e["piece"][0] != 0]
+        assert [e["state"] for e in others] == ["cancelled"] * 3
+        for entry in others:
+            assert _gone_soon("slurm", entry), f"squeue still lists {entry['job_id']}"
+        if sys.version_info >= (3, 11):
+            assert any("were cancelled for this" in note for note in notes)
+    finally:
         listed = _remote("squeue -h -u $(id -un) -o '%i %Z'").stdout
         mine = [
             line.split()[0] for line in listed.splitlines() if f"/{work}/" in line + "/"

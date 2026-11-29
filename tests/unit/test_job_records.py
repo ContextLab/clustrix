@@ -542,3 +542,47 @@ def test_cli_cancel_exits_non_zero_when_nothing_was_cancelled():
     print(elsewhere.output)
     assert elsewhere.exit_code == 1 and "record is for slurm on h" in elsewhere.output
     assert runner.invoke(cli, ["cancel", "e" * 64]).exit_code == 1
+
+
+# -- HuggingFace Jobs ----------------------------------------------------------
+
+HF = dict(cluster_type="huggingface", hf_namespace="lab-a", hf_username="u")
+
+
+def test_a_huggingface_record_names_its_namespace_and_is_kept_to_it():
+    """The namespace is HF's "host": in the key, the target, the CLI line.
+
+    Two namespaces are two accounts billed separately; a record for one must
+    not be checked, cancelled or resumed under the other.
+    """
+    from click.testing import CliRunner
+
+    import clustrix
+    from clustrix.cli import cli
+    from clustrix.config import configure
+
+    config = ClusterConfig(**HF)
+    other = ClusterConfig(**{**HF, "hf_namespace": "lab-b"})
+    key = _key(_plain, config=config, job_config={"hf_flavor": "cpu-basic"})
+    assert key != _key(_plain, config=other, job_config={"hf_flavor": "cpu-basic"})
+    assert job_records.target_of(config)["hf_namespace"] == "lab-a"
+
+    record = job_records.JobRecord.new(key, config)
+    record.staged(None, "k" * 64, hf_staged=None)
+    record.submitted("6b0ba8256c5d61fff18ea793")
+    assert job_records.JobRecord.load(key, config).data["remote_dir"] is None
+    assert job_records.JobRecord.load(key, other) is None
+
+    configure(**{**HF, "hf_namespace": "lab-b"})
+    found = clustrix.status(key)
+    print(found["note"])
+    assert found["live"] is None
+    assert "on namespace lab-a" in found["note"]
+    with pytest.raises(ValueError, match="namespace lab-a"):
+        clustrix.cancel(key)
+    with pytest.raises(LookupError, match="kept in the record on the machine"):
+        clustrix.resume(key)
+
+    listed = CliRunner().invoke(cli, ["jobs"])
+    print(listed.output)
+    assert "huggingface@lab-a" in listed.output and "k" * 64 not in listed.output

@@ -227,26 +227,32 @@ def _outstanding() -> List[AsyncJobResult]:
 
 
 def _say_what_exit_waits_for() -> None:
-    """Say which jobs Python waits for at exit; Ctrl-C cancels them.
+    """Say which jobs Python waits for at exit; Ctrl-C or SIGTERM cancels them.
 
     The thread pool's threads are joined when the interpreter exits, so a
     script that ends with an ``async_submit=True`` job outstanding waited
     for it in silence, and Ctrl-C then left the job running on the cluster.
     This runs just before that join and does the waiting itself, so that
-    Ctrl-C cancels the jobs as it does a waiting call's.
+    Ctrl-C -- and SIGTERM, as for a waiting call
+    (``decorator._sigterm_stops_the_call``) -- cancels the jobs. After
+    SIGTERM the process still ends by that signal.
     """
+    from .decorator import _sigterm_stops_the_call, _Terminated
+
     waiting = _outstanding()
     if not waiting:
         return
     _announce(waiting)
-    try:
-        wait_for_futures([result._future for result in waiting])
-    except KeyboardInterrupt:
-        for result in waiting:
-            if result.cancel():
-                logger.warning("Cancelled %s", result._named())
-        # The pool's threads are joined next; a cancelled job's wait ends
-        # at its next poll.
+    with _sigterm_stops_the_call():
+        try:
+            wait_for_futures([result._future for result in waiting])
+        except (KeyboardInterrupt, _Terminated):
+            for result in waiting:
+                if result.cancel():
+                    logger.warning("Cancelled %s", result._named())
+            # The pool's threads are joined next; a cancelled job's wait
+            # ends at its next poll. After SIGTERM the signal is sent again
+            # as the block ends, and the process ends by it.
 
 
 def _announce(waiting: List[AsyncJobResult]) -> None:
@@ -266,7 +272,7 @@ def _announce(waiting: List[AsyncJobResult]) -> None:
         lines.append(f"  {result.job_id}: {where}{key}")
     logger.warning(
         "Python is exiting and first waits for %d async @cluster job(s) to "
-        "finish:\n%s\nPress Ctrl-C to cancel them -- each is stopped on its "
+        "finish:\n%s\nPress Ctrl-C (or send SIGTERM) to cancel them -- each is stopped on its "
         "cluster and recorded as cancelled -- and exit; a call running on "
         "this machine runs to its end. Killing this process instead leaves "
         "a cluster job running: `clustrix cancel KEY` stops it, and an "

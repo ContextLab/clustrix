@@ -241,7 +241,9 @@ def _job_line(entry: dict) -> str:
     piece = entry.get("piece")
     parts = [
         entry["key"][:12],
-        f"{entry.get('backend')}@{target.get('cluster_host')}",
+        # A HuggingFace job has no host; its namespace is where it ran.
+        f"{entry.get('backend')}@"
+        f"{target.get('cluster_host') or target.get('hf_namespace') or '-'}",
         f"job {entry.get('job_id') or '-'}",
         f"recorded {entry.get('state')}",
     ]

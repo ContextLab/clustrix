@@ -47,7 +47,7 @@ It never leaves this machine and its content is never logged.
 
 * no record, or one whose state is ``delivered``, ``failed`` or
   ``cancelled``: submit as before. (Reusing a delivered result needs
-  ``@cluster(reuse_results=True)``, a later stage.)
+  ``@cluster(reuse_results=True)``.)
 * a ``submitted`` record: the job is adopted -- its directory, key and id
   are put back where the executor keeps a job it submitted -- and its
   status is asked. Completed: the result is downloaded and HMAC-verified
@@ -363,14 +363,29 @@ def path_digest(path: Any) -> str:
 
 
 def target_of(config) -> Dict[str, Any]:
-    """Where a job runs: the backend and the account and directory on it."""
-    return {
+    """Where a job runs: the backend and the account and directory on it.
+
+    On HuggingFace Jobs the account is the namespace the job runs in and
+    the user it is billed to (``hf_namespace``, ``hf_username``).
+    """
+    target = {
         "cluster_type": config.cluster_type,
         "cluster_host": config.cluster_host,
         "cluster_port": config.cluster_port,
         "username": config.username,
         "remote_work_dir": config.remote_work_dir,
     }
+    if config.cluster_type == "huggingface":
+        target["hf_namespace"] = getattr(config, "hf_namespace", None)
+        target["hf_username"] = getattr(config, "hf_username", None)
+    return target
+
+
+def target_name(target: Dict[str, Any]) -> str:
+    """A target's host, or for HuggingFace Jobs its namespace, for messages."""
+    if target.get("cluster_type") == "huggingface":
+        return f"namespace {target.get('hf_namespace') or '(the token owner)'}"
+    return str(target.get("cluster_host"))
 
 
 def call_key(
@@ -580,9 +595,11 @@ class JobRecord:
         _mkdir_private(records_dir())
         write_text_securely(record_path(self.key), json.dumps(self.data, indent=1))
 
-    def staged(self, remote_dir: str, result_key: str) -> None:
-        """The job directory and its key exist; nothing is submitted yet."""
-        self.save(remote_dir=remote_dir, result_key=result_key, state=STAGED)
+    def staged(self, remote_dir: Optional[str], result_key: str, **extra: Any) -> None:
+        """The job's key exists, and its directory (ssh/slurm; none on
+        HuggingFace Jobs, whose ``extra`` names a staged payload); nothing
+        is submitted yet."""
+        self.save(remote_dir=remote_dir, result_key=result_key, state=STAGED, **extra)
 
     def submitted(self, job_id: str, pid: Optional[int] = None) -> None:
         self.save(job_id=job_id, pid=pid, state=SUBMITTED, submitted_at=time.time())

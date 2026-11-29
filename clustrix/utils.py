@@ -108,7 +108,7 @@ class ResultTooLargeError(RuntimeError):
         super().__init__(message)
 
     def for_job(
-        self, what: str, remote_dir: str, key: Optional[str]
+        self, what: str, remote_dir: Optional[str], key: Optional[str]
     ) -> "ResultTooLargeError":
         """The same refusal, naming the job's directory and record key."""
         return ResultTooLargeError(what, self.size, self.limit, remote_dir, key)

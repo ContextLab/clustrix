@@ -65,6 +65,8 @@ if how == "resume":
     (listed,) = clustrix.jobs()
     assert "result_key" not in listed, "jobs() must not hand out the HMAC key"
     print("RESULT", clustrix.resume(listed["key"]), flush=True)
+elif how.startswith("resume:"):
+    print("RESULT", clustrix.resume(how.split(":", 1)[1]), flush=True)
 else:
     print("RESULT", slow_square(7, work + "/runs.log"), flush=True)
 """
@@ -88,8 +90,10 @@ def _job_dirs(work: str) -> list:
 
 #: How the result is collected after the kill: the identical call once the
 #: job has finished; ``clustrix.resume(key)`` once it has finished; or the
-#: identical call while the job is still running, which reattaches to it.
-HOW = ["call", "resume", "running"]
+#: identical call while the job is still running, which reattaches to it;
+#: or ``clustrix.resume(key)`` on another machine -- another home -- which
+#: refuses until the record is copied there.
+HOW = ["call", "resume", "running", "elsewhere"]
 
 
 @pytest.mark.parametrize("how", HOW)
@@ -149,13 +153,44 @@ def test_killed_client_result_is_taken_back_without_resubmitting(
         else:
             assert not _remote(f"test -s {result_pkl} && echo y; true").stdout.strip()
 
-        second = subprocess.run(
-            command + ["resume" if how == "resume" else "call"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=300,
-        )
+        collector = home
+        if how == "elsewhere":
+            # Another machine: a home that never held the record. The key
+            # is not on the cluster (the job deleted its copy), so nothing
+            # there lets it collect -- until the record is copied over.
+            collector = tmp_path / "elsewhere"
+            collector.mkdir()
+            elsewhere_env = {
+                **env,
+                "HOME": str(collector),
+                "CLUSTRIX_CONFIG_DIR": str(collector / ".clustrix"),
+            }
+            by_key = command + [f"resume:{submitted['key']}"]
+            refused = subprocess.run(
+                by_key, capture_output=True, text=True, env=elsewhere_env, timeout=300
+            )
+            print(refused.stderr[-2000:])
+            assert refused.returncode != 0
+            assert "LookupError" in refused.stderr
+            assert "kept in the record on the machine that submitted" in refused.stderr
+            jobs_dir = collector / ".clustrix" / "jobs"
+            jobs_dir.mkdir(parents=True, mode=0o700)
+            copied = jobs_dir / f"{submitted['key']}.json"
+            copied.write_bytes(
+                (home / ".clustrix" / "jobs" / f"{submitted['key']}.json").read_bytes()
+            )
+            copied.chmod(0o600)
+            second = subprocess.run(
+                by_key, capture_output=True, text=True, env=elsewhere_env, timeout=300
+            )
+        else:
+            second = subprocess.run(
+                command + ["resume" if how == "resume" else "call"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=300,
+            )
         print(second.stdout, second.stderr[-3000:])
         assert second.returncode == 0, second.stderr
         assert "RESULT 49" in second.stdout
@@ -164,7 +199,7 @@ def test_killed_client_result_is_taken_back_without_resubmitting(
             assert "(status completed)" not in second.stderr
         assert _runs(work) == 1, "the function ran a second time"
         # Delivered, then (cleanup_on_success) removed -- in that order.
-        (record,) = _records(home)
+        (record,) = _records(collector)
         assert record["state"] == "delivered"
         assert record["job_id"] == submitted["job_id"]
         assert _job_dirs(work) == []

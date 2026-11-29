@@ -14,8 +14,6 @@ record names a host, and connecting to it on the record's word would skip
 the trust rules the configuration's own host is held to. Any other record
 is reported as not checked, with the target it names, and is not
 cancelled.
-
-HuggingFace Jobs keep no records yet, so none are checked here.
 """
 
 import logging
@@ -30,6 +28,7 @@ from .job_records import (
     SUBMITTED,
     JobRecord,
     list_records,
+    target_name,
     target_of,
 )
 
@@ -72,7 +71,7 @@ class _Checker:
             self.config
         ):
             return None
-        return f"record is for {entry.get('backend')} on {target.get('cluster_host')}"
+        return f"record is for {entry.get('backend')} on {target_name(target)}"
 
     def _live(self, entry: Dict[str, Any]):
         other = self.elsewhere(entry)
@@ -108,13 +107,17 @@ class _Checker:
 
         Returns ``(record, None)``, or ``(None, why not)``.
         """
-        if self.config.cluster_type not in ("ssh", "slurm"):
+        if self.config.cluster_type not in ("ssh", "slurm", "huggingface"):
             return None, f"{self.config.cluster_type} jobs are not checked"
         record = JobRecord.load(entry["key"], self.config)
         if record is None:
             return None, "the record could not be trusted (see the log)"
         if self.unreachable is not None:
             return None, self.unreachable
+        if self.executor is None and self.config.cluster_type == "huggingface":
+            # An HTTP API: nothing to connect to first. A failure to reach
+            # it is the status call's, said with its reason.
+            self.executor = ClusterExecutor(self.config)
         if self.executor is None:
             self.executor = ClusterExecutor(self.config)
             try:

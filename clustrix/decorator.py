@@ -19,6 +19,7 @@ from typing import (
 
 from .config import default_cores_were_given, get_config
 from .executor import ClusterExecutor
+from .executor_core import JobWaitTimeout
 from .async_executor_simple import AsyncClusterExecutor
 from . import auto_stage, job_records, parallelize
 from .loop_workers import (
@@ -134,9 +135,9 @@ def cluster(
             under it -- from being staged (see ``clustrix.auto_stage``).
             ``inputs=[...]`` names files the function reads without an
             argument naming them; their content is part of the call key
-            that lets a later identical ssh/slurm call take back a job whose
+            that lets a later identical ssh/slurm/huggingface call take back a job whose
             result was never delivered (``clustrix.job_records``).
-            ``reuse_results=True`` also takes back an identical ssh/slurm
+            ``reuse_results=True`` also takes back an identical
             call's already *delivered* result -- its job directory is kept
             for that -- instead of running it again.
             Any other keyword has no effect and is reported, except
@@ -550,7 +551,9 @@ def _sigterm_stops_the_call() -> Iterator[None]:
     one), that exception cancels the jobs the same way; if it returns, the
     program has decided to carry on and so do its jobs. Signal handlers
     belong to the main thread, so a call made from any other thread is not
-    covered, and neither is ``async_submit=True``, which does not wait.
+    covered, and neither is ``async_submit=True``, which does not wait --
+    except while Python waits for its jobs at exit
+    (``async_executor_simple._say_what_exit_waits_for`` uses this too).
 
     A second SIGTERM during the clean-up ends the process at once.
     **SIGKILL cannot be caught**: after ``kill -9``, or a crash of the
@@ -688,12 +691,13 @@ def _submit_or_adopt(
 
     # #183: a call an earlier client submitted and never collected the
     # result of -- it was killed, the laptop slept, the download failed --
-    # is taken back rather than run again. ssh and slurm only for now.
+    # is taken back rather than run again. ssh, slurm and HuggingFace Jobs.
     record = None
     job_id = None
     if executor.config.cluster_type in (
         "ssh",
         "slurm",
+        "huggingface",
     ) and job_records.records_are_trusted(executor.config):
         try:
             key: Optional[str] = job_records.call_key(
@@ -741,9 +745,14 @@ def resume(key: str) -> Any:
     downloaded and HMAC-verified with the recorded key; a running one is
     waited for, as the call that submitted it would have.
 
+    Only on the machine that holds the record: the key that authenticates
+    the result is kept in the record and nowhere else, so a result is never
+    collected from what is on the cluster alone. A record copied from the
+    submitting machine (mode 0600, same target) works.
+
     Raises:
         LookupError: no record for ``key`` that may be used with the
-            current configuration.
+            current configuration on this machine.
         ValueError: the record's result was already delivered, or the job
             was never submitted, failed or was cancelled.
         RuntimeError: the job failed or its directory is gone from the
@@ -752,10 +761,18 @@ def resume(key: str) -> Any:
     config = get_config()
     record = job_records.JobRecord.load(key, config)
     if record is None:
+        target = job_records.target_name(job_records.target_of(config))
         raise LookupError(
-            f"No job record {key} for the current configuration "
-            f"({config.cluster_type} on {config.cluster_host}); "
-            "clustrix.jobs() lists the records on this machine."
+            f"No job record {key} on this machine for the current "
+            f"configuration ({config.cluster_type} on {target}); "
+            "clustrix.jobs() lists the records here. A result is collected "
+            "only with the key that authenticates it, and that key is kept in "
+            "the record on the machine that submitted the job and nowhere "
+            "else (the job deletes its own copy when it starts), so nothing "
+            "on the cluster lets another machine collect it. To collect it "
+            "here, copy the record from that machine privately -- it holds "
+            f"the key -- to {job_records.record_path(key)} with mode 0600, "
+            "or call the function again."
         )
     if record.state != job_records.SUBMITTED:
         raise ValueError(
@@ -1010,18 +1027,30 @@ def _run_split_remotely(
             for job_id in job_ids:
                 results.append(executor.wait_for_result(job_id))
             executor.deliver(job_ids)
-        except TimeoutError:
+        except JobWaitTimeout:
             # A job outlasted job_wait_timeout. As for a single job, nothing
             # is cancelled for that (``ClusterExecutor.wait_for_result``):
             # it may only be queued, and every job of the loop is left to
             # finish; an identical call takes the results back (#183).
             raise
-        except BaseException:
-            # One chunk failed, or the caller interrupted. Every job whose
-            # result was not collected is doing work nobody will use -- the
-            # one being waited for included: after an interrupt it is still
-            # running, and it used to be the one job left behind.
-            _cancel_abandoned(executor, job_ids[len(results) :])
+        except BaseException as error:
+            # One chunk failed, a submission failed (the environment build's
+            # venv_setup_timeout among them), the connection timed out, or
+            # the caller interrupted. Every job whose result was not
+            # collected is doing work nobody will use -- the one being
+            # waited for included: after an interrupt it is still running,
+            # and it used to be the one job left behind. Any TimeoutError
+            # used to leave them all running.
+            cancelled = _cancel_abandoned(executor, job_ids[len(results) :])
+            if cancelled and isinstance(error, Exception):
+                note = (
+                    f"{name}: the loop's job(s) {', '.join(cancelled)}, still "
+                    "queued or running, were cancelled for this. Pieces that "
+                    "had finished keep their results for an identical call."
+                )
+                logger.warning("%s", note)
+                if hasattr(error, "add_note"):
+                    error.add_note(note)
             raise
         return results
 

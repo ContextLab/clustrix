@@ -341,6 +341,23 @@ def _job_payload(func_data: Dict[str, Any]) -> bytes:
     )
 
 
+def stage_status(stage: str) -> str:
+    """clustrix's status for a HuggingFace job stage (``JobStage``'s values).
+
+    ``SCHEDULING`` -- a job waiting for hardware -- used to be missing, so a
+    job just submitted reported ``unknown``.
+    """
+    if stage in ("COMPLETED", "SUCCEEDED"):
+        return "completed"
+    if stage in ("ERROR", "FAILED", "CANCELED", "CANCELLED", "DELETED"):
+        return "failed"
+    if stage == "RUNNING":
+        return "running"
+    if stage in ("SCHEDULING", "PENDING", "QUEUED", "UPDATING"):
+        return "queued"
+    return "unknown"
+
+
 class RemoteExecutionError(RuntimeError):
     """The remote function raised. Distinct from a transport problem."""
 
@@ -583,8 +600,18 @@ class HFJobsManager:
 
     # -- submission ----------------------------------------------------
 
-    def submit_job(self, func_data: Dict[str, Any], job_config: Dict[str, Any]) -> str:
-        """Serialize a function into a HuggingFace Job and start it."""
+    def submit_job(
+        self,
+        func_data: Dict[str, Any],
+        job_config: Dict[str, Any],
+        record: Optional[Any] = None,
+    ) -> str:
+        """Serialize a function into a HuggingFace Job and start it.
+
+        ``record`` is the call's job record (#183): it is given the job's
+        result key before the job is started and its id after, so another
+        process can take the result back (:meth:`track`).
+        """
         if not DILL_AVAILABLE:
             raise RuntimeError("dill is required to submit HuggingFace Jobs")
 
@@ -655,6 +682,10 @@ class HFJobsManager:
         else:
             env["CLUSTRIX_PAYLOAD"] = encoded
 
+        if record is not None:
+            # Before the job exists, as on ssh/slurm: a client that dies
+            # between here and the id leaves a record that says so.
+            record.staged(None, hmac_key, hf_staged=staged)
         try:
             job = self.api.run_job(
                 image=image,
@@ -676,25 +707,33 @@ class HFJobsManager:
             "hmac_key": hmac_key,
             "staged": staged,
         }
+        if record is not None:
+            record.submitted(job.id)
         logger.info("HuggingFace Job %s submitted", job.id)
         return job.id
+
+    def track(
+        self, job_id: str, hmac_key: str, staged: Optional[Dict[str, str]] = None
+    ) -> None:
+        """Take on a job another process submitted, from its record (#183).
+
+        The result is then verified with the recorded key exactly as one
+        submitted here is (:meth:`wait_for_result`).
+        """
+        self._jobs[job_id] = {"hmac_key": hmac_key, "staged": staged}
 
     # -- status and results --------------------------------------------
 
     def get_job_status(self, job_id: str) -> str:
-        """Map an HF job stage onto clustrix's vocabulary."""
+        """Map an HF job stage onto clustrix's vocabulary (:func:`stage_status`)."""
         info = self.api.inspect_job(job_id=job_id, namespace=self._namespace())
         stage = str(getattr(info.status, "stage", "") or "").upper()
-        if stage in ("COMPLETED", "SUCCEEDED"):
-            return "completed"
-        if stage in ("ERROR", "FAILED", "CANCELED", "CANCELLED"):
-            return "failed"
-        if stage == "RUNNING":
-            return "running"
-        if stage in ("PENDING", "QUEUED", "UPDATING"):
-            return "queued"
-        logger.warning("Unrecognised HuggingFace job stage %r for %s", stage, job_id)
-        return "unknown"
+        status = stage_status(stage)
+        if status == "unknown":
+            logger.warning(
+                "Unrecognised HuggingFace job stage %r for %s", stage, job_id
+            )
+        return status
 
     def _decode_between(self, lines, begin: str, end: str, hmac_key: str) -> Any:
         """Decode the payload the bootstrap printed between two markers.
