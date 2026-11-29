@@ -1118,6 +1118,19 @@ def test_a_tree_too_linked_to_fingerprint_is_unkeyable(tmp_path):
     print(e.value)
 
 
+def test_a_tree_that_takes_too_long_to_fingerprint_is_unkeyable(tmp_path, monkeypatch):
+    """The entry cap is not the only bound: a slow filesystem walking a
+    linked tree must not hold the call for minutes before refusing. With no
+    time to spare, the first entry past the deadline refuses, and says why."""
+    data = tmp_path / "data"
+    _linked_levels(data, 4)
+    monkeypatch.setattr(job_records, "MAX_TREE_SECONDS", 0.0)
+    with pytest.raises(job_records.Unkeyable, match="took more than 0 s") as e:
+        job_records.path_digest(data / "level0")
+    print(e.value)
+    assert "too large or too linked" in str(e.value)
+
+
 @requires_job_records
 def test_the_call_key_is_keyed_with_this_machine_s_secret():
     """A key is an HMAC under ``.secret``: with another secret (another

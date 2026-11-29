@@ -533,6 +533,10 @@ def path_digest(path: Any) -> str:
 #: Entries a directory named in ``inputs=[...]`` may hold, counting each
 #: time a symlinked directory is walked again.
 MAX_TREE_ENTRIES = 200_000
+#: Seconds fingerprinting one such directory may take. The entry cap alone
+#: let a slow filesystem (Windows CI took over five minutes) hold the call
+#: before it was refused; past this the call runs without a key instead.
+MAX_TREE_SECONDS = 10.0
 
 
 class _TreeDigester:
@@ -546,7 +550,8 @@ class _TreeDigester:
     digest. Two links to one directory side by side are each counted whole;
     a subtree with no cycle in it is digested once and reused by its
     ``(st_dev, st_ino)``, so a tree of links does not cost exponential time.
-    Past :data:`MAX_TREE_ENTRIES` entries walked, :class:`Unkeyable`.
+    Past :data:`MAX_TREE_ENTRIES` entries walked, or :data:`MAX_TREE_SECONDS`
+    spent, :class:`Unkeyable`.
     """
 
     def __init__(self, frame: Any, file_digest: Any, named: Any) -> None:
@@ -557,6 +562,7 @@ class _TreeDigester:
         self.subtrees: Dict[Tuple[int, int], bytes] = {}
         self.files: Dict[Tuple[int, int], bytes] = {}
         self.walked = 0
+        self.deadline = time.monotonic() + MAX_TREE_SECONDS
 
     def digest(self, root: Path) -> bytes:
         return self._directory(root, "")[0]
@@ -585,6 +591,14 @@ class _TreeDigester:
                         "each way symlinked directories reach one): too large "
                         "or too linked to fingerprint. Name the files the "
                         "function reads instead."
+                    )
+                if time.monotonic() > self.deadline:
+                    raise Unkeyable(
+                        f"@cluster(inputs=[...]) names {str(self.named)!r}, which "
+                        f"took more than {MAX_TREE_SECONDS:g} s to fingerprint "
+                        f"({self.walked} entries so far): too large or too "
+                        "linked to fingerprint. Name the files the function "
+                        "reads instead."
                     )
                 name = f"{prefix}/{child.name}" if prefix else child.name
                 self.frame(h, child.name.encode("utf-8", "surrogateescape"))
