@@ -808,7 +808,12 @@ CLASSIFIER_TABLE = [
     ("home/profiles.yml", "{home}/profiles/profiles.yml", True, "user-config-dir"),
     ("project/clustrix.yml", "clustrix.yml", False, "working-directory"),
     ("project/clustrix.yml", "{project}/clustrix.yml", False, "working-directory"),
-    ("project/clustrix.yml", "{project}/./clustrix.yml", True, "working-directory"),
+    (
+        "project/clustrix.yml",
+        "{project}/./clustrix.yml",
+        True,
+        "redirected-config-dir",
+    ),
     ("project/other.yml", "other.yml", False, "explicit-file"),
     ("project/other.yml", "other.yml", True, "redirected-config-dir"),
     ("unlisted/config.yml", "{unlisted}/config.yml", True, "redirected-config-dir"),
@@ -874,3 +879,74 @@ def test_the_classifier_answers_a_url_and_a_path_it_cannot_compare(
     assert classify("https://example.invalid/c.yml", found=False).source == "url"
     pinned = classify("https://example.invalid/c.yml", found=False, sha256="0" * 64)
     assert pinned.source == "runtime" and pinned.path is None
+
+
+def _two_directories(tmp_path, monkeypatch):
+    """``~/.clustrix`` (trusted) and an unlisted ``$CLUSTRIX_CONFIG_DIR``."""
+    home = Path.home() / ".clustrix"
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    unlisted = tmp_path / "unlisted"
+    unlisted.mkdir(mode=0o700)
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(unlisted))
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    return home, unlisted, project
+
+
+@pytest.mark.parametrize("found", [False, True])
+def test_a_symlink_in_an_unlisted_directory_to_your_file_is_untrusted(
+    found, tmp_path, monkeypatch
+):
+    """Judged as spelled, too: the link lives where a repository writes."""
+    home, unlisted, _ = _two_directories(tmp_path, monkeypatch)
+    (home / "config.yml").write_text("cluster_type: local\n")
+    (unlisted / "link.yml").symlink_to(home / "config.yml")
+    origin = config_module.classify(unlisted / "link.yml", found=found)
+    print(origin)
+    assert origin.source == "redirected-config-dir"
+    assert origin.path == (home / "config.yml").resolve()
+
+
+@pytest.mark.parametrize("found", [False, True])
+def test_a_symlink_in_your_directory_into_an_unlisted_one_is_untrusted(
+    found, tmp_path, monkeypatch
+):
+    """Judged as resolved, too: the bytes are the unlisted directory's."""
+    home, unlisted, _ = _two_directories(tmp_path, monkeypatch)
+    (unlisted / "config.yml").write_text("cluster_type: local\n")
+    (home / "config.yml").symlink_to(unlisted / "config.yml")
+    origin = config_module.classify(home / "config.yml", found=found)
+    print(origin)
+    assert origin.source == "redirected-config-dir"
+
+
+def test_a_different_case_spelling_of_an_unlisted_directory_is_that_directory(
+    tmp_path, monkeypatch
+):
+    """By identity: on a case-insensitive filesystem (macOS APFS by
+    default) ``UNLISTED/`` is ``unlisted/``, and naming it does not escape."""
+    _, unlisted, _ = _two_directories(tmp_path, monkeypatch)
+    (unlisted / "config.yml").write_text("cluster_type: local\n")
+    other_case = tmp_path / "UNLISTED" / "config.yml"
+    if not other_case.exists():
+        pytest.skip("this filesystem is case-sensitive: UNLISTED is another name")
+    origin = config_module.classify(other_case, found=False)
+    print(origin)
+    assert origin.source == "redirected-config-dir"
+
+
+def test_the_widget_load_of_clustrix_yml_folds_strict_and_only_the_search_does_not(
+    tmp_path, monkeypatch
+):
+    """A file the widget's Load offers is found outside a trusted directory:
+    ``redirected-config-dir``. Only the search's own candidate keeps the
+    working directory's source."""
+    _, _, project = _two_directories(tmp_path, monkeypatch)
+    (project / "clustrix.yml").write_text("cluster_type: local\n")
+    classify = config_module.classify
+    assert classify("clustrix.yml", found=True).source == "redirected-config-dir"
+    assert classify("clustrix.yml", found=False).source == "working-directory"
+    assert (
+        classify("clustrix.yml", found=True, search=True).source == "working-directory"
+    )

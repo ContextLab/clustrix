@@ -279,14 +279,10 @@ SCENARIOS = {
 
 
 #: Scenarios that fail until the migration step that fixes them:
-#: a file read through these keeps ``cluster_host`` today (step 4). The
-#: widget's Load of a bundle named ./clustrix.yml lost it before step 2,
-#: which gave every found ./clustrix.yml the search's source; step 4
-#: takes the host from both.
+#: a file read through these keeps ``cluster_host`` today (step 4).
 #: Strict: one that starts passing fails until its mark is removed.
 LEAK_FIXED_BY = {
     "the search finds ./clustrix.yml": 4,
-    "the widget's Load of a bundle named ./clustrix.yml": 4,
     "load_config('clustrix.yml')": 4,
     "load_config(absolute ./clustrix.yml)": 4,
     "ClusterConfig.load_from_file('clustrix.yml')": 4,
