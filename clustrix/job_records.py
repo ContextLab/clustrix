@@ -190,6 +190,7 @@ KEY_SETTINGS = (
     "replicate_local_environment",
     "excluded_packages",
     "cluster_packages",
+    "torch_index",
     "venv_post_install_commands",
 )
 
