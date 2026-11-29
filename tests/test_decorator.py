@@ -175,9 +175,9 @@ class TestClusterDecorator:
         handed = []
 
         class RecordingExecutor(ClusterExecutor):
-            def submit_job(self, func_data, job_config):
+            def submit_job(self, func_data, job_config, record=None):
                 handed.append(func_data)
-                return super().submit_job(func_data, job_config)
+                return super().submit_job(func_data, job_config, record)
 
         monkeypatch.setattr("clustrix.decorator.ClusterExecutor", RecordingExecutor)
         configure(

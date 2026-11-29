@@ -413,13 +413,26 @@ function that was not divided:
   your program has installed its own SIGTERM handler, that handler is left
   in charge: the jobs are cancelled if it raises (``sys.exit`` does) and
   keep running if it returns. A call made from a thread other than the main
-  one is not covered, and neither is ``async_submit=True``, which does not
-  wait.
+  one is not covered by SIGTERM. With ``async_submit=True``, Ctrl-C in
+  ``get_result()``, and Ctrl-C or SIGTERM while Python waits for
+  outstanding jobs at exit, cancel them too.
+
+When one piece of a divided loop fails -- it raised, its submission was
+refused, the environment build outlasted ``venv_setup_timeout``, or the
+connection timed out -- the loop's other pieces that are still queued or
+running are cancelled, and the exception carries a note naming them (on
+Python 3.11 and later; the log says so on every version). Pieces that had
+finished keep their results for an identical call.
 
 Not covered: **SIGKILL** (``kill -9``), a crash of the interpreter, and
-loss of power or network cannot be caught. The jobs stay on the cluster;
-cancel them with ``scancel``, or ``kill`` on an ssh host. A job that fails,
-and one that outlasts ``job_wait_timeout``, is not cancelled either.
+loss of power or network cannot be caught. The jobs stay on the cluster:
+``clustrix jobs`` lists them, ``clustrix cancel KEY`` (a piece's key, or the
+loop's group key for every piece) stops them, and calling the function again
+takes back the pieces that finished and runs only the rest. A job that
+outlasts ``job_wait_timeout`` is not cancelled, and neither are the loop's
+other pieces: the client stopped waiting, but the job may only be queued,
+as for a single job (the exception is ``JobWaitTimeout``, a
+``TimeoutError``).
 
 What is checked while the loop runs
 -----------------------------------

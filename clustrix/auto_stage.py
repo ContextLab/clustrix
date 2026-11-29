@@ -336,7 +336,8 @@ def project_root(start: Optional[Path] = None) -> Optional[Path]:
     """
     here = (start or Path.cwd()).resolve()
     try:
-        top = subprocess.run(
+        # bandit B603 B607: argv list, no shell; git by name, asked for the caller's own checkout root.
+        top = subprocess.run(  # nosec B603 B607
             ["git", "-C", str(here), "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True,

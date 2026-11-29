@@ -33,15 +33,18 @@ Also absent: the cost monitoring / cloud pricing API (`cost_tracking_decorator`,
 
 ```bash
 pip install -e ".[dev]"                 # add ",widget" for the notebook widget
-python scripts/pre_push_check.py        # black (repeated, up to 5 passes), then flake8, mypy, pytest once each
+python scripts/pre_push_check.py        # black (repeated, up to 5 passes), then flake8, mypy, CLAUDE.md claims, docs examples, pytest once each
 python scripts/check_claude_md.py       # this file's checkable claims still hold
 python scripts/check_quality.py         # same checks, once
 pytest tests/ -m "not real_world" --ignore=tests/real_world   # exactly what CI runs
 pytest tests/real_world/ -m real_world  # real SSH/SLURM/HF calls
 python scripts/run_real_world_tests.py --filesystem | --ssh | --all
+bandit -c pyproject.toml -r clustrix    # fast_ci.yml security-scan; exceptions are `# nosec <id>` with a reason above
+pip-audit --skip-editable               # the same job; audits the installed dependencies
+HYPOTHESIS_PROFILE=explore pytest tests/unit/test_property_*.py   # property tests, 2000 examples (CI: profile "ci")
 ```
 
-**Before every commit and push, run `python scripts/pre_push_check.py` until every check passes.** It repeats only black; flake8, mypy, `scripts/check_claude_md.py` and pytest run once each, so a flaky test fails the run rather than passing on a retry. Pre-commit hooks run black, flake8 and mypy and block a failing commit; CI fails on any of black, flake8, mypy, pytest. The pre-push hook (`.git/hooks/pre-push`) runs the real-world tests when cluster credentials are available and blocks the push on failure; without credentials it warns and allows the push.
+**Before every commit and push, run `python scripts/pre_push_check.py` until every check passes.** It repeats only black; flake8, mypy, `scripts/check_claude_md.py`, `scripts/check_docs_examples.py` and pytest run once each, so a flaky test fails the run rather than passing on a retry. Pre-commit hooks run black, flake8 and mypy and block a failing commit; CI fails on any of black, flake8, mypy, pytest. The pre-push hook (`.git/hooks/pre-push`) runs the real-world tests when cluster credentials are available and blocks the push on failure; without credentials it warns and allows the push.
 
 ## Rules for examples and docs
 
@@ -146,7 +149,7 @@ This list governs; do not cite `.claude/CLAUDE.md`'s "do not use mock services f
 4. **Production code must never know it is being tested** (#116): no `isinstance(x, Mock)`, no test-only branches, no importable fake modules. `grep -rn "unittest.mock\|MagicMock\|isinstance(.*Mock" clustrix/` must stay empty.
 5. **Never weaken a test to make it pass.** Fix the code; if the assertion is wrong, say so explicitly and rewrite it.
 
-No test module uses `unittest.mock` (#117). Of the 144 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
+No test module uses `unittest.mock` (#117). Of the 159 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
 
 External functionality (anything not testable locally) must be validated for real, without fallbacks, at least once before an issue is checked off; track what was validated in the issue. After that, mocked tests may avoid repeated API fees.
 

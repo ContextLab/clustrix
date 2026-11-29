@@ -217,8 +217,8 @@ try:
     # is not rebuilt in this environment.
     with open('result_raw.pkl', 'rb') as f:
         _payload_bytes = f.read()
-    with open('result.pkl', 'wb') as f:
-        f.write(_payload_bytes)
+    # Moved, not copied: a copy kept the result on the cluster twice.
+    os.replace('result_raw.pkl', 'result.pkl')
     
     # Tag the result so the caller can tell it apart from anything
     # else that may have been written into this directory. Loading a

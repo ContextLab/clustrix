@@ -27,16 +27,25 @@ from .utils import (
     JOB_SCRIPT_NAME,
     JOB_STDERR_NAME,
     JOB_STDOUT_NAME,
+    build_directories,
+    job_wants_cpu_torch,
     create_job_script,
-    process_tree_kill_command,
+    process_tree_cancel_command,
     refuse_uninstallable_imports,
     serializer_requirements,
     setup_two_venv_environment,
 )
 from .auto_stage import link_into_job_directory
 from .executor_scheduler_status import SchedulerStatusManager
+from .job_records import JobRecord
 
 logger = logging.getLogger(__name__)
+
+#: In ``tools/``: a random id made once with it, so an environment can tell
+#: whether it was built with this ``tools/`` (``_prove_build_directories``).
+TOOLS_GENERATION_NAME = ".clustrix_generation"
+#: In each environment: the ``tools/`` generation it is built with.
+ENVIRONMENT_GENERATION_NAME = ".clustrix_tools_generation"
 
 
 #: A job directory's name, as a path segment: ``job_<seconds>_<8 hex>``.
@@ -162,6 +171,64 @@ class SchedulerManager:
             **serializer_requirements(),
         }
 
+    def _prove_build_directories(self, tools: str, envs: str, environment: str) -> None:
+        """Make ``tools/``, ``envs/`` and ``environment`` safe to build in.
+
+        Each is proven private or moved aside and made anew
+        (``ConnectionManager.private_build_directory``). Every environment
+        is built with what is in ``tools/``, so:
+
+        * a ``tools/`` being replaced has ``envs/`` moved aside first; and
+        * ``tools/`` carries a random generation id
+          (:data:`TOOLS_GENERATION_NAME`, made once, atomically) that each
+          environment records (:data:`ENVIRONMENT_GENERATION_NAME`). An
+          environment holding anything without this ``tools/``'s id -- one
+          built before a ``tools/`` was replaced by a process that died
+          before it could move ``envs/`` aside, or by a clustrix that wrote
+          no id -- is moved aside and built again.
+        """
+        manager = self.connection_manager
+        manager.private_build_directory(tools, dependents=(envs,))
+        mine = f"{tools}/{TOOLS_GENERATION_NAME}"
+        offered = f"{mine}.{secrets.token_hex(8)}"
+        # ln fails if the id exists: it is made whole, once, and kept.
+        out, _ = manager.execute_remote_command(
+            f"umask 077; printf '%s\\n' {secrets.token_hex(16)} > {shlex.quote(offered)}"
+            f" && {{ ln {shlex.quote(offered)} {shlex.quote(mine)} 2>/dev/null; "
+            f"rm -f {shlex.quote(offered)}; cat {shlex.quote(mine)}; }}",
+            check=True,
+        )
+        generation = out.strip()
+        if not re.fullmatch(r"[0-9a-f]{32}", generation):
+            raise RuntimeError(
+                f"clustrix: {mine} holds {generation!r}, not an id clustrix "
+                f"wrote. Remove {tools} and submit again."
+            )
+        manager.private_build_directory(envs)
+        manager.private_build_directory(environment)
+        recorded = f"{environment}/{ENVIRONMENT_GENERATION_NAME}"
+        out, _ = manager.execute_remote_command(
+            f'if [ "$(cat {shlex.quote(recorded)} 2>/dev/null)" = {generation} ]; '
+            f'then echo same; elif [ -z "$(ls -A {shlex.quote(environment)})" ]; '
+            "then echo empty; else echo other; fi",
+            check=True,
+        )
+        if out.strip() == "same":
+            return
+        if out.strip() != "empty":
+            manager.move_aside(
+                environment,
+                f"it was not built with {tools} as it is now "
+                f"(generation {generation}).",
+            )
+            manager.private_build_directory(environment)
+        staged = f"{recorded}.{secrets.token_hex(8)}"
+        manager.execute_remote_command(
+            f"umask 077; printf '%s\\n' {generation} > {shlex.quote(staged)} "
+            f"&& mv -f {shlex.quote(staged)} {shlex.quote(recorded)}",
+            check=True,
+        )
+
     def _setup_job_environment(self, remote_job_dir: str, func_data: Dict[str, Any]):
         """Build the Python environment the generated job script will activate.
 
@@ -195,12 +262,25 @@ class SchedulerManager:
         environment_key = json.dumps(sorted(requirements.items()))
         venv_info = self._environments.get(environment_key)
         if venv_info is None:
+            # tools/, envs/ and this environment by the work-root decision,
+            # held stricter because what is in them is run: one anyone but
+            # its owner could write is renamed away, never chmodded and
+            # reused, and a new one made 0700. Every environment is built
+            # with what is in tools/, so a replaced tools/ replaces envs/.
+            cpu_torch = job_wants_cpu_torch(
+                self.connection_manager.ssh_client, requirements, self.config
+            )
+            tools, envs, environment = build_directories(
+                remote_job_dir, requirements, self.config, cpu_torch
+            )
+            self._prove_build_directories(tools, envs, environment)
             logger.info("Setting up the job's Python environment on the cluster")
             venv_info = setup_two_venv_environment(
                 self.connection_manager.ssh_client,
                 remote_job_dir,
                 requirements,
                 self.config,
+                cpu_torch,
             )
             self._environments[environment_key] = venv_info
         # Per job, not per environment: two jobs that share an environment
@@ -211,10 +291,17 @@ class SchedulerManager:
         return venv_info
 
     def submit_slurm_job(
-        self, func_data: Dict[str, Any], job_config: Dict[str, Any]
+        self,
+        func_data: Dict[str, Any],
+        job_config: Dict[str, Any],
+        record: Optional[JobRecord] = None,
     ) -> str:
         """Submit job via SLURM."""
         remote_job_dir, result_key = self._stage_job_directory(func_data)
+        if record is not None:
+            # Before anything is submitted (#183): a client that dies from
+            # here on leaves a record that names the directory and its key.
+            record.staged(remote_job_dir, result_key)
         # Input files found for this call (clustrix.auto_stage) are linked
         # in at the relative paths the code names them by.
         link_into_job_directory(
@@ -252,6 +339,9 @@ class SchedulerManager:
                 f"script is at {remote_job_dir}/job.sh on the cluster."
             )
 
+        if record is not None:
+            record.submitted(job_id)
+
         # Store job info
         self.active_jobs[job_id] = {
             "remote_dir": remote_job_dir,
@@ -263,10 +353,17 @@ class SchedulerManager:
         return job_id
 
     def submit_ssh_job(
-        self, func_data: Dict[str, Any], job_config: Dict[str, Any]
+        self,
+        func_data: Dict[str, Any],
+        job_config: Dict[str, Any],
+        record: Optional[JobRecord] = None,
     ) -> str:
         """Submit job via direct SSH using two-venv approach."""
         remote_job_dir, result_key = self._stage_job_directory(func_data)
+        if record is not None:
+            # Before anything is submitted (#183): a client that dies from
+            # here on leaves a record that names the directory and its key.
+            record.staged(remote_job_dir, result_key)
         # Input files found for this call (clustrix.auto_stage) are linked
         # in at the relative paths the code names them by.
         link_into_job_directory(
@@ -321,6 +418,8 @@ class SchedulerManager:
         # gave two submissions in the same second the same id, and the second
         # silently replaced the first in active_jobs.
         job_id = "ssh_" + os.path.basename(remote_job_dir)[len("job_") :]
+        if record is not None:
+            record.submitted(job_id, int(pid))
 
         self.active_jobs[job_id] = {
             "remote_dir": remote_job_dir,
@@ -347,8 +446,9 @@ class SchedulerManager:
     def cancel_job(self, job_id: str):
         """Cancel a running job."""
         if self.config.cluster_type == "slurm":
+            # "--": an id is never read as an option, whatever it says.
             self.connection_manager.execute_remote_command(
-                f"scancel {shlex.quote(str(job_id))}", check=True
+                f"scancel -- {shlex.quote(str(job_id))}", check=True
             )
         elif self.config.cluster_type == "ssh":
             pid = (self.active_jobs.get(job_id) or {}).get("pid")
@@ -358,10 +458,40 @@ class SchedulerManager:
                     "so it does not know which remote process it is."
                 )
             # The recorded pid is the wrapper shell; job.sh and the Python
-            # running the function are under it.
-            self.connection_manager.execute_remote_command(
-                process_tree_kill_command(pid)
+            # running the function are under it. It was started in the job
+            # directory, and a pid whose working directory is anything else
+            # is a recycled one and not killed. Without /proc that cannot be
+            # checked, so nothing is killed: a recycled pid may be anyone's.
+            directory = self.active_jobs[job_id]["remote_dir"]
+            remote_dir = shlex.quote(directory)
+            pid = int(pid)
+            stdout, _ = self.connection_manager.execute_remote_command(
+                "if [ ! -d /proc/self ]; then echo noproc; "
+                f"elif [ ! -d /proc/{pid} ]; then echo gone; "
+                f'elif [ "$(readlink /proc/{pid}/cwd)" = {remote_dir} ]; then '
+                f"{process_tree_cancel_command(pid)}; "
+                "else echo recycled; fi",
+                check=True,
             )
+            lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+            outcome = lines[-1] if lines else ""
+            # Only an outcome that says the job is stopped counts; the job
+            # stays this executor's otherwise.
+            if outcome not in ("killed", "gone"):
+                why = {
+                    "noproc": f"{self.config.cluster_host} has no /proc, so "
+                    f"clustrix cannot check that process {pid} is still job "
+                    f"{job_id} and not a recycled pid belonging to something "
+                    "else",
+                    "recycled": f"process {pid} is no longer job {job_id} -- its "
+                    "working directory is elsewhere, so the pid was reused -- "
+                    "and it was left alone",
+                    "unsignalled": f"process {pid} could not be signalled",
+                }.get(outcome, f"the host answered {outcome!r}")
+                raise RuntimeError(
+                    f"Not cancelled: {why}. Stop it yourself if it is still "
+                    f"running: its directory is {directory}."
+                )
 
         if job_id in self.active_jobs:
             del self.active_jobs[job_id]

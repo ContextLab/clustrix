@@ -195,7 +195,13 @@ class TestJobScriptEmitsTheSignature:
         # the bytes, it is what gets written, and it is what gets signed.
         assert "_payload_bytes = f.read()" in script
         assert "_ser.dumps(result" not in script
-        assert "f.write(_payload_bytes)" in script
+        # The file read is the file that becomes result.pkl: it is renamed,
+        # not written again (a copy kept the result on the cluster twice),
+        # and only after its bytes were read for signing.
+        read = script.index("with open('result_raw.pkl', 'rb') as f:")
+        moved = script.index("os.replace('result_raw.pkl', 'result.pkl')")
+        assert read < moved
+        assert "open('result.pkl', 'wb')" not in script
         assert (
             "_hmac.new(_CLUSTRIX_KEY.encode(), _payload_bytes, _hashlib.sha256)"
             in script

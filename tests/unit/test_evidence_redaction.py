@@ -7,6 +7,8 @@ it, and fed lines shaped exactly like the ones in
 
 import importlib.util
 import io
+import os
+import select
 import socket
 import sys
 from pathlib import Path
@@ -16,11 +18,20 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "evidence_redaction.py"
 
 
+#: The module, loaded once: each load would ask getfqdn() again, a
+#: reverse-DNS query that takes ~30 s where it times out (macOS CI runners).
+_LOADED = {}
+
+
 @pytest.fixture
 def redaction():
-    spec = importlib.util.spec_from_file_location("evidence_redaction", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    if "module" not in _LOADED:
+        spec = importlib.util.spec_from_file_location("evidence_redaction", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _LOADED["module"] = module
+    module = _LOADED["module"]
+    module.WRITTEN.clear()  # its only state: what install()'s streams kept
     return module
 
 
@@ -168,11 +179,14 @@ def test_a_job_error_is_summarised_from_its_fields(redaction):
 def test_this_machines_domain_is_rewritten_and_checked(redaction):
     import socket
 
-    fqdn = socket.getfqdn()
+    fqdn = redaction._this_hosts_fqdn()
     redact = redaction.Redactor()
-    if "." not in fqdn:
-        pytest.skip(f"this machine has no domain to check ({fqdn!r})")
-    domain = fqdn.split(".", 1)[1]
+    domain = fqdn.split(".", 1)[1] if "." in fqdn else ""
+    if "." not in domain:
+        # Redactor.domain ignores a one-label domain such as macOS's mDNS
+        # "local" (GitHub's macOS runners are "<name>.local"): rewriting that
+        # word everywhere would mangle ordinary text, and it names no site.
+        pytest.skip(f"this machine has no multi-label domain to check ({fqdn!r})")
     out = redact(f"sibling.{domain} and {domain}")
     print(out)
     assert domain.lower() not in out.lower()
@@ -300,6 +314,10 @@ def _raised(message):
         return error
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "openpty"),
+    reason="needs a real pseudo-terminal; Windows has no os.openpty",
+)
 def test_a_failure_is_recorded_in_full_privately_and_shown_redacted(
     redaction, tmp_path, monkeypatch
 ):
@@ -310,7 +328,9 @@ def test_a_failure_is_recorded_in_full_privately_and_shown_redacted(
     monkeypatch.setattr(sys, "stdout", evidence)
     monkeypatch.setattr(sys, "stderr", evidence)
     redaction.install(redact)
-    terminal = io.StringIO()
+    # A real pseudo-terminal: the message is shown only on a terminal.
+    leader, follower = os.openpty()
+    terminal = os.fdopen(follower, "w", encoding="utf-8")
     log = redaction.DebugLog("probe", str(tmp_path / "logs" / "run.log"))
     error = _raised(
         "the work directory /shared-fs/scratch/u123abc/clustrix_usecases on "
@@ -320,7 +340,10 @@ def test_a_failure_is_recorded_in_full_privately_and_shown_redacted(
     log.report(error, "case provenance", redact, terminal=terminal)
     log.close()
 
-    shown, private = terminal.getvalue(), log.path.read_text()
+    terminal.flush()
+    shown = _drain(leader)
+    terminal.close()
+    private = log.path.read_text()
     written = "".join(redaction.WRITTEN)
     print(
         "terminal:",
@@ -336,13 +359,48 @@ def test_a_failure_is_recorded_in_full_privately_and_shown_redacted(
     assert "can be written to by other users" in shown
     assert "login.hpc.example.edu" not in shown and "u123abc" not in shown
     assert "SLURM cluster" in shown and "<remote_work_dir>" in shown
-    assert "full traceback:" in shown and "(#1)" in shown
+    assert "full detail:" in shown and "(#1)" in shown
     assert "login.hpc.example.edu can be written to by other users" in private
     assert "the cause, on login.hpc.example.edu" in private
     assert "Traceback (most recent call last)" in private
     assert oct(log.path.stat().st_mode & 0o777) == "0o600"
     assert oct(log.path.parent.stat().st_mode & 0o777) == "0o700"
     assert log.count == 1
+
+
+def _drain(fd):
+    """What a real terminal received. Read before its other side is closed:
+    macOS discards unread output when it is."""
+    chunks = []
+    while select.select([fd], [], [], 0.5)[0]:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(fd)
+    return b"".join(chunks).decode("utf-8").replace("\r\n", "\n")
+
+
+def test_a_redirected_stream_gets_only_the_logs_path(redaction, tmp_path):
+    """Piped (`2>&1 | tee evidence.txt`), stderr can land in a committed file,
+    so the message is not written to it -- only where the log is."""
+    redact = _slurm(redaction)
+    piped = io.StringIO()
+    log = redaction.DebugLog("probe", str(tmp_path / "run.log"))
+    error = _raised("node p04 of login.hpc.example.edu was lost")
+    log.report(error, "case provenance", redact, terminal=piped)
+    log.close()
+    print(piped.getvalue())
+    assert "node p04" not in piped.getvalue()
+    assert "is in the private log" in piped.getvalue()
+    assert "node p04 of login.hpc.example.edu was lost" in log.path.read_text()
+
+
+def test_a_message_that_cannot_be_encoded_is_still_logged(redaction, tmp_path):
+    log = redaction.DebugLog("probe", str(tmp_path / "run.log"))
+    log.report(_raised("bad \udcff byte"), "case x", _slurm(redaction), io.StringIO())
+    log.close()
+    assert "\\udcff" in log.path.read_text()
 
 
 def test_the_debug_log_never_reuses_a_file_already_there(redaction, tmp_path):

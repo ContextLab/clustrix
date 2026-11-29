@@ -44,6 +44,21 @@ Closed (this server now matches sshd):
 * **SFTP ``readlink``/``symlink``** are implemented rather than answering
   "operation unsupported", so ``stat`` and ``lstat`` really disagree about a
   symlink the way they do on a real host.
+* **An exec request is answered before its command says anything.** The
+  command used to start inside the request handler, on its own thread, while
+  paramiko sent the ``channel-success`` reply only after the handler
+  returned. A fast command (``chmod``) could send its exit status and
+  ``close`` first, and the client, still waiting for the reply, saw the
+  channel close and raised ``SSHException: Channel closed.`` -- seen under
+  CPU load (the unit suite under ``pytest -n 8``). sshd's single event loop
+  always replies first. The command now waits for its reply to be sent.
+* **EOF when the output ends.** The channel's EOF used to arrive only with
+  its close, after the exit status; sshd sends it when the command's stdout
+  and stderr close, so ``exec >/dev/null 2>&1; sleep 5`` ends its output at
+  once and exits five seconds later.
+* **``max_sessions``** refuses a channel open past that many open channels on
+  one connection, with "Connect failed", as sshd's ``MaxSessions`` (10 by
+  default) does.
 
 Open (this server still differs; a test relying on these proves nothing):
 
@@ -101,11 +116,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 import pytest
 import paramiko
+from paramiko.common import cMSG_CHANNEL_FAILURE, cMSG_CHANNEL_SUCCESS
 
 # Generating an RSA key takes a noticeable fraction of a second, and every
 # test in a run can safely share one host key -- it is the server's identity,
@@ -309,11 +326,59 @@ class _RootedSFTPServer(paramiko.SFTPServerInterface):
         return paramiko.SFTP_OK
 
 
+class _ServerTransport(paramiko.Transport):
+    """paramiko's server transport, which says when an exec request is answered.
+
+    paramiko sends the reply to a channel request after
+    ``check_channel_exec_request`` returns, and gives the server no hook
+    after it. Every user message leaves through ``_send_user_message``, so
+    that is where the reply is seen going out: ``reply_sent`` hands back
+    the event that is set once it has been.
+    """
+
+    def __init__(self, sock, reply_delay: float = 0.0):
+        super().__init__(sock)
+        self._reply_delay = reply_delay
+        self._replies: Dict[int, threading.Event] = {}
+        self._replies_lock = threading.Lock()
+
+    def reply_sent(self, channel: paramiko.Channel) -> threading.Event:
+        """Set once the reply to ``channel``'s pending request has been sent."""
+        event = threading.Event()
+        with self._replies_lock:
+            self._replies[channel.remote_chanid] = event
+        return event
+
+    def open_channels(self) -> int:
+        """Channels open on this connection, counted until the client's close.
+
+        ``ChannelMap`` is private; paramiko offers no public count. A
+        channel is removed from it when the close handshake finishes, which
+        is when sshd frees a session too.
+        """
+        return len(self._channels)
+
+    def _send_user_message(self, data):
+        raw = data.asbytes()
+        is_reply = raw[:1] in (cMSG_CHANNEL_SUCCESS, cMSG_CHANNEL_FAILURE)
+        if is_reply and self._reply_delay:
+            # A slow server, made deterministic: the window in which a
+            # command that did not wait could close its channel first.
+            time.sleep(self._reply_delay)
+        super()._send_user_message(data)
+        if is_reply:
+            with self._replies_lock:
+                event = self._replies.pop(int.from_bytes(raw[1:5], "big"), None)
+            if event is not None:
+                event.set()
+
+
 class _SessionServer(paramiko.ServerInterface):
     """Authentication and channel policy for one connection."""
 
-    def __init__(self, owner: "LocalSSHServer"):
+    def __init__(self, owner: "LocalSSHServer", transport: _ServerTransport):
         self.owner = owner
+        self.transport = transport
         self.username: Optional[str] = None
 
     # -- authentication ---------------------------------------------------
@@ -341,9 +406,15 @@ class _SessionServer(paramiko.ServerInterface):
 
     # -- channels ---------------------------------------------------------
     def check_channel_request(self, kind, chanid):
-        if kind == "session":
-            return paramiko.OPEN_SUCCEEDED
-        return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+        if kind != "session":
+            return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+        # The channel being opened is not in the map yet.
+        cap = self.owner.max_sessions
+        if cap is not None and self.transport.open_channels() >= cap:
+            # What sshd answers past MaxSessions: paramiko raises
+            # ChannelException(2, 'Connect failed').
+            return paramiko.OPEN_FAILED_CONNECT_FAILED
+        return paramiko.OPEN_SUCCEEDED
 
     def check_channel_exec_request(self, channel, command):
         text = command.decode()
@@ -358,7 +429,9 @@ class _SessionServer(paramiko.ServerInterface):
             # the asymmetry that makes "the listing worked, the command did
             # not" testable.
             return False
-        self.owner.spawn_command(channel, text, self.username)
+        self.owner.spawn_command(
+            channel, text, self.username, after=self.transport.reply_sent(channel)
+        )
         return True
 
 
@@ -377,6 +450,10 @@ class LocalSSHServer:
             rest, or ``None`` for no limit. Models a server that stops
             granting command channels -- MaxSessions, a ForceCommand
             restriction -- while SFTP on the same connection carries on.
+        max_sessions: how many channels one connection may hold open at
+            once, or ``None`` for no limit: sshd's ``MaxSessions``.
+        exec_reply_delay: seconds to hold each reply to a channel request
+            before sending it, standing in for a busy server.
     """
 
     host = "127.0.0.1"
@@ -404,11 +481,15 @@ class LocalSSHServer:
         authorized_keys: Optional[List[Union[str, Path]]] = None,
         env: Optional[Dict[str, str]] = None,
         max_execs: Optional[int] = None,
+        max_sessions: Optional[int] = None,
+        exec_reply_delay: float = 0.0,
     ):
         self.root = str(root)
         self.password = password
         self.env = dict(env or {})
         self.max_execs = max_execs
+        self.max_sessions = max_sessions
+        self.exec_reply_delay = exec_reply_delay
         self._execs_granted = 0
         self.authorized_keys = [
             _load_public_key(path) for path in (authorized_keys or [])
@@ -590,14 +671,27 @@ class LocalSSHServer:
         return env
 
     def spawn_command(
-        self, channel, command: str, username: Optional[str] = None
+        self,
+        channel,
+        command: str,
+        username: Optional[str] = None,
+        after: Optional[threading.Event] = None,
     ) -> threading.Thread:
-        """Start ``run_command`` on a tracked thread and return it."""
-        worker = threading.Thread(
-            target=self.run_command,
-            args=(channel, command, username),
-            daemon=True,
-        )
+        """Start ``run_command`` on a tracked thread and return it.
+
+        ``after`` is set once the exec request has been answered; the
+        command does not start before then (see the module docstring).
+        """
+
+        def run() -> None:
+            # Bounded, so a transport torn down before replying cannot pin
+            # the thread; close() joins these.
+            if after is not None and not after.wait(timeout=15):
+                channel.close()
+                return
+            self.run_command(channel, command, username)
+
+        worker = threading.Thread(target=run, daemon=True)
         self._track(worker)
         worker.start()
         return worker
@@ -639,6 +733,10 @@ class LocalSSHServer:
             stdin_pump.start()
 
             self._pump_output(channel, proc)
+            # EOF as soon as the output ends, before the exit status, as sshd
+            # sends it: a command that closes its stdout and stderr and runs
+            # on is seen to have no more output long before it exits.
+            channel.shutdown_write()
             channel.send_exit_status(proc.wait())
         except Exception:  # pragma: no cover - only on a torn-down channel
             try:
@@ -728,7 +826,7 @@ class LocalSSHServer:
         # below have been satisfied; a client that connects and then says
         # nothing is dropped rather than pinning a thread forever.
         client.settimeout(None)
-        transport = paramiko.Transport(client)
+        transport = _ServerTransport(client, reply_delay=self.exec_reply_delay)
         transport.banner_timeout = 15
         transport.handshake_timeout = 15
         transport.auth_timeout = 15
@@ -739,7 +837,7 @@ class LocalSSHServer:
         )
         self._transports.append(transport)
         try:
-            transport.start_server(server=_SessionServer(self))
+            transport.start_server(server=_SessionServer(self, transport))
         except Exception:
             transport.close()
             return

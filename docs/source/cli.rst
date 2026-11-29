@@ -19,11 +19,13 @@ is shown as ``/home/researcher``.
      --help  Show this message and exit.
 
    Commands:
+     cancel       Cancel the job recorded under KEY, or every piece of a loop.
      config       Show Clustrix settings, or change them and save the change.
      credentials  Manage Clustrix credentials.
+     jobs         List the job records on this machine (never their result...
      load         Load configuration from a file and make it the default.
      ssh-setup    Set up SSH keys for cluster authentication.
-     status       Show where @cluster runs; exits non-zero when the cluster is...
+     status       Show where @cluster runs, or what the job recorded under...
 
 ``clustrix config``
 -------------------
@@ -259,6 +261,100 @@ After checking the fingerprint and adding the key:
      Connection: ✓ Connected
    $ echo $?
    0
+
+``clustrix jobs`` and ``clustrix status KEY``
+---------------------------------------------
+
+An ``ssh``, ``slurm`` or ``huggingface`` call keeps a record of its job in
+``~/.clustrix/jobs/<key>.json`` (see :doc:`api/public_api`). ``clustrix
+jobs`` lists those records. ``--live`` also asks the scheduler what each job
+is doing, and ``clustrix status KEY`` asks about one job. Neither command
+waits for a job, downloads a result or prints a record's result key. Each
+line shows the first twelve characters of the call key, the backend and
+host, the scheduler's job id, the recorded state and, when asked for, the
+live state.
+
+The transcripts below use the ``site.yml`` above with ``default_memory:
+200MB``, after its host key was added. ``nap.py`` calls a ``@cluster``
+function that sleeps for 25 seconds and returns ``"rested"``. It ran in the
+background:
+
+.. code-block:: console
+
+   $ clustrix jobs
+   No job records.
+   $ python nap.py &
+   $ clustrix jobs --live
+   53fba67e0ad2  slurm@127.0.0.1  job 1062  recorded submitted  live running
+   $ clustrix status 53fba67e0ad224e58afebaacdd8416b8548001919774fca6fe75d694d450a4f5
+   53fba67e0ad2  slurm@127.0.0.1  job 1062  recorded submitted  live running
+     submitted 2026-11-28 22:11:05, updated 2026-11-28 22:11:05
+
+After ``nap.py`` has printed ``rested``:
+
+.. code-block:: console
+
+   $ clustrix status 53fba67e0ad224e58afebaacdd8416b8548001919774fca6fe75d694d450a4f5
+   53fba67e0ad2  slurm@127.0.0.1  job 1062  recorded delivered  live completed  (recorded as delivered)
+     submitted 2026-11-28 22:11:05, updated 2026-11-28 22:11:38
+   $ clustrix status 0000000000000000000000000000000000000000000000000000000000000000
+   No job record 0000000000000000000000000000000000000000000000000000000000000000; clustrix.jobs() lists the records on this machine.
+   $ echo $?
+   1
+
+The live state is one of ``queued``, ``running``, ``completed``, ``failed``,
+``cancelled`` and ``unknown``. A host that cannot be reached gives
+``unknown`` and the reason. A record is checked only when it is for the
+configured target (backend, host, port, user and ``remote_work_dir``). Any
+other record is not checked, and its host is not connected to:
+
+.. code-block:: console
+
+   $ clustrix config --cluster-type local
+   Configuration updated successfully!
+   Configuration saved to /home/researcher/.clustrix/config.yml
+   $ clustrix jobs --live
+   53fba67e0ad2  slurm@127.0.0.1  job 1062  recorded delivered  live not checked  (not checked: record is for slurm on 127.0.0.1; configure that target to check it)
+
+For a divided loop, each piece is a job with a record of its own, and the
+pieces share a group key (``group`` in :func:`clustrix.jobs`).
+``clustrix status GROUP`` shows the loop as a whole (``loop e81cb1dfaa77: 4 of 4
+done, live completed`` for one that has finished), then one line per piece.
+A HuggingFace job's line shows its namespace where a host would be
+(``huggingface@contextlab``). See :doc:`resuming_jobs`.
+
+``clustrix cancel KEY``
+-----------------------
+
+``clustrix cancel KEY`` stops a recorded job as an interrupted call stops
+it: ``scancel`` on SLURM, a kill of the job's process on an ssh host. Its
+record then says ``cancelled``, so the next identical call submits it again.
+With a loop's group key it cancels every piece that has not finished. A job
+that has already completed or failed is left alone: a completed one's
+result can still be collected. ``status`` and ``cancel`` both take the
+twelve characters ``clustrix jobs`` shows. The exit status is non-zero when
+nothing was cancelled, for an unknown key, and for a record for another
+target, which is refused without connecting to its host.
+
+Here ``nap.py`` called ``nap(600)`` from another terminal:
+
+.. code-block:: console
+
+   $ clustrix jobs --live
+   c266f8b32ad3  slurm@127.0.0.1  job 1538  recorded submitted  live running
+   $ clustrix cancel c266f8b32ad3
+   c266f8b32ad3  slurm@127.0.0.1  job 1538  recorded submitted  cancelled
+   $ clustrix jobs --live
+   c266f8b32ad3  slurm@127.0.0.1  job 1538  recorded cancelled  live cancelled  (recorded as cancelled)
+   $ clustrix cancel c266f8b32ad3
+   c266f8b32ad3  slurm@127.0.0.1  job 1538  recorded cancelled  not cancelled: recorded as cancelled
+   $ echo $?
+   1
+
+The waiting ``nap.py`` then ended with
+``JobFailedError: Job 1538 was cancelled (according to sacct:
+state=CANCELLED ...)``. A cancel line shows the state the record had when
+it was read, then the outcome.
 
 ``clustrix ssh-setup``
 ----------------------

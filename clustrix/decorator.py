@@ -20,8 +20,9 @@ from typing import (
 
 from .config import default_cores_were_given, get_config
 from .executor import ClusterExecutor
+from .executor_core import JobWaitTimeout
 from .async_executor_simple import AsyncClusterExecutor
-from . import auto_stage, parallelize
+from . import auto_stage, job_records, parallelize
 from .loop_workers import (
     NotPicklable,
     TaskOutput,
@@ -133,6 +134,13 @@ def cluster(
             paths to the input files staged on an ssh or slurm cluster for
             each call, and ``no_data=[...]`` keeps a path -- and everything
             under it -- from being staged (see ``clustrix.auto_stage``).
+            ``inputs=[...]`` names files the function reads without an
+            argument naming them; their content is part of the call key
+            that lets a later identical ssh/slurm/huggingface call take back a job whose
+            result was never delivered (``clustrix.job_records``).
+            ``reuse_results=True`` also takes back an identical
+            call's already *delivered* result -- its job directory is kept
+            for that -- instead of running it again.
             Any other keyword has no effect and is reported, except
             ``environment``, which is refused: it named an existing conda
             environment to run in, and that has been removed.
@@ -220,17 +228,39 @@ def cluster(
                 if param in kwargs:
                     job_config[param] = kwargs[param]
 
+            # #183: files the function reads that no argument names. Their
+            # content goes into the call key (``job_records.call_key``).
+            if "inputs" in kwargs:
+                job_config["inputs"] = [os.fspath(p) for p in kwargs["inputs"]]
+            # #183: reuse an already delivered result of an identical call.
+            # Never by default: the key cannot see what the function reads
+            # that no argument and no ``inputs`` entry names.
+            if kwargs.get("reuse_results"):
+                job_config["reuse_results"] = True
+
             # A silently ignored option is worse than a rejected one: the job
             # runs with settings the caller believes they changed.
             unknown_kwargs = sorted(
-                set(kwargs) - set(passthrough_params) - set(INPUT_DATA_OPTIONS)
+                set(kwargs)
+                - set(passthrough_params)
+                - set(INPUT_DATA_OPTIONS)
+                - {"inputs", "reuse_results"}
             )
             if unknown_kwargs:
                 logger.warning(
                     "@cluster received unrecognised option(s) %s; they have no "
                     "effect. Recognised extras: %s",
                     ", ".join(unknown_kwargs),
-                    ", ".join(sorted([*passthrough_params, *INPUT_DATA_OPTIONS])),
+                    ", ".join(
+                        sorted(
+                            [
+                                *passthrough_params,
+                                *INPUT_DATA_OPTIONS,
+                                "inputs",
+                                "reuse_results",
+                            ]
+                        )
+                    ),
                 )
 
             # #158: ``default_queue`` outlived its only consumers. ``queue``
@@ -522,12 +552,15 @@ def _sigterm_stops_the_call() -> Iterator[None]:
     one), that exception cancels the jobs the same way; if it returns, the
     program has decided to carry on and so do its jobs. Signal handlers
     belong to the main thread, so a call made from any other thread is not
-    covered, and neither is ``async_submit=True``, which does not wait.
+    covered, and neither is ``async_submit=True``, which does not wait --
+    except while Python waits for its jobs at exit
+    (``async_executor_simple._say_what_exit_waits_for`` uses this too).
 
     A second SIGTERM during the clean-up ends the process at once.
     **SIGKILL cannot be caught**: after ``kill -9``, or a crash of the
-    interpreter, the jobs are still on the cluster and have to be cancelled
-    by hand (``scancel``, or ``kill`` on an ssh host).
+    interpreter, the jobs are still on the cluster: ``clustrix jobs`` lists
+    their records, ``clustrix cancel KEY`` stops them, and an identical call
+    or ``clustrix.resume(KEY)`` collects their results instead.
     """
     if (
         threading.current_thread() is not threading.main_thread()
@@ -700,12 +733,9 @@ def _execute_single(
     ``serialize_function`` already covers every case they were meant to
     rescue, so there was nothing left to keep.
     """
-    # Serialize function and dependencies
-    if func_data is None:
-        func_data = serialize_function(func, args, kwargs)
-
-    # Submit job
-    job_id = executor.submit_job(func_data, job_config)
+    job_id, _ = _submit_or_adopt(
+        executor, func, args, kwargs, job_config, func_data=func_data
+    )
 
     # Wait for completion and get result
     try:
@@ -720,13 +750,220 @@ def _execute_single(
         raise
 
 
-def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> None:
-    """Cancel jobs whose results nobody is going to collect."""
+def _submit_or_adopt(
+    executor: ClusterExecutor,
+    func: Callable,
+    args: tuple,
+    kwargs: dict,
+    job_config: dict,
+    piece: Optional[Tuple[int, int]] = None,
+    group: Optional[str] = None,
+    func_data: Optional[dict] = None,
+) -> Tuple[str, Optional[job_records.JobRecord]]:
+    """Submit ``func(*args, **kwargs)``, or take back the job already running it.
+
+    Returns the job id to wait on and the call's job record (``None`` when
+    the call keeps none). Every job a call submits comes through here, a
+    whole function or one piece of a divided loop, so each has its own key;
+    a piece's record also names its loop's ``group`` key. ``func_data`` is
+    ``serialize_function(func, args, kwargs)`` when the caller has made it
+    already.
+    """
+    if func_data is None:
+        func_data = serialize_function(func, args, kwargs)
+
+    # #183: a call an earlier client submitted and never collected the
+    # result of -- it was killed, the laptop slept, the download failed --
+    # is taken back rather than run again. ssh, slurm and HuggingFace Jobs.
+    record = None
+    job_id = None
+    if job_config.get("reuse_results"):
+        job_records.records_refused()  # says once why nothing is reused here
+    if _keeps_records(executor):
+        try:
+            key: Optional[str] = job_records.call_key(
+                func,
+                args,
+                kwargs,
+                config=executor.config,
+                job_config=job_config,
+                requirements=func_data["requirements"],
+                inputs=job_config.get("inputs", ()),
+                piece=piece,
+            )
+        except job_records.Unkeyable as error:
+            # A record only saves work; it is never why a call cannot run.
+            logger.warning(
+                "This call keeps no job record, so it cannot be resumed if "
+                "this process dies: %s",
+                error,
+            )
+            key = None
+        if key is not None:
+            record = job_records.JobRecord.load(key, executor.config)
+            reuse = bool(job_config.get("reuse_results"))
+            if record is not None and _belongs_to_a_live_client(record):
+                # Never taken over: the client that owns it delivers it and
+                # removes its directory, and a Ctrl-C here would cancel it.
+                # This call runs its own job, and keeps no record -- the
+                # record is the other client's.
+                logger.info(
+                    "The job recorded for this call (%s) belongs to %s, which "
+                    "is still waiting for it; submitting this call's own job, "
+                    "without a record.",
+                    record.data.get("job_id"),
+                    job_records.owner_name(record.data),
+                )
+                record = key = None
+            elif record is not None:
+                job_id = executor.adopt(record, reuse=reuse)
+            if job_id is None and key is not None:
+                now = job_records.JobRecord.load(key, executor.config)
+                if now is not None and _belongs_to_a_live_client(now):
+                    record = None  # another client took it over first
+                else:
+                    record = job_records.JobRecord.new(
+                        key, executor.config, piece=piece, group=group
+                    )
+
+    # Submit job
+    if job_id is None:
+        job_id = executor.submit_job(func_data, job_config, record)
+    if job_config.get("reuse_results"):
+        # The result has to be there for the next call to reuse.
+        executor.keep_files(job_id)
+    return job_id, record
+
+
+def _keeps_records(executor: ClusterExecutor) -> bool:
+    """Whether calls through ``executor`` keep job records (#183)."""
+    return executor.config.cluster_type in (
+        "ssh",
+        "slurm",
+        "huggingface",
+    ) and job_records.records_are_trusted(executor.config)
+
+
+def _belongs_to_a_live_client(record: job_records.JobRecord) -> bool:
+    """Whether a recorded job is still another client's (or this one's)."""
+    return (
+        record.state in job_records.IN_FLIGHT
+        and job_records.owner_state(record.data) != "gone"
+    )
+
+
+def resume(key: str) -> Any:
+    """Collect the result of the job recorded under ``key`` (#183).
+
+    ``key`` is a call key from :func:`clustrix.jobs`. The record must name
+    the target the current configuration names. A finished job's result is
+    downloaded and HMAC-verified with the recorded key; a running one is
+    waited for, as the call that submitted it would have.
+
+    Only on the machine that holds the record: the key that authenticates
+    the result is kept in the record and nowhere else, so a result is never
+    collected from what is on the cluster alone. A record copied from the
+    submitting machine (mode 0600, same target) works.
+
+    Raises:
+        LookupError: no record for ``key`` that may be used with the
+            current configuration on this machine; on Windows always
+            (``job_records.records_refused_on``).
+        ValueError: the record's result was already delivered, or the job
+            was never submitted, failed or was cancelled.
+        RuntimeError: the job failed or its directory is gone from the
+            cluster: call the function again to run it.
+    """
+    refused = job_records.records_refused()
+    if refused:
+        raise LookupError(f"No job record {key}: {refused}.")
+    config = get_config()
+    record = job_records.JobRecord.load(key, config)
+    if record is None:
+        target = job_records.target_name(job_records.target_of(config))
+        raise LookupError(
+            f"No job record {key} on this machine for the current "
+            f"configuration ({config.cluster_type} on {target}); "
+            "clustrix.jobs() lists the records here. A result is collected "
+            "only with the key that authenticates it, and that key is kept in "
+            "the record on the machine that submitted the job and nowhere "
+            "else (the job deletes its own copy when it starts), so nothing "
+            "on the cluster lets another machine collect it. To collect it "
+            "here, copy the record from that machine privately -- it holds "
+            f"the key -- to {job_records.record_path(key)} with mode 0600, "
+            "or call the function again."
+        )
+    if record.state != job_records.SUBMITTED:
+        raise ValueError(
+            f"Job record {key} is {record.state!r}; only a submitted job "
+            "whose result was never delivered can be resumed."
+        )
+    owner = job_records.owner_state(record.data)
+    if owner in ("live", "this process"):
+        # A record from another machine is taken: copying it here was the
+        # request. One whose client is alive here is not.
+        raise RuntimeError(
+            f"The job recorded under {key} belongs to "
+            f"{'this process' if owner == 'this process' else job_records.owner_name(record.data)}, "
+            "which is still waiting for it; it delivers the result. Resume "
+            "it once that process has ended."
+        )
+    with ClusterExecutor(config) as executor, _sigterm_stops_the_call():
+        job_id = executor.adopt(record)
+        if job_id is None:
+            raise RuntimeError(
+                f"The job recorded under {key} cannot be taken back: it "
+                "failed, or its directory is gone. Call the function again "
+                "to run it."
+            )
+        return executor.wait_for_result(job_id)
+
+
+def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> List[str]:
+    """Cancel jobs whose results nobody is going to collect.
+
+    Returns the ids of the jobs it cancelled. A job that has already
+    completed or failed is left alone: there is nothing to stop, and on an
+    ssh host its pid may by now belong to some other process. A completed
+    one keeps its record as submitted, so the next identical call takes its
+    result back (#183); a cancelled one's record says cancelled, so the next
+    call submits it again.
+    """
+    cancelled = []
     for job_id in job_ids:
+        try:
+            status = executor.get_job_status(job_id)
+        except (
+            Exception
+        ) as error:  # noqa: BLE001 - not knowing is no reason to leave it
+            logger.info(
+                "Could not ask for job %s's status before cancelling it (%s); "
+                "cancelling it anyway.",
+                job_id,
+                error,
+            )
+            status = "unknown"
+        if status in ("completed", "failed"):
+            record = executor.records.get(job_id)
+            if record is not None:
+                # Nobody here waits for it any more: the next identical
+                # call in this process takes the finished job back.
+                record.release()
+            continue
+        # Taken before the job is stopped, so a wait for it on another
+        # thread, which sees it fail, does not record it as failed.
+        record = executor.records.pop(job_id, None)
         try:
             executor.cancel_job(job_id)
         except Exception as error:  # noqa: BLE001 - best effort
             logger.warning("Could not cancel job %s: %s", job_id, error)
+            if record is not None:
+                executor.records[job_id] = record
+            continue
+        if record is not None:
+            record.save(state=job_records.CANCELLED)
+        cancelled.append(job_id)
+    return cancelled
 
 
 #: What is known about a function's loop is kept against its *code object*,
@@ -1006,6 +1243,12 @@ def _run_split_remotely(
             shipped(body, (None, later))
         job_ids: List[str] = []
         results: list = []
+        # Keyed with the records secret, so only where records are kept.
+        group = (
+            job_records.group_key(executor.config, body, env, chunks)
+            if _keeps_records(executor)
+            else None
+        )
         try:
             for position in range(len(chunks)):
                 if position:
@@ -1016,23 +1259,50 @@ def _run_split_remotely(
                         **job_config,
                         "cuda_visible_devices": device_groups[position],
                     }
+                # Each piece has its own key (#183): after an interruption
+                # the next call takes back the pieces that finished or are
+                # still running and submits only the rest.
                 submitted = time.perf_counter()
-                job_ids.append(executor.submit_job(payload, chunk_config))
+                job_id, _ = _submit_or_adopt(
+                    executor,
+                    body,
+                    (env, chunks[position]),
+                    {},
+                    chunk_config,
+                    piece=(position, len(chunks)),
+                    group=group,
+                    func_data=payload,
+                )
                 submitting.append(time.perf_counter() - submitted)
+                executor.hold_delivery(job_id)
+                job_ids.append(job_id)
             for job_id in job_ids:
                 results.append(executor.wait_for_result(job_id))
-        except TimeoutError:
+            executor.deliver(job_ids)
+        except JobWaitTimeout:
             # A job outlasted job_wait_timeout. As for a single job, nothing
             # is cancelled for that (``ClusterExecutor.wait_for_result``):
             # it may only be queued, and every job of the loop is left to
-            # finish, its result there to be collected by hand.
+            # finish; an identical call takes the results back (#183).
             raise
-        except BaseException:
-            # One chunk failed, or the caller interrupted. Every job whose
-            # result was not collected is doing work nobody will use -- the
-            # one being waited for included: after an interrupt it is still
-            # running, and it used to be the one job left behind.
-            _cancel_abandoned(executor, job_ids[len(results) :])
+        except BaseException as error:
+            # One chunk failed, a submission failed (the environment build's
+            # venv_setup_timeout among them), the connection timed out, or
+            # the caller interrupted. Every job whose result was not
+            # collected is doing work nobody will use -- the one being
+            # waited for included: after an interrupt it is still running,
+            # and it used to be the one job left behind. Any TimeoutError
+            # used to leave them all running.
+            cancelled = _cancel_abandoned(executor, job_ids[len(results) :])
+            if cancelled and isinstance(error, Exception):
+                note = (
+                    f"{name}: the loop's job(s) {', '.join(cancelled)}, still "
+                    "queued or running, were cancelled for this. Pieces that "
+                    "had finished keep their results for an identical call."
+                )
+                logger.warning("%s", note)
+                if hasattr(error, "add_note"):
+                    error.add_note(note)
             raise
         return results
 

@@ -3,6 +3,7 @@
 import pytest
 import tempfile
 import os
+import sys
 
 import dill
 
@@ -57,17 +58,29 @@ class TestEnhancedDependencyHandling:
             assert requirements[name]
 
     def test_get_environment_info_is_the_freeze_listing_of_this_interpreter(self):
-        """One ``name==version`` line per package, read from the real pip.
+        """One ``name==version`` line per installed distribution, sorted.
 
-        The version this replaces handed ``subprocess.run`` a ``Mock`` whose
-        stdout was two invented lines and asserted the same two lines came
-        back. Here pip really runs, and the listing has to agree with what
-        this interpreter can import.
+        The version before last handed ``subprocess.run`` a ``Mock``; the last
+        one really ran ``python -m pip list``. The listing has to agree with
+        what this interpreter can import.
         """
         listing = get_environment_info().splitlines()
 
         assert f"dill=={dill.__version__}" in listing
         assert f"pytest=={pytest.__version__}" in listing
+        assert listing == sorted(listing)
+
+    def test_get_environment_info_needs_no_pip(self, monkeypatch):
+        """In a virtualenv without pip (``uv venv`` makes them) the listing
+        was empty: ``python -m pip list`` failed. It is read from
+        ``importlib.metadata`` now, and starts no process: with
+        ``sys.executable`` pointing nowhere -- which made the old version
+        report nothing -- it is the same listing.
+        """
+        expected = get_environment_info()
+        monkeypatch.setattr(sys, "executable", "/nonexistent/python")
+        assert get_environment_info() == expected
+        assert f"dill=={dill.__version__}" in expected.splitlines()
 
 
 class TestConfigurationEnhancements:

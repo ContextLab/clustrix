@@ -3,7 +3,10 @@
 # for versioning -- but merely being installed at build time registers its
 # file finder, which put every git-tracked file into the sdist: .claude/,
 # .github/ and all of tests/. What ships is decided by MANIFEST.in.
-requires = ["setuptools>=64", "wheel"]
+# setuptools 83.0.0 fixes CVE-2026-59890: MANIFEST.in exclusions matched
+# without Unicode normalization, so an NFD file name could slip a file the
+# manifest excludes into the sdist. 84.1.0 fixes GHSA-xmj3-9gf7-h52w.
+requires = ["setuptools>=84.1.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -77,8 +80,9 @@ dev = [
     "scikit-learn>=1.0",  # tests/test_decorator_real.py trains a real model;
     # it passed locally only because a developer environment happened to
     # have sklearn, and failed in CI where nothing declared it
-    "black==26.3.1",  # pinned - unbounded ">=" let CI pull a newer black (see
-    # #110); 26.3.1 is the first release without GHSA cache-file-write issue
+    "black==26.10.1",  # pinned - unbounded ">=" let CI pull a newer black (see
+    # #110). 26.10.1 fixes CVE-2026-114134 (GHSA-cg8m-r9f2-5wm2), which
+    # pip-audit reports against 26.3.1; it formats this tree identically.
     "flake8>=3.8", 
     "mypy>=0.812",
     "types-PyYAML",
@@ -125,6 +129,14 @@ dev = [
     # tests/unit/test_packaging_metadata.py builds a real sdist to check what
     # ships in it.
     "build>=1.0",
+    # Property-based tests of the trust boundary (#126): tests/unit/
+    # test_property_*.py. Profiles are registered in tests/conftest.py.
+    "hypothesis>=6.100",
+    # The security scanners CI runs (fast_ci.yml, security-scan), so the same
+    # check can be run before a push: bandit over clustrix/ with the
+    # exceptions in [tool.bandit], pip-audit over the installed dependencies.
+    "bandit[toml]>=1.8",  # [toml]: reads [tool.bandit] on Python 3.10
+    "pip-audit>=2.7",
 ]
 test = [
     "pytest>=6.0",
@@ -148,8 +160,9 @@ all = [
     # Development dependencies
     "pytest>=6.0",
     "pytest-cov>=2.0",
-    "black==26.3.1",  # pinned - unbounded ">=" let CI pull a newer black (see
-    # #110); 26.3.1 is the first release without GHSA cache-file-write issue
+    "black==26.10.1",  # pinned - unbounded ">=" let CI pull a newer black (see
+    # #110). 26.10.1 fixes CVE-2026-114134 (GHSA-cg8m-r9f2-5wm2), which
+    # pip-audit reports against 26.3.1; it formats this tree identically.
     "flake8>=3.8",
     "mypy>=0.812",
     # Documentation dependencies
@@ -236,6 +249,9 @@ filterwarnings = [
 ]
 
 [tool.coverage.run]
+# Branch coverage (#101): a line whose condition only ever went one way is
+# counted as half-tested, not as covered.
+branch = true
 source = ["clustrix"]
 omit = [
     "*/tests/*",
@@ -248,10 +264,15 @@ omit = [
 ]
 
 [tool.coverage.report]
-# A floor, not a target. Measured coverage on the current tree is 68%
-# (7180 statements, 2311 missing); this sits two points under it so an
-# ordinary version-to-version difference across the 3.10/3.11/3.12 matrix
-# cannot turn a green run red, while a real regression still does.
+# A floor, not a target. Set when coverage measured 68% (7180 statements,
+# 2311 missing), two points under it so an ordinary version-to-version
+# difference across the 3.10/3.11/3.12 matrix cannot turn a green run red,
+# while a real regression still does. With branch coverage on (#101) the
+# serial run measured 85.5% on 2026-11-29 (macOS, Python 3.12; 9837
+# statements, 1294 missing, 3596 branches, 376 partial). An earlier 77.9%
+# was a test clearing coverage's tracer (sys.settrace(None)); the autouse
+# fixture keep_the_coverage_tracer in tests/conftest.py now fails such a
+# test. The floor was not raised here.
 #
 # It is deliberately NOT 90. The previous `fail_under = 90` was set against
 # a coverage number nobody could reproduce, so it was removed -- and then
@@ -276,6 +297,17 @@ skip_covered = false
 
 [tool.coverage.html]
 directory = "htmlcov"
+
+# bandit (#126). Run as `bandit -c pyproject.toml -r clustrix`, which is what
+# fast_ci.yml's security-scan job runs; any finding fails it. Every finding
+# that was judged a false positive carries `# nosec <id>` on its line and a
+# `# bandit <id>: <reason>` comment above it, so each exception is one line
+# wide and says why. Only two checks are skipped outright, and both report an
+# *import*, not a use: B403 (pickle/dill imported) and B404 (subprocess
+# imported). Every use of those modules is still checked, by B301 and
+# B603/B607, and each use is annotated where it stands.
+[tool.bandit]
+skips = ["B403", "B404"]
 
 # flake8 is configured in .flake8, and only there: flake8 does not read
 # pyproject.toml, so a [tool.flake8] table here said 88 columns while every

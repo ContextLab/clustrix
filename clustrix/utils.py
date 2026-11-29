@@ -43,8 +43,21 @@ import paramiko
 import cloudpickle  # type: ignore
 
 from .config import ClusterConfig
+from .parallelize import NotFromAnIteration
 
 logger = logging.getLogger(__name__)
+
+
+class EnvironmentBuildError(NotFromAnIteration, RuntimeError):
+    """The job's Python environment could not be built on the cluster."""
+
+
+class EnvironmentBuildTimeout(NotFromAnIteration, TimeoutError):
+    """The environment build outlasted ``venv_setup_timeout`` and was stopped."""
+
+
+class EnvironmentBuildConnectionLost(NotFromAnIteration, ConnectionError):
+    """The connection ended while the environment was being built."""
 
 
 class PayloadAuthenticationError(RuntimeError):
@@ -65,17 +78,40 @@ class ResultTooLargeError(RuntimeError):
     and while they are read everywhere.
     """
 
-    def __init__(self, what: str, size: Optional[int], limit: int):
+    def __init__(
+        self,
+        what: str,
+        size: Optional[int],
+        limit: int,
+        remote_dir: Optional[str] = None,
+        key: Optional[str] = None,
+    ):
         self.size = size
         self.limit = limit
+        self.remote_dir = remote_dir
+        self.key = key
         amount = "more than" if size is None else f"{size:,} bytes, more than"
-        super().__init__(
+        message = (
             f"{what} is {amount} max_result_bytes={limit:,} allows, so it was "
             "not read: a result is held whole in memory to be verified and "
             "unpickled. Return less (write large output to a file on the "
             "cluster and return its path), or raise the limit with "
             "configure(max_result_bytes=...)."
         )
+        if remote_dir:
+            message += f" The result is kept on the cluster in {remote_dir}."
+        if key:
+            message += (
+                " To collect it without running the job again, raise the "
+                f"limit and call clustrix.resume({key!r})."
+            )
+        super().__init__(message)
+
+    def for_job(
+        self, what: str, remote_dir: Optional[str], key: Optional[str]
+    ) -> "ResultTooLargeError":
+        """The same refusal, naming the job's directory and record key."""
+        return ResultTooLargeError(what, self.size, self.limit, remote_dir, key)
 
 
 def _resolve_local_class(dill_create_type: Callable) -> Callable:
@@ -168,7 +204,10 @@ def verify_signed_payload(
         )
 
     expected = hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(tag, expected):
+    # Compared as bytes: the tag is whatever the remote file held, and
+    # ``compare_digest`` raises TypeError on a str with a non-ASCII
+    # character, so a forged tag escaped as the wrong exception (#126).
+    if not hmac.compare_digest(tag.encode("utf-8", "replace"), expected.encode()):
         raise PayloadAuthenticationError(
             f"{what} payload failed its integrity check. Refusing to " "deserialize it."
         )
@@ -260,7 +299,8 @@ def make_portable_function(source: str, name: str) -> Callable:
         The compiled function, safe to serialize for a bare worker.
     """
     namespace: Dict[str, Any] = {}
-    exec(source, namespace)
+    # bandit B102: source is clustrix's own constant (_TEST_JOB_SOURCE).
+    exec(source, namespace)  # nosec B102
     return namespace[name]
 
 
@@ -1215,7 +1255,8 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
     """
     if isinstance(func_data, bytes):
         # Simple pickle format
-        return pickle.loads(func_data)
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        return pickle.loads(func_data)  # nosec B301
     elif isinstance(func_data, dict):
         # Dictionary format from serialize_function
         # dill first, cloudpickle as the fallback. The fallback is expected to
@@ -1234,7 +1275,8 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
         # keeps cloudpickle's traceback as ``__cause__`` and dill's as that
         # exception's ``__context__``, so all three print.
         try:
-            func = dill.loads(func_data["function"])
+            # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+            func = dill.loads(func_data["function"])  # nosec B301
         except Exception as dill_error:
             try:
                 func = cloudpickle.loads(func_data["function"])
@@ -1249,8 +1291,10 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
 
         # dill, to match _dumps_by_value -- args may carry classes defined in
         # the caller's __main__, which stdlib pickle can only store by name.
-        args = dill.loads(func_data["args"])
-        kwargs = dill.loads(func_data["kwargs"])
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        args = dill.loads(func_data["args"])  # nosec B301
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        kwargs = dill.loads(func_data["kwargs"])  # nosec B301
 
         return func, args, kwargs
     else:
@@ -1621,35 +1665,19 @@ def unreproducible_module_owners() -> Dict[str, str]:
 
 
 def get_environment_info() -> str:
-    """Get current Python environment information as string (for compatibility)."""
-    try:
-        # pip list --format=freeze, which also lists what conda installed
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "list", "--format=freeze"],
-            capture_output=True,
-            text=True,
-        )
+    """The installed distributions, one ``name==version`` line each, sorted.
 
-        if result.returncode == 0:
-            return result.stdout.strip()
-        logger.warning(
-            "`pip list` exited %s while capturing the environment; reporting "
-            "no packages. stderr: %s",
-            result.returncode,
-            result.stderr.strip(),
+    Read from ``importlib.metadata`` (:func:`_distribution_records`), the
+    same walk the requirements sent to a worker come from. It used to run
+    ``python -m pip list``, which in a virtualenv made without pip -- ``uv
+    venv`` makes them so -- failed and reported no packages at all.
+    """
+    return "\n".join(
+        sorted(
+            f"{record['name']}=={record['version']}"
+            for record in _distribution_records().values()
         )
-    except Exception as exc:
-        # An empty string here reads downstream as "this environment has no
-        # packages", which is never true and is indistinguishable from the
-        # real answer. It stays empty -- the callers treat it as advisory --
-        # but the reason no longer disappears with it.
-        logger.warning(
-            "Could not capture the local environment with `pip list` (%s); "
-            "reporting no packages.",
-            exc,
-        )
-
-    return ""
+    )
 
 
 # Bump when the recipe below changes what actually lands in an environment.
@@ -1664,6 +1692,7 @@ def _environment_key(
     python_version: str,
     requirements: Dict[str, str],
     config: Optional[ClusterConfig] = None,
+    cpu_torch: bool = False,
 ) -> str:
     """A short, stable name for an environment with these exact contents.
 
@@ -1671,6 +1700,10 @@ def _environment_key(
     same install policy get the same key, so the environment is built once and
     reused. Any difference produces a different key, so environments are never
     silently shared between jobs that need different packages.
+
+    ``cpu_torch`` (torch from :data:`TORCH_CPU_INDEX`) is part of it: a work
+    directory on a shared filesystem may be used from a host with a GPU and
+    from one without, and neither may reuse the other's torch.
     """
     excluded = sorted(
         str(name).lower() for name in (getattr(config, "excluded_packages", None) or [])
@@ -1694,6 +1727,8 @@ def _environment_key(
             "extra=" + ",".join(extra),
             "post=" + "\n".join(post_install),
         ]
+        # Only when set, so every environment built before it keeps its key.
+        + (["torch_index=cpu"] if cpu_torch else [])
     )
     digest = hashlib.sha256(material.encode()).hexdigest()[:12]
     return f"py{python_version.replace('.', '')}_{digest}"
@@ -1716,6 +1751,18 @@ _ENV_REUSED_SENTINEL = "clustrix-environment-reused"
 _ENV_SKIPPED_SENTINEL = "clustrix-skipped-package"
 _ENV_UNRESOLVED_SENTINEL = "clustrix-dependencies-unresolved"
 _UV_NEEDED_SENTINEL = "clustrix-uv-needed"
+#: A step of the build, reported to the submitting side as it starts, so a
+#: build of several minutes is not silent (``_run_environment_build`` logs
+#: each one at INFO with the time taken so far).
+_ENV_PHASE_SENTINEL = "clustrix-phase"
+
+#: PyTorch's index of CPU-only wheels. PyPI's Linux torch wheel depends on
+#: CUDA libraries of several GB; on a host with no NVIDIA GPU they are never
+#: used, and downloading them made full-mirror builds outlast the timeout.
+TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
+
+#: The distributions installed from :data:`TORCH_CPU_INDEX` on such a host.
+_TORCH_FAMILY = ("torch", "torchvision", "torchaudio")
 
 #: The build script's exit status when the host could not download uv. Any
 #: other failure is a failed build; this one has a remedy on this side.
@@ -1806,7 +1853,60 @@ def _virtualenv_cache_root(work_dir: str, env_key: str) -> str:
     whole environment into them before any user code ran, and
     ``cleanup_on_success`` then deleted them.
     """
-    return f"{_work_root(work_dir)}/envs/{env_key}"
+    return f"{_envs_root(work_dir)}/{env_key}"
+
+
+def _envs_root(job_dir: str) -> str:
+    """The directory every environment pair is built in."""
+    return f"{_work_root(job_dir)}/envs"
+
+
+def _environment_root(
+    job_dir: str,
+    requirements: Dict[str, str],
+    config: ClusterConfig,
+    cpu_torch: bool = False,
+) -> str:
+    """The environment pair this interpreter and ``requirements`` build."""
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return _virtualenv_cache_root(
+        job_dir, _environment_key(python_version, requirements, config, cpu_torch)
+    )
+
+
+def job_wants_cpu_torch(
+    ssh_client, requirements: Dict[str, str], config: ClusterConfig
+) -> bool:
+    """Whether this host's environment for ``requirements`` takes CPU torch.
+
+    Part of the environment's key, so it is decided once per environment and
+    handed to both :func:`build_directories` and
+    :func:`setup_two_venv_environment`.
+    """
+    return _wants_cpu_torch(
+        ssh_client, _mirrored_requirements(requirements, config), config
+    )
+
+
+def build_directories(
+    job_dir: str,
+    requirements: Dict[str, str],
+    config: ClusterConfig,
+    cpu_torch: bool = False,
+) -> Tuple[str, str, str]:
+    """``tools/``, ``envs/`` and the environment: what the build runs from.
+
+    Outermost first. ``SchedulerManager`` has each proven private, or
+    renamed away and made anew
+    (``ConnectionManager.private_build_directory``), before the build runs,
+    which leaves them 0700; the build script's own check
+    (:func:`_private_directory_lines`) is then a backstop.
+    """
+    return (
+        _tools_root(job_dir),
+        _envs_root(job_dir),
+        _environment_root(job_dir, requirements, config, cpu_torch),
+    )
 
 
 def _uv_archive_path(job_dir: str, archive: str) -> str:
@@ -1850,6 +1950,11 @@ def _private_directory_lines(directory: str) -> List[str]:
     A link is judged by where it leads rather than refused: only someone who
     can write the parent can retarget it, and they could as well rename a
     real directory away, so refusing links would protect nothing more.
+
+    This is not where whose write is trusted is decided: before the build,
+    ``SchedulerManager`` has each of :func:`build_directories` proven
+    private or renamed away and made anew, 0700, so this check refuses
+    only a directory changed between the two.
     """
     return [
         f"_cx_dir={shlex.quote(directory)}",
@@ -1967,6 +2072,7 @@ def environment_build_script(
     python_version: str,
     requirements: Dict[str, str],
     config: Optional[ClusterConfig] = None,
+    cpu_torch: bool = False,
 ) -> str:
     """The bash program that builds -- or reuses -- a job's two environments.
 
@@ -2001,9 +2107,17 @@ def environment_build_script(
         python_version: ``"major.minor"`` of the submitting interpreter.
         requirements: Distribution name -> version to install.
         config: Cluster configuration.
+        cpu_torch: Install the pinned ``torch``/``torchvision``/``torchaudio``
+            from :data:`TORCH_CPU_INDEX` first (a host with no NVIDIA GPU;
+            see :func:`setup_two_venv_environment`).
+
+    Each step prints :data:`_ENV_PHASE_SENTINEL` and what it is about to do.
+    A build stopped part way leaves no marker, so nothing of it is used: the
+    next one recreates both environments, from uv's cache under ``tools/``,
+    which keeps every package that finished downloading.
     """
     env_root = _virtualenv_cache_root(
-        job_dir, _environment_key(python_version, requirements, config)
+        job_dir, _environment_key(python_version, requirements, config, cpu_torch)
     )
     venv1 = shlex.quote(f"{env_root}/venv1_serialization")
     venv2 = shlex.quote(f"{env_root}/venv2_execution")
@@ -2022,7 +2136,16 @@ def environment_build_script(
         found = requirements.get(package)
         return shlex.quote(f"{package}=={found}" if found else package)
 
+    def step(text: str) -> str:
+        return f"echo {shlex.quote(_ENV_PHASE_SENTINEL + ' ' + text)}"
+
     serializers = " ".join(pinned(pkg) for pkg in _ESSENTIAL_PACKAGES)
+    mirrored = _mirrored_requirements(requirements, config)
+    torch_pins = (
+        {k: v for k, v in mirrored.items() if k.lower() in _TORCH_FAMILY}
+        if cpu_torch
+        else {}
+    )
     lines = [
         "set -e",
         # Nothing the build writes -- uv, the Python, both environments, the
@@ -2031,11 +2154,14 @@ def environment_build_script(
         _module_load_prefix(config).strip(),
         *_private_directory_lines(posixpath.dirname(env_root)),
         f"mkdir -p {shlex.quote(env_root)}",
+        step(f"checking uv {UV_VERSION}"),
         *_uv_bootstrap_lines(_tools_root(job_dir)),
+        step(f"installing Python {python_version}"),
         # --no-bin: by default `uv python install` also links the
         # interpreter into ~/.local/bin, which is outside the work directory.
         f'"$_cx_uv" python install --quiet --no-bin {version}',
         f'_cx_python=$("$_cx_uv" python find {version})',
+        step("waiting for the environment's lock"),
         f"exec 9>{shlex.quote(env_root + '/.lock')}",
         "\"$_cx_python\" -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'",
         f"if [ -f {ready} ]; then",
@@ -2043,7 +2169,24 @@ def environment_build_script(
         f"  echo {_ENV_REUSED_SENTINEL}",
         "  exit 0",
         "fi",
+        # Never marked ready, so possibly half built: recreated, not resumed.
+        # uv's cache keeps every package that finished downloading, so this
+        # costs only linking. A package still downloading when a build was
+        # stopped is left in the cache as a `.tmp*` directory nothing ever
+        # reads again (1 GB after one 120 s attempt at a full mirror); `uv
+        # cache prune` removes those. It waits while another uv (another
+        # job's build) is using the cache, so it never removes a download in
+        # progress; the wait is bounded where `timeout` exists, and a prune
+        # that did not happen is no failure.
+        f"if [ -d {venv2} ]; then",
+        "  " + step("removing what an unfinished earlier build left behind"),
+        "  if command -v timeout >/dev/null 2>&1; then "
+        '_cx_bound="timeout 60"; else _cx_bound=; fi',
+        '  $_cx_bound "$_cx_uv" cache prune --quiet </dev/null >/dev/null 2>&1 '
+        "|| true",
+        "fi",
         f"rm -rf {venv1} {venv2} {skipped}",
+        step("creating the two environments and installing dill and cloudpickle"),
         f'"$_cx_uv" venv --quiet --python {version} {venv1}',
         # --seed: post-install commands and the user's own function may
         # reasonably expect `pip` to exist inside an activated venv.
@@ -2055,16 +2198,36 @@ def environment_build_script(
         install(venv2, serializers),
     ]
 
-    mirrored = _mirrored_requirements(requirements, config)
+    if torch_pins:
+        torch_file = shlex.quote(f"{env_root}/torch-requirements.txt")
+        lines += [
+            f"cat > {torch_file} <<'CLUSTRIX_PINS'",
+            *(f"{name}=={found}" for name, found in sorted(torch_pins.items())),
+            "CLUSTRIX_PINS",
+            step(
+                "this host has no NVIDIA GPU: installing "
+                + ", ".join(sorted(torch_pins))
+                + f" from the CPU-only index {TORCH_CPU_INDEX}"
+            ),
+            # The extra index is preferred over the default one, so torch
+            # comes from it; what it does not carry comes from PyPI. The pin
+            # `torch==2.15.0` is satisfied by `2.15.0+cpu`, so the full set
+            # installed next keeps it.
+            install(venv2, f"--extra-index-url {TORCH_CPU_INDEX} -r {torch_file}"),
+        ]
+
     if mirrored:
         lines += [
             f"cat > {pins} <<'CLUSTRIX_PINS'",
             *(f"{name}=={found}" for name, found in sorted(mirrored.items())),
             "CLUSTRIX_PINS",
-            f"echo 'Replicating local environment ({len(mirrored)} packages)'",
+            step(f"installing {len(mirrored)} packages"),
             f"if ! {install(venv2, f'-r {pins}')}; then",
-            "  echo 'clustrix: the pinned packages did not install as one set; "
-            "installing each on its own.'",
+            "  "
+            + step(
+                f"the {len(mirrored)} packages did not install as one set; "
+                "installing each on its own"
+            ),
             f"  : > {skipped}",
             "  while IFS= read -r _cx_pin; do",
             f"    {install(venv2, '--no-deps')} \"$_cx_pin\" "
@@ -2087,7 +2250,7 @@ def environment_build_script(
     for cmd in getattr(config, "venv_post_install_commands", None) or []:
         lines.append(f"( . {venv2}/bin/activate && {cmd} )")
 
-    lines += [f"touch {ready}", report_skipped]
+    lines += [f"touch {ready}", step("environment ready"), report_skipped]
     return "\n".join(line for line in lines if line) + "\n"
 
 
@@ -2112,7 +2275,8 @@ def fetch_uv_archive(archive: str) -> bytes:
         )
     url = f"{_UV_RELEASE_URL}/{archive}"
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
+        # bandit B310: https from a constant prefix; archive in UV_ARCHIVES; digest checked.
+        with urllib.request.urlopen(url, timeout=60) as response:  # nosec B310
             data = response.read()
     except (urllib.error.URLError, OSError) as exc:
         raise RuntimeError(
@@ -2137,30 +2301,75 @@ def process_tree_kill_command(pid: int) -> str:
     leaves first is no better -- the shell would move on to its next command
     before its own turn came.
     """
+    return f"{_process_tree_signal(pid)} 2>/dev/null; true"
+
+
+def process_tree_cancel_command(pid: int) -> str:
+    """:func:`process_tree_kill_command` that reports whether it worked.
+
+    Prints ``killed`` only when ``kill`` signalled the tree or ``pid`` is
+    no longer alive afterwards, and ``unsignalled`` otherwise.
+    """
     return (
-        '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
-        '_clustrix_tree "$_c"; done; }; '
-        f"kill -TERM $(_clustrix_tree {int(pid)}) 2>/dev/null; true"
+        f"if {_process_tree_signal(pid)} 2>/dev/null || "
+        f"! kill -0 {int(pid)} 2>/dev/null; then echo killed; "
+        "else echo unsignalled; fi"
     )
 
 
+def _process_tree_signal(pid: int) -> str:
+    """``kill -TERM`` of ``pid``'s tree, in any POSIX shell.
+
+    No ``--`` before the pids: dash's ``kill`` refuses it ("Illegal number:
+    -") and signals nothing, and dash is ``/bin/sh`` -- the login shell
+    ``useradd`` gives an account -- on Debian and Ubuntu. What ``--`` guarded
+    against is a pid read as an option: every pid here is a positive
+    integer (``pgrep`` prints nothing else), and a non-positive one, which
+    ``kill`` takes as a process group, is refused.
+    """
+    pid = int(pid)
+    if pid <= 0:
+        raise ValueError(f"not a process id: {pid}")
+    return (
+        '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
+        '_clustrix_tree "$_c"; done; }; '
+        f"kill -TERM $(_clustrix_tree {pid})"
+    )
+
+
+#: Seconds without a new step before the build is reported as still running.
+_BUILD_HEARTBEAT_SECONDS = 60
+
+
 def _run_environment_build(
-    ssh_client, script_path: str, deadline: float, timeout: float
+    ssh_client,
+    script_path: str,
+    deadline: float,
+    timeout: float,
+    building: str = "the job's environment",
+    advice: str = "",
 ) -> Tuple[int, str]:
     """Run the build script on the host; its exit status and combined output.
+
+    Each step the script announces (:data:`_ENV_PHASE_SENTINEL`) is logged
+    at INFO with the time taken so far, and a build that has been on one
+    step for :data:`_BUILD_HEARTBEAT_SECONDS` is reported as still running.
 
     Args:
         ssh_client: The connection to the host.
         script_path: The build script, already on the host.
         deadline: ``time.monotonic()`` value the build must finish by.
         timeout: The ``venv_setup_timeout`` that deadline came from.
+        building: What is being built, for the log and the errors.
+        advice: What to try after a timeout, for this build.
 
     Raises:
-        ConnectionError: when the connection ends before the script reports
-            an exit status. That is not a failed build, and is not reported
-            as one.
-        TimeoutError: at the deadline. The build is stopped on the host
-            first, so it does not go on holding the environment's lock.
+        EnvironmentBuildConnectionLost: (a ``ConnectionError``) when the
+            connection ends before the script reports an exit status. That
+            is not a failed build, and is not reported as one.
+        EnvironmentBuildTimeout: (a ``TimeoutError``) at the deadline. The
+            build is stopped on the host first, so it does not go on holding
+            the environment's lock.
     """
     lost = (
         "The connection to the cluster ended while the job's Python "
@@ -2169,35 +2378,62 @@ def _run_environment_build(
         "connection, not of the build. Submit again; a build that finished "
         "is reused."
     )
+    started = time.monotonic()
     try:
         # The shell prints its pid and then becomes the build, so the pid is
         # the build's and the build can be stopped by it.
-        stdin, stdout, stderr = ssh_client.exec_command(
+        # bandit B601: the script path is shlex-quoted.
+        stdin, stdout, stderr = ssh_client.exec_command(  # nosec B601
             f"echo $$; exec bash {shlex.quote(script_path)} 2>&1"
         )
     except (paramiko.SSHException, EOFError, OSError) as exc:
-        raise ConnectionError(lost) from exc
+        raise EnvironmentBuildConnectionLost(lost) from exc
     channel = stdout.channel
     received = b""
+    reported = 0  # complete lines of output already looked at for steps
+    current = "starting"
+    last_news = started
 
     def build_output() -> str:
         """What the build printed, without the pid line in front of it."""
         return received.decode(errors="replace").partition("\n")[2]
 
+    def report_steps() -> None:
+        nonlocal reported, current, last_news
+        lines = build_output().split("\n")[:-1]  # the last may be partial
+        for line in lines[reported:]:
+            if line.startswith(_ENV_PHASE_SENTINEL + " "):
+                current = line[len(_ENV_PHASE_SENTINEL) + 1 :].strip()
+                last_news = time.monotonic()
+                logger.info(
+                    "Environment build (%.0fs): %s", last_news - started, current
+                )
+        reported = len(lines)
+
     while True:
         remaining = deadline - time.monotonic()
         data = None
         if remaining > 0:
-            channel.settimeout(remaining)
+            channel.settimeout(min(remaining, _BUILD_HEARTBEAT_SECONDS))
             try:
                 data = channel.recv(65536)
             except socket.timeout:
-                pass
+                if deadline - time.monotonic() > 0:
+                    now = time.monotonic()
+                    if now - last_news >= _BUILD_HEARTBEAT_SECONDS:
+                        logger.info(
+                            "Environment build (%.0fs): still %s",
+                            now - started,
+                            current,
+                        )
+                        last_news = now
+                    continue
         if data is None:
             pid = received.partition(b"\n")[0].strip()
             if pid.isdigit():
                 try:
-                    stopping = ssh_client.exec_command(
+                    # bandit B601: process_tree_kill_command takes an int pid.
+                    stopping = ssh_client.exec_command(  # nosec B601
                         process_tree_kill_command(int(pid)), timeout=30
                     )[1]
                     stopping.channel.recv_exit_status()
@@ -2209,23 +2445,33 @@ def _run_environment_build(
                         exc,
                     )
             channel.close()
-            last = "\n".join(build_output().splitlines()[-5:]) or "(nothing yet)"
-            raise TimeoutError(
-                "Building the job's Python environment on the cluster took "
-                f"longer than venv_setup_timeout ({timeout}s), so the build "
-                "was stopped and the job was not submitted. A first build "
-                "downloads a Python and every package; when the packages do "
-                "not install as one set they are installed one at a time, "
-                "which is slower still. Raise venv_setup_timeout, or build a "
-                "smaller environment with replicate_local_environment=False. "
+            last = (
+                "\n".join(build_output().splitlines()[-5:]).replace(
+                    _ENV_PHASE_SENTINEL + " ", "clustrix: "
+                )
+                or "(nothing yet)"
+            )
+            raise EnvironmentBuildTimeout(
+                f"Building {building} on the cluster took longer than "
+                f"venv_setup_timeout ({timeout}s), so the build was stopped "
+                f"while {current} and the job was not submitted. Nothing of "
+                "the unfinished build will be used: it was never marked "
+                "ready, and the next attempt recreates it. Packages that "
+                "finished downloading are kept in uv's cache under tools/ "
+                "in remote_work_dir and are not downloaded again; one that "
+                "was still downloading starts over, and the next build "
+                f"removes its partial copy. {advice}"
                 f"The build's last output:\n{last}"
             )
         if not data:
             break
         received += data
+        report_steps()
     status = channel.recv_exit_status()
     if status == -1:
-        raise ConnectionError(lost + f" The build's output so far:\n{build_output()}")
+        raise EnvironmentBuildConnectionLost(
+            lost + f" The build's output so far:\n{build_output()}"
+        )
     return status, build_output()
 
 
@@ -2238,11 +2484,73 @@ def _sentinel_values(output: str, sentinel: str) -> List[str]:
     ]
 
 
+def _wants_cpu_torch(
+    ssh_client, mirrored: Dict[str, str], config: Optional[ClusterConfig]
+) -> bool:
+    """Whether torch should come from :data:`TORCH_CPU_INDEX` on this host.
+
+    Only on an ``ssh`` host, where the environment is built on the machine
+    the job runs on, and only when that machine lists no NVIDIA GPU
+    (``nvidia-smi -L``; ``CUDA_VISIBLE_DEVICES`` is not consulted, since it
+    hides GPUs that are there). A SLURM environment is built on the login
+    node, which often has no GPU when the compute nodes do, so there torch
+    is installed as pinned; ``docs/source/troubleshooting.rst`` gives the
+    recipe for a cluster without GPUs.
+    """
+    if getattr(config, "cluster_type", None) != "ssh":
+        return False
+    if not any(name.lower() in _TORCH_FAMILY for name in mirrored):
+        return False
+    # bandit B601: GPU_PROBE_COMMAND is a constant; nothing in it comes from input.
+    _, stdout, _ = ssh_client.exec_command(GPU_PROBE_COMMAND)  # nosec B601
+    output = stdout.read().decode(errors="replace")
+    stdout.channel.recv_exit_status()
+    listing, _ = read_gpu_probe(output)
+    if usable_gpu_devices(listing, None):
+        return False
+    logger.info(
+        "%s lists no NVIDIA GPU, so torch is installed from the CPU-only "
+        "index (%s) rather than PyPI's CUDA build.",
+        getattr(config, "cluster_host", None) or "The host",
+        TORCH_CPU_INDEX,
+    )
+    return True
+
+
+def _build_description(
+    python_version: str, count: int, replicating: bool, config: Any
+) -> Tuple[str, str]:
+    """What an environment build installs, and what to try if it times out."""
+    if replicating:
+        building = (
+            f"the job's Python {python_version} environment: {count} packages, "
+            "the whole local environment (replicate_local_environment=True)"
+        )
+        advice = (
+            "Raise venv_setup_timeout to let it finish (a later job reuses "
+            "it), or set replicate_local_environment=False to install only "
+            "what this job imports. "
+        )
+    else:
+        building = (
+            f"the job's Python {python_version} environment: {count} packages, "
+            "the ones this job was found to import and their dependencies "
+            "(replicate_local_environment=False)"
+        )
+        advice = (
+            "Raise venv_setup_timeout to let it finish (a later job reuses "
+            "it), or leave a large package the job does not need out with "
+            "excluded_packages. "
+        )
+    return building, advice
+
+
 def setup_two_venv_environment(
     ssh_client,
     work_dir: str,
     requirements: Dict[str, str],
     config: Optional[ClusterConfig] = None,
+    cpu_torch: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Build the two environments a job runs through, on the remote host.
 
@@ -2273,19 +2581,34 @@ def setup_two_venv_environment(
         config = get_config()
 
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    env_root = _virtualenv_cache_root(
-        work_dir, _environment_key(python_version, requirements, config)
-    )
+    mirrored = _mirrored_requirements(requirements, config)
+    if cpu_torch is None:
+        cpu_torch = _wants_cpu_torch(ssh_client, mirrored, config)
+    env_root = _environment_root(work_dir, requirements, config, cpu_torch)
     script_path = f"{work_dir}/clustrix_env_setup.sh"
     _write_remote_file(
         ssh_client,
         script_path,
-        environment_build_script(work_dir, python_version, requirements, config),
+        environment_build_script(
+            work_dir, python_version, requirements, config, cpu_torch
+        ),
     )
 
+    replicating = bool(getattr(config, "replicate_local_environment", True))
+    building, advice = _build_description(
+        python_version, len(mirrored), replicating, config
+    )
+    logger.info(
+        "Preparing %s on %s. A first build downloads everything and can take "
+        "minutes; later jobs with the same packages reuse it.",
+        building,
+        getattr(config, "cluster_host", None) or "the cluster",
+    )
     timeout = config.venv_setup_timeout
     deadline = time.monotonic() + timeout
-    status, output = _run_environment_build(ssh_client, script_path, deadline, timeout)
+    status, output = _run_environment_build(
+        ssh_client, script_path, deadline, timeout, building, advice
+    )
     if status == _UV_NEEDED_EXIT_STATUS:
         wanted = _sentinel_values(output, _UV_NEEDED_SENTINEL)
         if wanted:
@@ -2301,15 +2624,16 @@ def setup_two_venv_environment(
             _write_remote_file(
                 ssh_client, target + ".upload", fetch_uv_archive(archive)
             )
-            stdin, stdout, stderr = ssh_client.exec_command(
+            # bandit B601: both paths are shlex-quoted.
+            stdin, stdout, stderr = ssh_client.exec_command(  # nosec B601
                 f"mv -f {shlex.quote(target + '.upload')} {shlex.quote(target)}"
             )
             stdout.channel.recv_exit_status()
             status, output = _run_environment_build(
-                ssh_client, script_path, deadline, timeout
+                ssh_client, script_path, deadline, timeout, building, advice
             )
     if status != 0:
-        raise RuntimeError(
+        raise EnvironmentBuildError(
             "Failed to setup two-venv environment. The build script "
             f"({script_path}) ended with:\n" + "\n".join(output.splitlines()[-25:])
         )
@@ -2382,7 +2706,7 @@ def refuse_uninstallable_imports(
         pin for pin in skipped if _canonical_package_name(pin.split("==")[0]) in wanted
     )
     if missing:
-        raise RuntimeError(
+        raise EnvironmentBuildError(
             f"This job imports {', '.join(missing)}, which could not be "
             "installed on the cluster. The job was not submitted. Use a "
             "version that can be installed there, or remove the import from "
@@ -2779,8 +3103,8 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "    # is not rebuilt in this environment.",
             "    with open('result_raw.pkl', 'rb') as f:",
             "        _payload_bytes = f.read()",
-            "    with open('result.pkl', 'wb') as f:",
-            "        f.write(_payload_bytes)",
+            "    # Moved, not copied: a copy kept the result on the cluster twice.",
+            "    os.replace('result_raw.pkl', 'result.pkl')",
             "    ",
             "    # Tag the result so the caller can tell it apart from anything",
             "    # else that may have been written into this directory. Loading a",
@@ -3194,7 +3518,8 @@ def local_gpu_devices() -> List[str]:
     """
     if not _GPU_LISTING:
         try:
-            listing = subprocess.run(
+            # bandit B603 B607: argv list, no shell; nvidia-smi with constant arguments.
+            listing = subprocess.run(  # nosec B603 B607
                 ["nvidia-smi", *GPU_LISTING_ARGUMENTS],
                 capture_output=True,
                 text=True,

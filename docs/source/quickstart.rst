@@ -111,7 +111,12 @@ Only the configuration changes.
 The host must be in your ``~/.ssh/known_hosts`` (it is, if you have logged in
 to it with ``ssh`` from this computer); otherwise the first call is refused
 with the host's fingerprint and instructions. The first job also builds a
-Python environment on the remote machine, which is reused afterwards.
+Python environment on the remote machine, which is reused afterwards. By
+default it mirrors every package installed here, which can take several
+minutes the first time (a 181-package environment with torch: 6 GB, about
+five minutes on a test cluster); ``logging.basicConfig(level=logging.INFO)``
+shows each step as it happens, and ``replicate_local_environment=False``
+installs only what the function imports.
 :doc:`tutorials/03_ssh_cluster` shows each of these.
 
 .. _quickstart-slurm:

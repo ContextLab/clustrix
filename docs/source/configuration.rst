@@ -755,10 +755,12 @@ Paths and the remote environment
        locally -- never the cache directory above it, and never the originals
        you packaged.
    * - ``venv_setup_timeout``
-     - ``300``
+     - ``1800``
      - Seconds allowed for building the remote environment. Exceeding it
        raises ``TimeoutError``. The first build on a host downloads uv and a
-       CPython as well as the packages; see :ref:`two-venv`.
+       CPython as well as the packages -- a full mirror with torch was 6 GB
+       and took 317 s on an idle test cluster -- and later jobs with the same
+       packages reuse it; see :ref:`two-venv`.
    * - ``replicate_local_environment``
      - ``True``
      - ``True``: mirror every installed ``name==version`` into the remote
@@ -847,9 +849,11 @@ Execution behaviour
    * - ``job_wait_timeout``
      - ``86400``
      - Seconds to keep polling before giving up on a scheduler job and raising
-       ``TimeoutError``. The job is deliberately **not** cancelled, and the
-       message names the remote directory so the result can still be collected
-       by hand. Set it to ``None`` to wait indefinitely. The default of 24
+       ``TimeoutError``. The job is deliberately **not** cancelled. The
+       message names the remote directory and, on ``ssh``/``slurm``, the job's
+       record key: ``clustrix.resume(KEY)`` collects the result once the job
+       has finished, and ``clustrix cancel KEY`` stops it. Set it to ``None``
+       to wait indefinitely. The default of 24
        hours is generous because a real queue wait legitimately runs into
        hours; a job that is held or stuck behind a queue that never clears
        would otherwise hang the caller with no way out but Ctrl-C.

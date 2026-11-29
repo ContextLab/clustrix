@@ -175,7 +175,7 @@ class QueuedForever(SchedulerManager):
         super().__init__(*args, **kwargs)
         self.cancelled = []
 
-    def submit_slurm_job(self, func_data, job_config):
+    def submit_slurm_job(self, func_data, job_config, record=None):
         job_id = f"job_{len(self.active_jobs) + 1}"
         self.active_jobs[job_id] = {"remote_dir": f"/scratch/jobs/{job_id}"}
         return job_id

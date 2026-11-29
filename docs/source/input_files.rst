@@ -302,10 +302,18 @@ Where it does not apply
 Outputs are not brought back
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Only the function's return value comes back. A file the job writes stays in
-the job's working directory on the cluster, which is removed after a
-successful job unless ``cleanup_on_success=False``. Return the data, or write
-to a path on the cluster that you choose and collect it yourself.
+Only the function's return value comes back. A job runs in its job
+directory, ``<remote_work_dir>/job_<time>_<id>``, so a relative path such as
+``checkpoint.pt`` is written there -- and that directory is removed after a
+successful job unless ``cleanup_on_success=False``. Before removing it,
+clustrix logs a warning naming the files the job wrote there. Return the
+data, set ``cleanup_on_success=False``, or write to an absolute path on the
+cluster that you choose and collect it yourself.
+
+What the function prints goes to ``slurm-<job id>.out`` (SLURM) or
+``job.out`` (ssh) in the same directory, and is removed with it. When the
+function raises, its exception carries the last 20 printed lines and the
+path of the whole output, which a failed job keeps.
 
 Nothing is deleted
 ~~~~~~~~~~~~~~~~~~

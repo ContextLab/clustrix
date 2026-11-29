@@ -3371,8 +3371,6 @@ UNRESOLVED_PROGRAM = "<program-not-a-literal>"
 #: that the name comes from somewhere that cannot be an OpenSSH client;
 #: adding one is where somebody has to look.
 RUNTIME_CHOSEN_PROGRAM_ALLOWLIST = {
-    # ``sys.executable`` -- this interpreter, running pip.
-    ("utils.py", "get_environment_info"),
     # ``sys.executable`` -- this interpreter again, started as a local
     # worker process for the chunks of a divided loop. It is handed a pipe
     # and no host.

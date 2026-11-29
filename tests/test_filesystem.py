@@ -956,3 +956,39 @@ class TestLocalAndRemoteAgree:
 
         for directory in (".", "data", "data/deep", "absent", "alpha.csv"):
             assert local.ls(directory) == remote.ls(directory), directory
+
+
+def test_a_remote_filesystem_does_not_look_up_this_hosts_name(tmp_path):
+    """socket.getfqdn() is a reverse-DNS query that takes ~30 s where it times
+    out (macOS off the network, some VPNs, GitHub's macOS runners), and it
+    ran for every ClusterFilesystem: half of macOS CI's 45 minutes. It only
+    matters when the remote work directory is also visible here."""
+    from clustrix import filesystem
+
+    filesystem._this_hosts_fqdn.cache_clear()
+    for i in range(3):
+        ClusterFilesystem(
+            ClusterConfig(
+                cluster_type="ssh",
+                cluster_host="login.example.invalid",
+                username="u",
+                remote_work_dir=str(tmp_path / "not-here" / str(i)),
+            )
+        )
+    info = filesystem._this_hosts_fqdn.cache_info()
+    print(info)
+    assert info.misses == 0 and info.hits == 0
+
+    # With the work directory visible here, the name is asked -- once.
+    for _ in range(3):
+        ClusterFilesystem(
+            ClusterConfig(
+                cluster_type="ssh",
+                cluster_host="login.example.invalid",
+                username="u",
+                remote_work_dir=str(tmp_path),
+            )
+        )
+    info = filesystem._this_hosts_fqdn.cache_info()
+    print(info)
+    assert info.misses == 1 and info.hits == 2

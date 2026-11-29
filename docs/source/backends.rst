@@ -177,7 +177,9 @@ type alone (``FAIL  RuntimeError``). A message from a remote host can name
 nodes or paths that no redaction rule can list, so the message is kept out.
 The full message is still reported, through two channels the committed
 output never contains. The terminal shows it, with the hosts and accounts
-the run knows of replaced. A private log file
+the run knows of replaced. When stderr is redirected rather than a
+terminal, it gets only the log file's path, so ``2>&1 | tee`` can't carry a
+message into a committed file. A private log file
 (``~/.clustrix/verify-logs/``, or ``--debug-log PATH``, created 0600) holds
 it unredacted, with the whole traceback. The last line of the run names that
 file.

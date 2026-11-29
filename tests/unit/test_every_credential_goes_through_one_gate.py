@@ -1108,6 +1108,12 @@ PROVENANCE_GOVERNED_READER_ALLOWLIST = {
     # it is read, and so cannot aim anything.
     ("ssh_host_key_policy", "config.py", ""),  # module scope
     ("hf_image", "config.py", ""),  # module scope
+    # Not readers: KEY_SETTINGS and NOT_KEY_SETTINGS name every field so
+    # the call key covers each that changes a job (#183). The key only
+    # digests the value read (job_records._key_settings, by name); it is
+    # never used to choose an image or a host key policy.
+    ("ssh_host_key_policy", "job_records.py", ""),  # module scope
+    ("hf_image", "job_records.py", ""),  # module scope
 }
 
 

@@ -286,7 +286,12 @@ class ClusterConfig:
     # is minutes, which turns an unreachable host into a hang rather than an
     # error.
     ssh_connect_timeout: int = 30
-    venv_setup_timeout: int = 300  # Timeout for venv setup in seconds (5 minutes)
+    # Seconds for building a job's environment on the cluster. A first full
+    # mirror of a 181-package environment with torch took 317 s on an idle
+    # test cluster with a fast link (6.1 GB downloaded) and timed out at the
+    # old 300 for every simulated user on a shared one. A build is done once
+    # per package set and reused, so the first one is allowed half an hour.
+    venv_setup_timeout: int = 1800
 
     # Enhanced Authentication Options
     use_env_password: bool = False  # Enable environment variable password
@@ -699,7 +704,8 @@ def _written_by_0_1(mapping: Mapping[str, Any]) -> bool:
 
 #: 0.1.1's ``remote_work_dir`` default: one directory in ``/tmp`` for every
 #: user of a login node, owned by whoever submitted first.
-_REMOTE_WORK_DIR_0_1_DEFAULT = "/tmp/clustrix"
+# bandit B108: the 0.1 default, kept only to recognise and replace it.
+_REMOTE_WORK_DIR_0_1_DEFAULT = "/tmp/clustrix"  # nosec B108
 
 
 def _without_0_1_defaults(content: Dict[str, Any], where: str) -> None:
@@ -1064,7 +1070,9 @@ def validate_cluster_type(cluster_type: str, source: str = "cluster_type") -> No
         return
 
     supported = ", ".join(SUPPORTED_CLUSTER_TYPES)
-    if cluster_type in REMOVED_CLUSTER_TYPES:
+    # A file can hold a list or a mapping here, and looking either up in a
+    # dict raised TypeError instead of this refusal (#126).
+    if isinstance(cluster_type, str) and cluster_type in REMOVED_CLUSTER_TYPES:
         issue = REMOVED_CLUSTER_TYPES[cluster_type]
         where = f" Support for it is tracked in issue #{issue}." if issue else ""
         raise ValueError(
@@ -2972,7 +2980,8 @@ def read_config_url(
         text = body.decode("utf-8")
         if urllib.parse.urlsplit(url).path.lower().endswith(".json"):
             return json.loads(text)
-        return yaml.load(text, Loader=_NoAliasesLoader)
+        # bandit B506: _NoAliasesLoader is a yaml.SafeLoader subclass.
+        return yaml.load(text, Loader=_NoAliasesLoader)  # nosec B506
     except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
         raise ValueError(f"{shown} is not a YAML or JSON document: {e}") from None
 
@@ -2992,7 +3001,7 @@ def _load_config_locked(
 
 def parse_config_file(path: Path) -> Any:
     """The parsed content of a YAML (``.yml``/``.yaml``) or JSON file."""
-    with open(path, "r") as f:
+    with open(path, "r", encoding="utf-8") as f:
         if path.suffix.lower() in [".yml", ".yaml"]:
             return yaml.safe_load(f)
         return json.load(f)
