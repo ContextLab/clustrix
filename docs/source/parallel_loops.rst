@@ -487,8 +487,10 @@ Mutation
 
    Modules, functions, classes and a function's cache
    (``functools.lru_cache``, ``functools.cache``) count as code, not data: a
-   cache fills in each worker and is not compared, which changes nothing a
-   cached function returns.
+   cache fills in each worker and is not compared. That changes nothing for
+   a cached function whose result the loop only reads; a mutable result the
+   loop changes (``table().append(x)``) is each worker's own, and the
+   divided loop's answer is wrong with no check to see it.
 
    A fingerprint is two digests: of the value's pickle and of its state --
    containers by their contents, arrays by their data, tensors by their data
@@ -597,6 +599,14 @@ What no check can see
 The checks cover the values the loop was handed. They do not cover state that
 lives anywhere else:
 
+* the value a module of your project had in the caller: a worker imports
+  it from its file, so ``model.DT = 0.01`` set before the call is not what
+  a helper reading ``model.DT`` sees there, and no check compares the two.
+  Pass such a setting as an argument,
+* a global reached through ``sys.modules[name]`` or a frame
+  (``inspect.currentframe()``, ``sys._getframe()``), and the part of a
+  library object its pickle leaves out (a ``logging.Logger`` travels as its
+  name, so ``LOG.setLevel(...)`` in the loop is not seen),
 * state the search above does not reach: a module of your project
   imported by a computed name (``import_module(name)``), the module
   globals, class attributes and caches of the standard library and of

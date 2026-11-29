@@ -49,11 +49,20 @@ Loop parallelisation
   closure variable (``global X``, ``nonlocal n``, ``STATE["n"] += 1``,
   ``next(COUNTER)``) refuses the loop before it runs.
 * **No check sees state the search does not reach**: a project module
-  imported by a computed name, the internals of the standard library and of
-  installed packages (their module globals, class attributes, caches and
-  random generators), a function's cache (``functools.lru_cache``, treated
-  as code), state held only by C code, a file, a database, a GPU's random
-  state. Side effects of that kind happen once per iteration, in an
+  imported by a computed name, a global reached through
+  ``sys.modules[name]`` or a frame (``inspect.currentframe()``), the
+  internals of the standard library and of installed packages (their module
+  globals, class attributes, caches and random generators), a function's
+  cache (``functools.lru_cache``, treated as code: a list a cached function
+  returns and the loop appends to is each worker's own), the part of a
+  library object its pickle leaves out (a ``logging.Logger`` travels as its
+  name, so ``LOG.setLevel(...)`` in the loop is not seen), state held only
+  by C code, a file, a database, a GPU's random state.
+* **A worker imports your project's modules from their files.** A value you
+  set on one before the call (``model.DT = 0.01``) is not what a helper
+  reading ``model.DT`` sees in a worker, and no check compares the two: the
+  divided loop computes with the value in the file. Pass such a setting as
+  an argument instead. Side effects of that kind happen once per iteration, in an
   unspecified order, and locally in a worker process rather than in the
   caller.
 * There are no SLURM job arrays. Each piece of a divided loop is a separate

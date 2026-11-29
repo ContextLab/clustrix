@@ -57,6 +57,105 @@ Moved here from `CLAUDE.md`, which keeps the rules and points at this section. E
 - GPUs locally: `loop_workers.gpu_pool`; on ssh: `job_config["cuda_visible_devices"]`. Device ids come from `nvidia-smi` narrowed by the caller's `CUDA_VISIBLE_DEVICES` (`utils.usable_gpu_devices`), so `gpu_device_groups` takes ids, not a count. With no `gpus`, `utils.one_gpu_per_worker` assigns devices in turn (shared when workers outnumber GPUs), logged at INFO; no `nvidia-smi` or `CUDA_VISIBLE_DEVICES=""` sets nothing; the listing is asked once per process (`utils._GPU_LISTING`). An undivided function, and `gpus=0`, are left alone.
 - On `ssh`/`slurm`, the code around the loop runs as its own job unless it only unpacks arguments or returns what was collected (`ParallelPlan.pre_is_cheap`/`post_is_cheap`). If that code changes files by a relative path (`ParallelPlan.pre_changes_files`, `_changes_files`), the function runs as one job with a warning: one shared directory was rejected because `auto_stage` links inputs into each job's own directory. Each piece times its loop (4th element of the body's result); `decorator._REMOTE_COST` keeps (work per iteration, overhead of the last divided run), warns when overhead is ≥10 s and >10× the work, and runs the next call as one job while the expected work is below that overhead. A result holding paths inside job directories (`executor_schedulers.JOB_PATH_PATTERN`, the whole string a one-line path of at most 4096 characters; one example logged, repr'd and cut to 200) is warned of when `cleanup_on_success`.
 
+### Loop division: design note (what a piece can reach)
+
+Written 2026-11-29 at 608ff75, after three adversarial reviews and the persona sweeps before them. A divided loop is correct only if no piece can reach state that the other pieces, or the caller, would have seen change. A piece's own locals and the values it was handed are checked directly. Everything below is about the other routes.
+
+**1. The silent wrong answers found, and their class.** The class is the route by which a piece reached state that no check saw. "Was" is the commit the finding was made against. Scripts (not in the repo) are under the session scratchpad: `personas/sweeps/` (persona), `advrev/` (review 1), `adv/` (review 2), `adv3/` (review 3).
+
+| # | Found in | Case | Class |
+|-|-|-|-|
+| 1 | persona, `s4_state` A | `rng = np.random.default_rng(42)` at module level, drawn from by a helper | G |
+| 2 | persona, `s4_state` B, `s2b` | the generator in an imported project module (`model.RNG`) | G |
+| 3 | persona, `s2b` | the generator as a helper's default argument | G |
+| 4 | persona, `s2b` | the generator inside a module-level object (`NET.run(a)`) | G |
+| 5 | persona | `model.RNG.normal()` written in the body | G |
+| 6 | persona (ML) | `[train_epoch(model, opt, X, y) for _ in range(E)]`, the helper changing its arguments | V |
+| 7 | persona (ML) | `torch.manual_seed` in a helper (caught only after the pieces ran) | G |
+| 8 | review 1 (1e24003), `advrev/ce` e1, e7 | `chain.from_iterable([gen(log)])`: listing ran the generator before the loop | L |
+| 9 | review 1 | a generator that raises after two items, the body appending to a caller's list | L |
+| 10 | review 1, `ce` e2 | `chain(range(2), LazyIterable())` | L |
+| 11 | review 1, `cb` b8, b13 | a `random.Random` subclass overriding `random()` (state in `__dict__`, not `getstate()`) | G |
+| 12 | review 1, `cb` b3 | a generator as a dict key | G |
+| 13 | review 1, `cb` b12 | a generator reached through `globals()["X"]` | N |
+| 14 | review 1, `cc` c2–c9 | a helper changing an argument whose pickle drops its state: `setattr`, `return o.step()`, `v = o.step()`, `o += 1`, an alias, `vars(o)[k]`, a helper's helper, `out.append(opt.step())` | V |
+| 15 | review 1, `ca3` a31, a33 | `with Ctx(get_acc()) as o: o.append(i)`, `o` a module global | S |
+| 16 | review 2 (91c0493), `adv/c1` | `zip(gen, range)`, `zip_longest`, `enumerate(zip(gen))`, `zip(*[gen, range])`, `chain(zip(gen))`, `zip(CustomIter())`: zip holds its sources in a tuple | L |
+| 17 | review 2, `adv/c9`, `c3` wp | a generator behind `weakref.ref`, `weakref.proxy`, `WeakValueDictionary` | G |
+| 18 | review 2, `adv/c3`, `c8` | a helper writing a module global: `STATE["n"] += 1`, `next(CNT)`, `global X; X += 1` | S |
+| 19 | review 2, `adv/c7` | a user `get()` that changes its object, whose `__reduce__` omits the state | V |
+| 20 | review 3 (2f6d46f), `adv3/r1` classattr, classmeth, otherreg; `r3` static | `type(self).n += 1`, `K.n += 1` in a staticmethod, `cls.items.append` in a classmethod, a class in another module | S |
+| 21 | review 3, `r1` nonlocal | `nonlocal n` in a helper's closure | S |
+| 22 | review 3, `r1` mutdefault, `r2` kwdefault | a mutable default, a keyword-only one too | S |
+| 23 | review 3, `r2` importmod, localimport | a module imported inside a helper (`import m`, `import_module("m")`), `m.counter += 1` | S |
+| 24 | review 3, `r2` queue, `r5` queue | a module-global `queue.Queue` read with `.get()` | U |
+| 25 | review 3, `r2` grad, grad_arg | `.grad` accumulated by `backward()` (torch does not pickle `.grad`) | V |
+| 26 | review 3, `r1` torchview, `r2` torch2np, torchview_arg | a torch view of a NumPy or torch collector (`from_numpy`, `.numpy()`, `.view`) | M |
+
+Not counted: `advrev/ca` a6 raised `NotPicklable` instead of falling back (loud, fixed in 6470b22); `advrev/ca2` a22 and `advrev/cb` b7 differ only because the harness runs the direct call and the divided one in one process on one global state; a pickling failure after some ssh pieces were submitted doubled side effects (fixed in 6470b22: every piece is pickled before any is sent).
+
+Classes: **L** listing ran a producer early; **G** a random generator reached through code; **V** a value the piece was handed (or reached) changed where the digest could not see it; **S** shared state reached through code (globals, class attributes, closures, defaults, imported modules); **N** state reached by a computed name; **U** state that cannot be read at all; **M** memory shared with a collector.
+
+**2. The mechanism for each class, and why it covers the class.**
+
+- **L — `__cx_lazy`, an allowlist.** Items are listed before dividing only when the iterable, and every source it will pull from (recursively: an iterator's referents, the tuple of iterators `zip` holds, `chain`'s held iterables and `from_iterable`'s elements), is a walker of a known type or a container of an exact built-in type. Listing changes behaviour only if pulling an item runs code; those types run none. Anything else — a generator, `map`, a file, any class with `__iter__`/`__next__`, a subclass — is refused because it is not on the list, so a new kind of iterator is refused without anyone having to think of it.
+- **G — global RNG comparison, static refusal of global-RNG calls (body and helpers), and the generator walk (`__cx_generators`).** A Python object can only be reached by a path of references from a name the code uses, or by a computed lookup (class N). The walk follows every kind of reference a path can take in project code — containers (keys too), attributes, slots, weak references, closures, defaults, bound methods, classes, and the globals and imports a project function's code names — and digests every `Random` (`getstate()` and instance `__dict__`), NumPy generator, bit generator, seed sequence and (torch loaded) `torch.Generator` it finds. The reachable-state digest (S) now also covers each generator as ordinary state. What a library's code reaches is not walked (route 15 below).
+- **V — the state digest around each piece, plus the round-trip check before dividing (`__cx_unkept`).** A change a piece makes to a value is either visible in that value's state digest after the piece, which falls back, or it is in state the digest does not read. The digest reads all Python-level state of project objects (containers, `__dict__`, slots, recursively; tensors' data and `.grad`; a torch Module by `state_dict()`). State the pickle does not carry would make a worker start from different state: the round-trip check compares each value's state with its pickled copy's and refuses on a difference. The argument stops at objects whose state the digest takes to be their pickle bytes — library and C objects. A change to what such a pickle omits is invisible, and the round trip cannot tell, because both sides are the same bytes (route 14, open).
+- **S — the reachable-state digest (`__cx_generators(..., shared)`), before and after each piece, plus `_global_changes` from source.** Python code reaches state outside its frame by exactly these routes: a global or builtin name, a closure cell, a default, an attribute of something it reaches (objects, classes, modules), an import, or a computed lookup. For every project function and class reached, transitively, the digest records the first five: named module globals, closure cells, `__defaults__`, `__kwdefaults__`, the function's `__dict__`, every project module it imports, and the class `__dict__` of every project class reached, including the class of every value reached. Any difference falls back. The sixth route is class N. Library code is not entered.
+- **N — static refusal.** `globals()`, `vars()`, `__dict__`, `eval`, `exec`, `__import__` and `getattr` with a non-literal name refuse the loop, in the body or in a helper. A function without source whose code names one has all its module's globals walked. This is a list of spellings, not an argument: `sys.modules[name]` and frames (`inspect.currentframe()`, `sys._getframe()`) are not on it (route 10, open).
+- **U — the digest is total.** Every entry the walk collects either digests or does not. One that does not (it cannot be pickled: a `Queue`, a lock, an open file, a `ContextVar`) refuses the loop before dividing, naming the entry and its type. Collectors are the only exception.
+- **M — memory ranges before dividing (`__cx_memory`, `__cx_aliases`).** Two objects can share memory only if their buffers overlap in this process. The byte range of every NumPy array (`byte_bounds`) and torch tensor (`untyped_storage()` pointer and size) a collector reaches is compared with every one a reader reaches, which covers views and the NumPy–torch bridges whichever side made them. Buffers of other libraries (CuPy, JAX, `mmap`) are not compared.
+
+**3. Every route by which a piece reaches state that is neither its own locals nor the values it was handed.**
+
+| # | Route | Covered by | Status |
+|-|-|-|-|
+| 1 | values the body names (arguments, outer locals, the function's own globals, which are shipped by value) | state digest before/after; round-trip check | covered, except route 14 |
+| 2 | the loop's items and what produces them | `__cx_lazy` allowlist; items in the digest | covered |
+| 3 | the global RNGs (`random`, NumPy legacy, torch CPU) | compared around each piece; static refusal | covered; CUDA generators are not read (named) |
+| 4 | module globals a helper names | reachable-state digest; `_global_changes` | covered within the piece; see route 9 |
+| 5 | closure cells, `__defaults__`, `__kwdefaults__`, a function's `__dict__` | reachable-state digest | covered |
+| 6 | project class attributes (classes reached, the class of each value reached) | reachable-state digest | covered |
+| 7 | project modules a helper imports (`import m`, `from m import`, `import_module("lit")`) | reachable-state digest | covered |
+| 8 | random generators anywhere on those paths, weak references included | generator walk; digest | covered |
+| 9 | the value an importable project module had in the caller (`model.DT = 0.01` before the call) | nothing: a worker imports the module from its file, and the digest compares a piece only with itself | **open** — wrong answer in `personas/sweeps/s4_state.py` C; named |
+| 10 | a global or module reached by computed name | `globals()`, `vars`, `getattr(x, var)`, `eval`, `exec`, `__import__` refused; `import_module(var)` named | **open** for `sys.modules[name]` and frames (`inspect.currentframe()`, `sys._getframe()`) — wrong answers in `adv3/p1.py` sysmodules, `adv3/p2.py` frame; named |
+| 11 | state that cannot be pickled (queues, locks, files, `ContextVar`, thread-locals) | refusal naming it | covered |
+| 12 | memory a reader shares with a collector | memory ranges (NumPy, torch) | covered for NumPy and torch; other buffer libraries named |
+| 13 | `.grad` | in the tensor digest | covered |
+| 14 | the part of a library or C object its pickle omits | nothing: such an object's state is read as its pickle | **open** — `adv3/p1.py` library_object (`logging.Logger.setLevel`); named |
+| 15 | internals of the standard library and installed packages (their module globals, class attributes, caches, generators) | not entered | named |
+| 16 | a function cache (`functools.lru_cache`, `cache`) | counted as code, not compared | **open** when the loop changes a mutable cached result — `adv3/p1.py` lru_mutable, `adv3/p2.py` lru_method; named |
+| 17 | process-wide settings (`np.seterr`, `decimal` context, cwd, warnings filters, logging configuration, `torch.set_default_dtype`) | nothing | named (`s4_state` F shows `np.seterr`); a store to `os.environ` or `builtins` in the body is refused from source |
+| 18 | files, databases, sockets, services | nothing | named; side effects happen once per iteration in unspecified order |
+| 19 | GPU state and GPU random generators | nothing | named |
+| 20 | set iteration order, `hash(str)`, `sys.argv` | nothing | named |
+| 21 | `secrets`, `os.urandom`, `uuid4`, `SystemRandom`, clocks | not checked; dividing does not change their distribution | stated in `parallel_loops.rst` |
+
+The probes `adv3/p1.py` and `adv3/p2.py` were written for this note and are not from a review. Routes 9, 10, 14 and 16 give silent wrong answers today. They are named in "What no check sees" (`CLAUDE.md`, `limitations.rst`, `parallel_loops.rst`) rather than fixed, because the direction is to plan before the next fix. One mechanism would cover route 9 and part of 16: compare, in each worker before its piece, the digest of the reachable state with the caller's digest of the same entries.
+
+**4. What the checks cost** (`scratchpad/overhead.py`, 608ff75, 4 local workers on the development Mac, best of 3):
+
+| Loop | Sequential | Divided | Round-trip check (caller, once) | Digest of what the body reads (each worker, twice per piece) |
+|-|-|-|-|-|
+| 24 iterations, each sorting two 1M-element slices of a 200 MB array | 1.714 s | 1.641 s | 0.186 s | 0.166 s |
+| torch MLP (512–2048–512) over 16 batches of 4096 × 512 | 0.167 s | 0.407 s | 0.010 s | 0.007 s |
+
+The digest costs about 0.8 ms per MB of array, twice per piece, in parallel across workers. Before 608ff75 that time was counted as the loop's own work, and a tiny loop measured as worth dividing again.
+
+**Replay at 608ff75** (`scratchpad/replay.sh`; outputs in `scratchpad/replay/`). Every script in `advrev/` (7 modules), `adv/` (`c1`, `c6`, `c6b`, `c7`, `c4` and the runners `run2`, `run3`, `run8`, `run9`, `run10`) and `adv3/` (`r1`–`r10`, 102 cases) gives no wrong answer. Three lines are flagged by their harness and are not wrong answers:
+- `adv/c1` "zip(gen fail)": both calls raise `ValueError('gen fail')` with the same lists; the divided tuple has an extra `__notes__` slot.
+- `adv/c1` "chain.from_iterable([(gen,)])": only the generator's address in its repr differs.
+- `advrev/cb` b7: the loop fell back, and the two runs share NumPy's global state in one process.
+
+The same replay against the reviewed commits shows the findings the scripts encode (`scratchpad/replay_base_<commit>/`):
+- 1e24003: rows 8, 11–15, 17–26. Zip was not yet listed then, so row 16 does not appear. The scripts' versions of rows 9 and 10 do not differ there; the review gave those two in prose.
+- 91c0493: rows 15–26.
+- 2f6d46f: the 16 DIFF lines of rows 20–26. In `personas/sweeps`, `s2_rng`, `s2b_rng_hidden`, `s4_state` and `s4b_state` are identical except:
+- `s4_state` C: route 9, open.
+- `s4_state`/`s4b_state` F: `np.seterr`, route 17.
+- `s4b_state` I: undivided (a `global` statement); it differs because the harness's counter carries over between runs.
+
 ### Environment build (`utils.py`)
 
 - `utils.environment_build_script` emits one bash script: it downloads uv (`UV_VERSION`, SHA-256 checked against `UV_ARCHIVES`) into `<remote_work_dir>/tools/`, has uv download a managed CPython of the caller's minor version (`UV_PYTHON_PREFERENCE=only-managed`, `UV_NO_CONFIG=1`, cache and Pythons under `tools/`), and builds `venv1_serialization` and `venv2_execution` under `<remote_work_dir>/envs/<key>/`, behind `.lock`, marked `.clustrix_ready` last.
