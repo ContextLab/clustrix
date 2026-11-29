@@ -189,7 +189,9 @@ A record holds the key that authenticates the job's result, so:
 * it is created with mode ``0600``;
 * a record is used only if it is a regular file owned by you with no group
   or other permissions, not a symlink, in a directory owned by you that
-  nobody else can write to, and names the configured target. Anything else
+  nobody else can write to, and names the configured target; the file
+  opened must be the one those checks were made on (same device and inode),
+  so a file swapped in between is refused. Anything else
   is reported and ignored -- the call then runs as if there were no record;
 * what a record names is acted on, so it must be what clustrix writes: on
   ssh/slurm a job directory clustrix made in ``remote_work_dir``; on
@@ -207,15 +209,16 @@ A record holds the key that authenticates the job's result, so:
 The record also names the host, user, job id and remote directory of the
 job.
 
-**On Windows** the mode and ownership checks above are not made, by the same
-rule clustrix applies to its configuration and credential files
-(:doc:`limitations`): NTFS decides access with ACLs, which a file's mode does
-not show, and clustrix sets no ACL. A record and ``.secret`` therefore inherit
-the ACL of ``%USERPROFILE%\.clustrix\jobs``. What is still checked there: the
-jobs directory is a directory, and a record or ``.secret`` is a regular file,
-not a symlink, as ``os.lstat`` sees it (Windows has no ``O_NOFOLLOW``, so a
-symlink swapped in between that check and the open is followed). Restrict the
-directory as :doc:`limitations` describes if other accounts can reach it.
+**On Windows no job record is written or read.** Access there is decided by
+ACLs, which a file's mode and owner do not show and clustrix does not read, so
+clustrix cannot verify that a record is yours alone -- and a record someone
+else could plant or swap would hand over the key a forged result is accepted
+with. A remote call still runs and returns its result, but it cannot be taken
+back after the client dies, ``reuse_results=True`` reuses nothing, and
+``clustrix.resume``, ``clustrix.jobs``, ``clustrix.status`` and
+``clustrix.cancel`` (and their commands) find no record. Where one is asked
+for, clustrix says once: "job records are not kept on Windows: clustrix cannot
+verify a file there is yours alone".
 
 What is not covered
 -------------------

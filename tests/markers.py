@@ -18,10 +18,10 @@ needs_permission_denial = pytest.mark.skipif(
 # exist there before Python 3.13, and ``os.chmod`` only toggles the read-only
 # attribute. So on Windows there is no mode for these tests to assert, because
 # clustrix genuinely does not (and with only stdlib cannot) restrict who may
-# read a saved config file or a job record, nor see who owns one. That gap is
-# documented for users in docs/source/limitations.rst and
-# docs/source/resuming_jobs.rst -- it is a real Windows caveat, not a test
-# inconvenience.
+# read a saved config file. That gap is documented for users in
+# docs/source/limitations.rst -- it is a real Windows caveat, not a test
+# inconvenience. (Job records, which it could not protect, are not kept on
+# Windows at all: job_records.records_refused_on.)
 _POSIX_MODE_REASON = (
     "File permission bits are a POSIX property; on Windows readability is "
     "governed by NTFS ACLs and chmod only toggles the read-only attribute, so "

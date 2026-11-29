@@ -360,9 +360,6 @@ On Linux and macOS, files that can hold credentials are created with mode
   ``clustrix.config.save_config`` (with ``include_secrets=True`` this file
   contains plaintext credentials);
 * ``~/.clustrix/.env``, the credential template and store;
-* the job records in ``~/.clustrix/jobs/``, each holding the key that
-  authenticates its job's result, and the ``.secret`` call keys are made
-  with (:doc:`resuming_jobs`);
 * the SSH keys and ``~/.ssh/config`` entries clustrix generates.
 
 **On Windows none of these files are restricted.** POSIX permission bits are a
@@ -391,6 +388,10 @@ What to do about it on Windows:
   order <configuration>`. When you move it, authorise the host by setting
   ``SSH_HOST`` in the credential file; handing the same hostname back through
   ``configure`` or ``load_config`` does not lift the refusal.
+* Job records (:doc:`resuming_jobs`) are not kept on Windows at all: a record
+  holds the key a result is verified with, so clustrix keeps none where it
+  cannot verify a file is yours alone. Calls run and return as usual; they
+  cannot be resumed, reused or looked up by key.
 * Treat a saved clustrix config on Windows as you would any other unprotected
   file: do not put it on a shared drive, and do not commit it.
 

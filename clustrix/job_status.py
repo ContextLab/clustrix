@@ -28,6 +28,7 @@ from .job_records import (
     SUBMITTED,
     JobRecord,
     list_records,
+    records_refused,
     target_name,
     target_of,
 )
@@ -200,7 +201,8 @@ def status_under(key: str, config) -> Dict[str, Any]:
     reason in ``note``; nothing raises but an unknown key.
 
     Raises:
-        LookupError: no record has ``key`` as its call or group key.
+        LookupError: no record has ``key`` as its call or group key (on
+            Windows none is kept: ``job_records.records_refused_on``).
     """
     single, pieces = _recorded_under(key)
     with _Checker(config) as checker:
@@ -238,8 +240,12 @@ def _recorded_under(key: str):
 
     Raises:
         LookupError: no record has ``key`` as its call or group key, or a
-            short ``key`` begins more than one.
+            short ``key`` begins more than one, or records are not kept on
+            this platform (``job_records.records_refused``).
     """
+    refused = records_refused()
+    if refused:
+        raise LookupError(f"No job record {key}: {refused}.")
     listed = list_records()
     if len(key) >= SHORTEST_KEY:
         starting = {
@@ -287,7 +293,8 @@ def cancel_under(key: str, config) -> List[Dict[str, Any]]:
     and why. An unreachable host is an outcome, not an exception.
 
     Raises:
-        LookupError: no record has ``key`` as its call or group key.
+        LookupError: no record has ``key`` as its call or group key (on
+            Windows none is kept: ``job_records.records_refused_on``).
         ValueError: a record is for another target than ``config``. Nothing
             is cancelled and the record's host is not connected to.
     """

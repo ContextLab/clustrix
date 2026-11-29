@@ -22,6 +22,13 @@ from clustrix import job_records
 from clustrix.config import ClusterConfig
 from tests.markers import requires_posix_modes
 
+#: For a test of what a job record does: none is kept on Windows, where
+#: test_on_windows_no_record_is_written_or_read says what happens instead.
+requires_job_records = pytest.mark.skipif(
+    bool(job_records.records_refused_on(os.name)),
+    reason=job_records.NO_RECORDS_ON_WINDOWS,
+)
+
 SCRIPT = textwrap.dedent("""
     import sys
     import numpy as np
@@ -66,6 +73,7 @@ def _key_in_new_process(tmp_path: Path, seed: str, n: int = 3, offset: int = 2):
     return out.stdout.strip().splitlines()[-1]
 
 
+@requires_job_records
 def test_same_call_same_key_in_different_processes(tmp_path):
     keys = {_key_in_new_process(tmp_path, seed) for seed in ("0", "1", "12345")}
     print("keys from three processes:", keys)
@@ -74,6 +82,7 @@ def test_same_call_same_key_in_different_processes(tmp_path):
     assert len(key) == 64
 
 
+@requires_job_records
 def test_changed_argument_or_code_gives_a_new_key(tmp_path):
     base = _key_in_new_process(tmp_path, "1")
     other_arg = _key_in_new_process(tmp_path, "1", n=4)
@@ -99,6 +108,7 @@ def _plain(x):
     return x + 1
 
 
+@requires_job_records
 def test_code_target_resources_and_inputs_all_change_the_key(tmp_path):
     def edited(x):
         return x + 2
@@ -130,6 +140,7 @@ def _record_on_disk(key, config):
 SLURM = dict(cluster_type="slurm", cluster_host="h", username="u")
 
 
+@requires_job_records
 @requires_posix_modes
 def test_record_and_secret_are_0600_in_a_0700_directory():
     config = ClusterConfig(**SLURM)
@@ -145,6 +156,7 @@ def test_record_and_secret_are_0600_in_a_0700_directory():
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+@requires_job_records
 def test_record_holds_what_resume_needs():
     # conftest points CLUSTRIX_CONFIG_DIR at $HOME/.clustrix, the default.
     config = ClusterConfig(**SLURM)
@@ -158,10 +170,6 @@ def test_record_holds_what_resume_needs():
     record.submitted("4242")
     data = json.loads(path.read_text())
     print(json.dumps({k: v for k, v in data.items() if k != "result_key"}))
-    # What every platform guarantees: a regular file, written whole, that
-    # passes the checks this platform can make (on Windows, what it is).
-    assert stat.S_ISREG(os.lstat(path).st_mode)
-    assert not job_records._not_private(os.lstat(path), False, job_records.POSIX_MODES)
     assert data["backend"] == "slurm"
     assert data["target"]["cluster_host"] == "h"
     assert data["job_id"] == "4242"
@@ -177,6 +185,7 @@ def test_record_holds_what_resume_needs():
         job_records.record_path("../../etc/passwd")
 
 
+@requires_job_records
 def test_a_record_for_another_target_or_key_is_refused():
     config = ClusterConfig(**SLURM)
     key = _key(_plain)
@@ -196,6 +205,7 @@ def test_a_record_for_another_target_or_key_is_refused():
     assert job_records.JobRecord.load(key, config) is None
 
 
+@requires_job_records
 @requires_posix_modes
 def test_a_record_others_could_have_written_is_refused():
     config = ClusterConfig(**SLURM)
@@ -213,9 +223,8 @@ def test_a_record_others_could_have_written_is_refused():
     assert job_records.JobRecord.load(key, config) is not None
 
 
+@requires_job_records
 def test_a_symlink_or_directory_in_a_record_s_place_is_not_followed(tmp_path):
-    """On every platform: on Windows, which has no ``O_NOFOLLOW``, it is
-    refused as ``os.lstat`` sees it."""
     config = ClusterConfig(**SLURM)
     key = _key(_plain)
     path = _record_on_disk(key, config)
@@ -239,32 +248,25 @@ def test_a_symlink_or_directory_in_a_record_s_place_is_not_followed(tmp_path):
         _key(_plain)
 
 
-def test_without_posix_modes_only_what_a_file_is_is_checked(tmp_path):
-    """The Windows branch of the one platform decision, run here for real.
-
-    Windows has no owner or mode to check (``POSIX_MODES``), so a file
-    whose bits would be refused on POSIX passes; a symlink, or a directory
-    where a file belongs (and the reverse), is refused all the same."""
-    loose = tmp_path / "loose"
-    loose.write_text("x")
-    loose.chmod(0o646)
-    folder = tmp_path / "folder"
-    folder.mkdir()
-    folder.chmod(0o777)
-    link = tmp_path / "link"
-    link.symlink_to(loose)
-    check = job_records._not_private
-    assert check(os.lstat(loose), False, False) == ""
-    assert check(os.lstat(folder), True, False) == ""
-    assert check(os.lstat(link), False, False) == "must be a regular file"
-    assert check(os.lstat(folder), False, False) == "must be a regular file"
-    assert check(os.lstat(loose), True, False) == "must be a directory"
-    folder.chmod(0o700)
+@requires_job_records
+def test_a_record_swapped_in_after_its_checks_is_refused():
+    """The checks are made on an ``os.lstat``; the file then opened must be
+    that same file, by ``(st_dev, st_ino)``, or it is not read."""
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    path = _record_on_disk(key, config)
+    seen = os.lstat(path)
+    assert json.loads(job_records._read_if_unchanged(path, seen))["key"] == key
+    # Another file of the same kind, owner and mode put in its place.
+    job_records.write_text_securely(path, path.read_text())
+    assert not job_records._not_private(os.lstat(path), False)
+    with pytest.raises(PermissionError, match="replaced while it was being opened"):
+        job_records._read_if_unchanged(path, seen)
+    assert job_records.JobRecord.load(key, config) is not None  # checked afresh
 
 
 @requires_posix_modes
-def test_with_posix_modes_owner_and_bits_are_checked_too(tmp_path):
-    """The POSIX branch of the same decision, on the same kinds of file."""
+def test_a_records_file_and_directory_are_checked_for_owner_and_bits(tmp_path):
     loose = tmp_path / "loose"
     loose.write_text("x")
     folder = tmp_path / "folder"
@@ -274,21 +276,60 @@ def test_with_posix_modes_owner_and_bits_are_checked_too(tmp_path):
     check = job_records._not_private
     for mode in (0o640, 0o604, 0o610):
         loose.chmod(mode)
-        assert "owned by you with mode 0600" in check(os.lstat(loose), False, True)
+        assert "owned by you with mode 0600" in check(os.lstat(loose), False)
     loose.chmod(0o600)
-    assert check(os.lstat(loose), False, True) == ""
+    assert check(os.lstat(loose), False) == ""
     for mode in (0o770, 0o702):
         folder.chmod(mode)
-        assert "nobody else can write to" in check(os.lstat(folder), True, True)
+        assert "nobody else can write to" in check(os.lstat(folder), True)
     folder.chmod(0o750)
-    assert check(os.lstat(folder), True, True) == ""
-    assert check(os.lstat(link), False, True) != ""
-    assert check(os.lstat(folder), False, True) != ""
+    assert check(os.lstat(folder), True) == ""
+    assert check(os.lstat(link), False) != ""
+    assert check(os.lstat(folder), False) != ""
+    assert check(os.lstat(loose), True) != ""
     # Owned by someone else: the superuser's root directory.
     if os.getuid() != 0:
-        assert "owned by you" in check(os.lstat("/"), True, True)
+        assert "owned by you" in check(os.lstat("/"), True)
 
 
+@pytest.mark.parametrize(
+    "os_name, refused",
+    [("nt", job_records.NO_RECORDS_ON_WINDOWS), ("posix", "")],
+)
+def test_records_are_refused_on_windows_and_kept_on_posix(os_name, refused):
+    """The one platform decision, each branch run here by its ``os.name``."""
+    assert job_records.records_refused_on(os_name) == refused
+
+
+@pytest.mark.skipif(
+    os.name != "nt", reason="Windows only: on POSIX records are kept and used"
+)
+def test_on_windows_no_record_is_written_or_read(caplog, monkeypatch):
+    """What the refusal means where it applies, through every way in."""
+    import logging
+
+    import clustrix
+    from clustrix import job_status
+
+    reason = job_records.NO_RECORDS_ON_WINDOWS
+    monkeypatch.setattr(job_records, "_refusal_logged", False)
+    config = ClusterConfig(**SLURM)
+    assert not job_records.records_are_trusted(config)
+    with pytest.raises(job_records.Unkeyable, match=reason):
+        _key(_plain)
+    assert job_records.group_key(config, _plain, {}, [[1]]) is None
+    assert job_records.JobRecord.load("0" * 64, config) is None
+    with caplog.at_level(logging.WARNING, logger="clustrix.job_records"):
+        assert job_records.list_records() == []
+        assert clustrix.jobs() == []
+        for ask in (job_status.status, job_status.cancel, clustrix.resume):
+            with pytest.raises(LookupError, match=reason):
+                ask("0" * 64)
+    assert [r.getMessage() for r in caplog.records].count(reason) == 1
+    assert not job_records.records_dir().exists()
+
+
+@requires_job_records
 def test_no_records_in_a_redirected_config_dir(tmp_path, monkeypatch):
     config = ClusterConfig(**SLURM)
     key = _key(_plain)
@@ -340,6 +381,7 @@ def test_an_object_that_cannot_be_described_is_reported_as_unkeyable():
         job_records.canonical_digest(threading.Lock())
 
 
+@requires_job_records
 def test_jobs_lists_records_without_their_hmac_keys():
     import clustrix
 
@@ -354,6 +396,7 @@ def test_jobs_lists_records_without_their_hmac_keys():
     assert "k" * 64 not in json.dumps(listed)
 
 
+@requires_job_records
 def test_resume_refuses_what_it_cannot_take_back():
     import clustrix
     from clustrix.config import configure
@@ -373,6 +416,7 @@ def test_resume_refuses_what_it_cannot_take_back():
         clustrix.resume(key)
 
 
+@requires_job_records
 def test_identical_pieces_of_one_loop_have_different_keys():
     # A loop whose chunks are identical: [5, 5] and [5, 5].
     def body(env, chunk):
@@ -394,6 +438,7 @@ def test_identical_pieces_of_one_loop_have_different_keys():
     assert _key(_plain) != piece_key(0)
 
 
+@requires_job_records
 def test_a_job_this_call_already_holds_is_not_adopted_twice():
     from clustrix.executor_core import ClusterExecutor
 
@@ -411,6 +456,7 @@ def test_a_job_this_call_already_holds_is_not_adopted_twice():
 # -- live status (clustrix.status / jobs(live=True)) ------------------------
 
 
+@requires_job_records
 def test_status_of_a_record_for_another_target_is_not_checked():
     import clustrix
     from clustrix.config import configure
@@ -434,6 +480,7 @@ def test_status_of_a_record_for_another_target_is_not_checked():
     assert listed["note"] == found["note"]
 
 
+@requires_job_records
 def test_status_on_an_unreachable_host_is_unknown_with_the_reason():
     import socket
 
@@ -463,6 +510,7 @@ def test_status_on_an_unreachable_host_is_unknown_with_the_reason():
     assert "k" * 64 not in json.dumps(found)
 
 
+@requires_job_records
 def test_status_of_an_ended_or_unknown_record():
     import clustrix
 
@@ -484,6 +532,7 @@ def test_status_of_an_ended_or_unknown_record():
         clustrix.status("e" * 64)
 
 
+@requires_job_records
 def test_status_of_a_divided_loop_counts_its_pieces():
     import clustrix
     from clustrix.config import configure
@@ -515,6 +564,7 @@ def test_status_of_a_divided_loop_counts_its_pieces():
     assert found["live"] == "cancelled"
 
 
+@requires_job_records
 def test_cli_jobs_and_status_print_no_result_key():
     from click.testing import CliRunner
 
@@ -563,6 +613,7 @@ def test_a_job_line_escapes_what_the_backend_and_the_record_supplied():
 # -- cancel (clustrix.cancel / clustrix cancel KEY) ---------------------------
 
 
+@requires_job_records
 def test_cancel_refuses_a_record_for_another_target_without_connecting():
     import clustrix
     from clustrix.config import configure
@@ -580,6 +631,7 @@ def test_cancel_refuses_a_record_for_another_target_without_connecting():
     assert listed["state"] == "submitted"
 
 
+@requires_job_records
 def test_cancel_on_an_unreachable_host_says_so_and_changes_nothing():
     import socket
 
@@ -606,6 +658,7 @@ def test_cancel_on_an_unreachable_host_says_so_and_changes_nothing():
     assert clustrix.jobs()[0]["state"] == "submitted"
 
 
+@requires_job_records
 def test_cancel_leaves_an_ended_or_unsubmitted_record_alone():
     import clustrix
     from clustrix.config import configure
@@ -625,6 +678,7 @@ def test_cancel_leaves_an_ended_or_unsubmitted_record_alone():
         clustrix.cancel("e" * 64)
 
 
+@requires_job_records
 def test_a_key_may_be_given_by_its_first_characters():
     import clustrix
     from clustrix.config import configure
@@ -642,6 +696,7 @@ def test_a_key_may_be_given_by_its_first_characters():
             clustrix.status(common)
 
 
+@requires_job_records
 def test_cli_cancel_exits_non_zero_when_nothing_was_cancelled():
     from click.testing import CliRunner
 
@@ -663,6 +718,7 @@ def test_cli_cancel_exits_non_zero_when_nothing_was_cancelled():
 HF = dict(cluster_type="huggingface", hf_namespace="lab-a", hf_username="u")
 
 
+@requires_job_records
 def test_a_huggingface_record_names_its_namespace_and_is_kept_to_it():
     """The namespace is HF's "host": in the key, the target, the CLI line.
 
@@ -730,6 +786,7 @@ GOOD_STAGED = {
         ),
     ],
 )
+@requires_job_records
 def test_a_tampered_huggingface_record_is_refused(field, job_id, staged, caplog):
     """A record's job id and staged payload are acted on -- asked about,
     cancelled, deleted from a repo the token can write -- so a record that
@@ -829,6 +886,7 @@ CHANGED_SETTINGS = {
 }
 
 
+@requires_job_records
 @pytest.mark.parametrize("name", sorted(CHANGED_SETTINGS))
 def test_each_setting_in_the_key_changes_it(name):
     backend = (
@@ -860,6 +918,7 @@ def test_each_setting_in_the_key_changes_it(name):
     assert before != after
 
 
+@requires_job_records
 def test_resources_that_cannot_change_the_result_are_not_in_the_key():
     def key(**job_config):
         return job_records.call_key(
@@ -877,6 +936,7 @@ def test_resources_that_cannot_change_the_result_are_not_in_the_key():
     assert key(cores=2, memory="1GB", time="01:00:00", gpus=2) != base
 
 
+@requires_job_records
 def test_a_secret_enters_the_key_only_as_a_keyed_digest():
     """The key is shown (``clustrix.jobs()``); a secret hashed into it
     plainly could be guessed from it. Keyed with this machine's records
@@ -933,6 +993,7 @@ PROJECT_SCRIPT = textwrap.dedent("""
     """)
 
 
+@requires_job_records
 def test_project_code_a_function_reaches_through_modules_is_in_the_key(tmp_path):
     """``g`` calls ``mod1.helper()``, which calls ``mod2.f()``.
 
@@ -1057,6 +1118,7 @@ def test_a_tree_too_linked_to_fingerprint_is_unkeyable(tmp_path):
     print(e.value)
 
 
+@requires_job_records
 def test_the_call_key_is_keyed_with_this_machine_s_secret():
     """A key is an HMAC under ``.secret``: with another secret (another
     machine) the same call has another key, so whoever reads a key cannot
@@ -1074,6 +1136,7 @@ def test_the_call_key_is_keyed_with_this_machine_s_secret():
     assert job_records.group_key(config, _plain, {}, [[1]]) != group
 
 
+@requires_job_records
 def test_a_job_is_taken_over_only_from_a_client_that_is_gone():
     """Real processes: one alive, one ended, this one; and another host."""
     import socket

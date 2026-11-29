@@ -694,6 +694,8 @@ def _submit_or_adopt(
     # is taken back rather than run again. ssh, slurm and HuggingFace Jobs.
     record = None
     job_id = None
+    if job_config.get("reuse_results"):
+        job_records.records_refused()  # says once why nothing is reused here
     if _keeps_records(executor):
         try:
             key: Optional[str] = job_records.call_key(
@@ -782,12 +784,16 @@ def resume(key: str) -> Any:
 
     Raises:
         LookupError: no record for ``key`` that may be used with the
-            current configuration on this machine.
+            current configuration on this machine; on Windows always
+            (``job_records.records_refused_on``).
         ValueError: the record's result was already delivered, or the job
             was never submitted, failed or was cancelled.
         RuntimeError: the job failed or its directory is gone from the
             cluster: call the function again to run it.
     """
+    refused = job_records.records_refused()
+    if refused:
+        raise LookupError(f"No job record {key}: {refused}.")
     config = get_config()
     record = job_records.JobRecord.load(key, config)
     if record is None:

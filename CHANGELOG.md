@@ -239,7 +239,10 @@ Remote jobs:
   divided loop). They ask the scheduler without waiting, and never download a
   result or show its key. `clustrix.cancel(key)` / `clustrix cancel KEY`
   stop a recorded job or every piece of a loop. Keys may be given by their
-  first 8+ characters.
+  first 8+ characters. Not on Windows: no record is written or read there
+  (clustrix cannot verify a file is the user's alone), so calls run and
+  return but cannot be resumed, reused or looked up by key; clustrix says
+  so once where a record is asked for.
   `AsyncJobResult.cancel()` now stops the remote job (it returned False and
   the SLURM job ran on). Ctrl-C in `get_result()`, or while Python waits for
   outstanding async jobs at exit, cancels them, and the wait at exit is

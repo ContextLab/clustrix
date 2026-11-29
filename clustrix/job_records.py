@@ -147,54 +147,13 @@ def owner_state(data: Dict[str, Any]) -> str:
         return "gone"
     if pid == os.getpid():
         return "this process" if data.get("key") in _CLAIMED else "gone"
-    return "live" if _process_is_running(pid) else "gone"
-
-
-def _process_is_running(pid: int) -> bool:
-    """Whether process ``pid`` on this host has not exited.
-
-    POSIX: signal 0, which checks without delivering anything; a process
-    of another user (``PermissionError``) is running. Windows has no
-    signal 0 -- ``os.kill(pid, 0)`` there sends CTRL_C_EVENT to the
-    process group ``pid`` -- so the process is opened for query and its
-    exit code read: running while it is ``STILL_ACTIVE``, and running if
-    it exists but cannot be opened (access denied), as on POSIX.
-    """
-    if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.GetExitCodeProcess.argtypes = (
-            wintypes.HANDLE,
-            ctypes.POINTER(wintypes.DWORD),
-        )
-        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        process_query_limited_information, still_active, access_denied = (
-            0x1000,
-            259,
-            5,
-        )
-        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
-        if not handle:
-            return ctypes.get_last_error() == access_denied
-        try:
-            code = wintypes.DWORD()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return True
-            return code.value == still_active
-        finally:
-            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return False
+        return "gone"
     except PermissionError:
-        return True
-    return True
+        return "live"
+    return "live"
 
 
 def owner_name(data: Dict[str, Any]) -> str:
@@ -765,6 +724,8 @@ def _keyed(document: Any) -> str:
     import hmac
 
     encoded = json.dumps(document, sort_keys=True, default=str).encode()
+    if records_refused_on(os.name):
+        raise Unkeyable(records_refused_on(os.name))
     try:
         secret = _records_secret()
     except OSError as error:
@@ -846,15 +807,59 @@ def records_dir() -> Path:
     return get_config_dir() / "jobs"
 
 
+#: Why job records are not kept on Windows, said wherever they are asked for.
+NO_RECORDS_ON_WINDOWS = (
+    "job records are not kept on Windows: clustrix cannot verify a file there "
+    "is yours alone"
+)
+
+_refusal_logged = False
+
+
+def records_refused_on(os_name: str) -> str:
+    """Why no job record is kept on a platform named ``os_name``, or ``""``.
+
+    ``os_name`` is an ``os.name`` value. A record holds the key that
+    authenticates a job's result, so whoever can plant or swap one can have
+    a forged result unpickled. On POSIX a record is used only if it and its
+    directory are this user's alone (:func:`_read_private_text`). On
+    Windows (``"nt"``) access is decided by ACLs, which ``st_mode`` and
+    ``st_uid`` do not show and clustrix does not read, so that cannot be
+    verified and no record is written or read there: a call still runs
+    and returns its result, but cannot be resumed, reused, or looked up by
+    key.
+    """
+    return NO_RECORDS_ON_WINDOWS if os_name == "nt" else ""
+
+
+def records_refused() -> str:
+    """:func:`records_refused_on` this platform, logged the first time.
+
+    Called where a user asks for records (``reuse_results``,
+    :func:`clustrix.resume`, :func:`clustrix.jobs`, ``status``, ``cancel``).
+    """
+    global _refusal_logged
+    reason = records_refused_on(os.name)
+    if reason and not _refusal_logged:
+        _refusal_logged = True
+        logger.warning(reason)
+    return reason
+
+
 def records_are_trusted(config) -> bool:
     """Whether records may be written and read for ``config`` at all.
 
-    Not in a configuration directory ``CLUSTRIX_CONFIG_DIR`` redirected
-    elsewhere, and not for a configuration from an untrusted source: the
-    same lines ``config_source_is_trusted`` draws for credentials, because
-    a record carries one (the result's HMAC key).
+    Not on a platform that keeps none (:func:`records_refused_on`), not in
+    a configuration directory ``CLUSTRIX_CONFIG_DIR`` redirected elsewhere,
+    and not for a configuration from an untrusted source: the same lines
+    ``config_source_is_trusted`` draws for credentials, because a record
+    carries one (the result's HMAC key).
     """
-    return config_dir_is_default() and config_source_is_trusted(config)
+    return (
+        not records_refused_on(os.name)
+        and config_dir_is_default()
+        and config_source_is_trusted(config)
+    )
 
 
 def _read_private_json(path: Path) -> Any:
@@ -862,23 +867,12 @@ def _read_private_json(path: Path) -> Any:
     return json.loads(_read_private_text(path))
 
 
-#: Whether a file's mode and owner say who else can reach it. On Windows
-#: they do not: access is decided by ACLs, ``st_mode`` reports every
-#: directory as 0o777, ``st_uid`` is 0 and there is no ``os.getuid``. The
-#: same rule as for configuration and credential files
-#: (``config.write_text_securely``, ``profile_manager._warn_if_too_wide``,
-#: docs/source/limitations.rst): there a record inherits its directory's
-#: ACL, and only what a file *is* is checked, not who owns it.
-POSIX_MODES = os.name != "nt"
-
-
-def _not_private(info: os.stat_result, is_dir: bool, posix_modes: bool) -> str:
+def _not_private(info: os.stat_result, is_dir: bool) -> str:
     """What is wrong with a records directory or file ``info``, or ``""``.
 
-    Always: a directory must be a directory and a file a regular file (a
-    symlink is neither, as ``os.lstat`` reports it). With ``posix_modes``
-    (:data:`POSIX_MODES`), also owned by this user, the directory writable
-    by nobody else and the file with no group or other permissions.
+    A directory owned by this user that nobody else can write to; a
+    regular file owned by this user with no group or other permissions (a
+    symlink is neither, as ``os.lstat`` reports it).
     """
     kind, right_kind, too_wide, mode = (
         (
@@ -890,33 +884,39 @@ def _not_private(info: os.stat_result, is_dir: bool, posix_modes: bool) -> str:
         if is_dir
         else ("a regular file", stat.S_ISREG(info.st_mode), 0o077, "with mode 0600")
     )
-    if not posix_modes:
-        return "" if right_kind else f"must be {kind}"
     if right_kind and info.st_uid == os.getuid() and not info.st_mode & too_wide:
         return ""
     return f"must be {kind} owned by you {mode}"
 
 
 def _read_private_text(path: Path) -> str:
-    """``path``'s text if it and its directory are this user's alone.
-
-    Never through a symlink: refused as ``os.lstat`` sees it, and on POSIX
-    also by ``O_NOFOLLOW`` at the open itself. Windows has no
-    ``O_NOFOLLOW``, so there a symlink swapped in between the two calls is
-    followed -- by whoever can write the records directory, which on
-    Windows is whoever its ACL lets (:data:`POSIX_MODES`).
-    """
-    problem = _not_private(os.lstat(path.parent), True, POSIX_MODES)
+    """``path``'s text if it and its directory are this user's alone."""
+    problem = _not_private(os.lstat(path.parent), True)
     if problem:
         raise PermissionError(f"{path.parent} {problem}")
-    problem = _not_private(os.lstat(path), False, POSIX_MODES)
+    seen = os.lstat(path)
+    problem = _not_private(seen, False)
     if problem:
         raise PermissionError(f"it {problem}")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))  # not on Windows
+    return _read_if_unchanged(path, seen)
+
+
+def _read_if_unchanged(path: Path, seen: os.stat_result) -> str:
+    """``path``'s text, if what is opened is still the file ``seen`` was.
+
+    Opened without following a symlink, then checked again on the open
+    descriptor and compared by ``(st_dev, st_ino)`` with ``seen``, the
+    ``os.lstat`` the checks were made on: a file swapped into place
+    between the two is refused, not read.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as handle:
-        problem = _not_private(os.fstat(handle.fileno()), False, POSIX_MODES)
+        info = os.fstat(handle.fileno())
+        problem = _not_private(info, False)
         if problem:
             raise PermissionError(f"it {problem}")
+        if (info.st_dev, info.st_ino) != (seen.st_dev, seen.st_ino):
+            raise PermissionError("it was replaced while it was being opened")
         return handle.read().decode()
 
 
@@ -1097,9 +1097,10 @@ def list_records() -> List[Dict[str, Any]]:
     Only records that pass the checks :meth:`JobRecord.load` makes on the
     file are listed; the target a record names is not checked here --
     :func:`clustrix.resume` checks it against the configuration in force.
-    Nothing is listed from a redirected configuration directory.
+    Nothing is listed from a redirected configuration directory, nor on a
+    platform that keeps no records (:func:`records_refused`).
     """
-    if not config_dir_is_default() or not records_dir().is_dir():
+    if records_refused() or not config_dir_is_default() or not records_dir().is_dir():
         return []
     listed = []
     for path in records_dir().glob("*.json"):
