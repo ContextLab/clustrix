@@ -1411,40 +1411,20 @@ def config_document(config: "ClusterConfig", include_secrets: bool = False) -> d
     """The document ``config`` is written to disk as.
 
     One answer to "what does a configuration look like in a file", so that a
-    second writer cannot quietly disagree with the first. Both halves of it
-    are security properties and both were learned the hard way:
+    second writer cannot quietly disagree with the first: the settings that
+    differ from their defaults (:func:`without_defaults`), so a later change
+    to a default reaches a file that never chose otherwise, less
+    :func:`strip_secret_fields`' passwords, tokens and every mapping field
+    whose values clustrix cannot classify, unless ``include_secrets``.
 
-    * **What may be written.** :func:`strip_secret_fields` -- passwords,
-      tokens and every mapping field whose values clustrix cannot classify
-      are left out unless ``include_secrets``.
-    * **Where it came from.** :data:`CONFIG_SOURCES_KEY`, and only when the
-      source is an untrusted one. Route 12 was the notebook widget's Save
-      copying a repository's configuration into ``~/.clustrix`` and the next
-      process reading it back as the user's own; ``ClusterConfig.save_to_file``
-      and ``ProfileManager.export_profile`` write the same file to a path the
-      caller names, which is a weaker precondition for the same laundering.
-      What a save writes IS a credential decision one restart later, so the
-      record belongs to the write path rather than to any one caller.
-
-    A *trusted* source is deliberately not recorded. It would be re-derived
-    identically from the file's own location, and a record that could raise
-    trust is exactly the laundering route the key exists to close -- see
-    :func:`config_source_for_saved_entry`, which ignores one. Absence
-    therefore keeps meaning "a human wrote this file", which is what keeps a
-    hand-written ``~/.clustrix/config.yml`` trusted.
-
-    Only settings that differ from their defaults are written
-    (:func:`without_defaults`), so a later change to a default reaches a
-    file that never chose otherwise.
+    Nothing about where the configuration came from is written: nothing a
+    source clustrix does not trust set is ever held in one -- it was removed
+    when the file was read -- so there is nothing such a record could keep
+    from being promoted by a save.
     """
     config_data = without_defaults(asdict(config))
     if not include_secrets:
         config_data = strip_secret_fields(config_data)
-    source = get_config_source(config)
-    if source in UNTRUSTED_CONFIG_SOURCES:
-        config_data[CONFIG_SOURCES_KEY] = source
-        if getattr(config, CHECKED_AT_READ_ATTR, False) is True:
-            config_data[CHECKED_AT_READ_KEY] = True
     return config_data
 
 
@@ -3543,13 +3523,20 @@ class Settings:
     * ``"settings"`` -- one settings mapping, ``settings``;
     * ``"profiles"`` -- a profile bundle or store: ``profiles`` is a tuple of
       ``(name, settings mapping)`` pairs and ``records`` its
-      ``active_profile`` and per-profile records;
+      ``active_profile``;
     * ``"named"`` -- the old ``{name: settings}`` shape, as pairs;
     * ``"dotenv"`` -- a ``.env``'s ``KEY=value`` mapping, in ``settings``.
 
     A profile's name is data, never a setting. For an untrusted origin every
     settings mapping here has already lost what only a trusted source may
     set. :attr:`document` is this form as the mapping consumers take.
+
+    No provenance record is ever in it: a record an earlier development
+    version of clustrix wrote (:data:`CONFIG_SOURCES_KEY`,
+    :data:`PROFILE_SOURCES_KEY`, :data:`CHECKED_AT_READ_KEY`) was applied by
+    :func:`_apply_legacy_record` and removed. ``had_records`` says the file
+    held one -- a profile store holding one is rewritten without it -- and
+    ``unrecorded`` names the profiles it held none for, which are kept.
     """
 
     origin: Origin
@@ -3557,6 +3544,8 @@ class Settings:
     settings: Optional[Dict[str, Any]] = None
     profiles: Tuple[Tuple[Any, Any], ...] = ()
     records: Optional[Dict[str, Any]] = None
+    had_records: bool = False
+    unrecorded: Tuple[str, ...] = ()
 
     @property
     def document(self) -> Any:
@@ -3753,11 +3742,17 @@ def _parse_document(body: bytes, name: str, *, dotenv: bool, no_aliases: bool) -
     return yaml.load(text, Loader=_NoAliasesLoader if no_aliases else _BoundedLoader)
 
 
-def _canonical(
-    document: Any, origin: Origin, *, dotenv: bool, report: bool
-) -> Tuple[str, Optional[Dict[str, Any]], Tuple[Tuple[Any, Any], ...], Any]:
+def _canonical(document: Any, origin: Origin, *, dotenv: bool, report: bool) -> Tuple[
+    str,
+    Optional[Dict[str, Any]],
+    Tuple[Tuple[Any, Any], ...],
+    Any,
+    bool,
+    Tuple[str, ...],
+]:
     """``document`` in the canonical form :class:`Settings` holds: its
-    shape, settings mapping, profile pairs and bundle records.
+    shape, settings mapping, profile pairs, bundle records, whether it held
+    a legacy provenance record and which profiles it held none for.
 
     Recognised shapes, in order: a ``.env`` (``dotenv``); nothing (an empty
     file); a mapping of a ``profiles`` mapping and only
@@ -3770,9 +3765,9 @@ def _canonical(
     other top-level key is refused, never silently dropped.
     """
     if dotenv:
-        return "dotenv", dict(document), (), None
+        return "dotenv", dict(document), (), None, False, ()
     if document is None:
-        return "empty", None, (), None
+        return "empty", None, (), None, False, ()
     if not isinstance(document, dict):
         # Only the type's name, which _check_bounds has limited to list,
         # str, int, float or bool: clustrix's word, not the document's.
@@ -3780,14 +3775,29 @@ def _canonical(
     untrusted = not origin.trusted
     directory = origin.path.parent if origin.path is not None else None
 
-    def settings_of(value: Any) -> Any:
-        return _settings_mapping(value, origin.source, directory, untrusted, report)
+    had_records = any(key in document for key in _LEGACY_RECORD_KEYS)
 
-    def profile_of(value: Any) -> Any:
+    def settings_of(value: Any, record: Any = None, checked: bool = False) -> Any:
+        if isinstance(value, dict):
+            own = value.get(CONFIG_SOURCES_KEY)
+            if own is not None:
+                # A record the entry carries itself speaks for it, with its
+                # own mark; it may only lower what the store's record says.
+                record = own if _record_is_untrusted(own) else record
+                checked = value.get(CHECKED_AT_READ_KEY) is True or (
+                    checked and not _record_is_untrusted(own)
+                )
+            value = {k: v for k, v in value.items() if k not in _SETTINGS_RECORD_KEYS}
+        mapping = _settings_mapping(value, origin.source, directory, untrusted, report)
+        if untrusted or not isinstance(mapping, dict):
+            return mapping
+        return _apply_legacy_record(mapping, record, checked, directory, report)
+
+    def profile_of(value: Any, record: Any = None, checked: bool = False) -> Any:
         # One profile with a mistyped setting is that profile's problem:
         # ``None``, which the profile reader reports; the others load.
         try:
-            return settings_of(value)
+            return settings_of(value, record, checked)
         except _WronglyTyped:
             return None
 
@@ -3799,37 +3809,103 @@ def _canonical(
         others = set(document) - {"profiles", *_BUNDLE_RECORD_KEYS}
         if not isinstance(profiles, dict) or others:
             raise _UnrecognisedShape()
-        records = {
-            key: _record(document[key], untrusted)
-            for key in _BUNDLE_RECORD_KEYS
-            if key in document
-        }
-        pairs = tuple((name, profile_of(value)) for name, value in profiles.items())
-        return "profiles", None, pairs, records
+        records = (
+            {"active_profile": _active_profile(document["active_profile"], untrusted)}
+            if "active_profile" in document
+            else {}
+        )
+        sources = document.get(PROFILE_SOURCES_KEY)
+        marks = document.get(CHECKED_AT_READ_KEY)
+        marks = marks if isinstance(marks, dict) else {}
+
+        def record_for(name: Any) -> Any:
+            # A record that is not a mapping speaks for every entry, so a
+            # one-character edit cannot erase the record of them all.
+            return sources.get(name) if isinstance(sources, dict) else sources
+
+        pairs = tuple(
+            (name, profile_of(value, record_for(name), marks.get(name) is True))
+            for name, value in profiles.items()
+        )
+        unrecorded = tuple(
+            str(name)
+            for name, _ in pairs
+            if had_records
+            and not untrusted
+            and record_for(name) in (None, CONFIG_SOURCE_UNRECORDED_PROVENANCE)
+        )
+        return "profiles", None, pairs, records, had_records, unrecorded
     if (
         document
         and not any(key in ACCEPTED_SETTING_NAMES for key in document)
         and all(isinstance(value, dict) for value in document.values())
     ):
         pairs = tuple((name, profile_of(value)) for name, value in document.items())
-        return "named", None, pairs, None
-    return "settings", settings_of(document), (), None
+        return "named", None, pairs, None, had_records, ()
+    return (
+        "settings",
+        settings_of(document),
+        (),
+        None,
+        had_records,
+        (),
+    )
 
 
-def _record(value: Any, untrusted: bool) -> Any:
-    """A bundle's record, kept as written from a trusted origin; from an
-    untrusted one only a scalar or a mapping of scalars (what clustrix
-    writes there), else ``None``."""
-    if not untrusted:
-        return value
-    scalar = (str, int, float, bool, type(None))
-    if isinstance(value, scalar):
-        return value
-    if isinstance(value, dict) and all(
-        isinstance(k, scalar) and isinstance(v, scalar) for k, v in value.items()
-    ):
-        return dict(value)
-    return None
+#: Every key an earlier development version wrote to say where a setting
+#: came from. None was in a release (0.1.x has no profile store and no
+#: records); this clustrix writes none.
+_LEGACY_RECORD_KEYS = (CONFIG_SOURCES_KEY, PROFILE_SOURCES_KEY, CHECKED_AT_READ_KEY)
+
+
+def _record_is_untrusted(record: Any) -> bool:
+    """Whether a legacy record says an untrusted source supplied the
+    settings. Unrecognised fails closed; absent and
+    ``unrecorded-provenance`` (that version's "I do not know") do not."""
+    if record is None or record == CONFIG_SOURCE_UNRECORDED_PROVENANCE:
+        return False
+    return not (isinstance(record, str) and record in TRUSTED_CONFIG_SOURCES)
+
+
+def _apply_legacy_record(
+    mapping: Dict[str, Any],
+    record: Any,
+    checked: bool,
+    directory: Optional[Path],
+    report: bool,
+) -> Dict[str, Any]:
+    """A trusted file's settings mapping after the legacy record about it.
+
+    Kept whole unless the record says an untrusted source supplied it.
+    Then, with :data:`CHECKED_AT_READ_KEY` -- that version had already
+    dropped everything else at the untrusted read and kept only the host --
+    the host goes; without it -- an older version kept everything -- every
+    setting only a trusted source may set goes. Each with a warning.
+    """
+    if not _record_is_untrusted(record):
+        return mapping
+    named = (
+        record
+        if isinstance(record, str) and record in UNTRUSTED_CONFIG_SOURCES
+        else CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    )
+    if not checked:
+        return _without_settings_only_a_trusted_source_may_set(
+            mapping, named, directory, report
+        )
+    kept = dict(mapping)
+    if kept.pop("cluster_host", None) not in (None, "") and report:
+        why = dict((names, why) for names, why in _restricted_groups())[
+            ("cluster_host",)
+        ]
+        _warn_settings_ignored(["cluster_host"], why, named, directory)
+    return kept
+
+
+def _active_profile(value: Any, untrusted: bool) -> Any:
+    """A bundle's ``active_profile``, as written from a trusted origin; from
+    an untrusted one only a plain scalar, else ``None``."""
+    return value if not untrusted or isinstance(value, _PLAIN_SCALARS) else None
 
 
 def _settings_mapping(
@@ -3876,9 +3952,7 @@ def _settings_mapping(
         raise _WronglyTyped(wrong)
     canonical: Dict[str, Any] = {}
     for key, item in kept.items():
-        if key in _SETTINGS_RECORD_KEYS:
-            canonical[key] = _record(item, untrusted)
-        elif key in ACCEPTED_SETTING_NAMES:
+        if key in ACCEPTED_SETTING_NAMES:
             canonical[key] = item
         elif key in REMOVED_SAVED_SETTINGS:
             # Kept as written when plain, so the removed-setting check still
@@ -3983,10 +4057,11 @@ def read_settings(
     )
     if isinstance(document, dict) and not dotenv:
         if from_url:
+            # A document does not get to say where it came from.
             document = {
                 key: value
                 for key, value in document.items()
-                if key not in (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
+                if key not in _LEGACY_RECORD_KEYS
             }
         if not from_url and report:
             # Named as the caller spelled it; the mode is the target's.
