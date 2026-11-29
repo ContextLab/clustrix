@@ -866,24 +866,13 @@ def setup_ssh_keys(
         port = getattr(config, "cluster_port", 22)
 
         # Setting up key authentication *starts* by offering the host every
-        # key already in ``~/.ssh`` (step 1, ``detect_existing_ssh_key``)
-        # and then connecting with whatever else is lying around
-        # (``deploy_public_key``'s manual path). Those are secrets that name
-        # no host, so this is the same decision as route 13 and it is asked
-        # in the same place. A ``./clustrix.yml`` naming ``cluster_host``
-        # reaches here through ``clustrix ssh-setup``, the widget's "Set up
-        # SSH key" button and ``setup_auth_with_fallback`` -- and offering
-        # the victim's whole key collection to the host that file named is
-        # the leak whether or not a password was released alongside it.
-        try:
-            target = CredentialTarget.for_config(config)
-        except ValueError as exc:
-            result["error"] = str(exc)
-            return result
-        refusal = hostless_secret_refusal(target, config)
-        if refusal:
-            result["error"] = f"not offering your SSH keys to {hostname!r}: {refusal}"
-            return result
+        # key already in ``~/.ssh`` (step 1, ``detect_existing_ssh_key``).
+        # Those are secrets that name no host, and rule 2
+        # (``credential_release.hostless_host_refusal``) lets them go to the
+        # configuration's own ``cluster_host`` -- the host used here, and one
+        # no untrusted file can set: ``read_settings`` removes it at read
+        # (a ``./clustrix.yml`` reaching ``clustrix ssh-setup`` or the
+        # widget's "Set up SSH key" has no host left).
 
         # Step 1: Check if SSH keys already work (unless force_refresh)
         existing_key = None

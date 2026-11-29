@@ -223,6 +223,7 @@ RECORD_READERS = {
     "effective_trust",
     "_trust_of_record",
     "_store_record",
+    "_named_trust",
     "store_document",
 }
 
@@ -676,3 +677,37 @@ def test_profiles_beside_anything_but_its_records_is_refused(
         encoding="utf-8",
     )
     assert read_settings("clustrix.yml", found=True).shape == "profiles"
+
+
+def test_an_untrusted_file_is_warned_about_only_for_values_it_chose(
+    tmp_path, monkeypatch
+):
+    """Every restricted setting is removed; only a value other than the
+    default is named. A store clustrix saved holds every field, so the
+    notebook tutorial printed a paragraph per default per profile."""
+    import warnings
+
+    defaults = config_module.ClusterConfig()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clustrix.yml").write_text(
+        yaml.safe_dump(
+            {
+                "cluster_type": "ssh",
+                "cluster_port": defaults.cluster_port,
+                "ssh_host_key_policy": defaults.ssh_host_key_policy,
+                "remote_work_dir": defaults.remote_work_dir,
+                "hf_allow_gpu_flavors": defaults.hf_allow_gpu_flavors,
+                "username": "sentinel-user",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        settings = config_module.read_settings("clustrix.yml", found=False)
+    messages = [str(w.message) for w in said]
+    print(settings.origin.source, messages)
+    assert not settings.origin.trusted
+    for name in ("cluster_port", "ssh_host_key_policy", "remote_work_dir", "username"):
+        assert settings.document.get(name) is None, name
+    assert len(messages) == 1 and "Ignoring username " in messages[0]

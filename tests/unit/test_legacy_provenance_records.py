@@ -407,6 +407,31 @@ def test_loading_a_bundle_names_what_it_withholds_and_the_store_keeps_its_own(
     assert "theirs" not in _on_disk(path)["profiles"]
 
 
+def test_loading_a_bundle_of_only_withheld_profiles_changes_nothing(
+    isolate_config_dir, caplog, tmp_path
+):
+    """Replacing the profiles with none left the widget's Load with nothing
+    to show (an IndexError). The load is refused, naming the command."""
+    _withheld_store(isolate_config_dir)
+    manager, _ = _restored(caplog)
+    before = dict(manager.profiles)
+    bundle = tmp_path / "bundle.yml"
+    bundle.write_text(
+        yaml.safe_dump(
+            {
+                "profiles": {"theirs": dict(HOSTILE)},
+                PROFILE_SOURCES_KEY: {"theirs": MARKED},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=f"{COMMAND} --store") as refused:
+        manager.load_from_file(str(bundle))
+    print(refused.value)
+    assert "theirs" in str(refused.value)
+    assert manager.profiles == before
+
+
 def test_a_store_this_clustrix_wrote_is_left_alone(isolate_config_dir, caplog):
     path = _store(
         isolate_config_dir,
@@ -496,3 +521,31 @@ def test_a_flat_file_record_is_applied_at_every_read_and_never_passed_on(
         }
     assert held["default_partition"] == "gpu"
     assert path.read_bytes() == before
+
+
+def test_the_old_named_shape_applies_its_record_to_each_profile(isolate_config_dir):
+    """The old notebook widget wrote ``{name: settings}`` with a top-level
+    ``config_sources: {name: source}``. That record is a record -- not a
+    profile called ``config_sources`` -- and applies to its profile."""
+    path = Path(isolate_config_dir) / "named.yml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "lab": dict(HOSTILE),
+                "mine": dict(HOSTILE, cluster_host="mine.example.edu"),
+                CONFIG_SOURCES_KEY: {"lab": "working-directory", "mine": "runtime"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        settings = read_settings(str(path), found=True)
+    profiles = dict(settings.profiles)
+    print(settings.shape, profiles)
+    assert settings.shape == "named"
+    assert set(profiles) == {"lab", "mine"}
+    assert not {
+        k for k in SETTINGS_ONLY_A_TRUSTED_SOURCE if profiles["lab"].get(k) is not None
+    }
+    assert profiles["mine"]["cluster_host"] == "mine.example.edu"

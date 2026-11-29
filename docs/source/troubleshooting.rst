@@ -254,6 +254,8 @@ compute nodes have no GPU, ask for it:
 
 .. code-block:: python
 
+   from clustrix import configure
+
    configure(
        excluded_packages=["torch"],
        cluster_packages=[{

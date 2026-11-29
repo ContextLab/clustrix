@@ -873,11 +873,10 @@ def hostless_secret_refusal(
     **A key in ``~/.ssh`` and an identity in the ssh-agent are exactly that
     kind of secret**, which is why route 13 is this rule and not a new one.
     :attr:`CredentialRelease.local_identities` is this answer as a boolean,
-    carried on every release so the connection paths cannot forget it;
-    ``ssh_utils.setup_ssh_keys`` asks here directly, because it is not
-    asking for a credential -- it is about to offer identities the user
-    already has -- and it was doing so with no host check anywhere in the
-    path.
+    carried on every release so the connection paths cannot forget it.
+    (``ssh_utils.setup_ssh_keys`` offers identities only to the
+    configuration's own ``cluster_host``, which this rule always allows and
+    no untrusted file can set.)
     """
     return hostless_host_refusal(config, target.hostname)
 

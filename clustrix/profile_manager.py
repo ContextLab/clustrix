@@ -964,14 +964,21 @@ class ProfileManager:
         loaded, _, active, settings = self._read_bundle(
             filepath, found=found, problems=problems
         )
-        self._adopt(loaded, active)
         withheld = [name for name, _ in settings.held_back]
-        if withheld:
-            self._warn_withheld(
-                withheld,
-                Path(str(settings.origin.path or filepath)),
-                f" --store {shlex.quote(str(settings.origin.path or filepath))}",
+        where = str(settings.origin.path or filepath)
+        adopt = f"{ADOPT_COMMAND} --store {shlex.quote(where)}"
+        if not loaded:
+            # Every profile in it is withheld: replacing this manager's
+            # profiles with none would leave nothing to show or select.
+            raise ValueError(
+                f"{where} holds only profiles saved by an earlier development "
+                f"version of clustrix with no record of where they came from "
+                f"({', '.join(withheld)}), so none was loaded. If you "
+                f"recognise every one, run: {adopt}"
             )
+        self._adopt(loaded, active)
+        if withheld:
+            self._warn_withheld(withheld, Path(where), f" --store {shlex.quote(where)}")
 
     def _adopt(self, loaded: Dict[str, ClusterConfig], active: Any) -> None:
         """Make ``loaded`` the profile set. Swapped in whole, never piecemeal."""

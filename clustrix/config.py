@@ -34,7 +34,7 @@ from typing import (
     get_args,
     get_origin,
 )
-from dataclasses import InitVar, dataclass, asdict, fields
+from dataclasses import MISSING, InitVar, dataclass, asdict, fields
 
 logger = logging.getLogger(__name__)
 
@@ -1752,6 +1752,14 @@ def _restricted_groups() -> List[Tuple[Tuple[str, ...], str]]:
     ]
 
 
+def _differs_from_default(value: Any, default: Any) -> bool:
+    """Whether a file's ``value`` for a setting is a choice worth naming."""
+    # Values here are plain (``_check_bounds``), so comparing cannot fail.
+    if value in (None, "", [], {}):
+        return False
+    return bool(value != default) or type(value) is not type(default)
+
+
 def _without_settings_only_a_trusted_source_may_set(
     mapping: Mapping[str, Any],
     source: str,
@@ -1759,13 +1767,26 @@ def _without_settings_only_a_trusted_source_may_set(
     report: bool = True,
 ) -> Dict[str, Any]:
     """``mapping`` without the settings :func:`_restricted_groups` names,
-    each one that held a value warned about. For :func:`read_settings`."""
+    each one that held a value other than its default warned about. For
+    :func:`read_settings`.
+
+    Every one is removed; only a value the file actually chose is named. A
+    store clustrix saved holds every field, defaults included, so warning
+    about each removed default repeated a paragraph per field per profile
+    about values that were never in question.
+    """
+    defaults = {
+        field.name: field.default
+        for field in fields(ClusterConfig)
+        if field.default is not MISSING
+    }
     kept = dict(mapping)
     for names, why in _restricted_groups():
         named = [
             name
             for name in names
-            if name in kept and kept.pop(name) not in (None, "", [], {})
+            if name in kept
+            and _differs_from_default(kept.pop(name), defaults.get(name, None))
         ]
         if report:
             _warn_settings_ignored(named, why, source, directory)
@@ -3025,6 +3046,17 @@ def effective_trust(
     return answer
 
 
+def _named_trust(
+    document: Dict[str, Any], name: Any, value: Any, origin: "Origin"
+) -> Trust:
+    """:func:`effective_trust` for one profile of the old ``{name: settings}``
+    shape, whose record about it (if any) is a top-level ``config_sources``
+    mapping."""
+    record = document.get(CONFIG_SOURCES_KEY)
+    store_record = record.get(name) if isinstance(record, dict) else record
+    return effective_trust(value, store_record, origin)
+
+
 def _store_record(document: Dict[str, Any], name: Any) -> Tuple[Any, bool]:
     """A bundle's record about profile ``name``, and its checked mark."""
     sources = document.get(PROFILE_SOURCES_KEY)
@@ -3179,9 +3211,12 @@ def _canonical(document: Any, origin: Origin, *, dotenv: bool, report: bool) -> 
         and not any(key in ACCEPTED_SETTING_NAMES for key in document)
         and all(isinstance(value, dict) for value in document.values())
     ):
+        # The old notebook widget wrote its record beside the profiles, as
+        # one more mapping: a record, not a profile, and applied to each.
         pairs = tuple(
-            (name, profile_of(value, effective_trust(value, None, origin)))
+            (name, profile_of(value, _named_trust(document, name, value, origin)))
             for name, value in document.items()
+            if name not in _LEGACY_RECORD_KEYS
         )
         return "named", None, pairs, None, had_records, (), False
     # A flat file has no adoption: it is the user's to edit, and deleting its

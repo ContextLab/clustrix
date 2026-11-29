@@ -593,6 +593,15 @@ Remote jobs:
 
 ### Fixed
 
+- **An untrusted file is warned about only for values it chose.** Every
+  setting only a trusted source may set is still removed from it, but a
+  removed value equal to the default is no longer named: a profile store
+  clustrix saved holds every field, so opening one from an unlisted
+  `$CLUSTRIX_CONFIG_DIR` printed a paragraph per default per profile
+  (`cluster_port: 22`, `ssh_host_key_policy: reject`, ...).
+- **The notebook widget's Test connection, Run test job and key setup no
+  longer take `ssh_host_key_policy` or `hf_image` from the selected
+  profile**; they use the live configuration's, as Apply always did.
 - **A killed job's folded command line keeps its marker when the paths are
   long.** The line bash prints for a killed `python -c` is folded to
   `-c "<the job program, N lines>"`, then cut to 300 characters; a long job
