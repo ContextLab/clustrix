@@ -44,7 +44,13 @@ SENTINEL_PASSWORD = "sentinel-pw-2f8c41d9e7b04a1a"
 
 
 def write_env_file(config_dir: Path, contents: str) -> Path:
-    """Create ``config_dir/.env`` with `contents` and 0600 permissions."""
+    """Create ``config_dir/.env`` with `contents` and 0600 permissions.
+
+    Callers pass ``<home>/.clustrix``, the user's own directory, not an
+    unrelated ``tmp_path/clustrix``: only that location's ``SSH_HOST`` names a
+    host, since a ``.env`` in a directory ``CLUSTRIX_CONFIG_DIR`` points
+    elsewhere sits where an inherited variable chose.
+    """
     config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     env_file = config_dir / ".env"
     env_file.write_text(contents, encoding="utf-8")
@@ -106,7 +112,7 @@ print(json.dumps({{
 @pytest.fixture
 def configured_env(tmp_path):
     """A ``.env`` of exactly the shape CREDENTIAL_SETUP_HINT describes."""
-    config_dir = tmp_path / "clustrix"
+    config_dir = tmp_path / ".clustrix"
     write_env_file(
         config_dir,
         "SSH_HOST=cluster.example.edu\n"
@@ -164,7 +170,7 @@ class TestUnconfiguredMeansUnconfigured:
     """
 
     def test_nothing_configured_yields_no_ssh_credentials(self, tmp_path):
-        config_dir = tmp_path / "clustrix"
+        config_dir = tmp_path / ".clustrix"
 
         result = run_probe(UNCONFIGURED_PROBE, config_dir, tmp_path)
 
@@ -175,7 +181,7 @@ class TestUnconfiguredMeansUnconfigured:
 
     def test_exported_test_ssh_variables_still_work(self, tmp_path):
         """The TEST_SSH_* path is narrowed, not removed."""
-        config_dir = tmp_path / "clustrix"
+        config_dir = tmp_path / ".clustrix"
 
         result = run_probe(
             UNCONFIGURED_PROBE,
@@ -196,7 +202,7 @@ class TestUnconfiguredMeansUnconfigured:
 
     def test_a_host_without_a_secret_is_not_a_credential(self, tmp_path):
         """Two thirds of a login only fails several seconds into a connect."""
-        config_dir = tmp_path / "clustrix"
+        config_dir = tmp_path / ".clustrix"
 
         result = run_probe(
             UNCONFIGURED_PROBE,
@@ -211,7 +217,7 @@ class TestUnconfiguredMeansUnconfigured:
 
 class TestAKeyFileMustExist:
     def test_a_missing_key_file_is_not_a_credential(self, tmp_path):
-        config_dir = tmp_path / "clustrix"
+        config_dir = tmp_path / ".clustrix"
         write_env_file(
             config_dir,
             "SSH_HOST=cluster.example.edu\n"
@@ -227,7 +233,7 @@ class TestAKeyFileMustExist:
         key_file = tmp_path / "present_key"
         key_file.write_text("not a real key, but a real file\n", encoding="utf-8")
         key_file.chmod(0o600)
-        config_dir = tmp_path / "clustrix"
+        config_dir = tmp_path / ".clustrix"
         write_env_file(
             config_dir,
             "SSH_HOST=cluster.example.edu\n"

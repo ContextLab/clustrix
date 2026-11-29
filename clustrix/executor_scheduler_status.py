@@ -159,13 +159,10 @@ def _missing_module_note(module: str) -> str:
     import it cannot see -- ``importlib.import_module(name)``, a plugin
     loaded by string -- is not installed unless asked for.
     """
-    top = module.split(".")[0]
-    try:
-        from importlib.metadata import packages_distributions
+    from importlib.metadata import packages_distributions
 
-        distributions = packages_distributions().get(top) or []
-    except Exception:
-        distributions = []
+    top = module.split(".")[0]
+    distributions = packages_distributions().get(top) or []
     if distributions:
         requirement = distributions[0]
         found = f"; here it comes from the distribution {requirement!r}"
