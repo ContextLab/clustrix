@@ -1657,35 +1657,19 @@ def unreproducible_module_owners() -> Dict[str, str]:
 
 
 def get_environment_info() -> str:
-    """Get current Python environment information as string (for compatibility)."""
-    try:
-        # pip list --format=freeze, which also lists what conda installed
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "list", "--format=freeze"],
-            capture_output=True,
-            text=True,
-        )
+    """The installed distributions, one ``name==version`` line each, sorted.
 
-        if result.returncode == 0:
-            return result.stdout.strip()
-        logger.warning(
-            "`pip list` exited %s while capturing the environment; reporting "
-            "no packages. stderr: %s",
-            result.returncode,
-            result.stderr.strip(),
+    Read from ``importlib.metadata`` (:func:`_distribution_records`), the
+    same walk the requirements sent to a worker come from. It used to run
+    ``python -m pip list``, which in a virtualenv made without pip -- ``uv
+    venv`` makes them so -- failed and reported no packages at all.
+    """
+    return "\n".join(
+        sorted(
+            f"{record['name']}=={record['version']}"
+            for record in _distribution_records().values()
         )
-    except Exception as exc:
-        # An empty string here reads downstream as "this environment has no
-        # packages", which is never true and is indistinguishable from the
-        # real answer. It stays empty -- the callers treat it as advisory --
-        # but the reason no longer disappears with it.
-        logger.warning(
-            "Could not capture the local environment with `pip list` (%s); "
-            "reporting no packages.",
-            exc,
-        )
-
-    return ""
+    )
 
 
 # Bump when the recipe below changes what actually lands in an environment.

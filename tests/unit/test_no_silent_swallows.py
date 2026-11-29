@@ -69,7 +69,6 @@ from clustrix.modern_notebook_widget import ModernClustrixWidget
 from clustrix.utils import (
     _distribution_import_names,
     _dumps_by_value,
-    get_environment_info,
 )
 from tests.ssh_server import LocalSSHServer
 
@@ -344,26 +343,6 @@ def test_a_serializable_payload_still_round_trips():
 
     payload = _dumps_by_value(made_here)
     assert dill.loads(payload)(41) == 42
-
-
-def test_a_failed_environment_capture_is_reported(monkeypatch, caplog):
-    """An empty package list must not be indistinguishable from a real one.
-
-    ``get_environment_info`` returns "" when ``pip list`` cannot be run, and
-    "" reads downstream as "this environment has no packages" -- which is
-    never true. The empty return is kept (callers treat it as advisory), but
-    the reason no longer disappears with it.
-
-    Pointing ``sys.executable`` at a path that does not exist is a real
-    failure: ``subprocess.run`` really raises ``FileNotFoundError``.
-    """
-    monkeypatch.setattr(sys, "executable", "/nonexistent/python-that-is-not-there")
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.utils"):
-        assert get_environment_info() == ""
-
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("pip list" in message for message in messages), messages
 
 
 # ---------------------------------------------------------------------------
