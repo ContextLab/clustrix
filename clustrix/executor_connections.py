@@ -135,10 +135,12 @@ class ConnectionManager:
         # second thread across the network round trip in between.
         self._sftp_lock = threading.Lock()
         self._remote_home = None  # cache for resolve_remote_path()
-        # How many of the channels below are open, against
-        # MAX_CHANNELS_PER_CONNECTION; notified whenever one is closed.
+        # Slots taken against MAX_CHANNELS_PER_CONNECTION (a thread still
+        # trying to open holds one), and channels actually open: only those
+        # can close and free a session on the host. Notified on every change.
         self._channel_slots = threading.Condition()
         self._channels_open = 0
+        self._channels_opened = 0
 
     @property
     def sftp_client(self) -> Optional[paramiko.SFTPClient]:
@@ -334,17 +336,39 @@ class ConnectionManager:
         again whenever another of this connection's channels closes, and
         raised once none is left to wait for. Only the *open* is retried:
         nothing has run on a channel that never opened.
+
+        Waiting for a slot is bounded by ``REMOTE_COMMAND_TIMEOUT``, like
+        every other wait here: slots held by commands that never finish must
+        not hold the next caller for ever. The slot is released on every
+        path out, the channel closed on every path after it opened.
         """
+        deadline = time.monotonic() + REMOTE_COMMAND_TIMEOUT
         with self._channel_slots:
             while self._channels_open >= MAX_CHANNELS_PER_CONNECTION:
-                self._channel_slots.wait()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"All {self._channels_open} channels this process may "
+                        f"open on its connection to {self.config.cluster_host} "
+                        f"stayed busy for {REMOTE_COMMAND_TIMEOUT}s, so nothing "
+                        "more was sent; the commands holding them have not "
+                        "finished."
+                    )
+                self._channel_slots.wait(remaining)
             self._channels_open += 1
         try:
             channel = self._open_within_the_hosts_limit(open_one)
+            with self._channel_slots:
+                self._channels_opened += 1
             try:
                 yield channel
             finally:
-                channel.close()
+                try:
+                    channel.close()
+                finally:
+                    with self._channel_slots:
+                        self._channels_opened -= 1
+                        self._channel_slots.notify_all()
         finally:
             with self._channel_slots:
                 self._channels_open -= 1
@@ -353,7 +377,15 @@ class ConnectionManager:
     def _open_within_the_hosts_limit(
         self, open_one: Callable[[], _Channel]
     ) -> _Channel:
-        """``open_one()``, retried while the host refuses it for a channel of ours."""
+        """``open_one()``, retried while the host refuses it for a channel of ours.
+
+        Waiting is worth it only while one of this connection's channels is
+        really open, since only its close frees a session; another thread
+        that is itself being refused frees nothing. However long others stay
+        open, the retries end ``REMOTE_COMMAND_TIMEOUT`` after the first
+        attempt, a deadline nothing another thread does can move.
+        """
+        deadline = time.monotonic() + REMOTE_COMMAND_TIMEOUT
         alone_since: Optional[float] = None
         while True:
             try:
@@ -362,14 +394,14 @@ class ConnectionManager:
                 transport = self.ssh_client.get_transport() if self.ssh_client else None
                 if not _channel_open_was_refused(exc, transport):
                     raise
-                with self._channel_slots:
-                    others_open = self._channels_open - 1
-                    if others_open > 0:
-                        # One of them closing frees a session on the host.
-                        alone_since = None
-                        self._channel_slots.wait(timeout=1.0)
-                        continue
                 now = time.monotonic()
+                if now >= deadline:
+                    raise
+                with self._channel_slots:
+                    if self._channels_opened > 0:
+                        alone_since = None
+                        self._channel_slots.wait(timeout=min(1.0, deadline - now))
+                        continue
                 alone_since = now if alone_since is None else alone_since
                 if now - alone_since >= _REFUSED_OPEN_GRACE:
                     raise
@@ -436,6 +468,15 @@ class ConnectionManager:
                     f"it was abandoned: {_shortened(command)}"
                 ) from exc
             if check:
+                # The output can end while the command runs on (it closed
+                # its stdout and stderr); its exit status is waited for no
+                # longer than its silence would be.
+                if not channel.status_event.wait(REMOTE_COMMAND_TIMEOUT):
+                    raise TimeoutError(
+                        f"{self.config.cluster_host} sent no exit status for "
+                        f"{REMOTE_COMMAND_TIMEOUT}s after the output of a "
+                        f"remote command ended: {_shortened(command)}"
+                    )
                 status = channel.recv_exit_status()
                 if status != 0:
                     # What went wrong first: the command can be kilobytes of

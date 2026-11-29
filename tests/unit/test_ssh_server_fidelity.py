@@ -422,3 +422,25 @@ def test_max_sessions_refuses_a_channel_open_the_way_sshd_does(tmp_path):
             held[1].close()
         finally:
             client.close()
+
+
+def test_the_output_ends_before_a_command_that_runs_on_exits(tmp_path):
+    """A real sshd, given ``exec >/dev/null 2>&1; sleep 5``, sent EOF at once
+    and the exit status five seconds later. This server sent EOF only with
+    the close, so the end of the output and the exit looked simultaneous."""
+    with LocalSSHServer(root=str(tmp_path), password="hunter2") as server:
+        client = _client_for(server)
+        try:
+            channel = client.get_transport().open_session()
+            channel.settimeout(10)
+            started = time.monotonic()
+            channel.exec_command("exec >/dev/null 2>&1; sleep 2")
+            assert channel.makefile("r").read() == b""
+            output_ended = time.monotonic() - started
+            assert not channel.exit_status_ready()
+            assert channel.recv_exit_status() == 0
+            exited = time.monotonic() - started
+            print(f"output ended at {output_ended:.2f}s, exited at {exited:.2f}s")
+            assert output_ended < 1.5 <= exited
+        finally:
+            client.close()

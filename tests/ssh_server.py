@@ -52,6 +52,10 @@ Closed (this server now matches sshd):
   channel close and raised ``SSHException: Channel closed.`` -- seen under
   CPU load (the unit suite under ``pytest -n 8``). sshd's single event loop
   always replies first. The command now waits for its reply to be sent.
+* **EOF when the output ends.** The channel's EOF used to arrive only with
+  its close, after the exit status; sshd sends it when the command's stdout
+  and stderr close, so ``exec >/dev/null 2>&1; sleep 5`` ends its output at
+  once and exits five seconds later.
 * **``max_sessions``** refuses a channel open past that many open channels on
   one connection, with "Connect failed", as sshd's ``MaxSessions`` (10 by
   default) does.
@@ -729,6 +733,10 @@ class LocalSSHServer:
             stdin_pump.start()
 
             self._pump_output(channel, proc)
+            # EOF as soon as the output ends, before the exit status, as sshd
+            # sends it: a command that closes its stdout and stderr and runs
+            # on is seen to have no more output long before it exits.
+            channel.shutdown_write()
             channel.send_exit_status(proc.wait())
         except Exception:  # pragma: no cover - only on a torn-down channel
             try:
