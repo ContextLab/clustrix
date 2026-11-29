@@ -178,17 +178,19 @@ class DotEnvCredentialSource(CredentialSource):
 
         in_file = parse_env_file(self.env_file_path)
         credentials = resolve_provider_credentials({**in_file, **os.environ}, provider)
-        if credentials is None or "host" not in credentials:
-            return credentials
+        if credentials is None:
+            return None
         # The host a credential names is the user authorising that host to
         # receive the secret (rule 1 of ``stored_credential_is_for_config``),
         # so it may come only from the file the secret came from. An
         # inherited ``SSH_HOST`` -- a repository's ``.envrc`` or ``Makefile``
         # -- used to override the file's and so pointed the file's password
         # at a host nobody wrote down; and a file's ``SSH_HOST`` does not
-        # vouch for a secret an export overrode.
+        # vouch for a secret an export overrode. The file's own values decide,
+        # never the merged mapping: an exported ``SSH_HOST=''`` removed the
+        # host from it and so skipped the restriction below.
         from_file = resolve_provider_credentials(in_file, provider) or {}
-        del credentials["host"]
+        credentials.pop("host", None)
         # Only ``~/.clustrix/.env`` may name a host. A ``.env`` in a directory
         # ``$CLUSTRIX_CONFIG_DIR`` names sits where an inherited variable --
         # a repository's ``.envrc`` -- chose, beside the config.yml that names

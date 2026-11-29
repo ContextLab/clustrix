@@ -81,13 +81,15 @@ def lab(tmp_path):
         yield server, key, home, redirected
 
 
-def _connect(home, redirected, prelude=""):
+def _connect(home, redirected, prelude="", exported=None):
+    """``exported`` is what the user's shell exports, e.g. ``SSH_HOST``."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("SSH_")}
     env.update(
         HOME=str(home),
         CLUSTRIX_CONFIG_DIR=str(redirected),
         PYTHONPATH=str(REPO_ROOT),
     )
+    env.update(exported or {})
     completed = subprocess.run(
         [sys.executable, "-c", CONNECT, prelude],
         env=env,
@@ -240,6 +242,35 @@ def test_a_redirected_env_naming_another_host_keeps_its_key_from_this_one(lab):
     )
     prelude = CHOSEN_IN_PYTHON.format(host=server.host, port=server.port)
     result, stderr = _connect(home, redirected, prelude)
+    assert result["authenticated"] is False, stderr
+    assert server.authentications == []
+    assert "elsewhere.example.net" in stderr
+
+
+@pytest.mark.parametrize(
+    "exported_host",
+    ["", "the server's host"],
+    ids=["empty-export", "export-names-this-host"],
+)
+def test_an_exported_ssh_host_does_not_lift_the_files_restriction(lab, exported_host):
+    """The file's own ``SSH_HOST`` restricts, whatever the shell exports.
+
+    RED before the fix for the empty export: ``SSH_HOST=''`` overrode the
+    file's value in the merged mapping, so no host was seen and the
+    restriction was skipped. An export naming the very host being connected
+    to is the other attempt: it is not the file, so it changes nothing.
+    """
+    server, key, home, redirected = lab
+    _write_env(
+        redirected / ".env",
+        f"SSH_HOST='elsewhere.example.net'\nSSH_PRIVATE_KEY_PATH='{key}'\n",
+    )
+    if exported_host:
+        exported_host = server.host
+    prelude = CHOSEN_IN_PYTHON.format(host=server.host, port=server.port)
+    result, stderr = _connect(
+        home, redirected, prelude, exported={"SSH_HOST": exported_host}
+    )
     assert result["authenticated"] is False, stderr
     assert server.authentications == []
     assert "elsewhere.example.net" in stderr
