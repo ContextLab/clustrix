@@ -259,6 +259,7 @@ def cluster(
             # Determine execution mode
             _refuse_a_backend_with_no_host(config)
             execution_mode = _choose_execution_mode(config, func, args, func_kwargs)
+            _warn_about_backend_options(kwargs, config, execution_mode)
 
             # On this machine, a loop nobody gave a worker count is divided
             # among every CPU there is. A job elsewhere still asks for the
@@ -879,6 +880,42 @@ def _refuse_a_backend_with_no_host(config) -> None:
             "cluster_host (configure(cluster_host=...)), or "
             "configure(cluster_type='local') to run on this machine."
         )
+
+
+def _where_a_call_runs(config, execution_mode: str) -> str:
+    """The backend a call went to, as a phrase for a message."""
+    if execution_mode == "local":
+        return "this machine (cluster_type='local')"
+    if config.cluster_type == "huggingface":
+        return "HuggingFace Jobs (cluster_type='huggingface')"
+    return f"{config.cluster_host} (cluster_type={config.cluster_type!r})"
+
+
+def _warn_about_backend_options(kwargs: dict, config, execution_mode: str) -> None:
+    """Say where a call ran when an option suggests it was meant elsewhere.
+
+    ``@cluster(cluster_type=...)`` is reported with the other unrecognised
+    options, but "no effect" did not say what to do instead or where the
+    function went; and ``hf_flavor`` off HuggingFace was taken silently.
+    """
+    where = _where_a_call_runs(config, execution_mode)
+    if "cluster_type" in kwargs:
+        logger.warning(
+            "@cluster(cluster_type=%r) does not choose a backend: the backend "
+            "is set with clustrix.configure(cluster_type=...); this call ran "
+            "on %s.",
+            kwargs["cluster_type"],
+            where,
+        )
+    for option in ("hf_flavor", "hf_timeout"):
+        if option in kwargs and config.cluster_type != "huggingface":
+            logger.warning(
+                "@cluster(%s=%r) is ignored: it applies only to HuggingFace "
+                "Jobs, and this call ran on %s.",
+                option,
+                kwargs[option],
+                where,
+            )
 
 
 def _choose_execution_mode(config, func: Callable, args: tuple, kwargs: dict) -> str:

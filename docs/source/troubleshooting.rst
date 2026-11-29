@@ -185,9 +185,33 @@ Job results are not portable across processes.
 **"Host key verification failed for '<host>' ..."**
 
 The host is not in your ``known_hosts``. This is the default and it is
-deliberate. The message contains the fingerprint the host offered and the
-``ssh-keyscan`` command that adds it; the notebook widget offers a "Trust this
-host" button instead. See :ref:`host-key-verification`.
+deliberate. The message contains the fingerprint the host offered and a
+shell command that appends exactly that key (creating ``~/.ssh`` if needed);
+the notebook widget offers a "Trust this host" button instead. See
+:ref:`host-key-verification`.
+
+**"The host key for '<host>' has changed ..."**
+
+The host offered a different key from the one recorded. clustrix refuses
+under every ``ssh_host_key_policy``. The message gives both fingerprints:
+confirm the new one with the host's administrators before running the
+commands it prints, which replace the old entry with exactly the offered key.
+
+**"Connection refused on <host>:<port>"**
+
+Nothing accepted an SSH connection at that address: usually a wrong
+``cluster_port`` (``clustrix config --port``) or host. No credential was
+tried.
+
+**A remote exception's notes**
+
+An exception the function raised on ``ssh`` or ``slurm`` is re-raised as
+itself, with a note naming the job id, its directory on the cluster and its
+log (``slurm-<id>.out`` / ``.err`` under SLURM, ``job.err`` / ``job.out``
+under ``ssh``). A ``ModuleNotFoundError`` gets a second note: a module the
+function imports by name at run time (``importlib.import_module``, a plugin)
+is not seen when clustrix decides what to install, so name its distribution
+in ``cluster_packages``.
 The alternative, ``ssh_host_key_policy="auto_add"``, trusts any key and is what
 makes machine-in-the-middle attacks possible; choose it knowingly or not at
 all. It also writes: on that policy clustrix creates ``~/.ssh/known_hosts`` if
