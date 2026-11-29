@@ -278,17 +278,10 @@ SCENARIOS = {
 }
 
 
-#: Scenarios that fail until the migration step that fixes them:
-#: a file read through these keeps ``cluster_host`` today (step 4).
-#: Strict: one that starts passing fails until its mark is removed.
-LEAK_FIXED_BY = {
-    "the search finds ./clustrix.yml": 4,
-    "load_config('clustrix.yml')": 4,
-    "load_config(absolute ./clustrix.yml)": 4,
-    "ClusterConfig.load_from_file('clustrix.yml')": 4,
-    "import_profile('clustrix.yml'), after the search read it": 4,
-    "the widget's load_url('clustrix.yml')": 4,
-}
+#: Scenarios that fail until the migration step that fixes them. Strict:
+#: one that starts passing fails until its mark is removed. (Step 4's,
+#: where a file read this way kept ``cluster_host``, are all fixed.)
+LEAK_FIXED_BY: dict = {}
 #: Saves write provenance records today; step 6 deletes them.
 RECORDS_FIXED_BY = {
     "the widget's Load of a bundle named ./clustrix.yml": 6,

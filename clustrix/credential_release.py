@@ -573,10 +573,8 @@ def _remedies_for_an_untrusted_host(host: str, secret: str = "") -> str:
     return (
         f"(1) put SSH_HOST={host!r} and {beside} together in "
         f"{default_config_dir() / '.env'}, which is you naming the host "
-        f"that may receive the secret; (2) name the host in "
-        f"clustrix.configure(cluster_host=...) as the first clustrix call of "
-        f"a new process, before anything reads the configuration (naming it "
-        f"later, in configure() or load_config(path), does not clear it); or "
+        f"that may receive the secret; (2) name the host yourself, in "
+        f"clustrix.configure(cluster_host=...); or "
         f"(3) move the settings into "
         f"~/.clustrix/config.yml, remove the file the host came from (or "
         f"unset $CLUSTRIX_CONFIG_DIR), and start a new process"

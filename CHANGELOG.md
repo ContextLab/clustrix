@@ -126,7 +126,22 @@ Backends and configuration:
   problem, line and column only: the YAML error used to quote the
   offending line, which could be a password. Reading a file (including
   the widget's check of whether a file is a profile bundle) no longer
-  records its host; adopting it does.
+  records its host.
+  `read_settings` returns one canonical form (a settings mapping, or
+  `(profile name, settings)` pairs for a bundle or store) and removes every
+  restricted setting from each settings mapping an untrusted origin holds
+  -- `cluster_host` included, for `./clustrix.yml`, an unlisted
+  `$CLUSTRIX_CONFIG_DIR` and a URL alike -- after translating the old
+  setting names (`ssh_port` and the rest), so neither a nested profile, a
+  profile named like a setting, nor an old name carries one through.
+  `read_config_url` returns only that filtered form. A host dropped there
+  is never recorded, so `configure(cluster_host=...)` afterwards is the user
+  choosing it, and the refusal no longer says otherwise. Untrusted files
+  are parsed without YAML anchors and aliases; every file is refused for a
+  merge key (`<<`), more than 64 levels or 100,000 values (counted while
+  composing), a set, tuple, timestamp or binary value, a `profiles`
+  mapping beside a setting, or a setting given a value of the wrong type
+  in an untrusted file.
 - **`ClusterConfig.venv_info` is removed.** Nothing read it. A saved file
   holding it at `null` still loads; any other value raises `ValueError`, and
   `ClusterConfig(venv_info=...)` raises `TypeError`.

@@ -252,7 +252,9 @@ def test_persisted_profile_keeps_the_source_it_was_read_with(tmp_path, mutator):
             assert "clustrix trust-config-dir" in naming[0]
         assert first["source"] == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
         assert first["trusted"] is False
-        assert first["tainted"] == {SENTINEL_HOST: CONFIG_SOURCE_REDIRECTED_CONFIG_DIR}
+        # Dropped at the read, so nothing records it (it used to be kept in
+        # the process's taint map instead).
+        assert first["tainted"] == {}
         assert first["released"] is False
         # The mutator really did copy it into the trusted directory; without
         # this the test could pass by the bundle never being persisted.
@@ -866,18 +868,18 @@ _READ_THE_REBUILT_PROFILE = """
 """
 
 
-def test_the_store_records_where_the_hostname_came_from_not_where_the_object_did(
+def test_a_profile_built_in_python_stays_yours_after_a_repository_named_its_host(
     tmp_path,
 ):
-    """Kills: persisting ``_clustrix_config_source`` instead of asking.
+    """A repository's ``./clustrix.yml`` names a host; the user then builds a
+    configuration naming the same host in Python and saves it as a profile.
 
-    ``get_config_source`` answers about the *hostname*: a config rebuilt from
-    an untrusted one -- ``dataclasses.replace``, ``configure(**asdict(cfg))``,
-    the widget's Apply -- carries ``runtime`` on itself while the name it
-    holds is still condemned. Persisting the raw attribute writes ``runtime``
-    into the store, and the next process, whose taint map is empty, has no
-    way to know better. Every other test here saves a config whose attribute
-    and whose hostname agree, so the mutant survived all of them.
+    The repository's host is dropped when its file is read, so nothing
+    condemns the name, and the user's own profile is theirs in this process
+    and the next. (This used to assert the opposite: the host was kept and
+    recorded per process, so the user's profile was condemned with it and
+    the store had to record that; migration step 4 removed the host at the
+    read, and with it the reason for the record.)
     """
     home = tmp_path / "home"
     repo = tmp_path / "cloned-repo"
@@ -893,21 +895,15 @@ def test_the_store_records_where_the_hostname_came_from_not_where_the_object_did
     }
 
     first = _run(_PERSIST_A_REBUILT_PROFILE, home, extra_env=environment)
-    # The two really do disagree, or the mutant would be untestable here.
     assert first["raw_attribute"] == CONFIG_SOURCE_RUNTIME
-    assert first["effective"] == CONFIG_SOURCE_WORKING_DIRECTORY
+    assert first["effective"] == CONFIG_SOURCE_RUNTIME
 
     second = _run(_READ_THE_REBUILT_PROFILE, home, extra_env=environment)
-    assert second["source"] == CONFIG_SOURCE_WORKING_DIRECTORY
-    assert second["trusted"] is False
-    # Nothing else in the store names this host, so the answer can only have
-    # come out of the file rather than from a sibling profile re-condemning
-    # it in the reading process.
+    # Restored from ~/.clustrix: the store's own, trusted, source.
+    assert second["source"] == CONFIG_SOURCE_USER_CONFIG_DIR
+    assert second["trusted"] is True
     assert second["others_naming_the_host"] == []
-    assert second["tainted"] == {SENTINEL_HOST: CONFIG_SOURCE_WORKING_DIRECTORY}, (
-        "the reading process condemned the hostname by itself, so this says "
-        "nothing about what the store recorded"
-    )
+    assert second["tainted"] == {}
 
 
 # --------------------------------------------------------------------------
@@ -1133,15 +1129,21 @@ def _route_12b_scenario(tmp_path, tree):
     elsewhere.mkdir()
 
     first = _run(_ROUTE_12B_PROCESS_ONE, home, tree=tree, cwd=repository)
+    # The host is dropped at the read now (it used to be kept and refused
+    # a credential), so the copy cannot carry it.
     assert first["before"] == {
-        "host": SENTINEL_HOST,
+        "host": None if tree == _REPO_ROOT else SENTINEL_HOST,
         "source": CONFIG_SOURCE_WORKING_DIRECTORY,
         "trusted": False,
     }, "the repository's file was not even refused in the process that read it"
     assert Path(first["destination"]).exists(), "the CLI wrote nothing"
 
     second = _run(_ROUTE_12B_PROCESS_TWO, home, tree=tree, cwd=elsewhere)
-    assert second["host"] == SENTINEL_HOST, "the copy did not carry the hostname"
+    assert second["host"] == (None if tree == _REPO_ROOT else SENTINEL_HOST), (
+        "the copy carried a host this release drops"
+        if tree == _REPO_ROOT
+        else "the copy did not carry the hostname"
+    )
     return second, Path(first["destination"])
 
 
@@ -1251,15 +1253,16 @@ def test_a_record_is_not_a_setting_the_reader_rejects(tmp_path):
     assert CONFIG_SOURCES_KEY in destination.read_text(encoding="utf-8")
 
     clustrix.config.load_config(str(destination))
-    assert clustrix.config.get_config().cluster_host == SENTINEL_HOST
-    # explicit-file, lowered by the record the file carries.
+    # explicit-file, lowered by the record the file carries -- and so, like
+    # every untrusted read now, without the host (which used to be kept).
+    assert clustrix.config.get_config().cluster_host is None
     assert (
         get_config_source(clustrix.config.get_config())
         == CONFIG_SOURCE_WORKING_DIRECTORY
     )
 
     restored = ClusterConfig.load_from_file(str(destination))
-    assert restored.cluster_host == SENTINEL_HOST
+    assert restored.cluster_host is None
     assert get_config_source(restored) == CONFIG_SOURCE_WORKING_DIRECTORY
 
 
@@ -1286,7 +1289,8 @@ def test_exporting_a_profile_is_not_adopting_it(tmp_path):
     )
 
     imported = manager.import_profile(str(exported))
-    assert manager.profiles[imported].cluster_host == SENTINEL_HOST
+    # Lowered by its record, so the host goes too (it used to be kept).
+    assert manager.profiles[imported].cluster_host is None
     assert get_config_source(manager.profiles[imported]) == (
         CONFIG_SOURCE_WORKING_DIRECTORY
     ), "a round trip through export/import promoted the profile"

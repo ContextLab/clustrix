@@ -524,3 +524,95 @@ def test_a_document_of_no_shape_a_reader_takes_is_refused_in_fixed_words(
     with pytest.raises(ValueError, match="neither a mapping of settings") as raised:
         read_settings("clustrix.yml", found=True)
     assert raised.value.__context__ is None
+
+
+def test_a_merge_bomb_in_a_file_you_name_is_refused_before_it_expands(tmp_path):
+    """Nested ``<<`` merges: each level copies the last level's pairs five
+    times, so twelve lines stand for 5**12 pairs before anything is built.
+    Refused while composing, quickly, from a trusted file too."""
+    import time
+
+    lines = ["l0: &l0 {a: 1, b: 2, c: 3, d: 4, e: 5}"]
+    for i in range(1, 13):
+        merged = ", ".join(f"*l{i - 1}" for _ in range(5))
+        lines.append(f"l{i}: &l{i} {{<<: [{merged}], k{i}: {i}}}")
+    path = tmp_path / "mine.yml"
+    path.write_text("cluster_type: ssh\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    started = time.monotonic()
+    with pytest.raises(yaml.YAMLError, match="merge key") as raised:
+        read_settings(str(path), found=False)
+    print(raised.value)
+    assert time.monotonic() - started < 5
+    assert raised.value.__context__ is None
+
+
+def test_one_merge_key_is_refused_too(tmp_path):
+    path = tmp_path / "mine.yml"
+    path.write_text("base: &b {cluster_type: ssh}\nmine:\n  <<: *b\n", encoding="utf-8")
+    with pytest.raises(yaml.YAMLError, match="merge key"):
+        read_settings(str(path), found=False)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "!!set {hunter2: null}",
+        "!!omap [{hunter2: 1}]",
+        "!!pairs [{hunter2: 1}]",
+        "2026-11-29",
+        "!!binary aHVudGVyMg==",
+    ],
+    ids=["set", "omap", "pairs", "timestamp", "binary"],
+)
+@pytest.mark.parametrize("trusted", [True, False], ids=["named", "found"])
+def test_a_value_of_a_kind_no_setting_takes_is_refused(
+    tmp_path, monkeypatch, value, trusted
+):
+    """Only mappings, lists, strings, numbers, booleans and null: anything
+    else SafeLoader can build is refused, from any origin, in fixed words."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clustrix.yml").write_text(
+        f"cluster_type: ssh\nmodule_loads: {value}\n", encoding="utf-8"
+    )
+    location = str(tmp_path / "mine.yml") if trusted else "clustrix.yml"
+    if trusted:
+        (tmp_path / "clustrix.yml").rename(location)
+    with pytest.raises(yaml.YAMLError, match="a value of a kind no setting") as no:
+        read_settings(location, found=not trusted)
+    shown = _everything_shown(no.value)
+    print(shown)
+    assert "hunter2" not in shown
+
+
+@pytest.mark.parametrize("beside", ["cluster_host", "default_partition", "mystery"])
+def test_profiles_beside_anything_but_its_records_is_refused(
+    tmp_path, monkeypatch, beside
+):
+    """``profiles`` beside a setting (or any other key) is neither a bundle
+    nor a settings mapping: refused, never silently cut down to a bundle."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clustrix.yml").write_text(
+        yaml.safe_dump(
+            {
+                "profiles": {"lab": {"cluster_type": "ssh"}},
+                "active_profile": "lab",
+                beside: "sentinel-beside",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="neither a mapping of settings") as no:
+        read_settings("clustrix.yml", found=True)
+    assert "sentinel-" not in _everything_shown(no.value)
+    # Only the records clustrix writes may stand beside it.
+    (tmp_path / "clustrix.yml").write_text(
+        yaml.safe_dump(
+            {
+                "profiles": {"lab": {"cluster_type": "ssh"}},
+                "active_profile": "lab",
+                "profile_sources": {"lab": "runtime"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert read_settings("clustrix.yml", found=True).shape == "profiles"

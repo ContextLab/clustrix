@@ -171,38 +171,32 @@ another is tracked in
    or on a shared machine; list the directory, or name the host in your own
    script as below.
 
-   **Provenance follows the hostname, not the object, and it is permanent
-   within the process.** Once an untrusted file has named a ``cluster_host``,
-   rebuilding a config around that same hostname does not make it your
-   choice -- ``dataclasses.replace(config, ...)``,
-   ``configure(**asdict(config))`` (which is what the notebook widget's
-   *Apply* button does) and any other round trip all leave it untrusted.
-   Handing a value back through a function is not evidence that anyone chose
-   it.
+   **What an untrusted file can set.** clustrix takes the host, port,
+   username, key file, password settings, host-key policy, HuggingFace
+   account and image, cluster commands, work directory and cache directories
+   only from: your Python calls, ``~/.clustrix``, a directory you listed with
+   ``clustrix trust-config-dir``, or a file you name (other than
+   ``./clustrix.yml`` or a file in an unlisted ``$CLUSTRIX_CONFIG_DIR``). From
+   any other file or URL they are discarded when read, with a warning, and
+   are never saved. Other settings (partition, resources, backend) are still
+   read from such files.
 
-   That is why typing ``configure(cluster_host="the-same-host")`` yourself
-   *after* the configuration was read does not lift the refusal either,
-   even though you really did type it: the widget's *Apply* button makes
-   that exact call, with that exact hostname, on a config it read out of the
-   file. The two are the same call. The record is never cleared and there is
-   no API to clear it. ``load_config(path)`` or
-   ``ClusterConfig.load_from_file(path)`` on a file at one of these
-   untrusted locations (``./clustrix.yml``, a redirected
-   ``$CLUSTRIX_CONFIG_DIR``) is read exactly as the search reads that file:
-   the same settings are removed with the same warnings, and its host is
-   recorded the same way. Naming a path you did not write is not choosing
-   it, and a later ``configure(cluster_host=...)`` has none of its removed
-   settings to adopt.
+   The settings are removed from each settings mapping the file holds --
+   the file itself, or each profile in a bundle -- before anything else sees
+   them, so a profile *named* like a setting is filtered like any other. A
+   file from such a location is also read without YAML anchors and aliases,
+   and every configuration file, from anywhere, is refused if it uses a
+   merge key (``<<``), nests more than 64 levels, holds more than 100,000
+   values, or holds a set, a tuple, a timestamp or binary data. A
+   ``profiles`` mapping beside any setting is refused rather than cut down.
+   Each refusal names the file, the line and column, and the kind of
+   problem -- never the text of the file.
 
-   **The exception: your script names the host first.** When
-   ``configure(cluster_host=...)`` is the first clustrix call -- before
-   ``get_config()``, the widget or anything else has read a file -- nothing in
-   the process can have produced that hostname but your own code. The live
-   configuration that call builds is then trusted for that host, even if
-   the search it runs next finds a redirected ``config.yml`` naming the same
-   one. The file still taints the hostname: every other object holding it,
-   and any later ``configure`` naming it, is refused as above. So under
-   ``CLUSTRIX_CONFIG_DIR`` this works:
+   Because the host is gone at the read, nothing is recorded about it:
+   naming the host yourself afterwards, in
+   ``configure(cluster_host=...)`` or by typing it into the widget, is you
+   choosing it, and set the port, account and key in the same call. So
+   under ``CLUSTRIX_CONFIG_DIR`` this works:
 
    .. code-block:: python
 

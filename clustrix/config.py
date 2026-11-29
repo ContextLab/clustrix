@@ -3019,8 +3019,50 @@ class _AnchorOrAliasRefused(yaml.composer.ComposerError):
     """An anchor or alias in a document fetched from a URL."""
 
 
-class _NoAliasesLoader(yaml.SafeLoader):
-    """``yaml.SafeLoader`` without anchors and aliases.
+class _MergeKeyRefused(yaml.constructor.ConstructorError):
+    """A YAML merge key (``<<``)."""
+
+
+class _TooManyNodes(yaml.composer.ComposerError):
+    """More nodes, or deeper nesting, than a configuration has."""
+
+
+class _BoundedLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that bounds the document while composing it.
+
+    Every node is counted as it is composed, and nesting is measured, so a
+    document past :data:`MAX_DOCUMENT_NODES` or :data:`MAX_DOCUMENT_DEPTH`
+    is refused before anything is built from it. Merge keys (``<<``) are
+    refused outright: a merge copies the merged mapping's pairs into each
+    mapping that names it, so a few lines of nested merges can stand for
+    billions of pairs before any count after construction could see them.
+    :func:`_check_bounds` still checks the built document.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._nodes = 0
+        self._depth = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        self._nodes += 1
+        self._depth += 1
+        try:
+            if self._nodes > MAX_DOCUMENT_NODES or self._depth > MAX_DOCUMENT_DEPTH:
+                raise _TooManyNodes(None, None, None, self.peek_event().start_mark)
+            return super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+
+    def flatten_mapping(self, node: Any) -> None:
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise _MergeKeyRefused(None, None, None, key_node.start_mark)
+        super().flatten_mapping(node)
+
+
+class _NoAliasesLoader(_BoundedLoader):
+    """:class:`_BoundedLoader` without anchors and aliases.
 
     An alias repeats a node without repeating its bytes, so ten short lines
     can stand for a million values: the size cap on the fetched bytes says
@@ -3543,6 +3585,16 @@ class _UnrecognisedShape(ValueError):
     """A document that is neither settings nor profiles."""
 
 
+class _DisallowedValue(ValueError):
+    """A parsed value of a kind no setting takes: a set, a tuple (``!!omap``,
+    ``!!pairs``), a timestamp, binary data -- anything but a mapping, a
+    list, a string, a number, a boolean or null."""
+
+
+#: The only kinds of value a configuration document may hold.
+_PLAIN_SCALARS = (str, int, float, bool, type(None))
+
+
 class _WronglyTyped(ValueError):
     """An untrusted settings mapping giving a setting a value of a type the
     setting does not take. ``args[0]`` is the sorted setting names --
@@ -3550,7 +3602,9 @@ class _WronglyTyped(ValueError):
 
 
 def _check_bounds(document: Any) -> None:
-    """Raise :class:`_DocumentTooLarge` past the bounds. Iterative, and it
+    """Raise :class:`_DocumentTooLarge` past the bounds, and
+    :class:`_DisallowedValue` for a value that is not a mapping, a list or
+    one of :data:`_PLAIN_SCALARS`. Iterative, and it
     counts the document as consumers would see it -- an alias counted as
     many times as it is reached -- so a few aliased lines standing for a
     billion values (which a trusted file's YAML may still build), or a
@@ -3566,6 +3620,8 @@ def _check_bounds(document: Any) -> None:
             stack.extend((child, depth + 1) for child in (*node, *node.values()))
         elif isinstance(node, list):
             stack.extend((child, depth + 1) for child in node)
+        elif not isinstance(node, _PLAIN_SCALARS):
+            raise _DisallowedValue()
 
 
 class UndecodableConfigError(ValueError):
@@ -3591,6 +3647,17 @@ _PARSE_FAILURES: Tuple[Tuple[type, str], ...] = (
     ),
     (_UnrecognisedShape, "neither a mapping of settings nor one of profiles"),
     (_WronglyTyped, "a setting given a value of a type it does not take"),
+    (_MergeKeyRefused, "a YAML merge key (<<), which clustrix does not accept"),
+    (
+        _TooManyNodes,
+        f"more than {MAX_DOCUMENT_DEPTH} levels of nesting or "
+        f"{MAX_DOCUMENT_NODES} values",
+    ),
+    (
+        _DisallowedValue,
+        "a value of a kind no setting takes (a set, a tuple, a timestamp or "
+        "binary data)",
+    ),
     (yaml.scanner.ScannerError, "a YAML token that cannot be scanned"),
     (yaml.parser.ParserError, "YAML structure that does not parse"),
     (yaml.composer.ComposerError, "a YAML alias or anchor that does not compose"),
@@ -3681,10 +3748,9 @@ def _parse_document(body: bytes, name: str, *, dotenv: bool, no_aliases: bool) -
         }
     if name.lower().endswith(".json"):
         return json.loads(text)
-    if no_aliases:
-        # _NoAliasesLoader is a SafeLoader that also refuses aliases.
-        return yaml.load(text, Loader=_NoAliasesLoader)
-    return yaml.safe_load(text)
+    # Both are SafeLoaders (only plain data is built); both bound the
+    # document while composing it, and _NoAliasesLoader refuses aliases too.
+    return yaml.load(text, Loader=_NoAliasesLoader if no_aliases else _BoundedLoader)
 
 
 def _canonical(
@@ -3694,21 +3760,23 @@ def _canonical(
     shape, settings mapping, profile pairs and bundle records.
 
     Recognised shapes, in order: a ``.env`` (``dotenv``); nothing (an empty
-    file); a mapping with a ``profiles`` mapping (a bundle or store); a
+    file); a mapping of a ``profiles`` mapping and only
+    :data:`_BUNDLE_RECORD_KEYS` beside it (a bundle or store); a
     non-empty mapping of mappings none of whose keys is a setting (the old
     ``{name: settings}`` shape); any other mapping (one settings mapping).
     Anything else raises :class:`_UnrecognisedShape`, reported in fixed
     words. Profile names are data: only each profile's settings mapping is
-    filtered, by :func:`_settings_mapping`. A bundle keeps only
-    ``profiles`` and :data:`_BUNDLE_RECORD_KEYS`; any other top-level key is
-    dropped.
+    filtered, by :func:`_settings_mapping`. A ``profiles`` key beside any
+    other top-level key is refused, never silently dropped.
     """
     if dotenv:
         return "dotenv", dict(document), (), None
     if document is None:
         return "empty", None, (), None
     if not isinstance(document, dict):
-        raise _UnrecognisedShape()
+        # Only the type's name, which _check_bounds has limited to list,
+        # str, int, float or bool: clustrix's word, not the document's.
+        raise _UnrecognisedShape(type(document).__name__)
     untrusted = not origin.trusted
     directory = origin.path.parent if origin.path is not None else None
 
@@ -3724,7 +3792,13 @@ def _canonical(
             return None
 
     profiles = document.get("profiles")
-    if isinstance(profiles, dict):
+    if "profiles" in document:
+        # A bundle holds profiles and its records, nothing else: a setting
+        # beside ``profiles`` is neither shape, and dropping it silently
+        # would hide what the file asked for.
+        others = set(document) - {"profiles", *_BUNDLE_RECORD_KEYS}
+        if not isinstance(profiles, dict) or others:
+            raise _UnrecognisedShape()
         records = {
             key: _record(document[key], untrusted)
             for key in _BUNDLE_RECORD_KEYS
@@ -3805,6 +3879,13 @@ def _settings_mapping(
         if key in _SETTINGS_RECORD_KEYS:
             canonical[key] = _record(item, untrusted)
         elif key in ACCEPTED_SETTING_NAMES:
+            canonical[key] = item
+        elif key in REMOVED_SAVED_SETTINGS:
+            # Kept as written when plain, so the removed-setting check still
+            # tells the old default (accepted) from a real choice (refused);
+            # ``None`` here could pass for the old default.
+            if not isinstance(item, _PLAIN_SCALARS):
+                raise _WronglyTyped([str(key)])
             canonical[key] = item
         else:
             canonical[key] = None
@@ -3921,9 +4002,13 @@ def read_settings(
     except (_UnrecognisedShape, _WronglyTyped) as e:
         problem = _parse_problem(e)
         named = e.args[0] if isinstance(e, _WronglyTyped) else []
+        found = e.args[0] if isinstance(e, _UnrecognisedShape) and e.args else None
     # Outside the ``except``: no context, so nothing of the document rides
-    # along. The names are clustrix's settings, never the document's text.
+    # along. The names are clustrix's settings and a type's name, never the
+    # document's text.
     suffix = f" ({', '.join(named)})" if named else ""
+    if found:
+        suffix = f" (expected a mapping of settings, found {found})"
     raise ValueError(f"{origin.location} holds {problem}{suffix}")
 
 
@@ -4400,23 +4485,19 @@ def _read_config_bundle(path: Path) -> Optional[Tuple[int, List[str]]]:
     except OSError:
         return None
     try:
-        parsed = read_settings(path, found=True, report=False).document
+        settings = read_settings(path, found=True, report=False)
     except Exception:
         return None
-    return _bundle_shape(parsed)
+    return _named_profiles(settings)
 
 
-def _bundle_shape(parsed: Any) -> Optional[Tuple[int, List[str]]]:
-    """The profile count and names if ``parsed`` has a profile bundle's
-    shape (see :func:`_read_config_bundle`), else ``None``."""
-    if not isinstance(parsed, dict) or not parsed:
+def _named_profiles(settings: "Settings") -> Optional[Tuple[int, List[str]]]:
+    """The profile count and names when ``settings`` is the
+    ``{name: settings}`` shape (see :func:`_read_config_bundle`), else
+    ``None``: decided by :attr:`Settings.shape`, the reader's own answer."""
+    if settings.shape != "named":
         return None
-    field_names = {field.name for field in fields(ClusterConfig)}
-    if any(key in field_names for key in parsed):
-        return None
-    if not all(isinstance(value, dict) for value in parsed.values()):
-        return None
-    return len(parsed), sorted(str(key) for key in parsed)
+    return len(settings.profiles), sorted(str(name) for name, _ in settings.profiles)
 
 
 def _load_default_config() -> None:
@@ -4478,7 +4559,7 @@ def _load_default_config() -> None:
             # at all. Read once: the shape test and the load see one parse.
             with config_built_from_file(source):
                 settings = read_settings(path, found=True, search=True)
-                bundle = _bundle_shape(settings.document)
+                bundle = _named_profiles(settings)
                 if bundle is None:
                     effective = _load_config_locked(settings)
         except Exception as exc:
