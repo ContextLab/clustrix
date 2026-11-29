@@ -23,6 +23,7 @@ from .config import (
     SUPPORTED_CLUSTER_TYPES,
 )
 from .executor import ClusterExecutor
+from .executor_core import terminal_safe
 from .ssh_utils import setup_ssh_keys, detect_working_ssh_key
 from .cli_credentials import (
     setup_credentials_interactive,
@@ -254,7 +255,10 @@ def _job_line(entry: dict) -> str:
     line = "  ".join(parts)
     if entry.get("note"):
         line += f"  ({entry['note']})"
-    return line
+    # Job ids, live states and notes come from records on disk and from the
+    # backend (scheduler output, exception text); an escape sequence in one
+    # would be acted on by the terminal.
+    return terminal_safe(line)
 
 
 @cli.command()
@@ -367,7 +371,7 @@ def cancel(key):
         click.echo(str(error), err=True)
         raise SystemExit(1)
     for entry in done:
-        click.echo(f"{_job_line(entry)}  {entry['outcome']}")
+        click.echo(f"{_job_line(entry)}  {terminal_safe(entry['outcome'])}")
     if any(entry["outcome"] != "cancelled" for entry in done):
         raise SystemExit(1)
 

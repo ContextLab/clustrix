@@ -446,6 +446,29 @@ def test_cli_jobs_and_status_print_no_result_key():
     assert shown.exit_code == 1
 
 
+def test_a_job_line_escapes_what_the_backend_and_the_record_supplied():
+    """A note carries exception text from the backend, the live state is the
+    scheduler's word, and the rest is read off a record on disk: an escape
+    sequence in any of them is printed escaped, never sent to the terminal."""
+    from clustrix.cli import _job_line
+
+    line = _job_line(
+        {
+            "key": "a" * 64,
+            "backend": "slurm",
+            "target": {"cluster_host": "login\x1b]0;pwned\x07.example.org"},
+            "job_id": "4242\x1b[2J",
+            "state": "submitted",
+            "live": "RUNNING\x1b[31m",
+            "note": "SSHException: \x1b[1Ahidden\rline",
+        }
+    )
+
+    print(line)
+    assert "\x1b" not in line and "\x07" not in line and "\r" not in line
+    assert "\\x1b[2J" in line and "\\x1b[1Ahidden" in line and "\\r" in line
+
+
 # -- cancel (clustrix.cancel / clustrix cancel KEY) ---------------------------
 
 
