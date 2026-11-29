@@ -78,17 +78,40 @@ class ResultTooLargeError(RuntimeError):
     and while they are read everywhere.
     """
 
-    def __init__(self, what: str, size: Optional[int], limit: int):
+    def __init__(
+        self,
+        what: str,
+        size: Optional[int],
+        limit: int,
+        remote_dir: Optional[str] = None,
+        key: Optional[str] = None,
+    ):
         self.size = size
         self.limit = limit
+        self.remote_dir = remote_dir
+        self.key = key
         amount = "more than" if size is None else f"{size:,} bytes, more than"
-        super().__init__(
+        message = (
             f"{what} is {amount} max_result_bytes={limit:,} allows, so it was "
             "not read: a result is held whole in memory to be verified and "
             "unpickled. Return less (write large output to a file on the "
             "cluster and return its path), or raise the limit with "
             "configure(max_result_bytes=...)."
         )
+        if remote_dir:
+            message += f" The result is kept on the cluster in {remote_dir}."
+        if key:
+            message += (
+                " To collect it without running the job again, raise the "
+                f"limit and call clustrix.resume({key!r})."
+            )
+        super().__init__(message)
+
+    def for_job(
+        self, what: str, remote_dir: str, key: Optional[str]
+    ) -> "ResultTooLargeError":
+        """The same refusal, naming the job's directory and record key."""
+        return ResultTooLargeError(what, self.size, self.limit, remote_dir, key)
 
 
 def _resolve_local_class(dill_create_type: Callable) -> Callable:
@@ -3054,8 +3077,8 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "    # is not rebuilt in this environment.",
             "    with open('result_raw.pkl', 'rb') as f:",
             "        _payload_bytes = f.read()",
-            "    with open('result.pkl', 'wb') as f:",
-            "        f.write(_payload_bytes)",
+            "    # Moved, not copied: a copy kept the result on the cluster twice.",
+            "    os.replace('result_raw.pkl', 'result.pkl')",
             "    ",
             "    # Tag the result so the caller can tell it apart from anything",
             "    # else that may have been written into this directory. Loading a",

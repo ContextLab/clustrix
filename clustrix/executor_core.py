@@ -26,7 +26,11 @@ from .job_records import (
     JobRecord,
     is_generated_job_dir,
 )
-from .utils import loads_remote_payload, verify_signed_payload
+from .utils import (
+    ResultTooLargeError,
+    loads_remote_payload,
+    verify_signed_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -399,11 +403,20 @@ class ClusterExecutor:
 
             if status == "completed":
                 # SSH-based job result collection
-                payload = self.connection_manager.read_remote_file(
-                    f"{remote_dir}/result.pkl",
-                    self.config.max_result_bytes,
-                    f"Job {job_id}'s result.pkl",
-                )
+                what = f"Job {job_id}'s result.pkl"
+                try:
+                    payload = self.connection_manager.read_remote_file(
+                        f"{remote_dir}/result.pkl",
+                        self.config.max_result_bytes,
+                        what,
+                    )
+                except ResultTooLargeError as too_large:
+                    # Left as it is -- not delivered, the directory kept --
+                    # so its record can collect it under a larger limit.
+                    record = self.records.get(job_id)
+                    raise too_large.for_job(
+                        what, remote_dir, record.key if record else None
+                    ) from None
 
                 self._verify_result_signature(job_id, remote_dir, payload)
                 # dill, not stdlib pickle, because the worker wrote

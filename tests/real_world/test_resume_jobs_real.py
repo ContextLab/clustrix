@@ -375,3 +375,45 @@ def test_reuse_results_reuses_until_an_input_changes(kind, host_facts, tmp_path)
         assert states == ["delivered", "delivered"]
     finally:
         _remote(f"rm -rf ~/{work}")
+
+
+def big_result(n):
+    return b"x" * n
+
+
+@pytest.mark.parametrize("kind", ["slurm", "ssh"])
+def test_a_result_too_large_is_collected_by_resume_under_a_larger_limit(
+    kind, host_facts
+):
+    """The refusal names the kept directory and the key; resume collects it.
+
+    And the job directory holds the result once: result_raw.pkl is moved to
+    result.pkl, not copied.
+    """
+    import clustrix
+    from clustrix import cluster, configure
+    from clustrix.utils import ResultTooLargeError
+    from tests.real_world.test_job_status_real import _target
+
+    if kind == "slurm" and not host_facts["slurm"]:
+        pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
+    work = f"clustrix-too-large-{uuid.uuid4().hex[:10]}"
+    configure(**_target(kind, work), max_result_bytes=200_000)
+    try:
+        with pytest.raises(ResultTooLargeError) as raised:
+            cluster(parallel=False, cores=1, memory="200MB")(big_result)(1_000_000)
+        message = str(raised.value)
+        print(message)
+        error = raised.value
+        assert error.key and error.remote_dir
+        assert f"clustrix.resume({error.key!r})" in message
+        assert f"kept on the cluster in {error.remote_dir}" in message
+        listed = _remote(f"ls {error.remote_dir}").stdout.split()
+        print("job directory:", listed)
+        assert "result.pkl" in listed and "result_raw.pkl" not in listed
+
+        configure(max_result_bytes=5_000_000)
+        assert clustrix.resume(error.key) == b"x" * 1_000_000
+        assert clustrix.jobs()[0]["state"] == "delivered"
+    finally:
+        _remote(f"rm -rf ~/{work}")
