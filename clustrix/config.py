@@ -1069,7 +1069,9 @@ def validate_cluster_type(cluster_type: str, source: str = "cluster_type") -> No
         return
 
     supported = ", ".join(SUPPORTED_CLUSTER_TYPES)
-    if cluster_type in REMOVED_CLUSTER_TYPES:
+    # A file can hold a list or a mapping here, and looking either up in a
+    # dict raised TypeError instead of this refusal (#126).
+    if isinstance(cluster_type, str) and cluster_type in REMOVED_CLUSTER_TYPES:
         issue = REMOVED_CLUSTER_TYPES[cluster_type]
         where = f" Support for it is tracked in issue #{issue}." if issue else ""
         raise ValueError(

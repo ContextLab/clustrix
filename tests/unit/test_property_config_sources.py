@@ -123,10 +123,13 @@ URL_VALUES = {
 
 
 @st.composite
-def any_document(draw):
+def any_document(draw, exclude=()):
     """Any mapping at all: known names, unknown names, any values."""
+    names = [name for name in FIELD_NAMES if name not in exclude]
     keys = st.one_of(
-        st.sampled_from(FIELD_NAMES), plain_text, st.just(CONFIG_SOURCES_KEY)
+        st.sampled_from(names),
+        plain_text.filter(lambda k: k not in exclude),
+        st.just(CONFIG_SOURCES_KEY),
     )
     return draw(st.dictionaries(keys, json_values, max_size=6))
 
@@ -139,10 +142,15 @@ def gated_document(draw):
     the rest add arbitrary other settings and may be refused, which is also
     allowed.
     """
+    # Arbitrary settings first, so the gated values drawn below are the ones
+    # the document holds (the trusted-source control compares against them).
+    # Gated names are left out of that part: a gated setting the document
+    # holds is always one of the values drawn here.
+    document = draw(any_document(exclude=GATED)) if draw(st.booleans()) else {}
     chosen = draw(
         st.lists(st.sampled_from(sorted(GATED_VALUES)), min_size=1, unique=True)
     )
-    document = {name: draw(GATED_VALUES[name]) for name in chosen}
+    document.update({name: draw(GATED_VALUES[name]) for name in chosen})
     for name in draw(st.lists(st.sampled_from(sorted(URL_VALUES)), unique=True)):
         document[name] = draw(URL_VALUES[name])
     if draw(st.booleans()):
@@ -157,8 +165,6 @@ def gated_document(draw):
         document[CONFIG_SOURCES_KEY] = draw(
             st.one_of(st.sampled_from(sorted(CONFIG_SOURCES)), json_values)
         )
-    if draw(st.booleans()):
-        document.update(draw(any_document()))
     return document
 
 
@@ -236,7 +242,7 @@ def test_a_recorded_source_never_raises_trust(document, source):
         return
     if config_source_is_trusted(config):
         for name in GATED_VALUES:
-            if name in document and name not in ("plain_environment_variables",):
+            if name in document:
                 assert getattr(config, name) == document[name], name
     else:
         _assert_nothing_gated_survives(config, config_module.get_config_source(config))
