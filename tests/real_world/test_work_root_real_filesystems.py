@@ -160,3 +160,23 @@ def test_a_0775_envs_whose_group_has_another_member_is_refused(base):
         f"users (mode drwxrwxr-x: group {gid})."
     )
     assert _sh(f"ls -A {work}/envs") == "", "the build ran anyway"
+
+
+def test_a_build_directory_reached_through_a_link_is_refused(base):
+    """The check resolves the link; the build would use the unresolved path.
+    Rather than build in a path other than the one judged, refuse."""
+    work = f"{base}/work"
+    _sh(
+        f"mkdir -m 700 {base} {work} {base}/elsewhere && ln -s {base}/elsewhere {work}/tools"
+    )
+
+    with pytest.raises(WorkRootRefused) as refused:
+        _run_a_job_in(work)
+
+    message = str(refused.value)
+    print(message)
+    assert message.startswith(
+        f"clustrix: {work}/tools resolves to {base}/elsewhere, and the "
+        "environment build uses the path it was given"
+    )
+    assert _sh(f"ls -A {base}/elsewhere") == "", "the build ran anyway"

@@ -12,6 +12,9 @@ Where a fact was not captured it is said so beside it: the work directory
 itself (made by clustrix, so 0700), ``/`` and Discovery's ``id -G``.
 """
 
+import os
+import pwd
+import shutil
 import subprocess
 
 import pytest
@@ -142,9 +145,9 @@ def _discovery(
     return parse_facts(_output({**DISCOVERY_ACCOUNT, **acct}, dirs) + extra, NONCE)
 
 
-def _refused(facts):
+def _refused(facts, build_directory=False):
     with pytest.raises(WorkRootRefused) as refused:
-        judge(facts)
+        judge(facts, build_directory)
     message = str(refused.value)
     print(message)
     assert message.startswith("clustrix: ")
@@ -910,3 +913,136 @@ def test_this_account_named_exactly_is_trusted_and_makes_a_barrier():
         "nfs4": ("A::OWNER@:rwaDxtcy\nA::f002d6b:rwaDx", 0),
     }
     assert judge(_below(home)) == []
+
+
+# --- tools/ and envs/: what is in them is run ---------------------------------
+# tensor01's envs/: 0775, its private group, under a 0700 home. "primary" is
+# what ``getent passwd`` gave for the primary gid; not captured on tensor.
+
+
+def test_a_private_group_build_directory_no_one_else_has_as_primary_is_accepted():
+    assert judge(_tensor(primary="f002d6b "), build_directory=True) == []
+
+
+def test_a_build_directory_whose_group_is_another_accounts_primary_is_refused():
+    """No listed member, but bob's primary group: bob can write it."""
+    facts = _tensor(primary="f002d6b bob ")
+    assert judge(facts) == [], "the job root keeps the listed-member rule"
+    message = _refused(facts, build_directory=True)
+    assert message.startswith(
+        "clustrix: the work directory /home/f002d6b/.clustrix/usecases can be "
+        "written to by other users (mode drwxrwxr-x: group 1003)."
+    )
+
+
+@pytest.mark.parametrize("primary", [None, "", "bob "])
+def test_a_build_directory_whose_private_group_is_unproven_is_refused(primary):
+    """Not printed, getent passwd not enumerating, or not listing this account:
+    nothing shows the group is no one else's, so its write is not trusted."""
+    acct = {} if primary is None else {"primary": primary}
+    _refused(_tensor(**acct), build_directory=True)
+
+
+def test_a_0700_build_directory_needs_no_private_group():
+    facts = _tensor(work_mode="drwx------.", primary="")
+    assert judge(facts, build_directory=True) == []
+
+
+def test_a_build_directory_whose_acl_went_unread_is_refused_not_warned():
+    """On NFS with no NFSv4 ACL read: the job root warns, a build directory
+    refuses -- it is neither chmodded nor reused."""
+    nfs = {"statfs": "nfs", "df": "srv:/h nfs4 1 1 1 1% /h", "nfs4": UNSUPPORTED}
+    facts = _plain(
+        [
+            {"path": "/h/w", "ls": _ls("drwx------", 1002, 1003, "/h/w"), **nfs},
+            {"path": "/h", "ls": _ls("drwx------", 1002, 1003, "/h"), **nfs},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/w",
+        primary="f002d6b ",
+    )
+    assert judge(facts) == ["/h", "/h/w"], "the job root only warns"
+    message = _refused(facts, build_directory=True)
+    assert message.startswith(
+        "clustrix: the work directory /h/w has an ACL that could not be read, "
+        "and what is in it is run as it stands."
+    )
+
+
+def test_root_delegation_is_never_trusted_for_the_root_account():
+    """A root-owned directory writable by a group root is not in harms no
+    other account -- but it does root, whose directory it could replace."""
+    facts = _plain(
+        [
+            {"path": "/srv/w", "ls": _ls("drwx------", 0, 0, "/srv/w")},
+            {"path": "/srv", "ls": _ls("drwxrwxr-x", 0, 555, "/srv")},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/srv/w",
+        uid="0",
+        gid="0",
+        user="root",
+        groups="0",
+        groupnames="root",
+        getent="root:x:0:",
+    )
+    message = _refused(facts)
+    assert message.startswith(
+        "clustrix: /srv, above the work directory /srv/w, can be written to by "
+        "other users (mode drwxrwxr-x: group 555)"
+    )
+
+
+def test_a_root_owned_work_directory_is_never_root_delegated():
+    """Delegation is for ancestors: as root, a 0775 work directory of a group
+    root is not in was trusted as "root delegated it"."""
+    facts = _plain(
+        [
+            {"path": "/srv/w", "ls": _ls("drwxrwxr-x", 0, 555, "/srv/w")},
+            {"path": "/srv", "ls": _ls("drwxr-xr-x", 0, 0, "/srv")},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/srv/w",
+        uid="0",
+        gid="0",
+        user="root",
+        groups="0",
+        groupnames="root",
+        getent="root:x:0:",
+    )
+    for build_directory in (False, True):
+        assert _refused(facts, build_directory=build_directory).startswith(
+            "clustrix: the work directory /srv/w can be written to by other "
+            "users (mode drwxrwxr-x: group 555)."
+        )
+
+
+def test_facts_script_prints_the_accounts_with_this_primary_group(tmp_path):
+    """The real script, run here, names what ``getent passwd`` lists with
+    this primary gid; with no getent (macOS) it names none, which proves
+    nothing, so ``sole_primary`` is False."""
+    done = subprocess.run(
+        ["sh", "-c", facts_script(str(tmp_path / "w"), NONCE)],
+        stdout=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    line = [x for x in done.stdout.split("\n") if x.startswith(f"{NONCE} primary")]
+    print(line)
+    assert len(line) == 1
+    named = line[0].split()[2:]
+    getent = shutil.which("getent")
+    if getent is None:
+        expected = []
+    else:
+        listing = subprocess.run(
+            [getent, "passwd"], stdout=subprocess.PIPE, text=True
+        ).stdout
+        expected = [
+            e.split(":")[0]
+            for e in listing.split("\n")
+            if e.count(":") >= 6 and e.split(":")[3] == str(os.getgid())
+        ]
+    assert named == expected
+    me = pwd.getpwuid(os.getuid()).pw_name
+    assert parse_facts(done.stdout, NONCE).account.sole_primary == (named == [me])

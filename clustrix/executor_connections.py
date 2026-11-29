@@ -16,7 +16,7 @@ import paramiko
 
 from clustrix.credential_release import CredentialTarget, release_credential
 from clustrix.ssh_security import configure_host_key_policy
-from clustrix.work_root import facts_script, judge, parse_facts
+from clustrix.work_root import WorkRootRefused, facts_script, judge, parse_facts
 
 logger = logging.getLogger(__name__)
 
@@ -342,7 +342,7 @@ class ConnectionManager:
                 )
         return out, err
 
-    def verified_work_root(self, work_dir: str) -> str:
+    def verified_work_root(self, work_dir: str, build_directory: bool = False) -> str:
         """The physical path of ``work_dir``, once it is proven private (S4).
 
         Every ``job_*`` directory, its payload and signing key, and the
@@ -370,13 +370,23 @@ class ConnectionManager:
         ACLs, and refusing every such directory unread would stop the
         verified SLURM backend on them; the cost is that an unreadable ACL
         is trusted.
+
+        ``build_directory=True`` is for ``tools/`` and ``envs/``, whose
+        contents are executed: ``judge`` is stricter there (its docstring),
+        and the directory must not resolve elsewhere, since the build uses
+        the path it was given.
         """
         nonce = secrets.token_hex(8)
-        out, _ = self.execute_remote_command(
-            facts_script(self.resolve_remote_path(work_dir), nonce), check=True
-        )
+        wanted = self.resolve_remote_path(work_dir)
+        out, _ = self.execute_remote_command(facts_script(wanted, nonce), check=True)
         facts = parse_facts(out, nonce)
-        for path in judge(facts):
+        if build_directory and facts.root != wanted:
+            raise WorkRootRefused(
+                f"clustrix: {wanted} resolves to {facts.root}, and the "
+                "environment build uses the path it was given, so it is not "
+                "used through a link. Remove the link."
+            )
+        for path in judge(facts, build_directory):
             logger.warning(
                 "%s on %s has an ACL that could not be read (no getfacl "
                 "or nfs4_getfacl there), so whether another account can "

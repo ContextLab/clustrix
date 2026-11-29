@@ -16,7 +16,7 @@ delete or rename entries in it. :func:`judge` holds the rules.
 
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 #: NFSv4 permissions that let a principal add, remove or rename an entry of
@@ -84,6 +84,9 @@ _DARWIN_ENTRY = re.compile(
 _REMEDY = "Set remote_work_dir to a directory of your own."
 
 _SINGLE_FACTS = ("root", "uid", "gid", "user", "groups", "groupnames", "getent")
+#: Printed by :func:`facts_script` but not required: when it is absent,
+#: :attr:`Account.sole_primary` is False.
+_OPTIONAL_FACTS = ("primary",)
 
 
 class WorkRootRefused(RuntimeError):
@@ -104,6 +107,10 @@ class Account:
     #: The primary group is the account's own: its name is the account's and
     #: ``getent group`` lists no member.
     private_group: bool
+    #: ``getent passwd`` listed this account, and no other, with this primary
+    #: gid. Asked only of a build directory (``judge(..., build_directory=
+    #: True)``); where ``getent`` does not enumerate accounts it is False.
+    sole_primary: bool = False
 
 
 @dataclass(frozen=True)
@@ -174,6 +181,10 @@ def facts_script(work_dir: str, nonce: str) -> str:
         f"printf '%s groups %s\\n' {t} \"$(id -G)\"",
         f"printf '%s groupnames %s\\n' {t} \"$(id -Gn)\"",
         f"printf '%s getent %s\\n' {t} " '"$(getent group "$(id -g)" 2>/dev/null)"',
+        # Every account getent enumerates whose primary group is this one's.
+        f"printf '%s primary %s\\n' {t} "
+        '"$(getent passwd 2>/dev/null | awk -F: -v g="$(id -g)" '
+        '\'$4 == g {printf "%s ", $1}\')"',
         '_cx_p="$_cx_dir"',
         "while :; do",
         f"  printf '%s dir %s\\n' {t} \"$_cx_p\"",
@@ -331,7 +342,7 @@ def parse_facts(text: str, nonce: str) -> WorkRootFacts:
             if not re.fullmatch(r"\d+", status) or not who:
                 raise _unparseable(f"the group lookup {line!r}")
             (resolved if status == "0" else unresolved).add(who.lower())
-        elif key in _SINGLE_FACTS:
+        elif key in _SINGLE_FACTS + _OPTIONAL_FACTS:
             if key in single:
                 raise _unparseable(f"{key} twice")
             single[key] = value
@@ -374,6 +385,7 @@ def parse_facts(text: str, nonce: str) -> WorkRootFacts:
         groups=groups,
         group_names=_without_domains(single["groupnames"]),
         private_group=private,
+        sole_primary=single.get("primary", "").split() == [name],
     )
 
     directories = []
@@ -511,10 +523,13 @@ def _owning_group_trusted(directory: Directory, account: Account) -> bool:
 
     True for the account's private group; and on a directory root owns
     (uid 0) for a group other than gid 0 that the account is not in: root
-    delegated that directory to it.
+    delegated that directory to it -- unless the account is root, for whom
+    no other group's write is harmless. The work directory must be this
+    account's, so delegation never applies to it.
     """
     return _own_group(directory.gid, account) or (
-        directory.uid == 0
+        account.uid != 0
+        and directory.uid == 0
         and directory.gid != 0
         and directory.gid not in account.groups
     )
@@ -729,19 +744,27 @@ def _bars_traversal(
     return True
 
 
-def judge(facts: WorkRootFacts) -> List[str]:
+def judge(facts: WorkRootFacts, build_directory: bool = False) -> List[str]:
     """Raise :class:`WorkRootRefused` unless the work root is this account's alone.
 
     Returns the paths whose ACL could not be read (they are trusted, and the
-    caller warns). The rules, for the work directory and each ancestor:
+    caller warns).
+
+    ``build_directory`` is for ``tools/`` and ``envs/``, whose contents are
+    executed as they stand: there the private group must also be no other
+    account's primary group (:attr:`Account.sole_primary`), and an ACL on
+    the directory itself that could not be read refuses instead of warning.
+
+    The rules, for the work directory and each ancestor:
 
     * The work directory is this account's; each ancestor is this
       account's or root's.
     * No one untrusted can write it. Group write is trusted when the group
       is the account's private group (its primary group, named as the
       account, with no member listed by ``getent``), or, on a directory
-      whose owner is uid 0, when the group is not gid 0 and the account is
-      not in it (root delegated it). Other write is trusted only on an
+      whose owner is uid 0, when the group is not gid 0, the account is
+      not in it (root delegated it) and the account is not root. Other
+      write is trusted only on an
       ancestor with the sticky bit.
     * A POSIX ACL (``+``) is read with ``getfacl``: a named user other than
       this account or root refuses, a named group unless it is the private
@@ -773,6 +796,9 @@ def judge(facts: WorkRootFacts) -> List[str]:
       directory whose ACL went unread is never a barrier.
     """
     account = facts.account
+    if build_directory and not account.sole_primary:
+        account = replace(account, private_group=False)
+        facts = replace(facts, account=account)
     unread: List[str] = []
     problems: List[str] = []
     barrier: Optional[str] = None
@@ -799,6 +825,12 @@ def judge(facts: WorkRootFacts) -> List[str]:
             writers = _nfs4_writers(directory, aces, facts)
         else:
             writers, acl_unread = _mode_writers(directory, is_work_dir, account)
+            if acl_unread and is_work_dir and build_directory:
+                problems.append(
+                    f"{where} has an ACL that could not be read, and what is "
+                    "in it is run as it stands."
+                )
+                continue
             if acl_unread:
                 unread.append(directory.path)
         if barrier is not None and not is_work_dir:
