@@ -610,10 +610,14 @@ def _run_remotely(
     return result
 
 
+_LONGEST_PATH = 4096  # PATH_MAX on Linux
+_LONGEST_EXAMPLE = 200
+
+
 def _paths_in_job_directories(result: Any, limit: int = 10_000) -> List[str]:
     """Strings and paths in ``result`` (through lists, tuples, sets and
-    dicts) that name something inside a job directory."""
-    from .executor_schedulers import JOB_DIRECTORY_PATTERN
+    dicts) that are paths inside a job directory."""
+    from .executor_schedulers import JOB_PATH_PATTERN
 
     found: List[str] = []
     stack = [result]
@@ -624,7 +628,7 @@ def _paths_in_job_directories(result: Any, limit: int = 10_000) -> List[str]:
         if isinstance(value, os.PathLike):
             value = os.fspath(value)
         if isinstance(value, str):
-            if JOB_DIRECTORY_PATTERN.search(value):
+            if len(value) <= _LONGEST_PATH and JOB_PATH_PATTERN.fullmatch(value):
                 found.append(value)
         elif isinstance(value, dict):
             stack.extend(value.keys())
@@ -641,6 +645,9 @@ def _warn_of_deleted_paths(func: Callable, result: Any, config: Any) -> None:
         return
     paths = _paths_in_job_directories(result)
     if paths:
+        example = repr(paths[0])
+        if len(example) > _LONGEST_EXAMPLE:
+            example = example[: _LONGEST_EXAMPLE - 3] + "..."
         logger.warning(
             "%s returned %d path(s) inside job directories, which are "
             "deleted when a job succeeds (cleanup_on_success=True), e.g. %s. "
@@ -649,7 +656,7 @@ def _warn_of_deleted_paths(func: Callable, result: Any, config: Any) -> None:
             "contents, or set cleanup_on_success=False.",
             getattr(func, "__name__", repr(func)),
             len(paths),
-            paths[0],
+            example,
         )
 
 

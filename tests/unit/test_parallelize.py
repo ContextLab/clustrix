@@ -349,8 +349,109 @@ def test_the_note_on_an_iterations_error_names_the_item_and_its_number():
 
     notes = "\n".join(getattr(raised.value, "__notes__", []))
     print(notes)
-    assert "Raised in the iteration over {'alpha': 0.7} (number 8 of 12)" in notes
+    # The number always; a dict only by its type: an item may hold anything,
+    # and the note is printed and logged. The item is kept, unrendered.
+    assert "Raised in iteration 8 of 12 (a dict)" in notes
+    assert "alpha" not in notes
+    assert raised.value._clustrix_failed_item == {"alpha": 0.7}
     assert "catch the exception inside the loop body" in notes
+
+
+def fails_for_one_value(values):
+    out = []
+    for value in values:
+        if value == values[-1]:
+            raise ValueError("diverged")
+        out.append(value)
+    return out
+
+
+def fails_on_its_token(records):
+    out = []
+    for record in records:
+        if record.endswith("7"):
+            raise PermissionError("refused")
+        out.append(len(record))
+    return out
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+@pytest.mark.parametrize(
+    "values, shown",
+    [
+        ([0.1 * i for i in range(7)] + [0.7], "(item 0.7)"),
+        ([(i, "x") for i in range(7)] + [(7, b"ok")], "(item (7, b'ok'))"),
+        ([str(i) for i in range(7)] + ["short"], "(item 'short')"),
+        ([str(i) for i in range(7)] + ["y" * 100], "(a str)"),
+        ([[i] for i in range(7)] + [[7]], "(a list)"),
+    ],
+    ids=["float", "tuple-of-plain", "short-str", "long-str", "list"],
+)
+def test_the_note_shows_an_item_only_when_it_is_plain_and_short(values, shown):
+    with pytest.raises(ValueError, match="diverged") as raised:
+        split_run(fails_for_one_value, values, jobs=3, backend=in_worker_processes)
+
+    notes = "\n".join(raised.value.__notes__)
+    print(notes)
+    assert f"Raised in iteration 8 of 8 {shown}" in notes
+    assert raised.value._clustrix_failed_item == values[-1]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_a_token_held_by_an_item_does_not_reach_the_note():
+    records = [f"token-{'s' * 90}-{i}" for i in range(9)]
+
+    with pytest.raises(PermissionError) as raised:
+        split_run(fails_on_its_token, records, jobs=3, backend=in_worker_processes)
+
+    notes = "\n".join(raised.value.__notes__)
+    print(notes)
+    assert "Raised in iteration 8 of 9 (a str)" in notes
+    assert "token-" not in notes
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_an_equal_item_in_another_piece_is_said_to_be_possible():
+    """Pieces of [5, 5] and [5, 5]: the second item of either may be the
+    one that raised. The earliest is named, and the doubt said."""
+    with pytest.raises(ValueError, match="diverged") as raised:
+        split_run(
+            fails_for_one_value, [5, 5, 5, 5], jobs=2, backend=in_worker_processes
+        )
+
+    notes = "\n".join(raised.value.__notes__)
+    print(notes)
+    assert "Raised in iteration 1 of 4 or a later one with the same item" in notes
+
+
+def test_a_file_write_before_the_loop_is_named_without_its_arguments():
+    """The call is logged; an argument may be a secret written as a literal."""
+
+    def writes_a_secret(n):
+        with open("hunter2-token.txt", "w") as fh:
+            fh.write("sk-live-secret")
+        out = []
+        for i in range(n):
+            out.append(i)
+        return out
+
+    plan = parallelize.plan(writes_a_secret)
+    print(parallelize.explain(writes_a_secret))
+    assert plan.pre_changes_files is not None
+    line, call = plan.pre_changes_files
+    assert call == "open()"
+    assert "hunter2" not in parallelize.explain(writes_a_secret)
+
+    def makes_a_directory(n):
+        from pathlib import Path
+
+        Path("secret-dir").mkdir()
+        out = []
+        for i in range(n):
+            out.append(i)
+        return out
+
+    assert parallelize.plan(makes_a_directory).pre_changes_files[1] == "(...).mkdir()"
 
 
 # -- what only real values can show ------------------------------------------

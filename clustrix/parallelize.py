@@ -131,10 +131,11 @@ import builtins
 import copy
 import dis
 import functools
+import hashlib
 import inspect
 import logging
+import pickle  # only to digest an item; nothing pickled here is loaded
 import re
-import reprlib
 import textwrap
 import time
 import tokenize
@@ -957,7 +958,9 @@ def _is_absolute_path_literal(node: ast.expr) -> bool:
 
 def _changes_files(statements: Sequence[ast.AST]) -> Optional[Tuple[int, str]]:
     """The first call in ``statements`` that may create, change or remove a
-    file relative to the working directory: (line, the call as written).
+    file relative to the working directory: (line, the function called).
+    Only the function is named, never its arguments: a literal there may
+    be anything, a secret included, and this text is logged.
 
     On ssh and slurm the code before a divided loop runs as a job of its
     own, in its own directory, and each piece in another: ``os.makedirs(
@@ -988,8 +991,20 @@ def _changes_files(statements: Sequence[ast.AST]) -> Optional[Tuple[int, str]]:
             if isinstance(receiver, ast.Call) and receiver.args:
                 first = first if first is not None else receiver.args[0]
             if writes and not (first is not None and _is_absolute_path_literal(first)):
-                return node.lineno, ast.unparse(node)
+                return node.lineno, _callee_name(node.func) + "()"
     return None
+
+
+def _callee_name(func: ast.expr) -> str:
+    """``os.makedirs``, ``fh.write``, ``(...).mkdir``: the dotted name of
+    what is called, with any expression it is called on (which may hold
+    literals) left out."""
+    dotted = _dotted(func)
+    if dotted is not None:
+        return dotted
+    if isinstance(func, ast.Attribute):
+        return f"(...).{func.attr}"
+    return "(...)"
 
 
 def _callee(scope: Callable, node: ast.Call) -> Any:
@@ -2371,20 +2386,21 @@ def {_P}clock():
 
 
 def {_P}mark({_P}error, {_P}at, {_P}items):
-    # Which iteration of this piece raised: (position in the piece, the
-    # item, briefly), on the exception, for ``run`` to name in its note.
-    # Never raises itself: a failed description must not hide the error.
-    import reprlib
+    # Which iteration of this piece raised: (position in the piece, how many
+    # items the piece had, a digest of the item), on the exception, for
+    # ``run`` to find its number. Nothing of the item itself travels: the
+    # caller holds the items and describes the one that failed. Never
+    # raises: a failed description must not hide the error.
+    import hashlib
+    import pickle
     if {_P}at < 0:
         return
-    brief = reprlib.Repr()
-    brief.maxstring = brief.maxother = 80
     try:
-        text = brief.repr({_P}items[{_P}at])
+        digest = hashlib.sha256(pickle.dumps({_P}items[{_P}at], 4)).hexdigest()
     except Exception:
-        text = None
+        digest = None
     try:
-        {_P}error._clustrix_iteration = ({_P}at, text)
+        {_P}error._clustrix_iteration = ({_P}at, len({_P}items), digest)
     except Exception:
         pass
 
@@ -3253,38 +3269,76 @@ def will_be_abandoned(chunk_results: Sequence[tuple]) -> bool:
 Invoke = Callable[..., Any]
 
 
+#: Shown in a note as written; anything else is shown by its type alone.
+_SHOWN_ITEM_TYPES = (bool, int, float, complex, type(None), str, bytes)
+_SHOWN_ITEM_LENGTH = 80
+
+
+def _shown_item(item: Any) -> str:
+    """How a note names the item an iteration failed on: as written when it
+    is a number, bool, None, or a short str/bytes/tuple of those; otherwise
+    by its type ("a dict"), since an item may hold anything -- a token, a
+    patient record -- and the note is printed and logged."""
+
+    def plain(value: Any) -> bool:
+        if isinstance(value, tuple):
+            return all(plain(part) for part in value)
+        return type(value) in _SHOWN_ITEM_TYPES
+
+    if plain(item):
+        try:
+            text = repr(item)
+        except Exception:
+            text = None
+        if text is not None and len(text) <= _SHOWN_ITEM_LENGTH:
+            return f"item {text}"
+    name = type(item).__name__
+    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
+
+
 def _failed_iteration(
     error: BaseException, chunks: List[Sequence[Any]]
 ) -> Optional[str]:
-    """Which iteration raised ``error`` -- "the iteration over 7 (number 8
-    of 20)" -- from what the piece recorded on it (``__cx_mark``), or None
-    when no iteration did.
+    """Which iteration raised ``error`` -- "iteration 8 of 20 (item 7)" --
+    from what the piece recorded on it (``__cx_mark``), or None when no
+    iteration did. The item itself goes on ``error._clustrix_failed_item``,
+    which is not rendered, for a debugger.
 
-    The piece knows its own position only; the item it names is matched
-    against the pieces to find the number in the whole loop, which is left
-    out when that is ambiguous."""
+    The piece knows its position, its length and a digest of its item; the
+    piece is the one among ``chunks`` that agrees on all three. A digest
+    can differ across processes (a set's pickle), so failing that, on
+    position and length. When more than one piece agrees, the earliest is
+    named and the note says a later one is possible."""
     mark = getattr(error, "_clustrix_iteration", None)
-    if not (isinstance(mark, tuple) and len(mark) == 2):
+    if not (isinstance(mark, tuple) and len(mark) == 3):
         return None
-    at, text = mark
-    if text is None:
-        return "an iteration"
+    at, length, digest = mark
     total = sum(len(piece) for piece in chunks)
-    brief = reprlib.Repr()
-    brief.maxstring = brief.maxother = 80
-    numbers = []
+    by_position: List[Tuple[int, Any]] = []
+    by_digest: List[Tuple[int, Any]] = []
     start = 0
     for piece in chunks:
-        if isinstance(at, int) and 0 <= at < len(piece):
-            try:
-                if brief.repr(piece[at]) == text:
-                    numbers.append(start + at + 1)
-            except Exception:
-                pass
+        if isinstance(at, int) and 0 <= at < len(piece) == length:
+            item = piece[at]
+            by_position.append((start + at + 1, item))
+            if digest is not None:
+                try:
+                    same = hashlib.sha256(pickle.dumps(item, 4)).hexdigest() == digest
+                except Exception:
+                    same = False
+                if same:
+                    by_digest.append((start + at + 1, item))
         start += len(piece)
-    if len(numbers) == 1:
-        return f"the iteration over {text} (number {numbers[0]} of {total})"
-    return f"the iteration over {text}"
+    candidates = by_digest or by_position
+    if not candidates:
+        return "an iteration"
+    number, item = candidates[0]
+    try:
+        error._clustrix_failed_item = item  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    later = " or a later one with the same item" if len(candidates) > 1 else ""
+    return f"iteration {number} of {total}{later} ({_shown_item(item)})"
 
 
 def _here(function: Callable, *arguments: Any) -> Any:

@@ -271,7 +271,8 @@ def test_a_failing_iteration_is_named_in_the_error(slurm, project):
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert "Raised in the iteration over {'alpha': 0.7} (number 8 of 12)" in notes
+    assert "Raised in iteration 8 of 12 (a dict)" in notes
+    assert "alpha" not in notes
 
 
 def test_a_loop_too_short_for_its_jobs_is_reported_and_runs_as_one_job_next(

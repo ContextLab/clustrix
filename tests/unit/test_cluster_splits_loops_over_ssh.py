@@ -114,7 +114,7 @@ def test_a_failing_iteration_raises_its_own_exception_here(ssh):
 
     if sys.version_info >= (3, 11):
         notes = "\n".join(raised.value.__notes__)
-        assert "Raised in the iteration over 4 (number 5 of 6)" in notes, notes
+        assert "Raised in iteration 5 of 6 (item 4)" in notes, notes
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
@@ -297,7 +297,8 @@ def test_a_directory_made_before_the_loop_keeps_the_function_one_job(ssh, caplog
 
     account = explain(outputs_per_iteration)
     assert "on ssh and slurm the whole function runs as one job" in account
-    assert "os.makedirs('results', exist_ok=True)" in account
+    assert ", os.makedirs(), changes files" in account, account
+    assert "'results'" not in account
 
     before = len(ssh.commands)
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
@@ -329,6 +330,43 @@ def test_a_returned_path_inside_a_deleted_job_directory_is_warned_of(ssh, caplog
     assert all(p.startswith(ssh.jobs_dir + "/job_") for p in paths), paths
     assert not any(os.path.exists(p) for p in paths), "the directories are gone"
     assert "returned 4 path(s) inside job directories" in caplog.text
+
+
+def test_only_a_whole_one_line_path_counts_and_the_example_is_cut(caplog):
+    """The warning logs what a job returned. A string that merely mentions a
+    job directory -- a log, a report, a token next to it -- is not a path
+    and is not logged; the example that is logged is repr'd and cut."""
+    from clustrix.config import ClusterConfig
+    from clustrix.decorator import _warn_of_deleted_paths
+
+    job = "/home/u/.clustrix/jobs/job_1795925420_b480d45e"
+    long_path = job + "/" + "d" * 400 + "/out.txt"
+    result = {
+        "path": job + "/out.txt",
+        "long": long_path,
+        "log": f"wrote {job}/out.txt\nTOKEN=sk-live-secret",
+        "huge": job + "/" + "x" * 5000,
+        "mention": f"see {job}/a.txt\tand more",
+    }
+
+    def returns_paths():
+        return result
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        _warn_of_deleted_paths(
+            returns_paths, result, ClusterConfig(cleanup_on_success=True)
+        )
+
+    print(caplog.text)
+    assert "returned 2 path(s) inside job directories" in caplog.text
+    assert "sk-live-secret" not in caplog.text
+    assert "x" * 300 not in caplog.text
+    assert "d" * 250 not in caplog.text
+    example = caplog.text.split("e.g. ", 1)[1].split(". Files a job writes", 1)[0]
+    assert len(example) <= 200, example
+    assert (
+        example.startswith("'") and example.endswith("...") or example.endswith("'")
+    ), example
 
 
 #: What ``nvidia-smi`` reported on the eight-GPU ``ssh`` host where both

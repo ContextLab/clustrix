@@ -42,11 +42,16 @@ logger = logging.getLogger(__name__)
 #: A job directory's name, as a path segment: ``job_<seconds>_<8 hex>``.
 #: ``decorator`` looks for it in what a job returns, to say when a returned
 #: path is inside a directory that is deleted once the job succeeds.
-JOB_DIRECTORY_PATTERN = re.compile(r"/job_\d+_[0-9a-f]{8}(?:/|$)")
+#: The whole of a one-line path (no control characters) through a job
+#: directory. Used with ``fullmatch``: text that merely mentions a job
+#: directory is not a path in one.
+JOB_PATH_PATTERN = re.compile(
+    r"[^\x00-\x1f\x7f]*/job_\d+_[0-9a-f]{8}(?:/[^\x00-\x1f\x7f]*)?"
+)
 
 
 def job_directory_name() -> str:
-    """A new job directory's name, matched by ``JOB_DIRECTORY_PATTERN``."""
+    """A new job directory's name, matched by ``JOB_PATH_PATTERN``."""
     return f"job_{int(time.time())}_{secrets.token_hex(4)}"
 
 

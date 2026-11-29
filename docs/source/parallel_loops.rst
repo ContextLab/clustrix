@@ -560,10 +560,16 @@ succeed after an earlier one changed some hidden state raises in a worker
 where a direct call would have returned; ``parallel=False`` is the fix.
 
 On Python 3.11 and later the exception carries a note naming the iteration,
-for example ``Raised in the iteration over {'alpha': 0.7} (number 8 of 12)
-of the loop in sweep, which clustrix had divided among processes; the
-results of the other iterations are not returned. ...`` The item is shown
-briefly (``reprlib``); its number is left out when two items look alike. An
+for example ``Raised in iteration 8 of 12 (a dict) of the loop in sweep,
+which clustrix had divided among processes; the results of the other
+iterations are not returned. ...`` The item itself is shown only when it is
+a number, ``bool``, ``None``, or a short ``str``, ``bytes`` or tuple of
+those (``iteration 8 of 12 (item 0.7)``); anything else is named by its
+type, because an item may hold anything and the note is printed and
+logged. The exception keeps the item, unrendered, as
+``error._clustrix_failed_item``. When another piece holds an equal item at
+the same place, the earliest is named and the note says ``or a later one
+with the same item``. An
 error that no iteration raised -- a job that outlasted
 ``job_wait_timeout``, an environment that could not be built -- gets no
 such note.
