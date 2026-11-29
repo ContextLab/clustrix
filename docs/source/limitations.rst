@@ -60,9 +60,13 @@ Loop parallelisation
   by C code, a file, a database, a GPU's random state.
 * **A worker imports your project's modules from their files.** A value you
   set on one before the call (``model.DT = 0.01``) is not what a helper
-  reading ``model.DT`` sees in a worker, and no check compares the two: the
-  divided loop computes with the value in the file. Pass such a setting as
-  an argument instead. Side effects of that kind happen once per iteration, in an
+  reading ``model.DT`` sees in a worker. Each piece compares the state it
+  can reach with the caller's, and the loop then runs in order, but only
+  after the pieces have run: what they did besides computing happened
+  twice. Pass such a setting as an argument instead.
+* **A value of more than 100000 objects** (a list of that many lists, say)
+  that the loop reads or reaches is not divided over: its state is too big
+  to compare, and the loop runs in order. Side effects of that kind happen once per iteration, in an
   unspecified order, and locally in a worker process rather than in the
   caller.
 * There are no SLURM job arrays. Each piece of a divided loop is a separate

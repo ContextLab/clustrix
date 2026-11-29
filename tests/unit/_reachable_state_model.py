@@ -4,6 +4,9 @@ importing this module inside its body, and a class whose class attribute a
 classmethod appends to. A divided loop must see a change to either."""
 
 counter = 0
+#: A setting a script overrides after importing this module
+#: (``model.DT = 0.01``), read by ``step``.
+DT = 0.1
 
 
 class Registry:
@@ -19,3 +22,7 @@ def reset():
     global counter
     counter = 0
     Registry.items.clear()
+
+
+def step(x):
+    return x * DT

@@ -533,6 +533,24 @@ Values whose pickle loses their state
    array, a fitted scikit-learn estimator and a trained torch model and
    optimizer pass this check.
 
+State the caller set
+   A worker imports a module of your project from its file, so a value set
+   on it before the call (``model.DT = 0.01``) is not what a helper reading
+   ``model.DT`` sees there. The caller's digest of the module-level data
+   the loop's functions reach goes with each piece, which compares it with
+   its own before its first iteration. When they differ and the loop
+   changed nothing, the message says ``the global DT of model is not what
+   it is here``, and the loop runs in order -- after the pieces ran, so
+   their side effects happened once already. Pass such a setting as an
+   argument.
+
+Values too big to compare
+   The state digest reads at most 100000 objects of one value. A value the
+   loop reads or reaches that holds more (a list of that many lists), and a
+   piece's items that do, are not divided over: a digest of part of them
+   would be the same before and after a change to the rest. The message
+   says ``holds more than 100000 objects to compare``.
+
 Hidden randomness
    The state of the global ``random`` and NumPy generators, and of torch's
    CPU generator, is compared around each piece, which catches a helper that
@@ -612,10 +630,6 @@ What no check can see
 The checks cover the values the loop was handed. They do not cover state that
 lives anywhere else:
 
-* the value a module of your project had in the caller: a worker imports
-  it from its file, so ``model.DT = 0.01`` set before the call is not what
-  a helper reading ``model.DT`` sees there, and no check compares the two.
-  Pass such a setting as an argument,
 * a global reached through ``sys.modules[name]`` or a frame
   (``inspect.currentframe()``, ``sys._getframe()``), and the part of a
   library object its pickle leaves out (a ``logging.Logger`` travels as its

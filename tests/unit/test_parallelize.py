@@ -3002,3 +3002,45 @@ def test_an_environment_build_failure_is_raised_as_is_and_not_retried_in_order()
     print(getattr(raised.value, "__notes__", None), ran_in_order)
     assert not getattr(raised.value, "__notes__", None)
     assert not [f for f in ran_in_order if "rest" in getattr(f, "__name__", "")]
+
+
+def lengths(rows):
+    out = []
+    for row in rows:
+        out.append(len(row))
+    return out
+
+
+def test_a_piece_whose_items_are_too_many_objects_to_compare_is_not_sent():
+    """A piece digests its items before and after its iterations, and past
+    100000 objects the digest used to read "..." for the rest: a change
+    there was the same before and after. Now the caller refuses such a
+    piece before sending any, and says so."""
+    rows = [[i] for i in range(200_002)]
+    sent = []
+
+    def backend(body, env, chunks):
+        sent.append(len(chunks))
+        return in_process(body, env, chunks)
+
+    reasons = []
+    plan = parallelize.plan(lengths)
+    result = parallelize.run(
+        plan, lengths, (rows,), {}, backend, 2, on_fallback=reasons.append
+    )
+    print(reasons)
+
+    assert result == [1] * len(rows)
+    assert not sent, "refused before any piece was sent"
+    assert reasons == [
+        "lengths: not split -- the items of a piece hold more than 100000 "
+        "objects to compare, so a change to them could not be seen"
+    ]
+
+
+def test_items_under_the_limit_are_still_divided():
+    rows = [[i] for i in range(1000)]
+
+    how, result = outcome_of(lengths, rows, jobs=2)
+
+    assert (how, result) == ("split", [1] * 1000)

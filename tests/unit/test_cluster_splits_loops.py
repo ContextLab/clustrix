@@ -27,6 +27,7 @@ import traceback
 import weakref
 
 import _reachable_state_model
+import _too_big_model
 import pytest
 
 import clustrix
@@ -2183,6 +2184,75 @@ def test_state_a_called_function_reaches_is_watched(func, changed, caplog):
     print(caplog.text)
     assert result == expected
     assert f"the loop changed {changed}" in caplog.text
+
+
+def steps_with_the_module_s_setting(xs):
+    out = []
+    for x in xs:
+        out.append(_reachable_state_model.step(x))
+    return out
+
+
+@needs_two_cpus
+def test_a_module_setting_changed_here_after_import_is_not_lost_in_the_pieces(
+    caplog,
+):
+    """A persona's ``model.DT = 0.01`` before the call (``s4_state`` C): a
+    worker imports the module from its file, where DT is 0.1, and every
+    piece computed with that. The digest compared a piece only with itself,
+    so nothing saw it. The caller's digest of the same state now goes with
+    each piece, which compares it with its own before running anything."""
+    xs = list(range(8))
+    _reachable_state_model.DT = 0.01
+    try:
+        expected = steps_with_the_module_s_setting(xs)
+        with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+            result = cluster(cores=4)(steps_with_the_module_s_setting)(xs)
+    finally:
+        _reachable_state_model.DT = 0.1
+    print(caplog.text)
+
+    assert result == expected
+    assert "the global DT of _reachable_state_model" in caplog.text
+    assert "not what it is here" in caplog.text
+
+
+def bumps_the_last_of_many(x):
+    """Through ``import_module``, which no static check follows."""
+    import importlib
+
+    model = importlib.import_module("_too_big_model")
+    model.MANY[-1].n += 1
+    return model.MANY[-1].n
+
+
+def counts_past_the_limit(xs):
+    out = []
+    for x in xs:
+        out.append(bumps_the_last_of_many(x))
+    return out
+
+
+@needs_two_cpus
+def test_state_too_big_to_digest_is_not_divided(caplog):
+    """Each piece counted from its own copy, [1, 2, 1, 2, ...], unseen: the
+    change was to the object after the 100000th (``_too_big_model.MANY``),
+    whose pickle leaves it out, and the digest wrote "..." for
+    everything past the limit, the same before and after. Over the limit is now a refusal, before anything
+    runs, never a partial digest."""
+    _too_big_model.reset()
+    expected = counts_past_the_limit(list(range(8)))
+    _too_big_model.reset()
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(counts_past_the_limit)(list(range(8)))
+    _too_big_model.reset()
+    print(caplog.text)
+
+    assert result == expected == list(range(1, 9))
+    assert "the global MANY of _too_big_model" in caplog.text
+    assert "more than 100000 objects" in caplog.text
+    assert "the loop changed" not in caplog.text, "refused before running"
 
 
 def test_a_closure_variable_a_helper_changes_is_named_as_one():

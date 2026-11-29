@@ -223,6 +223,8 @@ _CHEAP_METHODS = frozenset({"items", "keys", "values"})
 #: How two things that are not variables are named when a chunk reports that
 #: it changed them.
 _ITEMS = "the items being looped over"
+#: The key of a piece's ``env`` that holds the caller's state digests.
+_HERE = f"{_P}here"
 _RNG = "the global random number generator"
 _STALE = (
     "a value it collected, after the write that collected it (a split "
@@ -245,6 +247,9 @@ _CODE_TYPES = (
 #: How many objects a run-time search will visit before it gives up and the
 #: loop runs in order.
 _WALK_LIMIT = 5_000_000
+#: How many objects the state digest (``__cx_state``) reads in one value;
+#: a value holding more is not divided over (it is never digested in part).
+_STATE_LIMIT = 100_000
 
 
 class CannotShip(Exception):
@@ -2066,7 +2071,7 @@ def {_P}digest_dumps({_P}value):
     return buffer.getvalue()
 
 
-def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):
+def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None):
     # A digest of what a value holds, independent of where it lives:
     # containers (subclasses too) by their contents, arrays by their data,
     # tensors by their data and, with ``grads``, their .grad; a torch module
@@ -2080,10 +2085,12 @@ def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):
     # some), which is not a change. Two values with the same state digest
     # the same in any process, so comparing a value with its own pickled
     # copy shows whether its pickle keeps its state, and comparing it before
-    # and after a piece shows a change its pickle would not. Past ``limit``
-    # objects the rest is not looked at (the pickle digest still is). None
-    # when it cannot be computed: an object that cannot be pickled (a lock,
-    # a queue, an open file) cannot be read.
+    # and after a piece shows a change its pickle would not. None when it
+    # cannot be computed: an object that cannot be pickled (a lock, a queue,
+    # an open file) cannot be read, and a value of more than ``limit``
+    # objects is not read at all -- a digest of part of it would be the
+    # same before and after a change to the rest. ``why``, a list, is told
+    # which.
     import hashlib
     import sys
     import types
@@ -2100,6 +2107,9 @@ def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):
     memo = {{}}
     budget = [{_P}limit]
 
+    class TooBig(Exception):
+        pass
+
     def one(v):
         kind = type(v)
         if kind in atoms:
@@ -2109,7 +2119,7 @@ def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):
         memo[id(v)] = (len(memo), v)  # kept alive: an id is unique only while it lives
         budget[0] -= 1
         if budget[0] < 0:
-            return "..."
+            raise TooBig
         h = hashlib.sha1(kind.__qualname__.encode())
         if isinstance(v, code):
             h.update(str(getattr(v, "__qualname__", getattr(v, "__name__", ""))).encode())
@@ -2177,11 +2187,17 @@ def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):
 
     try:
         return one({_P}value)
+    except TooBig:
+        if {_P}why is not None:
+            {_P}why.append("holds more than %d objects to compare" % {_P}limit)
+        return None
     except Exception:
+        if {_P}why is not None:
+            {_P}why.append("cannot be read")
         return None
 
 
-def {_P}unkept({_P}values, {_P}reached=(), {_P}grads=False):
+def {_P}unkept({_P}values, {_P}reached=(), {_P}grads=False, {_P}pieces=()):
     # Why a piece could not be checked, or None: the first value whose
     # pickle does not keep its state (the copy a piece is sent is not the
     # value, so a change to it there could not be seen), or the first state
@@ -2191,15 +2207,31 @@ def {_P}unkept({_P}values, {_P}reached=(), {_P}grads=False):
     # cannot be pickled is left to the backend, which says so. A tensor's
     # .grad is compared only when the code reads one (``grads``): torch does
     # not pickle it, and a model fresh from backward() is sent without it.
+    # ``pieces``, the items each piece is sent, are only checked for size:
+    # a piece digests them before and after its iterations.
+    for items in {_P}pieces:
+        why = []
+        if not isinstance(items, range) and {_P}state(items, {_P}why=why) is None:
+            if why[0] != "cannot be read":
+                return (
+                    "the items of a piece %s, so a change to them could not be seen"
+                    % why[0].replace("holds", "hold")
+                )
     try:
         from cloudpickle import dumps, loads
     except ImportError:
         from pickle import dumps, loads
-    for label, value in {_P}reached:
-        if {_P}state(value) is None:
-            return (
-                "%s (a %s) cannot be read, so a change to it in a piece could "
-                "not be seen" % (label, type(value).__name__)
+    checked = [(label, value, False) for label, value in {_P}values]
+    checked.extend((label, value, True) for label, value in {_P}reached)
+    for label, value, reached in checked:
+        why = []
+        if {_P}state(value, {_P}why=why) is None and (
+            # A value the body names that cannot be pickled is the backend's
+            # to report; one too big to compare is refused here.
+            reached or why[0] != "cannot be read"
+        ):
+            return "%s (a %s) %s, so a change to it in a piece could not be seen" % (
+                label, type(value).__name__, why[0]
             )
     for label, value in [*{_P}values, *{_P}reached]:
         try:
@@ -3164,6 +3196,32 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     return states
 
 
+def {_P}here_states({_P}prints):
+    # What the caller's fingerprint of the state a loop reaches says about
+    # each value's state, for a piece to compare with its own: only the
+    # state digest, which is the same in any process for the same state
+    # (a pickle is not: a set pickles in its own process's order).
+    return {{
+        label: found[1]
+        for label, found in {_P}prints.items()
+        if found is not None and found[1] is not None
+    }}
+
+
+def {_P}unlike({_P}here, {_P}prints):
+    # The state a piece reaches that is not what the caller's was: a module
+    # the piece imported afresh holds its file's value, not one the caller
+    # set after importing it (``model.DT = 0.01``), and every piece would
+    # compute with that.
+    mine = {_P}here_states({_P}prints)
+    return [
+        "%s is not what it is here: the piece has its module's own value, "
+        "not the one set in this process after the module was imported" % label
+        for label in sorted({_P}here)
+        if label in mine and mine[label] != {_P}here[label]
+    ]
+
+
 def {_P}moved({_P}before, {_P}after, {_P}reported):
     # What a piece's draws or seeding moved, by where it was found; not a
     # name already ``reported`` as changed (its pickle saw the state).
@@ -3421,7 +3479,11 @@ def _generate(
             }
         )
     )
-    body_statements: List[ast.stmt] = _bind_from_env(body_names)
+    body_statements: List[ast.stmt] = _parse_statements(f"""
+            {_P}env = dict({_P}env)
+            {_P}here = {_P}env.pop({_HERE!r}, {{}})
+            """)
+    body_statements.extend(_bind_from_env(body_names))
     body_statements.extend(_parse_statements(f"""
             {_P}outer = {_P}outside({outer_names!r}, {_P}env)
             {_P}watched = dict({_P}outer)
@@ -3439,6 +3501,7 @@ def _generate(
             {_P}globals_before = {_P}fingerprint(
                 {_P}shared_before, sorted({_P}shared_before)
             )
+            {_P}unlike_here = {_P}unlike({_P}here, {_P}globals_before)
             {_P}log = []
             {_P}marks = []
             """))
@@ -3502,7 +3565,7 @@ def _generate(
             )
             if {_P}problem is not None:
                 {_P}changed.append({_P}problem)
-            return ({_P}blob, {_P}changed, {_P}used, {_P}seconds)
+            return ({_P}blob, {_P}changed, {_P}used, {_P}seconds, {_P}unlike_here)
             """))
     body = _function(f"{_P}body", [f"{_P}env", f"{_P}items"], body_statements)
 
@@ -3565,11 +3628,17 @@ def _generate(
             )
             {_P}values = [(n, {_P}env[n]) for n in {body_names!r} if n in {_P}env]
             {_P}values.extend(sorted({_P}outside({outer_names!r}, {_P}env).items()))
-            return {_P}unkept(
-                {_P}values, sorted({_P}shared.items()), "grad" in {_P}reads
+            {_P}why = {_P}unkept(
+                {_P}values, sorted({_P}shared.items()), "grad" in {_P}reads,
+                {_P}pieces,
+            )
+            if {_P}why is not None:
+                return {_P}why, {{}}
+            return None, {_P}here_states(
+                {_P}fingerprint({_P}shared, sorted({_P}shared))
             )
             """)
-    keeps = _function(f"{_P}keeps", [f"{_P}env"], keeps_statements)
+    keeps = _function(f"{_P}keeps", [f"{_P}env", f"{_P}pieces=()"], keeps_statements)
 
     module = ast.Module(
         body=[*_parse_statements(_HELPERS_SOURCE), pre, body, post, rest, keeps],
@@ -4124,10 +4193,12 @@ class SplitFunctions:
     kinds: Callable[..., Optional[str]]
     #: ``whole(func, args, kwargs)``: the function called undivided.
     whole: Callable[..., Any]
-    #: ``keeps(env)``: why a piece could not be checked -- a value whose
-    #: pickle does not keep its state, or state the loop reaches that
-    #: cannot be read -- or None.
-    keeps: Callable[[Dict[str, Any]], Optional[str]]
+    #: ``keeps(env, pieces)``: why a piece could not be checked -- a value
+    #: whose pickle does not keep its state, state the loop reaches that
+    #: cannot be read, or a value or a piece's items too big to compare --
+    #: or None; and the digests of the state the loop reaches here, which
+    #: each piece compares with its own before it runs.
+    keeps: Callable[..., Tuple[Optional[str], Dict[str, str]]]
 
 
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
@@ -4454,10 +4525,11 @@ def run(
         return result
 
     body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
-    unkept = split.keeps(body_env)
+    chunks = chunk(items, jobs)
+    unkept, caller_states = split.keeps(body_env, chunks)
     if unkept is not None:
         return unsplit(unkept)
-    chunks = chunk(items, jobs)
+    body_env[_HERE] = caller_states
     try:
         results = map_chunks(split.body, body_env, chunks)
     except CannotShip as error:
@@ -4517,11 +4589,23 @@ def run(
     start = 0
     if on_divided is not None:
         on_divided(len(items), [result[3] for result in results])
-    for piece, (blob, changed, used, _seconds) in zip(chunks, results):
+    unlike: Set[str] = set()
+    for piece, (blob, changed, used, _seconds, different) in zip(chunks, results):
         blobs.append((blob, start))
         start += len(piece)
         modified.update(changed)
         named.update(used)
+        unlike.update(different)
+    if unlike and not modified:
+        # What the loop changed is the likelier cause when there is any: an
+        # earlier piece in the same process leaves a later one a different
+        # state too.
+        return unsplit(
+            "; ".join(sorted(unlike)) + ". That was found after the loop had "
+            "been run in pieces, so anything it does besides computing "
+            "(writing a file, calling a service) happened in that attempt as "
+            "well"
+        )
     if modified:
         return unsplit(
             f"the loop changed {', '.join(sorted(modified))}, which its "

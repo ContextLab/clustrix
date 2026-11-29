@@ -23,7 +23,6 @@ from tests.property.loop_cases import WHOLE_CASES, all_combinations, build_case
 #: Routes that give a wrong answer at this commit, and the step of the plan
 #: that is to close each.
 OPEN_ROUTES = {
-    "caller_set_module_attribute": "step 2 (C: the caller's digest)",
     "frame_lookup": "step 3 (B) / step 4 (A: inspect is stateful)",
     "logger_level": "step 3 (B) / step 4 (A: Logger.setLevel is stateful)",
     "lru_cache_mutable": "step 3 (B: the overlap witness)",
