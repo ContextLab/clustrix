@@ -853,3 +853,60 @@ def test_where_getent_knows_no_acl_group_the_membership_rule_stands():
         2, "rc-webserver@KIEWIT.DARTMOUTH.EDU"
     )
     assert judge(_discovery(extra=extra)) == []
+
+
+# --- fourth review round -------------------------------------------------------
+
+
+def _nfs3_home(mode="drwx------"):
+    return {
+        "ls": _ls(mode, 1002, 1003, "/h"),
+        "statfs": "nfs",
+        "df": "srv:/h nfs 10 1 9 10% /h",
+    }
+
+
+def test_on_nfs3_without_an_acl_marker_the_directory_is_unread():
+    facts = _plain(
+        [
+            {"path": "/h/w", "ls": _ls("drwx------", 1002, 1003, "/h/w")},
+            {"path": "/h", **_nfs3_home("drwxr-xr-x")},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/w",
+    )
+    assert judge(facts) == ["/h"]
+
+
+def test_on_nfs3_without_an_acl_marker_a_0700_home_is_no_barrier():
+    assert "/h/c, above the work directory" in _refused(_below(_nfs3_home()))
+
+
+def test_a_named_user_differing_only_in_case_is_not_this_account():
+    acl = TENSOR_NFS4 + "\nA::F002D6B:rwaxtncy"
+    assert "F002D6B" in _refused(_tensor_nfs4(acl))
+
+
+def test_a_private_group_differing_only_in_case_is_not_trusted():
+    acl = TENSOR_NFS4 + "\nA:g:F002D6B:rwaxtncy"
+    assert "F002D6B" in _refused(_tensor_nfs4(acl))
+
+
+def test_a_named_user_differing_only_in_case_does_not_make_a_barrier():
+    home = {
+        "ls": _ls("drwx------+", 1002, 1003, "/h"),
+        "statfs": "nfs",
+        "df": "srv:/h nfs4 10 1 9 10% /h",
+        "nfs4": ("A::OWNER@:rwaDxtcy\nA::F002D6B:x", 0),
+    }
+    assert "/h/c, above the work directory" in _refused(_below(home))
+
+
+def test_this_account_named_exactly_is_trusted_and_makes_a_barrier():
+    home = {
+        "ls": _ls("drwx------+", 1002, 1003, "/h"),
+        "statfs": "nfs",
+        "df": "srv:/h nfs4 10 1 9 10% /h",
+        "nfs4": ("A::OWNER@:rwaDxtcy\nA::f002d6b:rwaDx", 0),
+    }
+    assert judge(_below(home)) == []

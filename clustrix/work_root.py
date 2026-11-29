@@ -527,15 +527,16 @@ def _principal_name(who: str) -> str:
 
 
 def _bare_principal(who: str) -> Optional[str]:
-    """``who`` lowercased when it carries no domain at all, else None.
+    """``who`` exactly as printed when it carries no domain at all, else None.
 
-    For trusting checks only: ``alice@OTHER`` or ``OTHER\\alice`` may be a
-    different account from the local ``alice``, and the domain cannot be
-    checked here, so such a principal is never this account.
+    For trusting checks only, compared exactly (no case folding, no
+    trimming): ``alice@OTHER`` or ``OTHER\\alice`` may be a different
+    account from the local ``alice``, and the domain cannot be checked
+    here, so such a principal is never this account; nor is ``Alice``.
     """
     if "@" in who or "\\" in who:
         return None
-    return who.strip().lower()
+    return who
 
 
 def _broad_or_unresolved(name: str) -> bool:
@@ -577,7 +578,7 @@ def _nfs4_writers(
 ) -> List[_Writer]:
     account = facts.account
     found = []
-    me = {account.name.lower(), str(account.uid), "root", "0"}
+    me = {account.name, str(account.uid), "root", "0"}
     for ace in aces:
         # Deny ACEs only take rights away: ignoring them can refuse, never trust.
         if ace.kind != "A" or "i" in ace.flags or not NFS4_WRITE & set(ace.perms):
@@ -596,7 +597,7 @@ def _nfs4_writers(
             # EVERYONE@ and every other special principal, whatever its flags.
             found.append(_Writer(f"ACE {text}", False))
         elif "g" in ace.flags:
-            if bare == account.name.lower() and account.private_group:
+            if bare == account.name and account.private_group:
                 continue
             if _broad_or_unresolved(name):
                 found.append(_Writer(f"ACE {text}, a group that holds anyone", False))
@@ -635,9 +636,9 @@ def _mode_writers(
     mode = directory.mode
     sticky = not is_work_dir and mode[9] in "tT"
     found = []
-    # On NFSv4, or NFS of unknown version, the ACL that is enforced is the
-    # NFSv4 one; reaching here, it was not read, whatever ls shows.
-    unread = directory.fs in ("nfs4", "nfs?")
+    # On NFS, any version, no ACL that can establish trust was read on
+    # reaching here (getfacl's view only refuses), whatever ls shows.
+    unread = directory.nfs
     listing = directory.darwin_acl if directory.acl_marker in ("+", "@") else None
     darwin = listing is not None
     if listing is not None:
@@ -694,7 +695,7 @@ def _bars_traversal(
 
     Only asked of a directory whose ACL was read.
     """
-    if aces is None and directory.fs in ("nfs4", "nfs?"):
+    if aces is None and directory.nfs:
         return False  # the ACL that is enforced was not read
     if aces is not None:
         for ace in aces:
@@ -703,7 +704,7 @@ def _bars_traversal(
             if ace.who == "OWNER@":
                 continue
             if "g" not in ace.flags and not ace.who.endswith("@"):
-                if _bare_principal(ace.who) in (account.name.lower(), str(account.uid)):
+                if _bare_principal(ace.who) in (account.name, str(account.uid)):
                     continue
             return False
         return True
@@ -745,11 +746,12 @@ def judge(facts: WorkRootFacts) -> List[str]:
     * A POSIX ACL (``+``) is read with ``getfacl``: a named user other than
       this account or root refuses, a named group unless it is the private
       group. On any NFS, or with no named or mask entry, the ACL counts as
-      unread: its entries can still refuse, never trust. On NFSv4 or NFS of
-      unknown version, a directory whose NFSv4 ACL was not read is unread
+      unread: its entries can still refuse, never trust. On any NFS, a
+      directory whose NFSv4 ACL was not read is unread, and no barrier,
       whatever ``ls`` shows.
     * A principal carrying a domain (``DOMAIN\\x``, ``x@DOMAIN``) is never
-      this account, root or the private group; the stripped name is used
+      this account, root or the private group, and a bare one only on an
+      exact, case-sensitive match; the stripped, case-folded name is used
       only to refuse (broad principals, membership).
     * A macOS ACL (``+`` or ``@``, ``ls -le``): an allow entry granting any
       of :data:`DARWIN_WRITE` (on a sticky ancestor, of

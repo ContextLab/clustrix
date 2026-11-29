@@ -632,8 +632,8 @@ account's or root's; and none writable by others, where:
   a barrier. A directory is on NFS when ``stat -f`` or ``df -T`` says so;
   ``df``'s type is read from the right, past the numeric columns, and when
   the two disagree, or ``df`` printed something unreadable, the version is
-  taken as unknown. On NFSv4 or NFS of unknown version a directory whose
-  NFSv4 ACL was not read counts as unread whatever ``ls`` shows.
+  taken as unknown. On any NFS a directory whose NFSv4 ACL was not read
+  counts as unread, and is no barrier, whatever ``ls`` shows.
 * **A macOS ACL** (``+`` or ``@``) is read with ``ls -le`` (an
   ``inherited`` entry is read as such): an allow entry granting ``write``,
   ``append``, ``add_file``, ``add_subdirectory``, ``delete``,
@@ -658,7 +658,8 @@ account's or root's; and none writable by others, where:
   and for membership, names are compared with any ``DOMAIN\`` prefix and
   ``@DOMAIN`` suffix removed, on both sides, which can only refuse more; a
   principal carrying a domain is never taken for this account, root or its
-  private group, because the domain cannot be verified. Where ``getent group`` resolves any group the ACLs name, a
+  private group, because the domain cannot be verified, and a bare one only
+  when it matches exactly, case included. Where ``getent group`` resolves any group the ACLs name, a
   named group it does not resolve is refused; where it resolves none (as
   for directory-service groups on some hosts), the membership rule alone
   decides. Deny ACEs are ignored, which can only refuse more.
