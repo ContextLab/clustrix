@@ -1959,16 +1959,19 @@ def {_P}fingerprint({_P}env, {_P}names, {_P}known=None):
     return prints
 
 
-def {_P}libraries(_found=[]):
+def {_P}libraries():
     # (library(filename), library_class(cls)): whether code is the standard
     # library's or an installed package's, which the checks do not enter.
     # Worked out once per process: the paths do not change, and a piece's
-    # checks run it for every value.
-    if _found:
-        return _found[0]
+    # checks run it for every value. Kept on the sys module, not in this
+    # function: a default argument would travel with the function to a job,
+    # carrying the caller's paths -- and a job's interpreter lives elsewhere.
     import os
-    import site
     import sys
+    found = getattr(sys, "_clustrix_libraries", None)
+    if found is not None and found[0] == os.getpid():
+        return found[1]
+    import site
     import sysconfig
     paths = sysconfig.get_paths()
     roots = {{paths.get(k) for k in ("stdlib", "platstdlib", "purelib", "platlib")}}
@@ -1982,6 +1985,14 @@ def {_P}libraries(_found=[]):
     own = sys.modules.get("clustrix")
     if own is not None and getattr(own, "__file__", None):
         roots.add(os.path.dirname(own.__file__))
+    # Where the standard library really is: a relocated interpreter (the
+    # managed CPython a job runs) reports its build-time paths through
+    # sysconfig, and its stdlib classes were taken for this project's.
+    version = "python%d.%d" % sys.version_info[:2]
+    for prefix in {{sys.base_prefix, sys.prefix, sys.exec_prefix}}:
+        roots.add(os.path.join(prefix, "lib", version))
+    if getattr(os, "__file__", None):
+        roots.add(os.path.dirname(os.__file__))
     roots = tuple(os.path.realpath(p) + os.sep for p in roots if p)
     verdicts = {{}}
 
@@ -1996,11 +2007,14 @@ def {_P}libraries(_found=[]):
         if cls.__module__ in ("__main__", "builtins"):
             return cls.__module__ == "builtins"
         module = sys.modules.get(cls.__module__)
+        origin = getattr(getattr(module, "__spec__", None), "origin", None)
+        if origin in ("frozen", "built-in"):
+            return True
         filename = getattr(module, "__file__", None)
         return bool(filename) and library(filename)
 
-    _found.append((library, library_class))
-    return _found[0]
+    sys._clustrix_libraries = (os.getpid(), (library, library_class))
+    return library, library_class
 
 
 def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):

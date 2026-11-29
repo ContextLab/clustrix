@@ -1411,12 +1411,15 @@ def _run_split_locally(
             # run the loop again in order here, which prints it all itself.
             failed.append((error, show))
             raise
-        # Timed where the work ran, so starting workers and shipping the
-        # arguments are not mistaken for work.
-        _SECONDS_PER_ITERATION[func.__code__] = sum(
-            seconds for seconds, _ in timed
-        ) / sum(len(chunk) for chunk in chunks)
         results = [result for _, result in timed]
+        # The iterations' own time, as each piece measured it around its
+        # loop: not starting workers or shipping arguments, and not the
+        # piece's checks either -- a state digest of a large module can
+        # take a tenth of a second, which would make a tiny loop look worth
+        # dividing again.
+        _SECONDS_PER_ITERATION[func.__code__] = sum(
+            result[3] for result in results
+        ) / sum(len(chunk) for chunk in chunks)
         if not parallelize.will_be_abandoned(results):
             show()
         return results
