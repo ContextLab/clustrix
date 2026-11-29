@@ -2075,6 +2075,51 @@ def test_collecting_inside_with_is_still_divided(tmp_path):
     assert result == [f"file {number}" for number in range(4)]
 
 
+def writes_a_file_per_item(directory, names):
+    import os
+
+    written = []
+    for name in names:
+        path = os.path.join(directory, name + ".txt")
+        with open(path, "w") as fh:
+            fh.write(name.upper())
+        written.append(path)
+    return written
+
+
+def extends_a_buffer_it_rebinds_under_try(rows):
+    out = []
+    for row in rows:
+        buffer = []
+        try:
+            buffer.extend(row)
+        except TypeError:
+            buffer.append("not iterable")
+        out.append(buffer)
+    return out
+
+
+def test_a_name_the_iteration_binds_may_be_changed_inside_with(tmp_path):
+    """``fh`` is bound by the iteration's own ``with``: it is private to the
+    iteration and its writes happen at once. It used to be refused as "fh is
+    changed inside try or with by something that can raise"."""
+    names = ["a", "b", "c", "d"]
+    how, result = outcome_of(writes_a_file_per_item, str(tmp_path), names)
+
+    assert how == "split", result
+    assert result == [str(tmp_path / f"{name}.txt") for name in names]
+    assert [(tmp_path / f"{n}.txt").read_text() for n in names] == list("ABCD")
+
+
+def test_a_name_rebound_in_each_iteration_may_be_changed_inside_try():
+    rows = [[1], 2, [3, 4], None]
+    expected = extends_a_buffer_it_rebinds_under_try(rows)
+
+    how, result = outcome_of(extends_a_buffer_it_rebinds_under_try, rows)
+
+    assert (how, result) == ("split", expected)
+
+
 MISSING = object()
 SETTINGS = {"calls": 0}
 

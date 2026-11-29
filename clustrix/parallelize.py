@@ -1154,8 +1154,13 @@ def _analyse_loop(
         if site.root in code_names:
             continue
         if not _may_be_deferred(stmt, guarded.get(id(stmt))):
-            # Not recordable here: the name is then judged as modified.
-            deferred_refused.setdefault(site.root, stmt.lineno)
+            # Not recordable here: the name is then judged as modified. The
+            # try/with rule is about collectors, whose writes a split
+            # postpones; a name the iteration binds itself (``with open(p)
+            # as fh: fh.write(...)``) and that exists only from inside the
+            # loop is private to it, and written at once.
+            if site.root in defined_before:
+                deferred_refused.setdefault(site.root, stmt.lineno)
             mutated.setdefault(site.root, stmt.lineno)
             continue
         site.guarded = guarded.get(id(stmt)) is not None
