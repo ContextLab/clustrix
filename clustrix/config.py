@@ -487,8 +487,10 @@ class ClusterConfig:
 
         ``explicit-file``, like :func:`~clustrix.config.load_config`: the caller named the
         path, and naming a path is the choice the automatic search does not
-        have. Declared rather than left to ``__post_init__``'s default,
-        because the default is ``runtime`` and this content came off a disk.
+        have -- unless it is a standard location an untrusted source
+        occupies (:func:`source_for_a_named_path`). Declared rather than left
+        to ``__post_init__``'s default, because the default is ``runtime``
+        and this content came off a disk.
         """
         config_path_obj = Path(config_path).expanduser()
         if not config_path_obj.exists():
@@ -497,7 +499,9 @@ class ClusterConfig:
         config_data = parse_config_file(config_path_obj)
 
         return cls.from_file_content(
-            config_data, CONFIG_SOURCE_EXPLICIT_FILE, origin=str(config_path_obj)
+            config_data,
+            source_for_a_named_path(config_path_obj),
+            origin=str(config_path_obj),
         )
 
     @classmethod
@@ -2748,8 +2752,11 @@ def load_config(
     and so could not queue behind anything. It does now.
 
     ``explicit-file``: the caller named the path, and naming a path is the
-    choice the automatic search does not have. A provenance record in the
-    file itself can only lower that, never raise it.
+    choice the automatic search does not have -- except a path at a standard
+    location an untrusted source occupies (``./clustrix.yml``, a redirected
+    ``$CLUSTRIX_CONFIG_DIR``), which is read exactly as the automatic
+    search reads it (:func:`source_for_a_named_path`), ``sha256=`` or not. A
+    provenance record in the file itself can only lower that, never raise it.
 
     Args:
         config_path: Path to configuration file, or an ``https://`` URL
@@ -3219,9 +3226,25 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     if not config_path_obj.exists():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
+    if file_source == CONFIG_SOURCE_EXPLICIT_FILE:
+        file_source = source_for_a_named_path(config_path_obj)
     return _adopt_config_document(
         parse_config_file(config_path_obj), file_source, str(config_path)
     )
+
+
+def source_for_a_named_path(path: Path) -> str:
+    """The source of a file a caller named: ``explicit-file``, unless the
+    path is a standard location an untrusted source occupies.
+
+    Naming ``./clustrix.yml`` to :func:`load_config` is not choosing it: a
+    repository ships that file and the notebook beside it can make the
+    call. Such a load gets exactly what the automatic read of the same file
+    gets -- the settings only a trusted source may set are dropped, with the
+    reason logged -- so a later ``configure(cluster_host=...)`` has nothing
+    of the file's to adopt.
+    """
+    return _untrusted_standard_location(path) or CONFIG_SOURCE_EXPLICIT_FILE
 
 
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:

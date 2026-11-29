@@ -152,8 +152,12 @@ another is tracked in
    file. The two are the same call. The record is never cleared and there is
    no API to clear it. ``load_config(path)`` or
    ``ClusterConfig.load_from_file(path)`` on a file at one of these
-   untrusted locations records its host the same way: naming a path you did
-   not write is not choosing a host.
+   untrusted locations (``./clustrix.yml``, a redirected
+   ``$CLUSTRIX_CONFIG_DIR``) is read exactly as the search reads that file:
+   the same settings are removed with the same warnings, and its host is
+   recorded the same way. Naming a path you did not write is not choosing
+   it, and a later ``configure(cluster_host=...)`` has none of its removed
+   settings to adopt.
 
    **The exception: your script names the host first.** When
    ``configure(cluster_host=...)`` is the first clustrix call -- before
