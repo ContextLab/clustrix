@@ -47,8 +47,13 @@ anything.
        ``DeprecationWarning``.
 
 Every form except ``status`` returns the resulting ``ClusterConfig`` (IPython
-shows it as the result of the line), or ``None`` when the command was
-refused. From a real IPython session, with the returned values left out:
+shows it as the result of the line). Something you named that cannot be used
+raises, whichever form named it: ``%clustrix load`` of a file that is missing
+(``FileNotFoundError``) or will not load, and ``%clustrix config`` of a
+profile that does not exist (``ValueError``, listing the ones that do). The
+cell stops there rather than running on the configuration you meant to
+replace. A line that is not a command only prints the usage and returns
+``None``. From a real IPython session, with the returned values left out:
 
 .. code-block:: text
 
@@ -59,7 +64,8 @@ refused. From a real IPython session, with the returned values left out:
    resources    : every CPU (12 here), 8GB, 01:00:00
 
    In [3]: %clustrix config nope
-   ❌ No profile named 'nope'. Available: HuggingFace Jobs (CPU), HuggingFace Jobs (GPU), Local (all CPUs), SLURM cluster, SSH remote machine
+   ...
+   ValueError: No profile named 'nope'. Available: HuggingFace Jobs (CPU), HuggingFace Jobs (GPU), Local (all CPUs), SLURM cluster, SSH remote machine
 
    In [4]: c = %clustrix config SSH remote machine
    ✅ Applied profile 'SSH remote machine'
@@ -69,9 +75,6 @@ refused. From a real IPython session, with the returned values left out:
 
    In [6]: %clustrix frobnicate
    ❌ Unknown command 'frobnicate'. Try: status | config | config <profile> | load <file>
-
-``%clustrix load`` with a file that does not exist raises
-``FileNotFoundError``.
 
 Setting the environment variable ``CLUSTRIX_AUTO_WIDGET=1`` before importing
 Clustrix makes the widget appear on import. By default it does not.

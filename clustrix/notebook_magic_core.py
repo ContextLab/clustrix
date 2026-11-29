@@ -133,8 +133,12 @@ class ClusterfyMagics(Magics):
             %clustrix load <file>       load configuration from a YAML/JSON file
 
         ``status`` prints and returns nothing. Every other form returns the
-        resulting ``ClusterConfig``, or ``None`` when the command was
-        refused.
+        resulting ``ClusterConfig``. Something you named that cannot be used
+        raises, whichever form named it: a file that is missing or will not
+        load, and a profile that does not exist (``ValueError``), so a cell
+        that names one stops there instead of running on the configuration
+        you meant to replace. A line that is not a command at all only
+        prints the usage and returns ``None``.
         """
         from .config import configure, get_config, load_config
 
@@ -169,11 +173,12 @@ class ClusterfyMagics(Magics):
             manager = ProfileManager()
             profiles = manager.get_profile_names()
             if argument not in profiles:
-                print(
-                    f"❌ No profile named {argument!r}. "
+                # Raised, as a load of a missing file is: printing let the
+                # rest of the cell run on the old configuration.
+                raise ValueError(
+                    f"No profile named {argument!r}. "
                     f"Available: {', '.join(sorted(profiles)) or 'none'}"
                 )
-                return None
             # The profile replaces the configuration rather than being merged
             # into it: dropping its unset fields left the previous profile's
             # cluster_host in place, so applying a local profile after a SLURM
