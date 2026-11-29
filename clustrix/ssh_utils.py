@@ -249,7 +249,8 @@ def generate_ssh_key_pair(
     return generate_ssh_key(key_path, key_type)
 
 
-def generate_ssh_key(
+# bandit B107: no passphrase is the default for unattended job keys.
+def generate_ssh_key(  # nosec B107
     key_path: str,
     key_type: str = "ed25519",
     passphrase: str = "",
@@ -272,7 +273,10 @@ def generate_ssh_key(
     """
     try:
         # Ensure ssh-keygen is available
-        subprocess.run(["ssh-keygen", "--help"], capture_output=True, check=False)
+        # bandit B603 B607: argv list, no shell; probes for ssh-keygen by name.
+        subprocess.run(
+            ["ssh-keygen", "--help"], capture_output=True, check=False
+        )  # nosec B603 B607
     except FileNotFoundError:
         raise SSHKeyGenerationError(
             "ssh-keygen not found. Please install OpenSSH client."
@@ -299,7 +303,8 @@ def generate_ssh_key(
         # captured here, so on a terminal that was a silent hang on a
         # question nobody could see. With no stdin it declines and exits
         # non-zero, and the key that was there is left alone.
-        subprocess.run(
+        # bandit B603: argv list, no shell; ssh-keygen with arguments built above.
+        subprocess.run(  # nosec B603
             cmd,
             capture_output=True,
             text=True,
@@ -357,7 +362,10 @@ def add_host_key(hostname: str, port: int = 22) -> bool:
             cmd.extend(["-p", str(port)])
         cmd.append(hostname)
 
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        # bandit B603: argv list, no shell; reached only under auto_add, a trusted-only setting.
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=10
+        )  # nosec B603
         if result.returncode == 0 and result.stdout.strip():
             # Append to known_hosts file
             known_hosts_path = _user_known_hosts_path()
@@ -585,7 +593,8 @@ def deploy_public_key(
         # session of its own ssh has nobody to ask: it succeeds with a key
         # that already works or fails at once, and the paramiko deployment
         # below is the one that uses the password.
-        result = subprocess.run(
+        # bandit B603: argv list, no shell; one user@host destination (see ssh_copy_id_command).
+        result = subprocess.run(  # nosec B603
             cmd,
             capture_output=True,
             text=True,
@@ -651,7 +660,8 @@ def deploy_public_key(
             )
 
         # Create .ssh directory if it doesn't exist
-        stdin, stdout, stderr = client.exec_command(
+        # bandit B601: a constant command.
+        stdin, stdout, stderr = client.exec_command(  # nosec B601
             "mkdir -p ~/.ssh && chmod 700 ~/.ssh"
         )
         stdout.channel.recv_exit_status()  # Wait for command to complete
@@ -673,7 +683,8 @@ def deploy_public_key(
             echo "Created new authorized_keys"
         fi
         """
-        stdin, stdout, stderr = client.exec_command(cleanup_cmd)
+        # bandit B601: key_identity matched _PUBLIC_KEY_LINE before it got here.
+        stdin, stdout, stderr = client.exec_command(cleanup_cmd)  # nosec B601
         cleanup_status = stdout.channel.recv_exit_status()
         cleanup_output = stdout.read().decode().strip()
 
@@ -687,7 +698,8 @@ def deploy_public_key(
         # Add new public key to authorized_keys
         escaped_key = public_key_content.replace("'", "'\"'\"'")
         cmd_str = f"echo '{escaped_key}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
-        stdin, stdout, stderr = client.exec_command(cmd_str)
+        # bandit B601: a validated public key, its single quotes escaped.
+        stdin, stdout, stderr = client.exec_command(cmd_str)  # nosec B601
         exit_status = stdout.channel.recv_exit_status()
 
         client.close()
@@ -1026,7 +1038,8 @@ def get_ssh_key_info(key_path: str) -> Dict[str, Any]:
     """
     try:
         # Get key type and fingerprint
-        result = subprocess.run(
+        # bandit B603 B607: argv list, no shell; ssh-keygen -l on a key path.
+        result = subprocess.run(  # nosec B603 B607
             ["ssh-keygen", "-l", "-f", key_path],
             capture_output=True,
             text=True,

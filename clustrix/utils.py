@@ -276,7 +276,8 @@ def make_portable_function(source: str, name: str) -> Callable:
         The compiled function, safe to serialize for a bare worker.
     """
     namespace: Dict[str, Any] = {}
-    exec(source, namespace)
+    # bandit B102: source is clustrix's own constant (_TEST_JOB_SOURCE).
+    exec(source, namespace)  # nosec B102
     return namespace[name]
 
 
@@ -1231,7 +1232,8 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
     """
     if isinstance(func_data, bytes):
         # Simple pickle format
-        return pickle.loads(func_data)
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        return pickle.loads(func_data)  # nosec B301
     elif isinstance(func_data, dict):
         # Dictionary format from serialize_function
         # dill first, cloudpickle as the fallback. The fallback is expected to
@@ -1250,7 +1252,8 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
         # keeps cloudpickle's traceback as ``__cause__`` and dill's as that
         # exception's ``__context__``, so all three print.
         try:
-            func = dill.loads(func_data["function"])
+            # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+            func = dill.loads(func_data["function"])  # nosec B301
         except Exception as dill_error:
             try:
                 func = cloudpickle.loads(func_data["function"])
@@ -1265,8 +1268,10 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
 
         # dill, to match _dumps_by_value -- args may carry classes defined in
         # the caller's __main__, which stdlib pickle can only store by name.
-        args = dill.loads(func_data["args"])
-        kwargs = dill.loads(func_data["kwargs"])
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        args = dill.loads(func_data["args"])  # nosec B301
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        kwargs = dill.loads(func_data["kwargs"])  # nosec B301
 
         return func, args, kwargs
     else:
@@ -1640,7 +1645,8 @@ def get_environment_info() -> str:
     """Get current Python environment information as string (for compatibility)."""
     try:
         # pip list --format=freeze, which also lists what conda installed
-        result = subprocess.run(
+        # bandit B603: argv list, no shell; this interpreter's pip.
+        result = subprocess.run(  # nosec B603
             [sys.executable, "-m", "pip", "list", "--format=freeze"],
             capture_output=True,
             text=True,
@@ -2263,7 +2269,8 @@ def fetch_uv_archive(archive: str) -> bytes:
         )
     url = f"{_UV_RELEASE_URL}/{archive}"
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
+        # bandit B310: https from a constant prefix; archive in UV_ARCHIVES; digest checked.
+        with urllib.request.urlopen(url, timeout=60) as response:  # nosec B310
             data = response.read()
     except (urllib.error.URLError, OSError) as exc:
         raise RuntimeError(
@@ -2340,7 +2347,8 @@ def _run_environment_build(
     try:
         # The shell prints its pid and then becomes the build, so the pid is
         # the build's and the build can be stopped by it.
-        stdin, stdout, stderr = ssh_client.exec_command(
+        # bandit B601: the script path is shlex-quoted.
+        stdin, stdout, stderr = ssh_client.exec_command(  # nosec B601
             f"echo $$; exec bash {shlex.quote(script_path)} 2>&1"
         )
     except (paramiko.SSHException, EOFError, OSError) as exc:
@@ -2389,7 +2397,8 @@ def _run_environment_build(
             pid = received.partition(b"\n")[0].strip()
             if pid.isdigit():
                 try:
-                    stopping = ssh_client.exec_command(
+                    # bandit B601: process_tree_kill_command takes an int pid.
+                    stopping = ssh_client.exec_command(  # nosec B601
                         process_tree_kill_command(int(pid)), timeout=30
                     )[1]
                     stopping.channel.recv_exit_status()
@@ -2579,7 +2588,8 @@ def setup_two_venv_environment(
             _write_remote_file(
                 ssh_client, target + ".upload", fetch_uv_archive(archive)
             )
-            stdin, stdout, stderr = ssh_client.exec_command(
+            # bandit B601: both paths are shlex-quoted.
+            stdin, stdout, stderr = ssh_client.exec_command(  # nosec B601
                 f"mv -f {shlex.quote(target + '.upload')} {shlex.quote(target)}"
             )
             stdout.channel.recv_exit_status()
@@ -3472,7 +3482,8 @@ def local_gpu_devices() -> List[str]:
     """
     if not _GPU_LISTING:
         try:
-            listing = subprocess.run(
+            # bandit B603 B607: argv list, no shell; nvidia-smi with constant arguments.
+            listing = subprocess.run(  # nosec B603 B607
                 ["nvidia-smi", *GPU_LISTING_ARGUMENTS],
                 capture_output=True,
                 text=True,

@@ -380,7 +380,8 @@ class ClusterExecutor:
         """
         try:
             self.disconnect()
-        except Exception:  # pragma: no cover - interpreter shutdown only
+        # bandit B110: __del__ during interpreter shutdown.
+        except Exception:  # pragma: no cover - interpreter shutdown only  # nosec B110
             pass
 
     # Backward compatibility properties and methods

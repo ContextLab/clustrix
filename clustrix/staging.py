@@ -761,7 +761,8 @@ class DataPackage:
             cfg = config if config is not None else _config()
         except ImportError as exc:
             raise _on_a_worker_without_clustrix(self.name) from exc
-        cached = hf_hub_download(
+        # bandit B615: every file is SHA-256-checked against the manifest (_fetch).
+        cached = hf_hub_download(  # nosec B615
             repo_id=self.repo_id,
             filename=f"{self.path_in_repo}/files/{entry.relpath}",
             repo_type="dataset",
@@ -1522,7 +1523,8 @@ def _read_manifest(api, repo_id: str, path: str, config) -> Dict[str, Any]:
     from clustrix.credential_release import huggingface_client_kwargs
 
     try:
-        local = hf_hub_download(
+        # bandit B615: a manifest read as JSON with a fixed schema, never unpickled.
+        local = hf_hub_download(  # nosec B615
             repo_id=repo_id,
             filename=path,
             repo_type="dataset",

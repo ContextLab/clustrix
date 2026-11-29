@@ -98,7 +98,8 @@ def get_password_widget(prompt: str) -> Optional[str]:
 
         output_widget = widgets.Output()
 
-        result = {"password": None}
+        # bandit B105: None, a placeholder, not a password.
+        result = {"password": None}  # nosec B105
 
         def on_submit(button):
             with output_widget:
@@ -145,7 +146,8 @@ def _colab_password(
     for key in named:
         try:
             password = userdata.get(key)
-        except Exception:
+        # bandit B112: an unreadable Colab secret is skipped; the next is tried.
+        except Exception:  # nosec B112
             continue
         if password:
             logger.info(f"Retrieved password from Colab secrets: {key}")
@@ -154,7 +156,8 @@ def _colab_password(
     for key in HOSTLESS_PASSWORD_VARIABLES:
         try:
             password = userdata.get(key)
-        except Exception:
+        # bandit B112: an unreadable Colab secret is skipped; the next is tried.
+        except Exception:  # nosec B112
             continue
         if not password:
             continue

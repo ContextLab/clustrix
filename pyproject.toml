@@ -129,7 +129,7 @@ dev = [
     # The security scanners CI runs (fast_ci.yml, security-scan), so the same
     # check can be run before a push: bandit over clustrix/ with the
     # exceptions in [tool.bandit], pip-audit over the installed dependencies.
-    "bandit>=1.8",
+    "bandit[toml]>=1.8",  # [toml]: reads [tool.bandit] on Python 3.10
     "pip-audit>=2.7",
 ]
 test = [
@@ -283,6 +283,17 @@ skip_covered = false
 
 [tool.coverage.html]
 directory = "htmlcov"
+
+# bandit (#126). Run as `bandit -c pyproject.toml -r clustrix`, which is what
+# fast_ci.yml's security-scan job runs; any finding fails it. Every finding
+# that was judged a false positive carries `# nosec <id>` on its line and a
+# `# bandit <id>: <reason>` comment above it, so each exception is one line
+# wide and says why. Only two checks are skipped outright, and both report an
+# *import*, not a use: B403 (pickle/dill imported) and B404 (subprocess
+# imported). Every use of those modules is still checked, by B301 and
+# B603/B607, and each use is annotated where it stands.
+[tool.bandit]
+skips = ["B403", "B404"]
 
 # flake8 is configured in .flake8, and only there: flake8 does not read
 # pyproject.toml, so a [tool.flake8] table here said 88 columns while every

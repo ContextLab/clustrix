@@ -348,10 +348,14 @@ def worker_main() -> None:
                 contextlib.redirect_stderr(err),
                 warnings.catch_warnings(record=True) as recording,
             ):
-                assert recording is not None
+                # bandit B101: type narrowing for mypy; set two lines above.
+                assert recording is not None  # nosec B101
                 caught = recording
                 warnings.simplefilter("always")
-                directory, sent_environment, path, task = pickle.loads(request)
+                # bandit B301: the parent process's request, over this worker's own pipe.
+                directory, sent_environment, path, task = pickle.loads(
+                    request
+                )  # nosec B301
                 if sent_environment is not None:
                     environment = sent_environment
                 if _out_of_date(loaded):
@@ -477,7 +481,8 @@ class _Worker:
         }
         #: The environment last sent with a task; resent only when it changes.
         self._sent_environment: Optional[Dict[str, str]] = None
-        self.process = subprocess.Popen(
+        # bandit B603: argv list, no shell; this interpreter, running clustrix's worker.
+        self.process = subprocess.Popen(  # nosec B603
             [
                 sys.executable,
                 "-c",
@@ -511,7 +516,10 @@ class _Worker:
     ) -> Tuple[str, Any, TaskOutput]:
         """Run one task. Raises :class:`_OutOfDate`, and the process ends,
         when a module the worker imported has changed on disk since."""
-        assert self.process.stdin is not None and self.process.stdout is not None
+        # bandit B101: type narrowing for mypy; Popen was given PIPE for both.
+        assert (
+            self.process.stdin is not None and self.process.stdout is not None
+        )  # nosec B101
         environment = self.environment_for(callers)
         changed = environment != self._sent_environment
         request = pickle.dumps(
