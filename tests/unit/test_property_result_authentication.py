@@ -180,11 +180,26 @@ def test_without_a_key_nothing_is_accepted(payload, tag):
 
 @pytest.fixture(scope="module")
 def ssh(tmp_path_factory):
-    """A real SSH server, and a real connection to it, for the module."""
+    """A real SSH server, and a real connection to it, for the module.
+
+    The connection is made here, at module scope, which is *before* the
+    function-scoped ``isolate_home`` in tests/conftest.py gives the test an
+    empty ``$HOME``. ``auto_add`` appends the server's per-run key to
+    ``~/.ssh/known_hosts``, so without a home of its own this fixture wrote
+    a ``[127.0.0.1]:<port>`` line into the developer's real file on every
+    run. It sets one up itself, for as long as the connection lives.
+    """
     if sys.platform == "win32":
         pytest.skip("the in-process SSH server's exec channel runs a POSIX shell")
+    home = tmp_path_factory.mktemp("home")
+    (home / ".ssh").mkdir(mode=0o700)
     root = tmp_path_factory.mktemp("served")
-    with LocalSSHServer(root=str(root), password=PASSWORD) as server:
+    with (
+        pytest.MonkeyPatch.context() as env,
+        LocalSSHServer(root=str(root), password=PASSWORD) as server,
+    ):
+        env.setenv("HOME", str(home))
+        env.setenv("USERPROFILE", str(home))
         config = ClusterConfig(
             cluster_type="ssh",
             cluster_host=server.host,
@@ -196,6 +211,12 @@ def ssh(tmp_path_factory):
         )
         executor = ClusterExecutor(config)
         executor.connect()
+        # Where auto_add put the key: here, and so not in anyone's real file.
+        assert (
+            (home / ".ssh" / "known_hosts")
+            .read_text()
+            .startswith(f"[{server.host}]:{server.port} ")
+        )
         try:
             yield config, executor, root
         finally:
