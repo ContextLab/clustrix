@@ -147,6 +147,60 @@ class TestImportingTheModuleExportsNothing:
         )
 
 
+REDIRECTED_PROBE = """
+import json, os
+before = set(os.environ)
+import tests.real_world.credential_manager as cm
+
+creds = cm.get_credential_manager().get_ssh_credentials() or {{}}
+sentinel = {sentinel!r}
+print(json.dumps({{
+    "host": creds.get("host"),
+    "resolved_password": creds.get("password"),
+    "leaked": sorted(
+        name for name, value in os.environ.items() if sentinel in value
+    ),
+}}))
+""".format(sentinel=SENTINEL_PASSWORD)
+
+
+class TestARedirectedDirectory:
+    """The case the tests above exercised before they moved to
+    ``<home>/.clustrix``: a ``.env`` in a directory ``CLUSTRIX_CONFIG_DIR``
+    names somewhere else. Its ``SSH_HOST`` names no host now -- the
+    directory is one an inherited variable chose -- and nothing from it is
+    exported either way."""
+
+    def test_its_ssh_host_names_no_host_and_nothing_is_exported(self, tmp_path):
+        redirected = tmp_path / "somewhere-else"
+        write_env_file(
+            redirected,
+            "SSH_HOST=cluster.example.edu\n"
+            "SSH_USERNAME=probe-user\n"
+            f"SSH_PASSWORD={SENTINEL_PASSWORD}\n",
+        )
+
+        result = run_probe(REDIRECTED_PROBE, redirected, tmp_path)
+
+        assert result["host"] != "cluster.example.edu"
+        assert result["leaked"] == []
+
+    def test_the_same_file_in_your_own_directory_does_name_it(self, tmp_path):
+        own = tmp_path / ".clustrix"
+        write_env_file(
+            own,
+            "SSH_HOST=cluster.example.edu\n"
+            "SSH_USERNAME=probe-user\n"
+            f"SSH_PASSWORD={SENTINEL_PASSWORD}\n",
+        )
+
+        result = run_probe(REDIRECTED_PROBE, own, tmp_path)
+
+        assert result["host"] == "cluster.example.edu"
+        assert result["resolved_password"] == SENTINEL_PASSWORD
+        assert result["leaked"] == []
+
+
 UNCONFIGURED_PROBE = """
 import json
 import tests.real_world.credential_manager as cm
