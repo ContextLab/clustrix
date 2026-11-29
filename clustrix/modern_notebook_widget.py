@@ -48,8 +48,7 @@ from .config import (
     ClusterConfig,
     SUPPORTED_CLUSTER_TYPES,
     config_document,
-    resolve_named_path,
-    source_for_a_named_path,
+    classify,
     configure,
     default_cores_were_given,
     display_url,
@@ -1549,9 +1548,9 @@ class ModernClustrixWidget:
                 # therefore where it was found, exactly as
                 # ``ProfileManager._restore`` records it -- calling it the
                 # user's explicit choice would hand it the cluster password.
-                path = resolve_named_path(filename)
+                offered = classify(filename, found=True)
                 self.profile_manager.load_from_file(
-                    str(path), source=source_for_a_named_path(path, offered=True)
+                    str(offered.path or filename), source=offered.source
                 )
             except (ValueError, OSError, yaml.YAMLError, json.JSONDecodeError) as e:
                 print(f"Could not import: {e}")

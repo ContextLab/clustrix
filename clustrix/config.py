@@ -489,20 +489,18 @@ class ClusterConfig:
         ``explicit-file``, like :func:`~clustrix.config.load_config`: the caller named the
         path, and naming a path is the choice the automatic search does not
         have -- unless it is a standard location an untrusted source
-        occupies (:func:`source_for_a_named_path`). Declared rather than left
+        occupies (:func:`classify`). Declared rather than left
         to ``__post_init__``'s default, because the default is ``runtime``
         and this content came off a disk.
         """
-        config_path_obj = resolve_named_path(config_path)
-        if not config_path_obj.exists():
+        origin = classify(config_path, found=False)
+        if origin.path is None or not origin.path.exists():
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
-        config_data = parse_config_file(config_path_obj)
+        config_data = parse_config_file(origin.path)
 
         return cls.from_file_content(
-            config_data,
-            source_for_a_named_path(config_path_obj),
-            origin=str(config_path_obj),
+            config_data, origin.source, origin=str(origin.path)
         )
 
     @classmethod
@@ -2891,7 +2889,7 @@ def load_config(
     choice the automatic search does not have -- except a path at a standard
     location an untrusted source occupies (``./clustrix.yml``, a redirected
     ``$CLUSTRIX_CONFIG_DIR``), which is read exactly as the automatic
-    search reads it (:func:`source_for_a_named_path`), ``sha256=`` or not. A
+    search reads it (:func:`classify`), ``sha256=`` or not. A
     provenance record in the file itself can only lower that, never raise it.
 
     Args:
@@ -3300,7 +3298,8 @@ def parse_config_file(path: Path) -> Any:
             content = yaml.safe_load(f)
         else:
             content = json.load(f)
-    source = _untrusted_standard_location(path)
+    origin = classify(path, found=False)
+    source = None if origin.trusted else origin.source
     if source and isinstance(content, dict):
         record_discovered_hostname(content.get("cluster_host"), source)
     if isinstance(content, dict):
@@ -3333,47 +3332,6 @@ def _warn_if_secrets_are_readable_by_others(path: Path, content: dict) -> None:
         )
 
 
-def _untrusted_standard_location(path: Path) -> Optional[str]:
-    """The untrusted source whose standard location ``path`` is, if any.
-
-    Compared by file identity (``os.path.samefile``) when both exist, so a
-    case-insensitive filesystem's ``./CLUSTRIX.yml`` -- the same file as
-    ``./clustrix.yml`` -- is recognised; by resolved path otherwise. A
-    comparison that cannot be made answers untrusted, never "not a standard
-    location": the caller would otherwise treat the file as one the user
-    chose.
-
-    Besides the search's candidates, the profile store ``ProfileManager``
-    restores by itself (``<config dir>/profiles/profiles.yml``), with the
-    source that restore gives it: a named load of it may not be weaker.
-    """
-    candidates = list(_default_config_candidates())
-    try:
-        store = get_config_dir() / "profiles" / "profiles.yml"
-    except RuntimeError:
-        pass
-    else:
-        candidates.append((store, config_source_for_discovered_path(store)))
-    # Every match counts, folded to the strictest: one file can be two
-    # standard locations (a ./clustrix.yml symlinked to the profile store),
-    # and the first one listed need not be the stricter.
-    found: Optional[str] = None
-    for candidate, source in candidates:
-        if source not in UNTRUSTED_CONFIG_SOURCES:
-            continue
-        try:
-            if os.path.exists(candidate) and os.path.exists(path):
-                same = os.path.samefile(candidate, path)
-            else:
-                same = os.path.realpath(candidate) == os.path.realpath(path)
-        except (OSError, ValueError):
-            # Cannot tell: the strictest answer there is.
-            same, source = True, CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-        if same:
-            found = source if found is None else stricter_source(found, source)
-    return found
-
-
 def _load_config_file(config_path: str, file_source: str) -> str:
     """Read ``config_path`` into the live config and return its source.
 
@@ -3389,26 +3347,12 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     :meth:`ClusterConfig.from_file_content` (and by ``__post_init__`` under
     it), naming this file either way.
     """
-    config_path_obj = resolve_named_path(config_path)
-    if not config_path_obj.exists():
+    origin = classify(config_path, found=file_source != CONFIG_SOURCE_EXPLICIT_FILE)
+    if origin.path is None or not origin.path.exists():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
-
-    if file_source == CONFIG_SOURCE_EXPLICIT_FILE:
-        file_source = source_for_a_named_path(config_path_obj)
     return _adopt_config_document(
-        parse_config_file(config_path_obj), file_source, str(config_path)
+        parse_config_file(origin.path), origin.source, str(config_path)
     )
-
-
-def resolve_named_path(path: Any) -> Path:
-    """A path a caller handed over, expanded and resolved -- once.
-
-    Every path-taking API calls this first and then uses the result for
-    everything: the existence check, the read, the ``sha256`` check and
-    :func:`source_for_a_named_path`. Expanding in one place and classifying
-    in another is how two spellings of one file could get two answers.
-    """
-    return Path(os.fspath(path)).expanduser().resolve()
 
 
 def stricter_source(first: str, second: str) -> str:
@@ -3427,37 +3371,125 @@ def stricter_source(first: str, second: str) -> str:
     return first
 
 
-def source_for_a_named_path(path: Path, *, offered: bool = False) -> str:
-    """The source of a file handed to an API by path. The one classifier.
+@dataclass(frozen=True)
+class Origin:
+    """Where configuration bytes come from, decided once by :func:`classify`.
 
-    Every public entry point that takes a path calls this --
-    :func:`load_config`, :meth:`ClusterConfig.load_from_file`,
-    ``ProfileManager.import_profile`` and ``load_from_file``, the widget's
-    ``load_url`` and Load -- so the same path gets the same source whichever
-    door it came through.
-
-    ``explicit-file``, trusted: the caller is code the user runs, which could
-    as easily call ``configure(cluster_host=...)`` itself, so naming a path
-    adds no power. **Except a standard location an untrusted source
-    occupies** -- ``./clustrix.yml``, or ``config.yml`` in an unlisted
-    ``$CLUSTRIX_CONFIG_DIR`` -- which keeps that source however it is named
-    or spelled, because the automatic search reads the same bytes and the
-    notebook beside them can make the call.
-
-    ``path`` is what :func:`resolve_named_path` returned; this never expands
-    or resolves it again.
-
-    ``offered``: the path was not written by the caller but picked from a
-    list clustrix globbed (the widget's Load), so it is a file clustrix
-    found: the stricter (:func:`stricter_source`) of the standard location's
-    source and :func:`config_source_for_discovered_path`'s answer. Never
-    weaker than the same path named, or than the automatic read of it.
+    ``location`` is what the caller handed over, for messages; ``path`` the
+    file it resolves to (``None`` for a URL), which is the one path checked,
+    read, hashed and opened; ``source`` a ``CONFIG_SOURCE_*`` value.
     """
-    standard = _untrusted_standard_location(path)
-    if offered:
-        found = config_source_for_discovered_path(path)
-        return stricter_source(standard, found) if standard else found
-    return standard or CONFIG_SOURCE_EXPLICIT_FILE
+
+    location: str
+    path: Optional[Path]
+    source: str
+
+    @property
+    def trusted(self) -> bool:
+        return self.source not in UNTRUSTED_CONFIG_SOURCES
+
+
+#: The working directory's configuration file names, searched in this order.
+_WORKING_DIRECTORY_FILENAMES = ("clustrix.yml", "clustrix.yaml", "clustrix.json")
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    """By file identity when both exist (a case-insensitive filesystem's
+    ``CLUSTRIX.yml`` is ``clustrix.yml``), by resolved path otherwise."""
+    if first.exists() and second.exists():
+        return os.path.samefile(first, second)
+    return os.path.realpath(first) == os.path.realpath(second)
+
+
+def _untrusted_by_location(path: Path, found: bool) -> Optional[str]:
+    """The untrusted source ``path``'s location gives it, or ``None``.
+
+    Every rule that applies counts, folded to the strictest
+    (:func:`stricter_source`), found or named alike:
+
+    * the working directory's ``clustrix.{yml,yaml,json}``: the search reads
+      it, so naming it is no choice (``working-directory``);
+    * anywhere inside an unlisted ``$CLUSTRIX_CONFIG_DIR`` -- its
+      ``config.yml``, its profile store, any file beneath it -- unless the
+      file's own directory is a trusted one (``redirected-config-dir``);
+    * ``found``: a file clustrix found rather than was handed (the search,
+      a profile store's restore, a ``.env``, a file the widget's Load
+      offers) outside a :func:`trusted_config_directory`
+      (``redirected-config-dir``) -- other than the working directory's
+      file, which the first rule already names.
+
+    A comparison that raises is ``redirected-config-dir``, the strictest.
+    """
+    source: Optional[str] = None
+
+    def add(more: str) -> None:
+        nonlocal source
+        source = more if source is None else stricter_source(source, more)
+
+    try:
+        parent_trusted = trusted_config_directory(path.parent)
+        try:
+            cwd: Optional[Path] = Path.cwd()
+        except OSError:
+            cwd = None
+        in_working_directory = cwd is not None and any(
+            _same_file(cwd / name, path) for name in _WORKING_DIRECTORY_FILENAMES
+        )
+        if in_working_directory:
+            add(CONFIG_SOURCE_WORKING_DIRECTORY)
+        if not parent_trusted:
+            try:
+                config_dir: Optional[Path] = get_config_dir()
+            except RuntimeError:
+                config_dir = None
+            if config_dir is not None and not trusted_config_directory(config_dir):
+                root = Path(os.path.realpath(config_dir))
+                if path == root or root in path.parents:
+                    add(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+            if found and not in_working_directory:
+                add(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    except (OSError, ValueError):
+        return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    return source
+
+
+def classify(location: Any, *, found: bool, sha256: Optional[str] = None) -> Origin:
+    """The one classifier: where ``location``'s bytes come from.
+
+    ``location`` is a path (any spelling, ``~`` included) or a URL. It is
+    expanded and resolved here, once, and every reader uses ``Origin.path``
+    for everything after, so no two spellings of one file differ.
+
+    ``found``: clustrix found the file itself -- the search, a profile
+    store's restore, a ``.env``, a file the widget's Load offers from a
+    list it globbed. Trusted only in a :func:`trusted_config_directory`
+    (``user-config-dir``). Otherwise a caller named it: ``explicit-file``,
+    trusted, because the caller is code the user runs, which could call
+    ``configure(cluster_host=...)`` as easily -- except where
+    :func:`_untrusted_by_location` says otherwise.
+
+    A URL is ``url``, untrusted; with ``sha256`` it is ``runtime``: the
+    digest in the caller's code fixes the content as if it were pasted in.
+    """
+    if is_config_url(location):
+        return Origin(
+            display_url(location),
+            None,
+            CONFIG_SOURCE_RUNTIME if sha256 else CONFIG_SOURCE_URL,
+        )
+    shown = str(location)
+    try:
+        path = Path(os.fspath(location)).expanduser().resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return Origin(shown, None, CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    untrusted = _untrusted_by_location(path, found)
+    if untrusted is not None:
+        return Origin(shown, path, untrusted)
+    return Origin(
+        shown,
+        path,
+        CONFIG_SOURCE_USER_CONFIG_DIR if found else CONFIG_SOURCE_EXPLICIT_FILE,
+    )
 
 
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:
@@ -3530,38 +3562,6 @@ def get_config_dir() -> Path:
 def default_config_dir() -> Path:
     """``~/.clustrix`` -- the location no environment variable chose."""
     return Path.home() / ".clustrix"
-
-
-def config_source_for_discovered_path(path: Any) -> str:
-    """The provenance of a configuration file clustrix *found* on its own.
-
-    For files nobody named: the automatic search of the standard locations,
-    the profile store, which ``ProfileManager`` reloads by itself at
-    construction, and a ``.env``. **A file** -- never a directory: a file is
-    trusted only when its parent is a :func:`trusted_config_directory`. A
-    path a caller passed in is ``explicit-file`` instead -- naming it is the
-    choice -- so this is not the classifier for :func:`load_config`.
-
-    In ``~/.clustrix`` (or its ``profiles/``) is ``user-config-dir``,
-    because putting a file there is a deliberate act by the person whose
-    home directory it is; so is one in a listed directory or its
-    ``profiles/``.
-    **Everywhere else is** ``redirected-config-dir``, untrusted, and that
-    includes a directory a ``ProfileManager(config_dir=...)`` caller chose:
-    over-distrusting a directory costs a refusal the message explains, while
-    under-distrusting one costs the password.
-
-    Compared after resolving symlinks on both sides, so a ``~/.clustrix``
-    that is itself a symlink -- or a ``CLUSTRIX_CONFIG_DIR`` pointing at one
-    -- is the *same* directory as the thing it points at rather than a
-    redirect. Redirecting it that way needs write access to the home
-    directory, at which point provenance is not the problem. ``..``, ``//``
-    and a trailing slash resolve away for the same reason.
-    """
-    resolved = _resolved(path)
-    if resolved is not None and trusted_config_directory(Path(resolved).parent):
-        return CONFIG_SOURCE_USER_CONFIG_DIR
-    return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
 
 
 #: The file in ``~/.clustrix`` listing the redirected configuration
@@ -3913,7 +3913,7 @@ def _load_default_config() -> None:
     the ``cluster_host`` a file named.
     """
     candidates = _default_config_candidates()
-    for index, (path, source) in enumerate(candidates):
+    for index, (path, nominal) in enumerate(candidates):
         try:
             found = path.exists()
         except OSError as exc:
@@ -3926,6 +3926,7 @@ def _load_default_config() -> None:
             continue
         if not found:
             continue
+        source = classify(path, found=True).source
         bundle = _read_config_bundle(path)
         if bundle is not None:
             count, names = bundle
@@ -3972,7 +3973,9 @@ def _load_default_config() -> None:
                 f"wrote records nothing, and a file that records nothing "
                 f"is yours -- and start a new process."
             )
-        elif source == CONFIG_SOURCE_WORKING_DIRECTORY:
+        elif nominal == CONFIG_SOURCE_WORKING_DIRECTORY and (
+            source in UNTRUSTED_CONFIG_SOURCES
+        ):
             warn_about_configuration(
                 f"Using {path} because it is in the current working "
                 f"directory. It may not set the username, port, key_file, "
@@ -3982,7 +3985,9 @@ def _load_default_config() -> None:
                 f"{default_config_dir() / '.env'} (configuration docs, 'Where "
                 f"settings come from')."
             )
-        elif source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR:
+        elif nominal == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR and (
+            source in UNTRUSTED_CONFIG_SOURCES
+        ):
             warn_about_configuration(
                 f"Using {path} because ${CONFIG_DIR_ENV_VAR} points there. "
                 f"{path.parent} is not listed as trusted, so it may not set "

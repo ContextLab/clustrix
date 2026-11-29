@@ -1416,9 +1416,9 @@ def test_a_symlinked_config_directory_is_the_directory_it_points_at(
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(by_another_name))
     assert config_module.config_dir_is_default()
     assert (
-        config_module.config_source_for_discovered_path(
-            by_another_name / "profiles" / "profiles.yml"
-        )
+        config_module.classify(
+            by_another_name / "profiles" / "profiles.yml", found=True
+        ).source
         == CONFIG_SOURCE_USER_CONFIG_DIR
     )
 
@@ -1432,7 +1432,7 @@ def test_a_symlinked_config_directory_is_the_directory_it_points_at(
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(elsewhere))
     assert not config_module.config_dir_is_default()
     assert (
-        config_module.config_source_for_discovered_path(elsewhere / "profiles.yml")
+        config_module.classify(elsewhere / "profiles.yml", found=True).source
         == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
     )
 

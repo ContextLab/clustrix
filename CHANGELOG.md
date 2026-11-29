@@ -98,7 +98,9 @@ Backends and configuration:
   file, no entry point gives a weaker source than another. A file at two
   standard locations (a `./clustrix.yml` symlinked to the profile store)
   gets the stricter of their sources, and a path that cannot be compared
-  gets the strictest. `local_cache_dir` and `local_work_dir`
+  gets the strictest. One classifier, `config.classify`, now answers for
+  every reader, and a named file anywhere inside an unlisted
+  `$CLUSTRIX_CONFIG_DIR` is untrusted, not only its `config.yml`. `local_cache_dir` and `local_work_dir`
   are restricted too. The `settings_checked_at_read` mark is per entry and
   written only where the drop ran. A profile store in `~/.clustrix` written
   before provenance records is kept, with one logged warning naming the

@@ -263,17 +263,17 @@ another is tracked in
    trusted source may set unless the file says this clustrix already removed
    them (below), and refuses the credential; the automatic search names the
    file and the line to delete if the settings are in fact yours. Every one
-   of those calls classifies the path the same way
-   (``config.source_for_a_named_path``), so ``import_profile("clustrix.yml")``
-   is the working-directory file exactly as the search reads it. The path
-   is expanded (``~``) and resolved once, and that one path is checked,
-   read, hashed and classified. The profile store clustrix restores by
-   itself (``<config dir>/profiles/profiles.yml``) gets the same source
-   when you name it, and a file the widget's Load offers from its list gets
-   whichever is stricter: its location's source, or the source of a file
-   clustrix found there. A file that is two of these locations at once (a
-   ``./clustrix.yml`` linked to the profile store) gets the stricter of the
-   two. For one file, no way of reading it is more trusted than another.
+   of those calls classifies the path with one function
+   (``config.classify``), so ``import_profile("clustrix.yml")`` is the
+   working-directory file exactly as the search reads it. The path is
+   expanded (``~``) and resolved once, and that one path is checked, read,
+   hashed and classified. A named file anywhere inside an unlisted
+   ``$CLUSTRIX_CONFIG_DIR`` -- its ``config.yml``, its profile store, any
+   other file -- is untrusted too, and a file the widget's Load offers from
+   its list is treated as one clustrix found. A file that two of these
+   rules describe at once (a ``./clustrix.yml`` linked to the profile store)
+   gets the stricter answer. For one file, no way of reading it is more
+   trusted than another.
 
    **To adopt a project's configuration on purpose**, do what
    ``clustrix`` already tells you to do for a working-directory file: put

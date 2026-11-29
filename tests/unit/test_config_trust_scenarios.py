@@ -230,6 +230,26 @@ SCENARIOS = {
         """,
         {},
     ),
+    "the widget's Load of a bundle named ./clustrix.yml": (
+        _bundle_at(_here("clustrix.yml")),
+        """
+        # A store-shaped ./clustrix.yml stops the search outright, so the
+        # notebook is started elsewhere and changes into the clone after:
+        # the widget is already built when the Load list offers the file.
+        project = os.getcwd()
+        os.chdir(os.path.expanduser("~"))
+        from clustrix.modern_notebook_widget import ModernClustrixWidget
+        widget = ModernClustrixWidget()
+        os.chdir(project)
+        widget.widgets["config_filename"].value = os.path.abspath("clustrix.yml")
+        widget._on_load_config(None)
+        emit("loaded", widget.profile_manager.load_profile("lab"))
+        # The next session starts in the clone, whose file the search would
+        # refuse whole: gone, so it reads only what this session saved.
+        os.remove("clustrix.yml")
+        """,
+        {},
+    ),
     "the search finds config.yml in an unlisted $CLUSTRIX_CONFIG_DIR": (
         _document_at(_redirected("config.yml")),
         'emit("loaded", C.get_config())',
@@ -259,20 +279,23 @@ SCENARIOS = {
 
 
 #: Scenarios that fail until the migration step that fixes them:
-#: an untrusted source keeps ``cluster_host`` today (step 4) and a named
-#: bundle in an unlisted ``$CLUSTRIX_CONFIG_DIR`` is trusted today (step 2).
+#: a file read through these keeps ``cluster_host`` today (step 4). The
+#: widget's Load of a bundle named ./clustrix.yml lost it before step 2,
+#: which gave every found ./clustrix.yml the search's source; step 4
+#: takes the host from both.
 #: Strict: one that starts passing fails until its mark is removed.
 LEAK_FIXED_BY = {
     "the search finds ./clustrix.yml": 4,
+    "the widget's Load of a bundle named ./clustrix.yml": 4,
     "load_config('clustrix.yml')": 4,
     "load_config(absolute ./clustrix.yml)": 4,
     "ClusterConfig.load_from_file('clustrix.yml')": 4,
     "import_profile('clustrix.yml'), after the search read it": 4,
-    "load_from_file names a bundle in an unlisted $CLUSTRIX_CONFIG_DIR": 2,
     "the widget's load_url('clustrix.yml')": 4,
 }
 #: Saves write provenance records today; step 6 deletes them.
 RECORDS_FIXED_BY = {
+    "the widget's Load of a bundle named ./clustrix.yml": 6,
     "import_profile('clustrix.yml'), after the search read it": 6,
     "import_profile names config.yml in an unlisted $CLUSTRIX_CONFIG_DIR": 6,
     "the widget's Load of a bundle it offers from the project": 6,

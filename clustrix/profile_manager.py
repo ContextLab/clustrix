@@ -29,15 +29,13 @@ from .config import (
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_USER_CONFIG_DIR,
     SETTINGS_ONLY_A_TRUSTED_SOURCE,
-    resolve_named_path,
-    source_for_a_named_path,
+    classify,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
     CONFIG_SOURCES,
     UNTRUSTED_CONFIG_SOURCES,
     ClusterConfig,
     config_document,
-    config_source_for_discovered_path,
     get_config_dir,
     get_config_source,
     check_sha256,
@@ -560,7 +558,7 @@ class ProfileManager:
         try:
             loaded, raw_profiles, active = self._read_bundle(
                 str(self.store_path),
-                config_source_for_discovered_path(self.store_path),
+                classify(self.store_path, found=True).source,
                 problems,
             )
             self._adopt(loaded, active)
@@ -600,7 +598,7 @@ class ProfileManager:
         given once. Only the ``profile_sources`` record changes.
         """
         if (
-            config_source_for_discovered_path(self.store_path)
+            classify(self.store_path, found=True).source
             != CONFIG_SOURCE_USER_CONFIG_DIR
         ):
             return
@@ -755,7 +753,7 @@ class ProfileManager:
         try:
             on_disk, raw_profiles, _ = self._read_bundle(
                 str(self.store_path),
-                config_source_for_discovered_path(self.store_path),
+                classify(self.store_path, found=True).source,
                 problems,
             )
         except Exception as e:  # noqa: BLE001
@@ -1054,7 +1052,7 @@ class ProfileManager:
         active_profile naming something that no longer existed.
 
         ``source`` is where the file came from, for the credential layer's
-        benefit: by default what ``clustrix.config.source_for_a_named_path``
+        benefit: by default what ``clustrix.config.classify``
         says, the classifier every path-taking API uses -- ``explicit-file``
         for a path a caller named, unless it is a standard location an
         untrusted source occupies. ``_restore`` passes the provenance of the
@@ -1066,10 +1064,12 @@ class ProfileManager:
         profile written by a newer clustrix does not hide the others; a
         caller who does not pass it keeps the all-or-nothing behaviour.
         """
-        path = resolve_named_path(filepath)
+        named = classify(filepath, found=False)
         if source is None:
-            source = source_for_a_named_path(path)
-        loaded, _, active = self._read_bundle(str(path), source, problems)
+            source = named.source
+        loaded, _, active = self._read_bundle(
+            str(named.path or filepath), source, problems
+        )
         self._adopt(loaded, active)
 
     def _adopt(self, loaded: Dict[str, ClusterConfig], active: Any) -> None:
@@ -1278,11 +1278,12 @@ class ProfileManager:
             stem = Path(urllib.parse.urlsplit(filepath).path).stem
             origin = display_url(filepath)
         else:
-            # Resolved once; the same Path is checked, read, hashed and
-            # classified.
-            filepath_obj = resolve_named_path(filepath)
-            if not filepath_obj.exists():
+            # Classified once; the one Path it resolved is checked, read
+            # and hashed.
+            named = classify(filepath, found=False)
+            if named.path is None or not named.path.exists():
                 raise FileNotFoundError(f"Configuration file '{filepath}' not found")
+            filepath_obj = named.path
             if sha256 is not None:
                 check_sha256(filepath_obj.read_bytes(), sha256, filepath)
             with open(filepath_obj, "r", encoding="utf-8") as f:
@@ -1290,9 +1291,9 @@ class ProfileManager:
                     config_dict = json.load(f)
                 else:  # Assume YAML
                     config_dict = yaml.safe_load(f)
-            # The one classifier for a path a caller handed over: never a
-            # constant here, or ``import_profile("clustrix.yml")`` is trusted.
-            source = source_for_a_named_path(filepath_obj)
+            # Never a constant here, or ``import_profile("clustrix.yml")``
+            # is trusted.
+            source = named.source
             stem = filepath_obj.stem
             origin = filepath
 

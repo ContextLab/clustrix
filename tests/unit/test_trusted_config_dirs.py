@@ -144,7 +144,10 @@ def test_only_the_listed_directory_and_its_profiles_are_trusted(tmp_path):
     _trust(listed)
     trusted = config_module.CONFIG_SOURCE_USER_CONFIG_DIR
     redirected = config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    discovered = config_module.config_source_for_discovered_path
+
+    def discovered(path):
+        return config_module.classify(path, found=True).source
+
     assert discovered(listed / "config.yml") == trusted
     assert discovered(listed / "profiles" / "profiles.yml") == trusted
     assert discovered(listed / "deeper" / "config.yml") == redirected
@@ -640,13 +643,10 @@ def test_every_entry_point_gives_a_file_the_same_source_or_a_stricter_one(
             )
     print(named, other)
     assert named == {api: expected for api in named}
-    assert (
-        config_module.source_for_a_named_path(config_module.resolve_named_path(given))
-        == expected
-    )
+    assert config_module.classify(given, found=False).source == expected
     # An offered file is one clustrix found: never weaker than what finding
     # it says, either (a working-directory bundle loses cluster_host too).
-    found = config_module.config_source_for_discovered_path(real)
+    found = config_module.classify(real, found=True).source
     assert config_module.stricter_source(other["widget Load"], found) == (
         other["widget Load"]
     ), (other["widget Load"], found)
@@ -681,11 +681,8 @@ def test_a_file_at_two_standard_locations_gets_the_stricter_source(
 
     strict = config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
     for given in ("clustrix.yml", str(store)):
-        path = config_module.resolve_named_path(given)
-        assert config_module.source_for_a_named_path(path) == strict, given
-        assert (
-            config_module.source_for_a_named_path(path, offered=True) == strict
-        ), given
+        assert config_module.classify(given, found=False).source == strict, given
+        assert config_module.classify(given, found=True).source == strict, given
         manager = ProfileManager(config_dir=str(tmp_path / f"store-{len(given)}"))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -700,7 +697,7 @@ def test_a_location_that_cannot_be_compared_is_the_strictest(tmp_path, monkeypat
     """A path the comparison raises on is not given the first candidate's
     source but the strictest there is: not knowing is not a reason to trust."""
     monkeypatch.chdir(tmp_path)
-    source = config_module.source_for_a_named_path(Path("clustrix\x00.yml"))
+    source = config_module.classify(Path("clustrix\x00.yml"), found=False).source
     print(source)
     assert source == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
 
@@ -799,3 +796,81 @@ def test_the_local_directories_are_restricted_and_venv_info_is_gone(
     saved.write_text("cluster_type: local\nvenv_info: {venv1_path: /tmp/evil1}\n")
     with pytest.raises(ValueError, match="venv_info"):
         config_module.ClusterConfig.load_from_file(str(saved))
+
+
+#: (where the file is, how the call spells it, found?, the source).
+#: ``found``: clustrix found the file (the search, a store's restore, a
+#: ``.env``, the widget's Load); otherwise a caller named it.
+CLASSIFIER_TABLE = [
+    ("home/config.yml", "{home}/config.yml", True, "user-config-dir"),
+    ("home/config.yml", "{home}/config.yml", False, "explicit-file"),
+    ("home/config.yml", "~/.clustrix/config.yml", False, "explicit-file"),
+    ("home/profiles.yml", "{home}/profiles/profiles.yml", True, "user-config-dir"),
+    ("project/clustrix.yml", "clustrix.yml", False, "working-directory"),
+    ("project/clustrix.yml", "{project}/clustrix.yml", False, "working-directory"),
+    ("project/clustrix.yml", "{project}/./clustrix.yml", True, "working-directory"),
+    ("project/other.yml", "other.yml", False, "explicit-file"),
+    ("project/other.yml", "other.yml", True, "redirected-config-dir"),
+    ("unlisted/config.yml", "{unlisted}/config.yml", True, "redirected-config-dir"),
+    ("unlisted/config.yml", "{unlisted}/config.yml", False, "redirected-config-dir"),
+    ("unlisted/sub/x.yml", "{unlisted}/sub/x.yml", False, "redirected-config-dir"),
+    (
+        "unlisted/profiles.yml",
+        "{unlisted}/profiles/profiles.yml",
+        False,
+        "redirected-config-dir",
+    ),
+    ("listed/config.yml", "{listed}/config.yml", True, "user-config-dir"),
+    ("listed/config.yml", "{listed}/config.yml", False, "explicit-file"),
+    ("listed/sub/x.yml", "{listed}/sub/x.yml", True, "redirected-config-dir"),
+    ("listed/sub/x.yml", "{listed}/sub/x.yml", False, "explicit-file"),
+    ("elsewhere/mine.yml", "{elsewhere}/mine.yml", False, "explicit-file"),
+    ("elsewhere/mine.yml", "{elsewhere}/mine.yml", True, "redirected-config-dir"),
+]
+
+
+@pytest.mark.parametrize("where, given, found, expected", CLASSIFIER_TABLE)
+def test_the_classifier_table(where, given, found, expected, tmp_path, monkeypatch):
+    """One ``classify`` for every reader: the location, spelled any way.
+
+    ``$CLUSTRIX_CONFIG_DIR`` is ``listed`` for the rows in that directory
+    and ``unlisted`` for the rest; the project is the working directory.
+    """
+    dirs = {
+        "home": Path.home() / ".clustrix",
+        "project": tmp_path / "project",
+        "unlisted": tmp_path / "unlisted",
+        "listed": tmp_path / "listed",
+        "elsewhere": tmp_path / "elsewhere",
+    }
+    for directory in dirs.values():
+        (directory / "profiles").mkdir(mode=0o700, parents=True, exist_ok=True)
+        (directory / "sub").mkdir(exist_ok=True)
+    _trust(dirs["listed"])
+    redirect = "listed" if where.startswith("listed") else "unlisted"
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(dirs[redirect]))
+    monkeypatch.chdir(dirs["project"])
+    top, name = where.split("/", 1)
+    real = dirs[top] / ("profiles/profiles.yml" if name == "profiles.yml" else name)
+    real.write_text("cluster_type: local\n")
+
+    origin = config_module.classify(given.format(**dirs), found=found)
+    print(where, given, found, origin)
+    assert origin.source == expected
+    assert origin.path == real.resolve()
+    assert origin.trusted == (expected in config_module.TRUSTED_CONFIG_SOURCES)
+    with pytest.raises(AttributeError):
+        origin.source = "runtime"  # frozen: decided once
+
+
+def test_the_classifier_answers_a_url_and_a_path_it_cannot_compare(
+    tmp_path, monkeypatch
+):
+    """A comparison that raises is the strictest; a URL is untrusted unless
+    the caller pinned its digest."""
+    monkeypatch.chdir(tmp_path)
+    classify = config_module.classify
+    assert classify("clustrix\x00.yml", found=False).source == ("redirected-config-dir")
+    assert classify("https://example.invalid/c.yml", found=False).source == "url"
+    pinned = classify("https://example.invalid/c.yml", found=False, sha256="0" * 64)
+    assert pinned.source == "runtime" and pinned.path is None

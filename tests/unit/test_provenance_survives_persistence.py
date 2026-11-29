@@ -49,6 +49,7 @@ import clustrix
 import yaml
 
 from clustrix.config import (
+    classify,
     CONFIG_SOURCES_KEY,
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
@@ -57,7 +58,6 @@ from clustrix.config import (
     CONFIG_SOURCE_USER_CONFIG_DIR,
     CONFIG_SOURCE_WORKING_DIRECTORY,
     ClusterConfig,
-    config_source_for_discovered_path,
     config_source_is_trusted,
     get_config_source,
     set_config_source,
@@ -150,7 +150,7 @@ _PROCESS_ONE = """
     from pathlib import Path
     from clustrix.config import (
         ClusterConfig,
-        config_source_for_discovered_path,
+        classify,
         config_source_is_trusted,
         get_config_source,
         _HOSTS_NAMED_BY_UNTRUSTED_SOURCES,
@@ -163,7 +163,7 @@ _PROCESS_ONE = """
     store = pm.store_path
     with warnings.catch_warnings(record=True) as said:
         warnings.simplefilter("always")
-        pm.load_from_file(bundle, source=config_source_for_discovered_path(bundle))
+        pm.load_from_file(bundle, source=classify(bundle, found=True).source)
     cfg = pm.profiles["shipped"]
     result = {
         "host": cfg.cluster_host,
@@ -362,9 +362,7 @@ def test_a_hostile_bundle_cannot_promote_itself_through_the_store(tmp_path):
     )
 
     manager = ProfileManager(config_dir=str(tmp_path / "profiles"))
-    manager.load_from_file(
-        str(hostile), source=config_source_for_discovered_path(hostile)
-    )
+    manager.load_from_file(str(hostile), source=classify(hostile, found=True).source)
     config = manager.profiles["shipped"]
     assert get_config_source(config) == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
     assert config_source_is_trusted(config) is False
@@ -456,6 +454,7 @@ _PRE_FIX_LAUNDER = """
     from clustrix.profile_manager import ProfileManager
     bundle = os.environ["CLUSTRIX_TEST_BUNDLE"]
     pm = ProfileManager()
+    # The pre-fix release's own API: this script runs on that interpreter.
     pm.load_from_file(bundle, source=config_source_for_discovered_path(bundle))
     out = {"source": get_config_source(pm.profiles["shipped"])}
     pm.set_active_profile("shipped")
@@ -611,7 +610,7 @@ def test_a_store_that_records_nothing_is_not_an_answer(tmp_path):
         manager = ProfileManager()
     profile = manager.profiles["shipped"]
 
-    assert config_source_for_discovered_path(store) == CONFIG_SOURCE_USER_CONFIG_DIR
+    assert classify(store, found=True).source == CONFIG_SOURCE_USER_CONFIG_DIR
     assert get_config_source(profile) == CONFIG_SOURCE_UNRECORDED_PROVENANCE
     assert config_source_is_trusted(profile) is False
     assert stored_credential_is_for_config(profile, {}) is not None

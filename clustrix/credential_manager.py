@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from .config import (  # noqa: F401
     CONFIG_SOURCE_USER_CONFIG_DIR,
     config_dir_is_default,
-    config_source_for_discovered_path,
+    classify,
     default_config_dir,
     get_config_dir,
     write_text_securely,
@@ -202,7 +202,7 @@ class DotEnvCredentialSource(CredentialSource):
         # outright let them go to any host chosen in Python, including one
         # the file did not name. It may never vouch, only restrict.
         if (
-            config_source_for_discovered_path(self.env_file_path)
+            classify(self.env_file_path, found=True).source
             != CONFIG_SOURCE_USER_CONFIG_DIR
         ):
             if not set(credentials) - {"port"}:
