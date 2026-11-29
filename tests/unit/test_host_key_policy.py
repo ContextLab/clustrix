@@ -163,7 +163,9 @@ def test_reject_policy_blocks_connection_to_real_unknown_host(real_ssh_server):
 
     message = str(exc_info.value)
     assert "127.0.0.1" in message, message
-    assert "ssh-keyscan" in message, message
+    # The remedy pins the offered key; it used to be an ``ssh-keyscan``
+    # rescan, which trusts whatever answers the second time.
+    assert "trust_offered_host_key" in message, message
     assert "known_hosts" in message, message
     client.close()
 
@@ -559,14 +561,19 @@ def test_a_refusal_carries_the_key_it_was_offered(tmp_path):
         assert error.fingerprint in str(error)
 
 
-def test_the_suggested_keyscan_command_separates_host_from_port(tmp_path):
-    """It used to print ``ssh-keyscan -p 2222 [host]:2222``: the bracketed
-    known_hosts spelling handed to a tool that wants the two apart."""
+def test_the_suggested_command_files_the_key_under_the_known_hosts_name(tmp_path):
+    """The command appends the offered key under ``[host]:port``, the name
+    known_hosts files a non-default port under. It used to rescan with
+    ``ssh-keyscan``, first with the bracketed name handed to ``-p`` (a command
+    that could not resolve its own argument), then correctly split -- but a
+    rescan trusts whatever answers, not the key whose fingerprint was shown."""
     with LocalSSHServer(root=str(tmp_path), password="pw") as server:
         message = str(_refused_connection(server, tmp_path))
+        offered = server.host_keys()[0]
 
-    assert f"ssh-keyscan -p {server.port} {server.host} >>" in message
-    assert f"ssh-keyscan -p {server.port} [" not in message
+    line = f"[{server.host}]:{server.port} {offered.get_name()} {offered.get_base64()}"
+    assert f"'{line}'" in message
+    assert "ssh-keyscan" not in message
 
 
 def test_trusting_a_refusal_records_that_key_and_nothing_else(tmp_path):

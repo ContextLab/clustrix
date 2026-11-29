@@ -88,10 +88,53 @@ def _fingerprint(key: paramiko.PKey) -> str:
     return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
 
 
+#: What a hostname may contain before clustrix connects to it or prints it
+#: in a command: letters, digits, ``.``, ``-``, ``_`` and the ``:`` / ``%``
+#: of an IPv6 address and zone. Nothing a shell treats specially, and a
+#: leading ``-`` is refused separately, so a "hostname" cannot be an option.
+_HOSTNAME_CHARACTERS = re.compile(r"[A-Za-z0-9._:%-]+")
+
+
+def validate_hostname(hostname: object) -> str:
+    """``hostname`` if it is a plain hostname or IP address; raise otherwise.
+
+    Checked before every connection (:func:`configure_host_key_policy`
+    installs it on the client), because the name is also printed into the
+    shell commands the host-key messages offer, and a configuration file can
+    choose it.
+    """
+    text = str(hostname or "")
+    if not _HOSTNAME_CHARACTERS.fullmatch(text) or text.startswith("-"):
+        raise ValueError(
+            f"cluster_host {text!r} is not a hostname or IP address: only "
+            f"letters, digits, '.', '-', '_', ':' and '%' are allowed, and it "
+            f"may not start with '-'."
+        )
+    return text
+
+
 def known_hosts_name(hostname: str, port: object = 22) -> str:
     """The name ``known_hosts`` files a host under: ``[host]:port`` off port 22."""
     port = int(str(port or 22))
     return hostname if port == 22 else f"[{hostname}]:{port}"
+
+
+def pin_offered_key_command(name: str, key: paramiko.PKey) -> str:
+    """A shell command appending exactly ``key`` for ``name`` to known_hosts.
+
+    The line is built from the key clustrix was offered, not from a second
+    scan of the host -- ``ssh-keyscan`` trusts whatever answers then, which
+    need not be what the fingerprint shown described. Creates ``~/.ssh``
+    0700 and the file 0600 first, so it works on an account that has never
+    used ssh. Every word is quoted.
+    """
+    line = f"{name} {key.get_name()} {key.get_base64()}"
+    known_hosts = shlex.quote(str(user_known_hosts_path()))
+    known_dir = shlex.quote(str(user_known_hosts_path().parent))
+    return (
+        f"mkdir -p -m 700 {known_dir} && printf '%s\\n' {shlex.quote(line)} "
+        f">> {known_hosts} && chmod 600 {known_hosts}"
+    )
 
 
 class HostKeyChangedError(paramiko.BadHostKeyException):
@@ -100,16 +143,29 @@ class HostKeyChangedError(paramiko.BadHostKeyException):
     paramiko's own ``BadHostKeyException`` says "does not match" and prints
     two base64 blobs, with no fingerprint a person can compare and nothing
     about what to do. A subclass, so code catching the paramiko exception
-    still catches this. clustrix never accepts a changed key, under either
-    ``ssh_host_key_policy``.
+    still catches this. The connection that raised it is refused under
+    either ``ssh_host_key_policy``; ``policy`` is the one in effect, because
+    the advice differs: under ``auto_add`` removing the old entry and
+    reconnecting would accept whatever key is offered next.
     """
 
-    def __init__(self, hostname, got_key, expected_key, port=22):
+    def __init__(self, hostname, got_key, expected_key, port=22, policy="reject"):
         super().__init__(hostname, got_key, expected_key)
         self.known_hosts_name = known_hosts_name(hostname, port)
+        self.policy = policy
 
     def __str__(self) -> str:
         name = self.known_hosts_name
+        quoted_file = shlex.quote(str(user_known_hosts_path()))
+        auto_add = (
+            "\nssh_host_key_policy is 'auto_add': do NOT just remove the old "
+            "entry and reconnect, because the next connection would accept "
+            "whatever key it is offered. Run both commands above, which pin "
+            "the confirmed key, or set ssh_host_key_policy='reject' before "
+            "reconnecting."
+            if self.policy == WEAKENING_HOST_KEY_POLICY
+            else ""
+        )
         return (
             f"The SSH host key of {name} has CHANGED since it was recorded in "
             f"your known_hosts, so clustrix refused the connection. Either "
@@ -120,33 +176,33 @@ class HostKeyChangedError(paramiko.BadHostKeyException):
             f"  Offered now:            {self.key.get_name()} "
             f"{_fingerprint(self.key)}\n"
             f"Do not accept it until the cluster's administrators have "
-            f"confirmed the new fingerprint. Once they have, remove the old "
-            f"entry:\n"
-            f"  ssh-keygen -R {shlex.quote(name)} -f "
-            f"{shlex.quote(str(user_known_hosts_path()))}\n"
-            f"and connect again: the unknown-host error that follows shows "
-            f"the offered fingerprint, and the notebook widget's 'Trust this "
-            f"host' or clustrix.ssh_security.trust_offered_host_key(error) "
-            f"records exactly that key. clustrix never accepts a changed key "
-            f"automatically."
+            f"confirmed that the offered fingerprint is the host's new key. "
+            f"Once they have, replace the old entry with exactly the offered "
+            f"key:\n"
+            f"  ssh-keygen -R {shlex.quote(name)} -f {quoted_file}\n"
+            f"  {pin_offered_key_command(name, self.key)}"
+            f"{auto_add}"
         )
 
 
-def _connect_explaining_a_changed_key(connect, *args, **kwargs):
-    """``SSHClient.connect``, with a changed host key explained.
+def _connect_explaining_a_changed_key(connect, policy, *args, **kwargs):
+    """``SSHClient.connect``, refusing a malformed host, explaining a changed key.
 
     Installed on every client by :func:`configure_host_key_policy`, which
     every connection site already has to call -- the one place that reaches
     them all.
     """
+    hostname = args[0] if args else kwargs.get("hostname")
+    validate_hostname(hostname)
     try:
         return connect(*args, **kwargs)
     except paramiko.BadHostKeyException as exc:
         if isinstance(exc, HostKeyChangedError):
             raise
-        hostname = args[0] if args else kwargs.get("hostname", exc.hostname)
         port = args[1] if len(args) > 1 else kwargs.get("port", 22)
-        raise HostKeyChangedError(hostname, exc.key, exc.expected_key, port) from exc
+        raise HostKeyChangedError(
+            hostname, exc.key, exc.expected_key, port, policy
+        ) from exc
 
 
 class RejectUnknownHostKeyPolicy(paramiko.MissingHostKeyPolicy):
@@ -160,24 +216,10 @@ class RejectUnknownHostKeyPolicy(paramiko.MissingHostKeyPolicy):
     def missing_host_key(
         self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey
     ) -> None:
-        # paramiko names a host on a non-default port "[host]:port", which
-        # is how known_hosts files it. ssh-keyscan wants the two apart: the
-        # hint used to pass the bracketed form after -p, a command that
-        # cannot resolve its own argument.
-        bracketed = re.fullmatch(r"\[(?P<host>.+)\]:(?P<port>\d+)", hostname)
-        if bracketed:
-            scan = f"ssh-keyscan -p {bracketed['port']} {bracketed['host']}"
-        else:
-            scan = f"ssh-keyscan {hostname}"
-        # ``>> ~/.ssh/known_hosts`` fails on an account that has never used
-        # ssh: the directory does not exist. So the command creates it, 0700
-        # as ssh requires, and the file 0600.
-        known_hosts = shlex.quote(str(user_known_hosts_path()))
-        known_dir = shlex.quote(str(user_known_hosts_path().parent))
-        add = (
-            f"mkdir -p -m 700 {known_dir} && {scan} >> {known_hosts} && "
-            f"chmod 600 {known_hosts}"
-        )
+        # The command pins the key clustrix was offered -- the one whose
+        # fingerprint is shown -- rather than rescanning the host, which
+        # would trust whatever answered the second time.
+        add = pin_offered_key_command(hostname, key)
 
         raise HostKeyVerificationError(
             f"Host key verification failed for '{hostname}': this host is not "
@@ -185,12 +227,11 @@ class RejectUnknownHostKeyPolicy(paramiko.MissingHostKeyPolicy):
             f"rather than risk a machine-in-the-middle attack.\n"
             f"  Offered key: {key.get_name()} {_fingerprint(key)}\n\n"
             f"To fix this:\n"
-            f"  1. If you recognize and trust this host -- the fingerprint "
-            f"above matches the one its administrators publish -- record "
-            f"exactly this key with the notebook widget's 'Trust this host', "
-            f"or clustrix.ssh_security.trust_offered_host_key(error) on this "
-            f"exception; or add it from a shell (this scans the host again, "
-            f"so compare the fingerprint ssh-keyscan prints):\n"
+            f"  1. If the fingerprint above matches the one the host's "
+            f"administrators publish, record exactly this key: the notebook "
+            f"widget's 'Trust this host', "
+            f"clustrix.ssh_security.trust_offered_host_key(error) on this "
+            f"exception, or from a shell:\n"
             f"       {add}\n"
             f"     then retry.\n"
             f"  2. If you understand the risk and want clustrix to trust "
@@ -491,15 +532,19 @@ def configure_host_key_policy(
             other than ``"reject"`` or ``"auto_add"``.
     """
     _load_known_hosts(client)
-    # A host whose recorded key changed raises from inside ``connect``, not
-    # through the missing-key policy, so the explanation is attached here --
-    # the one call every connection site already makes. Once per client.
-    if not isinstance(client.connect, functools.partial):
-        client.connect = functools.partial(  # type: ignore[method-assign]
-            _connect_explaining_a_changed_key, client.connect
-        )
 
     policy_name = host_key_policy_name(config)
+
+    # A host whose recorded key changed raises from inside ``connect``, not
+    # through the missing-key policy, so the explanation -- and the hostname
+    # check -- is attached here, the one call every connection site already
+    # makes. Rewrapped on a second call so the policy it reports is current.
+    connect = client.connect
+    if isinstance(connect, functools.partial):
+        connect = connect.args[0]
+    client.connect = functools.partial(  # type: ignore[method-assign]
+        _connect_explaining_a_changed_key, connect, policy_name
+    )
 
     if policy_name == "auto_add":
         logger.warning(

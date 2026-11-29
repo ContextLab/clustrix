@@ -100,21 +100,56 @@ def test_a_changed_key_is_named_with_both_fingerprints_and_never_accepted(
         assert user_known_hosts_path().read_text() == before
 
 
-def test_the_printed_commands_recover_once_the_change_is_confirmed(tmp_path):
+def test_the_printed_commands_pin_exactly_the_offered_key(tmp_path):
+    """Remove the old entry, append the offered key, connect -- no rescan."""
     with LocalSSHServer(root=str(tmp_path), password="pw") as server:
         _record_an_impostor_key(server, tmp_path)
         with pytest.raises(HostKeyChangedError) as changed:
             _connect(server)
+        message = str(changed.value)
+        assert "ssh-keyscan" not in message
+        assert "auto_add" not in message
 
-        remove = re.search(r"^  (ssh-keygen -R .*)$", str(changed.value), re.M)
+        remove = re.search(r"^  (ssh-keygen -R .*)$", message, re.M)
+        pin = re.search(r"^  (mkdir -p .*)$", message, re.M)
         assert _bash(remove.group(1)).returncode == 0
+        assert _bash(pin.group(1)).returncode == 0
 
-        # Now the host is unknown, and that error's command adds it.
+        offered = server.host_keys()[0]
+        assert offered.get_base64() in user_known_hosts_path().read_text()
+        _connect(server)
+
+
+def test_under_auto_add_the_change_says_not_to_just_reconnect(tmp_path):
+    """After ``ssh-keygen -R``, auto_add would accept whatever came next."""
+    with LocalSSHServer(root=str(tmp_path), password="pw") as server:
+        _record_an_impostor_key(server, tmp_path)
+        with pytest.raises(HostKeyChangedError) as changed:
+            _connect(server, "auto_add")
+        assert changed.value.policy == "auto_add"
+        message = str(changed.value)
+        assert "do NOT just remove the old entry and reconnect" in message
+        assert "ssh_host_key_policy='reject'" in message
+
+
+@pytest.mark.parametrize(
+    "hostname", ["-oProxyCommand=touch pwned", "host;touch pwned", "$(id)", "a b"]
+)
+def test_a_hostname_that_is_not_one_is_refused_before_connecting(hostname):
+    client = paramiko.SSHClient()
+    configure_host_key_policy(client, ClusterConfig())
+    with pytest.raises(ValueError, match="is not a hostname or IP address"):
+        client.connect(hostname, port=22, username="tester", timeout=1)
+
+
+def test_the_unknown_host_command_appends_the_offered_key_not_a_rescan(tmp_path):
+    with LocalSSHServer(root=str(tmp_path), password="pw") as server:
         with pytest.raises(HostKeyVerificationError) as unknown:
             _connect(server)
-        add = re.search(r"^       (mkdir -p .*)$", str(unknown.value), re.M)
-        assert _bash(add.group(1)).returncode == 0
-        _connect(server)
+        message = str(unknown.value)
+        assert "ssh-keyscan" not in message
+        add = re.search(r"^       (mkdir -p .*)$", message, re.M)
+        assert server.host_keys()[0].get_base64() in add.group(1)
 
 
 def test_the_unknown_host_command_works_on_an_account_with_no_ssh_directory(

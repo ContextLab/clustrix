@@ -26,11 +26,11 @@ message:
 .. code-block:: text
 
    HostKeyVerificationError: Host key verification failed for '[127.0.0.1]:2222': this host is not in your known_hosts file(s), so clustrix refused the connection rather than risk a machine-in-the-middle attack.
-     Offered key: ssh-ed25519 SHA256:t71ZfprzQXrLFRY47Bhv+RehzAB+NGmKLeKfi1cK//c
+     Offered key: ssh-ed25519 SHA256:nLQunshUKOZ2kusu6pk9hFdkoD0rUrhWiWqAeTzS5Ys
 
    To fix this:
-     1. If you recognize and trust this host, add its key with:
-          ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts
+     1. If the fingerprint above matches the one the host's administrators publish, record exactly this key: the notebook widget's 'Trust this host', clustrix.ssh_security.trust_offered_host_key(error) on this exception, or from a shell:
+          mkdir -p -m 700 /home/researcher/.ssh && printf '%s\n' '[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDJjjfVeF0tBhpbntUBSQq6vC7bZJ3Z9FWM7Qg/KXGiJ' >> /home/researcher/.ssh/known_hosts && chmod 600 /home/researcher/.ssh/known_hosts
         then retry.
      2. If you understand the risk and want clustrix to trust unknown host keys automatically (NOT recommended -- this is exactly the behavior that enables MITM attacks), set on ClusterConfig:
           ssh_host_key_policy="auto_add"
@@ -41,9 +41,10 @@ The first connection to a host therefore needs one of the following.
 
 1. **Connect once with** ``ssh``, compare the fingerprint it shows with the
    one your cluster's administrators publish, and accept it. The key is then
-   in ``known_hosts`` and Clustrix accepts the host. Running the
-   ``ssh-keyscan`` command from the error message records the key without
-   asking you anything; compare the "Offered key" line yourself first.
+   in ``known_hosts`` and Clustrix accepts the host. Running the shell
+   command from the error message records exactly the key that was offered
+   (it does not scan the host again) and creates ``~/.ssh`` if it is
+   missing; compare the "Offered key" line yourself first.
 2. **In the notebook widget, press "Trust this host".** The widget shows the
    fingerprint of the key the host offered, and the button records exactly
    that key. See :doc:`api/notebook_magic`.
@@ -108,8 +109,19 @@ nothing to do with clustrix. Appending cannot do any of that.
 What appending does not do: it is not a lock, it makes no promise on NFS, and
 it cannot stop some other tool from rewriting the file. It also never removes
 anything, so a host whose key genuinely changed keeps its old line -- which
-changes nothing in practice, because a known host offering a changed key
-raises ``BadHostKeyException`` without consulting the policy at all.
+changes nothing in practice, because a known host offering a changed key is
+refused without consulting the policy at all.
+
+**A changed key** raises ``clustrix.ssh_security.HostKeyChangedError`` (a
+``paramiko.BadHostKeyException``, so existing handlers still catch it), under
+every policy. Its message gives both fingerprints -- the one recorded and the
+one offered -- says to confirm the change with the host's administrators, and
+prints the two commands that replace the entry with exactly the offered key:
+``ssh-keyscan -R`` is not among them; ``ssh-keygen -R '<name>' -f <file>``
+removes the old line and the same append as above adds the new one. Under
+``auto_add`` it adds a warning: do not just remove the old entry and
+reconnect, because ``auto_add`` would then accept whatever key answers next;
+set ``ssh_host_key_policy="reject"`` first or use the pinned command.
 
 The ``reject`` policy never writes to your filesystem, since verifying is not
 a reason to create anything.
@@ -121,7 +133,7 @@ The automated key setup described below obeys the same policy, and the
 permissive than the paramiko connections beside it. Under ``auto_add`` -- and
 only then -- key setup also runs ``ssh-keyscan`` and appends the result to
 your ``known_hosts``. Under the default ``reject`` it does not: it fails with
-the message above, which names the exact ``ssh-keyscan`` command to run, and
+the message above, which names the exact line to append, and
 trusting a new host stays your decision rather than a side effect of
 deploying a key. Both the scan and ``ssh-copy-id`` are pointed at the
 ``known_hosts`` clustrix itself reads, with ``-o UserKnownHostsFile=``:
