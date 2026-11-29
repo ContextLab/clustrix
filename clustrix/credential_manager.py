@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Dict, Mapping, Optional, List, Any
 from abc import ABC, abstractmethod
 from .config import (  # noqa: F401
-    CONFIG_SOURCE_USER_CONFIG_DIR,
     config_dir_is_default,
     classify,
     default_config_dir,
@@ -195,10 +194,7 @@ class DotEnvCredentialSource(CredentialSource):
         # host it names still *restricts* them (``ONLY_HOST``): dropping it
         # outright let them go to any host chosen in Python, including one
         # the file did not name. It may never vouch, only restrict.
-        if (
-            classify(self.env_file_path, found=True).source
-            != CONFIG_SOURCE_USER_CONFIG_DIR
-        ):
+        if not classify(self.env_file_path, found=True).trusted:
             if not set(credentials) - {"port"}:
                 return None
             if from_file.get("host"):

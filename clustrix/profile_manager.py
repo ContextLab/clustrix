@@ -23,21 +23,14 @@ from dataclasses import asdict
 
 from .config import PROFILE_SOURCES_KEY as _CONFIG_PROFILE_SOURCES_KEY
 from .config import (
-    CHECKED_AT_READ_ATTR,
     CONFIG_SOURCE_EXPLICIT_FILE,
     SETTINGS_ONLY_A_TRUSTED_SOURCE,
-    CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
-    CONFIG_SOURCES,
-    UNTRUSTED_CONFIG_SOURCES,
     ClusterConfig,
     config_document,
     get_config_dir,
-    get_config_source,
     read_settings,
     display_url,
-    normalize_hostname,
-    set_config_source,
     strip_secret_fields,
     without_defaults,
     write_config_file_securely,
@@ -49,52 +42,9 @@ logger = logging.getLogger(__name__)
 #: Profile settings never forwarded to ``configure()`` when a profile is
 #: applied, by the widget's Apply or by ``%clustrix config <profile>``. Both
 #: weaken a check -- host-key verification, and which container image is
-#: handed the HuggingFace token -- and clustrix honours them only from a
-#: configuration source it trusts. ``configure()`` *is* such a source, so
-#: passing a profile's value through it would turn "a file said so" into
-#: "the user said so". They stay in the profile; setting them is done in code.
+#: handed the HuggingFace token -- so selecting a profile does not set them.
+#: They stay in the profile; setting them is done in code.
 NOT_APPLIED_FROM_A_PROFILE = frozenset({"ssh_host_key_policy", "hf_image"})
-
-
-def carry_profile_provenance(
-    config: ClusterConfig, profile: object, *, reset_weakening: bool = True
-) -> ClusterConfig:
-    """Mark ``config``, rebuilt from ``profile``'s values, as coming from where it did.
-
-    A rebuild -- ``ClusterConfig(**...)``, ``configure(**...)`` -- is
-    ``runtime``, the trusted end of the scale, and that promoted every
-    setting a repository's profile made: ``hf_image`` and ``auto_add`` on the
-    widget's test buttons, ``cluster_packages`` once applied. The hostname
-    record covers only a profile that names a host, and a HuggingFace profile
-    names none. So an untrusted profile's source is stamped on the rebuild.
-
-    **Unless the user typed their own host over the profile's.** The host is
-    what receives a credential, and a host the user typed is theirs; the
-    widget has always let typing it over a found profile make the result
-    usable. What such a rebuild may not keep is a profile setting that
-    weakens a check (:data:`NOT_APPLIED_FROM_A_PROFILE`), because it would
-    then be honoured as the user's: those are reset to their defaults on it.
-    Pass ``reset_weakening=False`` for the live configuration, whose values
-    of those settings are already the user's own -- Apply never forwards
-    the profile's.
-
-    ``record_host=False``: the profile's own load already recorded its host.
-    """
-    source = get_config_source(profile)
-    if source not in UNTRUSTED_CONFIG_SOURCES:
-        return config
-    same_host = normalize_hostname(
-        getattr(config, "cluster_host", None)
-    ) == normalize_hostname(getattr(profile, "cluster_host", None))
-    if same_host:
-        set_config_source(config, source, record_host=False)
-        if getattr(profile, CHECKED_AT_READ_ATTR, False) is True:
-            setattr(config, CHECKED_AT_READ_ATTR, True)
-    elif reset_weakening:
-        defaults = ClusterConfig()
-        for field in NOT_APPLIED_FROM_A_PROFILE:
-            setattr(config, field, getattr(defaults, field))
-    return config
 
 
 #: The widest a clustrix-owned directory may be: the owner, nobody else.
@@ -245,105 +195,11 @@ def _clustrix_owned(directory: Path):
             return
 
 
-#: Top-level key in the profile store recording, per profile, the
-#: configuration source the profile carried when it was written.
-#:
-#: Provenance used to stop at the process boundary. ``_persist()`` fires from
-#: seven mutators, and ``save_to_file`` wrote only the declared *fields* --
-#: which the source deliberately is not, because a field is something a
-#: hostile file could set. So a profile read out of a repository's
-#: ``profiles.yml`` (``redirected-config-dir``, refused, hostname tainted) was
-#: copied by the next mutator into ``<config_dir>/profiles/profiles.yml``, and
-#: the next process's ``_restore`` re-derived the source from where the file
-#: now *was* -- ``user-config-dir``, trusted -- and released the credential.
-#: The credential gate was not bypassed: it was asked a question whose answer
-#: had already been destroyed.
+#: Top-level key an earlier development version wrote into the profile
+#: store, recording per profile the configuration source it carried.
+#: Read by :func:`clustrix.config.read_settings` and
+#: :func:`adopt_profile_store`; never written by a save.
 PROFILE_SOURCES_KEY = _CONFIG_PROFILE_SOURCES_KEY
-
-
-def _restored_profile_source(file_source: str, recorded: Any) -> str:
-    """The source a restored profile gets: ``file_source``, or worse.
-
-    A persisted source may only ever *downgrade*. That asymmetry is the whole
-    security property, and it is what makes writing the source down safe at
-    all: if a file could raise its own trust by saying so, this key would be
-    the laundering route it is meant to close -- exactly why
-    ``_clustrix_config_source`` is set with ``setattr`` rather than declared
-    as a dataclass field.
-
-    So:
-
-    * an untrusted recorded source is believed, whatever the file's own
-      provenance says. A profile that came from a working directory stays
-      from a working directory after it is copied into ``~/.clustrix``.
-    * a *trusted* recorded source is ignored, and the file's own provenance
-      stands. A bundle a repository ships cannot promote its profiles by
-      writing ``explicit-file`` next to them.
-    * anything clustrix does not recognise -- a truncated file, a hand-edited
-      one, an attacker's invention -- is treated as a redirect rather than
-      raised on. Refusing to restore would cost the user every profile they
-      have; refusing to *trust* costs one credential release the message
-      explains.
-    * **nothing recorded at all is not an answer, and must not be resolved
-      into one.** See below.
-
-    Persisting the source rather than refusing to persist an untrusted
-    profile at all is the deliberate choice. A user may legitimately want to
-    keep a project-local profile -- the hostname, the partition, the working
-    directory are all still useful -- and dropping it on save would delete
-    something they can see in the widget without their asking. Keeping it and
-    keeping *why it is refused* preserves the profile and the refusal
-    together, which is the honest pair.
-
-    **Absence fails closed.** Every store written before
-    :data:`PROFILE_SOURCES_KEY` existed records nothing, and resolving that
-    silence to ``file_source`` meant the store a pre-fix clustrix had
-    *already* laundered came back ``user-config-dir``, trusted, credential
-    released -- so the fix protected nobody who was already affected. It also
-    put two opposite defaults in one subsystem:
-    :func:`clustrix.config.get_config_source` reads a missing record as
-    *untrusted*, and this read it as trusted.
-
-    A store version key was the other candidate and does no work here. An
-    unversioned store would have to fail closed anyway -- absence of the
-    version key is exactly as forgeable as absence of the source -- so the
-    key would only restate what absence already says, in a second mechanism
-    that can disagree with the first. Re-deriving provenance from where the
-    file now sits, the third candidate, *is* the defect written down.
-
-    What the silence resolves to depends on one thing: whether anybody named
-    this file.
-
-    * ``file_source`` is already untrusted -- the store was discovered in a
-      working directory or a redirected config directory. That is not
-      silence, it is knowledge about the file, and it is the answer.
-    * ``explicit-file`` -- a caller passed this path. That is the user saying
-      "these profiles are mine" about a file they identified, which is the
-      same act ``load_from_file``'s default already treats as authorisation
-      for a bundle carrying no sources at all. It is also the only way back:
-      see :data:`clustrix.config.CONFIG_SOURCE_UNRECORDED_PROVENANCE`.
-    * otherwise -- ``user-config-dir``, the store ``_restore`` found by
-      itself. Trusted, but *discovered*: nobody named it, and route 8's whole
-      point is that a profile arrives in that directory by being copied
-      there. Unknown, and it says so.
-
-    A recorded ``unrecorded-provenance`` re-enters the same branch rather
-    than being believed as an untrusted verdict, so re-persisting a legacy
-    store does not turn "we do not know" into "we know it is bad" -- which
-    would be permanent, since a recorded untrusted source may not be
-    upgraded.
-    """
-    if recorded is None or recorded == CONFIG_SOURCE_UNRECORDED_PROVENANCE:
-        if file_source in UNTRUSTED_CONFIG_SOURCES:
-            return file_source
-        if file_source == CONFIG_SOURCE_EXPLICIT_FILE:
-            return file_source
-        return CONFIG_SOURCE_UNRECORDED_PROVENANCE
-    if not isinstance(recorded, str) or recorded not in CONFIG_SOURCES:
-        return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    if recorded in UNTRUSTED_CONFIG_SOURCES:
-        return recorded
-    return file_source
 
 
 def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
@@ -816,11 +672,7 @@ class ProfileManager:
 
         # Create a copy of the config
         original_config = self.profiles[original_name]
-        # A copy with the same values and the same provenance: a copy of a
-        # profile a file supplied is still that file's, host or no host.
-        new_config = carry_profile_provenance(
-            ClusterConfig(**asdict(original_config)), original_config
-        )
+        new_config = ClusterConfig(**asdict(original_config))
 
         self.profiles[new_name] = new_config
         self.active_profile = new_name
@@ -1083,7 +935,6 @@ class ProfileManager:
         for ``found`` and ``problems``.
         """
         settings = read_settings(filepath, found=found, report=report)
-        source = settings.origin.source
         filepath = str(settings.origin.path or filepath)
         data = self._bundle_document(settings.document, filepath)
 
@@ -1104,10 +955,7 @@ class ProfileManager:
                 if not isinstance(config_dict, dict):
                     raise ValueError(f"Profile {name!r} in {filepath} is not a mapping")
                 loaded[name] = ClusterConfig.from_file_content(
-                    config_dict,
-                    source,
-                    origin=f"Profile {name!r} in {filepath}",
-                    directory=Path(filepath).parent,
+                    config_dict, origin=f"Profile {name!r} in {filepath}"
                 )
             except (TypeError, ValueError) as e:
                 if problems is None:
@@ -1127,11 +975,7 @@ class ProfileManager:
         committed to a repository, which is the last place a password
         should be.
 
-        Both rules come from :func:`clustrix.config.config_document`, which
-        is also where the provenance record comes from -- an export lands
-        wherever the caller says, ``~/.clustrix/config.yml`` included, and a
-        profile a repository supplied must not become the user's own by
-        being copied there. :meth:`import_profile` reads the record back.
+        Both rules come from :func:`clustrix.config.config_document`.
         """
         if profile_name not in self.profiles:
             raise ValueError(f"Profile '{profile_name}' does not exist")
@@ -1150,31 +994,20 @@ class ProfileManager:
     ) -> str:
         """Import a single profile from a file or an ``https://`` URL.
 
-        A URL or a file is read and given its source by
-        ``clustrix.config.read_settings`` (``sha256`` and ``ssl_context``
-        are passed to it). Without ``sha256`` the profile is
-        ``CONFIG_SOURCE_URL``, untrusted: the settings only a trusted source
-        may set are removed with a warning, and the store records the source
-        so that it stays untrusted after a restart. With it, the bytes must
+        A URL or a file is read by ``clustrix.config.read_settings``
+        (``sha256`` and ``ssl_context`` are passed to it). Without ``sha256``
+        a URL is untrusted: the settings only a trusted source may set, the
+        host included, are removed with a warning. With it, the bytes must
         have that digest and the profile is the caller's, as from
         ``configure()``. For a file, ``sha256`` is checked the same way.
 
         The name defaults to the file's (or the URL path's) stem. A profile
-        of that name is replaced by the import only when it came from the
-        same source, holds every setting the file makes, and holds nothing
-        else but defaults -- so importing the same file again, as re-running
+        of that name is replaced by the import only when it holds every
+        setting the file makes, and nothing else but defaults -- so importing the same file again, as re-running
         a notebook does, does not add a copy each time, and an import never
         overwrites a setting somebody made. Otherwise a free name is made by
         adding `` (1)``, `` (2)``...
         """
-        # Where the existing profiles came from, read *before* the import is read:
-        # it records the hostname it names as the import's, and from then on
-        # get_config_source() of an existing profile naming the same host
-        # answers with the import's source -- which would make a trusted
-        # profile look like one the import may replace.
-        sources_before = {
-            name: get_config_source(profile) for name, profile in self.profiles.items()
-        }
         # Never a constant here, or ``import_profile("clustrix.yml")`` is
         # trusted: the source is the classifier's, through the one reader.
         settings = read_settings(
@@ -1185,7 +1018,6 @@ class ProfileManager:
             allow_url=True,
         )
         config_dict: Any = settings.document
-        source = settings.origin.source
         read_from = settings.origin.path
         if read_from is None:
             stem = Path(urllib.parse.urlsplit(filepath).path).stem
@@ -1194,16 +1026,7 @@ class ProfileManager:
             stem = read_from.stem
             origin = filepath
 
-        # A record the file carries may lower the source: from_file_content
-        # handles CONFIG_SOURCES_KEY itself.
-        config = ClusterConfig.from_file_content(
-            config_dict,
-            source,
-            origin=origin,
-            directory=None if read_from is None else read_from.parent,
-        )
-        # The source stamped on the object, not the hostname-adjusted answer.
-        incoming = getattr(config, "_clustrix_config_source", None)
+        config = ClusterConfig.from_file_content(config_dict, origin=origin)
 
         if profile_name is None:
             profile_name = stem or "Imported"
@@ -1211,9 +1034,8 @@ class ProfileManager:
 
         original_name = profile_name
         counter = 1
-        while profile_name in self.profiles and not (
-            sources_before[profile_name] == incoming
-            and self._holds_the_same(self.profiles[profile_name], config, config_dict)
+        while profile_name in self.profiles and not self._holds_the_same(
+            self.profiles[profile_name], config, config_dict
         ):
             profile_name = f"{original_name} ({counter})"
             counter += 1

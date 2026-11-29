@@ -136,17 +136,6 @@ def reset_config():
         field_def.name: copy.deepcopy(getattr(config_object, field_def.name))
         for field_def in dataclass_fields(config_object)
     }
-    # And what is recorded on the object beside its fields: where its
-    # configuration came from (``_clustrix_config_source``) and whether a
-    # configure() named its host first. Only fields were restored, so a test
-    # that loaded a working-directory file left the singleton marked as one,
-    # and a later configure(cluster_host=...) reset that test's settings.
-    field_names = set(before)
-    beside = {
-        name: value
-        for name, value in vars(config_object).items()
-        if name not in field_names
-    }
     yield
     # Two things have to be undone, because there are two ways to change the
     # configuration: mutating the singleton's fields, and rebinding the module
@@ -157,20 +146,6 @@ def reset_config():
     config_module._config = config_object
     for name, value in before.items():
         setattr(config_object, name, value)
-    for name in [n for n in vars(config_object) if n not in field_names]:
-        if name not in beside:
-            delattr(config_object, name)
-    for name, value in beside.items():
-        setattr(config_object, name, value)
-
-    # The record of which hostnames an untrusted configuration file has
-    # named is process-global and deliberately append-only -- a public "this
-    # host is fine now" call would be the laundering route it exists to
-    # close. It is still per-*process* state that one test can leave behind
-    # for another, exactly like the singleton above, so the fixture that
-    # already undoes process state reaches in and clears it. There is no
-    # production caller of this and there must not be one.
-    config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES.clear()
 
     # Lazily-created module singletons cache the config directory at the moment
     # they are first constructed. With a per-test config directory, one built

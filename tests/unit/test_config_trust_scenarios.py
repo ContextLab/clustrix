@@ -283,13 +283,7 @@ SCENARIOS = {
 #: where a file read this way kept ``cluster_host``, are all fixed.)
 LEAK_FIXED_BY: dict = {}
 #: Saves write provenance records today; step 6 deletes them.
-RECORDS_FIXED_BY = {
-    "the widget's Load of a bundle named ./clustrix.yml": 6,
-    "import_profile('clustrix.yml'), after the search read it": 6,
-    "import_profile names config.yml in an unlisted $CLUSTRIX_CONFIG_DIR": 6,
-    "the widget's Load of a bundle it offers from the project": 6,
-    "the widget's load_url('clustrix.yml')": 6,
-}
+RECORDS_FIXED_BY: dict = {}
 
 
 def _marked(fixed_by):

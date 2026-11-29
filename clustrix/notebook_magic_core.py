@@ -167,7 +167,6 @@ class ClusterfyMagics(Magics):
             from .profile_manager import (
                 NOT_APPLIED_FROM_A_PROFILE,
                 ProfileManager,
-                carry_profile_provenance,
             )
 
             manager = ProfileManager()
@@ -185,10 +184,7 @@ class ClusterfyMagics(Magics):
             # one still sent jobs to the cluster.
             #
             # By the widget's Apply rules: the settings that weaken a check
-            # are not forwarded, and the live configuration keeps the
-            # profile's provenance. ``configure(**asdict(profile))`` made a
-            # repository's profile "the user said so" -- its hf_image,
-            # auto_add and cluster_packages all honoured (finding G1).
+            # are not forwarded.
             profile = manager.set_active_profile(argument)
             configure(
                 **{
@@ -197,7 +193,6 @@ class ClusterfyMagics(Magics):
                     if field not in NOT_APPLIED_FROM_A_PROFILE
                 }
             )
-            carry_profile_provenance(get_config(), profile, reset_weakening=False)
             print(f"✅ Applied profile {argument!r}")
             return get_config()
 

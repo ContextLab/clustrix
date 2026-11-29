@@ -265,13 +265,10 @@ CREDENTIAL_FILE_ALLOWLIST = {
     ("cli_credentials.py", "setup_credentials_interactive"),
     ("cli_credentials.py", "edit_credentials_command"),
     ("cli_credentials.py", "reset_credentials_command"),
-    # Naming the file in a refusal message. Prose, not a read.
-    ("config.py", "_load_default_config"),
-    # The same, in the gate's own refusals: the remedy names
+    # Naming the file in the gate's own refusals: the remedy names
     # ``~/.clustrix/.env`` (never the redirected directory's) as the file to
     # write SSH_HOST into. A path in a sentence, not a read.
-    ("credential_release.py", "stored_credential_is_for_config"),
-    ("credential_release.py", "_remedies_for_an_untrusted_host"),
+    ("credential_release.py", "_remedies_for_a_hostless_secret"),
     # A *deny*-list of filename patterns that must not be staged to a
     # worker. The opposite of a read.
     ("staging.py", ""),

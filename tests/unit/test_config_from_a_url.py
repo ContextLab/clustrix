@@ -29,18 +29,15 @@ from clustrix.config import (
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_RUNTIME,
     CONFIG_SOURCE_WORKING_DIRECTORY,
-    config_source_for_saved_entry,
-    set_config_source,
     CONFIG_SOURCE_URL,
     URL_CONFIG_MAX_BYTES,
     UNTRUSTED_CONFIG_SOURCES,
     ClusterConfig,
-    config_source_is_trusted,
     configure,
     get_config,
-    get_config_source,
     load_config,
     read_config_url,
+    read_settings,
     SETTINGS_ONLY_A_TRUSTED_SOURCE,
 )
 from clustrix.credential_release import CredentialTarget, release_credential
@@ -459,8 +456,6 @@ def test_load_config_strips_what_only_a_trusted_source_may_set(served):
     assert live.replicate_local_environment is False
     assert live.max_parallel_jobs == 3
 
-    assert get_config_source(live) == CONFIG_SOURCE_URL
-    assert not config_source_is_trusted(live)
     # Reset when read, so no later rebuild can honour it.
     assert live.ssh_host_key_policy == ClusterConfig().ssh_host_key_policy
     assert host_key_policy_name(live) == "reject"
@@ -500,16 +495,21 @@ def test_import_profile_from_a_url_is_untrusted_and_stays_so(served, manager, tm
         name = manager.import_profile(url, ssl_context=context)
     assert name == "03_ssh_cluster"
     profile = manager.profiles[name]
-    assert get_config_source(profile) == CONFIG_SOURCE_URL
+    assert profile.cluster_host is None
+    assert profile.username == ClusterConfig().username
     assert profile.module_loads == [] and profile.remote_work_dir == (
         ClusterConfig().remote_work_dir
     )
 
-    # The store records it, so a new process restores it untrusted.
+    # What was removed is not in the store, so a new process does not
+    # get it back.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         reopened = ProfileManager(config_dir=str(tmp_path / "profiles"))
-    assert get_config_source(reopened.profiles[name]) == CONFIG_SOURCE_URL
+    restored = reopened.profiles[name]
+    assert restored.cluster_host is None
+    assert restored.module_loads == []
+    assert restored.username == ClusterConfig().username
 
 
 def test_importing_the_same_url_twice_reuses_the_profile(served, manager):
@@ -618,23 +618,55 @@ def test_apply_from_code_raises_when_the_form_is_invalid(capsys):
 
 
 def test_a_url_document_cannot_choose_its_own_recorded_source(served):
-    """A ``config_sources`` record in a URL document is not believed."""
+    """A ``config_sources`` record in a URL document is not believed:
+    claiming a trusted source keeps nothing a URL may not set."""
     root, server, context = served
-    document = {"cluster_type": "local", "config_sources": "working-directory"}
+    document = {
+        "cluster_type": "ssh",
+        "cluster_host": "claims.example.invalid",
+        "username": "claimed",
+        "config_sources": "explicit-file",
+    }
     url = f"{server.base}/{_publish(root, 'claims.yml', document)}"
-    load_config(url, ssl_context=context)
-    assert get_config_source(get_config()) == CONFIG_SOURCE_URL
+    with pytest.warns(UserWarning, match="url configuration"):
+        load_config(url, ssl_context=context)
+    live = get_config()
+    print(live)
+    assert live.cluster_type == "ssh"
+    assert live.cluster_host is None
+    assert live.username == ClusterConfig().username
 
 
-def test_an_untrusted_source_is_never_swapped_for_another():
-    for source in sorted(UNTRUSTED_CONFIG_SOURCES):
-        for recorded in (
-            CONFIG_SOURCE_WORKING_DIRECTORY,
-            CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
-            CONFIG_SOURCE_EXPLICIT_FILE,
-            "nonsense",
-        ):
-            assert config_source_for_saved_entry(source, recorded) == source
+def test_a_record_never_lifts_an_untrusted_location(tmp_path, monkeypatch):
+    """A ``./clustrix.yml`` that records any source is still read as the
+    working directory's, and loses what that may not set."""
+    monkeypatch.chdir(tmp_path)
+    for recorded in (
+        CONFIG_SOURCE_WORKING_DIRECTORY,
+        CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
+        CONFIG_SOURCE_EXPLICIT_FILE,
+        CONFIG_SOURCE_RUNTIME,
+        "nonsense",
+    ):
+        (tmp_path / "clustrix.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "cluster_type": "ssh",
+                    "cluster_host": "recorded.example.invalid",
+                    "username": "recorded",
+                    "config_sources": recorded,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            settings = read_settings("clustrix.yml", found=False)
+        print(recorded, settings.origin.source, settings.document)
+        assert settings.origin.source == CONFIG_SOURCE_WORKING_DIRECTORY
+        assert settings.origin.source in UNTRUSTED_CONFIG_SOURCES
+        assert settings.document.get("cluster_host") is None
+        assert settings.document.get("username") is None
 
 
 def test_weakening_settings_are_reset_and_stay_reset_after_configure(served):
@@ -655,11 +687,9 @@ def test_weakening_settings_are_reset_and_stay_reset_after_configure(served):
     assert live.ssh_host_key_policy == defaults.ssh_host_key_policy
     assert live.hf_image == defaults.hf_image
 
-    # Naming a host of your own makes the config runtime-trusted; nothing
-    # the URL said may ride along with that.
+    # Naming a host of your own brings nothing the URL said back.
     configure(cluster_host="my-own.example.invalid")
     live = get_config()
-    assert config_source_is_trusted(live)
     assert host_key_policy_name(live) == "reject"
     assert live.hf_image == defaults.hf_image
 
@@ -696,12 +726,10 @@ def test_the_timeout_is_a_total_deadline(served, monkeypatch):
 
 
 def test_an_import_never_replaces_a_trusted_profile_it_matches(served, manager):
-    """The URL's load taints the shared hostname, so the existing profile's
-    source *after* the load says ``url`` too; the comparison must use what
-    the profile was before."""
+    """The URL's host is removed when read, so the import differs from the
+    profile naming that host and is added beside it."""
     root, server, context = served
     mine = ClusterConfig(cluster_type="ssh", cluster_host="shared.example.invalid")
-    set_config_source(mine, CONFIG_SOURCE_EXPLICIT_FILE)
     manager.profiles["shared"] = mine
     document = {"cluster_type": "ssh", "cluster_host": "shared.example.invalid"}
     url = f"{server.base}/{_publish(root, 'shared.yml', document)}"
@@ -717,7 +745,6 @@ def test_an_import_never_replaces_settings_the_document_does_not_make(served, ma
     url = f"{server.base}/{_publish(root, 'mem.yml', {'cluster_type': 'local'})}"
     assert manager.import_profile(url, ssl_context=context) == "mem"
     edited = ClusterConfig(cluster_type="local", default_memory="2GB")
-    set_config_source(edited, CONFIG_SOURCE_URL)
     manager.profiles["mem"] = edited
     assert manager.import_profile(url, ssl_context=context) == "mem (1)"
     assert manager.profiles["mem"].default_memory == "2GB"
@@ -879,8 +906,7 @@ def test_a_pinned_url_is_trusted_like_configure(served):
             f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
         )
     live = get_config()
-    assert get_config_source(live) == CONFIG_SOURCE_RUNTIME
-    assert config_source_is_trusted(live)
+    assert live.cluster_host == GATED_DOCUMENT["cluster_host"]
     for setting in REMOVED_WHEN_READ:
         assert getattr(live, setting) == GATED_DOCUMENT[setting], setting
     assert host_key_policy_name(live) == "auto_add"
@@ -917,17 +943,27 @@ def test_without_a_digest_the_same_document_is_still_stripped(served):
     with pytest.warns(UserWarning, match="url configuration"):
         load_config(f"{server.base}/{name}", ssl_context=context)
     assert get_config().module_loads == []
-    assert not config_source_is_trusted(get_config())
+    assert get_config().cluster_host is None
 
 
 def test_a_pinned_document_cannot_record_another_source(served):
     root, server, context = served
-    document = {"cluster_type": "local", "config_sources": "working-directory"}
+    # A pinned document recording an untrusted source loses nothing: the
+    # record is dropped, not applied.
+    document = {
+        "cluster_type": "ssh",
+        "cluster_host": "pinned.example.invalid",
+        "username": "pinned",
+        "config_sources": "working-directory",
+    }
     name = _publish(root, "claims.yml", document)
     load_config(
         f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
     )
-    assert get_config_source(get_config()) == CONFIG_SOURCE_RUNTIME
+    live = get_config()
+    print(live)
+    assert live.cluster_host == "pinned.example.invalid"
+    assert live.username == "pinned"
 
 
 def test_a_pinned_profile_is_the_callers(served, manager):
@@ -937,7 +973,7 @@ def test_a_pinned_profile_is_the_callers(served, manager):
         f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
     )
     profile = manager.profiles[imported]
-    assert get_config_source(profile) == CONFIG_SOURCE_RUNTIME
+    assert profile.cluster_host == GATED_DOCUMENT["cluster_host"]
     assert profile.module_loads == GATED_DOCUMENT["module_loads"]
 
 

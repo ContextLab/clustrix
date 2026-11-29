@@ -64,7 +64,6 @@ from .profile_manager import (
     NOT_APPLIED_FROM_A_PROFILE,
     ProfileManager,
     _mkdir_private,
-    carry_profile_provenance,
 )
 from .hf_jobs import DEFAULT_FLAVOR as HF_DEFAULT_FLAVOR
 from .hf_jobs import job_namespace
@@ -1328,17 +1327,11 @@ class ModernClustrixWidget:
                 )
                 if held
             ]
-            # ``replace`` rebuilds the object, which drops its provenance, so
-            # it is carried again: a copy of a found profile is still the
-            # file's, whether or not it names a host.
-            config = carry_profile_provenance(
-                replace(
-                    self._get_config_from_widgets(),
-                    password=None,
-                    hf_token=None,
-                    environment_variables={},
-                ),
-                self.profile_manager.load_profile(current),
+            config = replace(
+                self._get_config_from_widgets(),
+                password=None,
+                hf_token=None,
+                environment_variables={},
             )
             new_name = self.profile_manager.clone_profile(current)
             self._save_profile(new_name, config)
@@ -1542,10 +1535,9 @@ class ModernClustrixWidget:
                 )
                 # The picker is populated by globbing the working directory,
                 # so a bundle that a cloned repository ships is *offered* by
-                # the widget rather than named by the user. Its provenance is
-                # therefore where it was found, exactly as
-                # ``ProfileManager._restore`` records it -- calling it the
-                # user's explicit choice would hand it the cluster password.
+                # the widget rather than named by the user: ``found=True``,
+                # so it is classified as ``ProfileManager._restore``'s store
+                # is, not as the user's explicit choice.
                 self.profile_manager.load_from_file(filename, found=True)
             except (ValueError, OSError, yaml.YAMLError, json.JSONDecodeError) as e:
                 print(f"Could not import: {e}")
@@ -1634,12 +1626,6 @@ class ModernClustrixWidget:
                         settings[field] = defaults[field]
                 configure(**settings)
                 self._carried_by_last_apply = carried
-                if name:
-                    carry_profile_provenance(
-                        get_config(),
-                        self.profile_manager.load_profile(name),
-                        reset_weakening=False,
-                    )
             except (ValueError, TypeError, OSError) as e:
                 print(f"Not applied: {e}")
                 self.set_status("error", "not applied")
@@ -2252,38 +2238,22 @@ class ModernClustrixWidget:
             if field not in WIDGET_MANAGED_FIELDS and field != "hf_hardware"
         }
 
-    def _with_the_profiles_provenance(self, config: ClusterConfig) -> ClusterConfig:
-        """``config``, marked untrusted when the selected profile is.
-
-        Both rebuilds below are fresh objects, and a fresh object is trusted:
-        without this a repository's ``hf_image`` or ``auto_add`` was honoured
-        by the test buttons, and Save wrote the profile back as the user's.
-        """
-        name = self.widgets["profile_dropdown"].value
-        if name in self.profile_manager.get_profile_names():
-            carry_profile_provenance(config, self.profile_manager.load_profile(name))
-        return config
-
     def _config_for_backend(self) -> ClusterConfig:
         """The configuration a test or a job started from this form uses."""
-        return self._with_the_profiles_provenance(
-            ClusterConfig(
-                **{
-                    **self._settings_without_a_control(),
-                    **self._config_data_for_backend(),
-                }
-            )
+        return ClusterConfig(
+            **{
+                **self._settings_without_a_control(),
+                **self._config_data_for_backend(),
+            }
         )
 
     def _get_config_from_widgets(self) -> ClusterConfig:
         """The profile as it would be saved: the form over what it cannot show."""
-        return self._with_the_profiles_provenance(
-            ClusterConfig(
-                **{
-                    **self._settings_without_a_control(),
-                    **self._config_data_from_widgets(),
-                }
-            )
+        return ClusterConfig(
+            **{
+                **self._settings_without_a_control(),
+                **self._config_data_from_widgets(),
+            }
         )
 
     def _cores_on_screen(self) -> Any:
