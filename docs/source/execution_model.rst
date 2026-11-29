@@ -720,16 +720,20 @@ its mode is changed, ``auto_stage`` checks that this account owns it
 The ``tools/`` and ``envs/`` directories under ``remote_work_dir``, and the
 environment under ``envs/`` a job is about to use, are judged by this same
 check before the environment build runs, each as a work directory of its
-own, and more strictly, because what is in them is run as it stands. On
-the directory itself no group's write is trusted, not even the private
-group's, and no other write; an ACL that cannot be read counts against it;
-and it must not be a link, because the build uses the path it was given.
-Its ancestors are judged as usual.
+own, and more strictly, because what is in them is run as it stands. The
+private group is trusted on no directory, the ancestors included, because
+that no other account has it as primary group cannot be proven (below a
+home only its owner can search, the traversal barrier still excuses the
+ancestors' group write). On the directory itself no group's or other
+write is trusted; an ACL that cannot be read counts against it; and it
+must not be a link, because the build uses the path it was given.
 
 Such a directory is not refused, nor made 0700 and reused. It is renamed
 to ``<name>.untrusted-<UTC time>-<random>``, a WARNING says why and that
 the renamed one may be deleted, and a new one is made 0700 and checked
-again; the build then starts afresh in it. Its parent is the work root,
+again; the build then starts afresh in it. Every environment is built
+with what is in ``tools/``, so when ``tools/`` is replaced ``envs/`` is
+moved aside too. Its parent is the work root,
 already proven private, so no one else can make or swap what is renamed.
 So an ``envs/`` that is 0775 with the account's private group costs one
 rebuild, and one a shared group can write is never used. A problem above

@@ -172,3 +172,21 @@ def test_a_build_directory_reached_through_a_link_is_moved_aside(base):
     assert _sh(f"test -L {work}/tools || stat -c %a {work}/tools") == "700"
     assert len(_moved_aside(work, "tools")) == 1
     assert _sh(f"ls -A {base}/elsewhere") == "", "the build used the link"
+
+
+def test_a_replaced_tools_moves_envs_aside_too(base):
+    """Every environment was built with what was in tools/: when tools/ is
+    replaced, envs/ is too, so each is rebuilt from the new uv and Python."""
+    work = f"{base}/work"
+    _sh(
+        f"mkdir -m 700 {base} {work} {work}/envs && touch {work}/envs/planted "
+        f"&& mkdir {work}/tools && chmod 775 {work}/tools"
+    )
+
+    assert _run_a_job_in(work) == 42
+
+    assert len(_moved_aside(work, "tools")) == 1
+    envs_aside = _moved_aside(work, "envs")
+    assert len(envs_aside) == 1, envs_aside
+    assert _sh(f"ls -A {work}/{envs_aside[0]}") == "planted"
+    assert "planted" not in _sh(f"ls -A {work}/envs")

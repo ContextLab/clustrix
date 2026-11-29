@@ -775,10 +775,11 @@ def judge(facts: WorkRootFacts, build_directory: bool = False) -> List[str]:
     caller warns).
 
     ``build_directory`` is for ``tools/``, ``envs/`` and an environment in
-    it, whose contents are executed as they stand: on the directory itself
-    no group's write is trusted, not even the private group's, and an ACL
-    that could not be read refuses instead of warning. (Its ancestors are
-    judged as usual.) When only the directory itself is refused, the
+    it, whose contents are executed as they stand: the private group is
+    trusted on no directory (on ancestors the traversal barrier still
+    applies), no group's write on the directory itself, and an ACL there
+    that could not be read refuses instead of warning. When only the
+    directory itself is refused, the
     exception says so (``only_the_directory``), and the caller may rename
     it away and make a new one.
 
@@ -833,8 +834,11 @@ def judge(facts: WorkRootFacts, build_directory: bool = False) -> List[str]:
         if is_work_dir:
             above = len(problems)
         account = facts.account
-        if build_directory and is_work_dir:
-            # No group's write is trusted on tools/ or envs/ itself.
+        if build_directory:
+            # The private group's write is trusted nowhere on the way to
+            # tools/ or envs/: that no other account has it as its primary
+            # group cannot be proven. Below a home only its owner can
+            # search, the barrier still excuses the ancestors' group write.
             account = replace(account, private_group=False)
         where = (
             f"the work directory {directory.path}"

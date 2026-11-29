@@ -1121,3 +1121,19 @@ def test_the_private_group_is_trusted_on_the_job_root_not_a_build_directory(ace)
     facts = _nfs4_facts(f"{OWNER_ONLY}\n{ace}")
     assert judge(facts) == []
     assert _build_refused(facts).only_the_directory
+
+
+def test_for_a_build_directory_the_private_group_is_trusted_on_no_ancestor():
+    """tensor's 0775 ~/.clustrix and work root, private group, but a home
+    others can search: the job root is accepted, a build directory below it
+    is not -- and it is an ancestor at fault, so nothing may be moved aside.
+    (With tensor's 0700 home the barrier excuses them: test above.)"""
+    facts = _tensor(home_mode="drwxr-xr-x", work_mode="drwx------.")
+    assert judge(facts) == []
+    refused = _build_refused(facts)
+    assert str(refused).startswith(
+        "clustrix: /home/f002d6b/.clustrix, above the work directory "
+        "/home/f002d6b/.clustrix/usecases, can be written to by other users "
+        "(mode drwxrwxr-x: group 1003)"
+    )
+    assert not refused.only_the_directory

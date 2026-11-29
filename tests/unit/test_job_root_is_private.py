@@ -252,10 +252,12 @@ def test_a_build_directory_a_shared_group_can_write_is_moved_aside(
     shared.chmod(0o775)
 
     with caplog.at_level("WARNING", logger="clustrix.executor_connections"):
-        made = scheduler.connection_manager.private_build_directory(str(shared))
+        made, replaced = scheduler.connection_manager.private_build_directory(
+            str(shared)
+        )
 
     print(caplog.text)
-    assert made == str(shared.resolve())
+    assert made == str(shared.resolve()) and replaced
     assert _mode(shared) == 0o700 and list(shared.iterdir()) == []
     aside = [p for p in work.iterdir() if p.name.startswith(f"{which}.untrusted-")]
     assert len(aside) == 1, list(work.iterdir())
@@ -274,9 +276,11 @@ def test_a_build_directory_reached_through_a_link_is_moved_aside(scheduler, tmp_
     elsewhere.mkdir(mode=0o700)
     (work / "tools").symlink_to(elsewhere)
 
-    made = scheduler.connection_manager.private_build_directory(str(work / "tools"))
+    made, replaced = scheduler.connection_manager.private_build_directory(
+        str(work / "tools")
+    )
 
-    assert made == str((work / "tools").resolve())
+    assert made == str((work / "tools").resolve()) and replaced
     assert not (work / "tools").is_symlink() and _mode(work / "tools") == 0o700
     aside = [p for p in work.iterdir() if p.name.startswith("tools.untrusted-")]
     assert len(aside) == 1 and aside[0].is_symlink()
@@ -299,3 +303,33 @@ def test_a_build_directory_under_a_shared_ancestor_is_refused_not_moved(
     print(refused.value)
     assert not refused.value.only_the_directory
     assert sorted(p.name for p in work.iterdir() if "untrusted" in p.name) == []
+
+
+def test_a_private_build_directory_is_used_and_reported_not_replaced(
+    scheduler, tmp_path
+):
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+    (work / "tools").mkdir(mode=0o700)
+    (work / "tools" / "kept").write_text("yours")
+
+    made, replaced = scheduler.connection_manager.private_build_directory(
+        str(work / "tools")
+    )
+
+    assert made == str((work / "tools").resolve()) and not replaced
+    assert (work / "tools" / "kept").read_text() == "yours"
+    assert [p for p in work.iterdir() if "untrusted" in p.name] == []
+
+
+def test_moving_aside_a_directory_that_does_not_exist_does_nothing(
+    scheduler, tmp_path, caplog
+):
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+
+    with caplog.at_level("WARNING", logger="clustrix.executor_connections"):
+        scheduler.connection_manager.move_aside(str(work / "envs"), "a reason")
+
+    assert sorted(p.name for p in work.iterdir() if "envs" in p.name) == []
+    assert "was moved" not in caplog.text

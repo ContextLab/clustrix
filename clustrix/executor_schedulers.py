@@ -182,10 +182,18 @@ class SchedulerManager:
             # tools/, envs/ and this environment by the work-root decision,
             # held stricter because what is in them is run: one anyone but
             # its owner could write is renamed away, never chmodded and
-            # reused, and a new one made 0700.
-            for directory in build_directories(
+            # reused, and a new one made 0700. Every environment is built
+            # with what is in tools/, so a replaced tools/ replaces envs/.
+            tools, envs, environment = build_directories(
                 remote_job_dir, requirements, self.config
-            ):
+            )
+            _, replaced = self.connection_manager.private_build_directory(tools)
+            if replaced:
+                self.connection_manager.move_aside(
+                    envs,
+                    f"{tools} was replaced, and every environment was built with it.",
+                )
+            for directory in (envs, environment):
                 self.connection_manager.private_build_directory(directory)
             logger.info("Setting up the job's Python environment on the cluster")
             venv_info = setup_two_venv_environment(
