@@ -181,6 +181,28 @@ class TestRequiredDistributions:
             "clxdemo_plain": "1.0",
         }
 
+    def test_the_import_name_map_is_read_once_per_sys_path(self, tmp_path, monkeypatch):
+        """Building the import-name map stats every installed file, so it
+        is read once per ``sys.path``; a distribution on a new path entry is
+        still found, because the path is the key."""
+        from clustrix.utils import _import_providers
+
+        first = _import_providers()
+        assert _import_providers() is first
+        assert "clxdemo_cached" not in first
+        info = tmp_path / "clxdemo_cached-1.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: clxdemo_cached\nVersion: 1.0\n"
+        )
+        (info / "top_level.txt").write_text("clxdemo_cached\n")
+        (tmp_path / "clxdemo_cached.py").write_text("")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        after = _import_providers()
+        print(after.get("clxdemo_cached"))
+        assert after.get("clxdemo_cached") == ["clxdemo_cached"]
+        assert required_distributions({"clxdemo_cached"}) == {"clxdemo_cached": "1.0"}
+
     def test_the_standard_library_and_unknown_names_need_nothing(self):
         assert required_distributions({"json", "os", "no_such_module_anywhere"}) == {}
 

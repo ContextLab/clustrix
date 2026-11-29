@@ -31,6 +31,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Mapping,
     NamedTuple,
     Optional,
     Sequence,
@@ -1393,6 +1394,31 @@ _DISTRIBUTION_CACHE: (
 _DISTRIBUTION_CACHE_SIZE = 8
 
 
+_PROVIDER_CACHE: "collections.OrderedDict[Tuple[str, ...], Mapping[str, List[str]]]" = (
+    collections.OrderedDict()
+)
+
+
+def _import_providers() -> Mapping[str, List[str]]:
+    """Top-level import name -> the distributions that provide it.
+
+    ``importlib.metadata.packages_distributions()`` stats every file of every
+    installed distribution (tens of thousands), which took most of a second
+    and was called twice for every job submitted. It is cached exactly as
+    :func:`_distribution_records` is, by ``sys.path``, so the two agree about
+    which environment they describe.
+    """
+    cache_key = tuple(sys.path)
+    cached = _PROVIDER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    providers = importlib_metadata.packages_distributions()
+    _PROVIDER_CACHE[cache_key] = providers
+    while len(_PROVIDER_CACHE) > _DISTRIBUTION_CACHE_SIZE:
+        _PROVIDER_CACHE.popitem(last=False)
+    return providers
+
+
 def _distribution_records() -> Dict[str, Dict[str, Any]]:
     """Every distribution importable from this interpreter, keyed canonically.
 
@@ -1550,7 +1576,7 @@ def required_distributions(import_names: Set[str]) -> Dict[str, str]:
     entry points, pandas reaching for an optional engine) leave no trace in a
     code object and are not found. ``cluster_packages`` adds what this misses.
     """
-    providers = importlib_metadata.packages_distributions()
+    providers = _import_providers()
     records = _distribution_records()
     pending = [
         dist for name in import_names for dist in providers.get(name.split(".")[0], [])
@@ -2673,7 +2699,7 @@ def imported_distributions(import_names: Set[str]) -> List[str]:
     on: :func:`required_distributions` is the closure. Names with no
     distribution are the standard library or the user's own code.
     """
-    providers = importlib_metadata.packages_distributions()
+    providers = _import_providers()
     return sorted(
         {
             _canonical_package_name(dist)
