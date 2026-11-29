@@ -907,9 +907,11 @@ def _run_split_remotely(
         try:
             return serialize_function(function, arguments, {})
         except Exception as error:
+            # The type only: a pickling error's text can name the value
+            # it failed on. The error itself stays on as the cause.
             raise parallelize.CannotShip(
                 f"what the loop needs cannot be sent to a job "
-                f"({type(error).__name__}: {error})"
+                f"({type(error).__name__})"
             ) from error
 
     def invoke(function: Callable, *arguments: Any) -> Any:

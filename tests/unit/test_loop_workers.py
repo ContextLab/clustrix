@@ -606,6 +606,11 @@ def test_a_task_that_cannot_be_pickled_says_which_part(pool):
     assert isinstance(refused.value, TypeError)
     assert "'self' (a lock)" in str(refused.value)
     assert "argument 0 (a lock)" in str(positional.value)
+    # Named by its part and type; what pickling said (which can name the
+    # value) is the cause, not the message, which is logged.
+    assert str(refused.value).endswith("(TypeError)")
+    assert "cannot pickle" not in str(refused.value)
+    assert "cannot pickle" in str(refused.value.__cause__)
     assert [value for _, value in pool.map(where_am_i, [(1,)])] == [2]
 
 

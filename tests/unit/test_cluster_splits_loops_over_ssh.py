@@ -54,6 +54,15 @@ def ssh(server):
     return server
 
 
+@pytest.fixture(autouse=True)
+def nothing_measured_yet():
+    """Every test starts as a fresh process would: no divided run's cost
+    recorded. That record is per function and process-wide, and several
+    tests call the same module-level function; without this, a run that an
+    earlier test measured as costly would make a later one a single job."""
+    decorator_module._REMOTE_COST.clear()
+
+
 def jobs_submitted(server, since):
     """How many job directories the server was asked to create after ``since``."""
     return sum(
@@ -312,6 +321,11 @@ def test_a_loop_too_short_to_divide_that_cannot_be_sent_runs_whole(ssh, caplog):
     assert result == [(2.0, "Token"), (4.0, "Token"), (6.0, "Token")]
     assert "too short to be worth dividing into jobs" in caplog.text
     assert "the whole function runs as one job instead" in caplog.text
+    # The reason logged is fixed text and the error's type: what pickling
+    # said can name the value it failed on.
+    assert "what the loop needs cannot be sent to a job (RuntimeError)" in (caplog.text)
+    assert "Can't pickle Token" not in caplog.text
+    assert "Cannot serialize" not in caplog.text
 
 
 def test_a_value_that_cannot_be_sent_again_runs_the_function_whole(ssh, caplog):
@@ -341,8 +355,10 @@ def test_a_value_that_cannot_be_sent_again_runs_the_function_whole(ssh, caplog):
         result = weighted([1, 2, 3], Token(os.getpid()))
 
     assert result == [(2.0, "Token"), (4.0, "Token"), (6.0, "Token")]
-    assert "cannot be sent to a job (RuntimeError: Cannot serialize" in caplog.text
-    assert "the submitted payload -> item 0 -> key 'token'" in caplog.text
+    assert "cannot be sent to a job (RuntimeError)" in caplog.text
+    # What pickling said names the value it failed on; it is not logged.
+    assert "Cannot serialize" not in caplog.text
+    assert "key 'token'" not in caplog.text
     assert "the whole function runs as one job instead" in caplog.text
     assert jobs_submitted(ssh, before) == 2, "before the loop, then the whole"
 

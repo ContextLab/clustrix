@@ -3563,31 +3563,42 @@ def will_be_abandoned(chunk_results: Sequence[tuple]) -> bool:
 Invoke = Callable[..., Any]
 
 
-#: Shown in a note as written; anything else is shown by its type alone.
-_SHOWN_ITEM_TYPES = (bool, int, float, complex, type(None), str, bytes)
+#: Shown in a note as written, alone or in a plain tuple of them. Not str
+#: or bytes: they are often paths, names or tokens.
+_SHOWN_ITEM_TYPES = (bool, int, float, complex, type(None))
 _SHOWN_ITEM_LENGTH = 80
 
 
 def _shown_item(item: Any) -> str:
     """How a note names the item an iteration failed on: as written when it
-    is a number, bool, None, or a short str/bytes/tuple of those; otherwise
-    by its type ("a dict"), since an item may hold anything -- a token, a
+    is a number, bool, None, or a short tuple (exactly ``tuple``, not a
+    subclass with a ``__repr__`` of its own) of those; otherwise by its type
+    and, when it has one, its length ("a str of 14 characters", "a dict of
+    3 items"), since an item may hold anything -- a path, a token, a
     patient record -- and the note is printed and logged."""
 
     def plain(value: Any) -> bool:
-        if isinstance(value, tuple):
+        if type(value) is tuple:
             return all(plain(part) for part in value)
         return type(value) in _SHOWN_ITEM_TYPES
 
     if plain(item):
-        try:
-            text = repr(item)
-        except Exception:
-            text = None
-        if text is not None and len(text) <= _SHOWN_ITEM_LENGTH:
+        text = repr(item)
+        if len(text) <= _SHOWN_ITEM_LENGTH:
             return f"item {text}"
     name = type(item).__name__
-    return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
+    described = f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
+    try:
+        length = len(item)
+    except Exception:
+        return described
+    if isinstance(item, str):
+        unit = "character"
+    elif isinstance(item, (bytes, bytearray)):
+        unit = "byte"
+    else:
+        unit = "item"
+    return f"{described} of {length} {unit}{'' if length == 1 else 's'}"
 
 
 def _failed_iteration(

@@ -11,6 +11,7 @@ are *not* independent must be refused, with a reason that names the line.
 """
 
 import copy
+import collections
 import itertools
 import math
 import multiprocessing
@@ -351,10 +352,24 @@ def test_the_note_on_an_iterations_error_names_the_item_and_its_number():
     print(notes)
     # The number always; a dict only by its type: an item may hold anything,
     # and the note is printed and logged. The item is kept, unrendered.
-    assert "Raised in iteration 8 of 12 (a dict)" in notes
+    assert "Raised in iteration 8 of 12 (a dict of 1 item)" in notes
     assert "alpha" not in notes
     assert raised.value._clustrix_failed_item == {"alpha": 0.7}
     assert "catch the exception inside the loop body" in notes
+
+
+class Point(collections.namedtuple("Point", "x y")):
+    """A tuple subclass whose repr is its own: it is not rendered."""
+
+    def __repr__(self):
+        return f"Point(secret={self.x})"
+
+
+class Opaque:
+    def __eq__(self, other):
+        return isinstance(other, Opaque)
+
+    __hash__ = object.__hash__
 
 
 def fails_for_one_value(values):
@@ -380,14 +395,28 @@ def fails_on_its_token(records):
     "values, shown",
     [
         ([0.1 * i for i in range(7)] + [0.7], "(item 0.7)"),
-        ([(i, "x") for i in range(7)] + [(7, b"ok")], "(item (7, b'ok'))"),
-        ([str(i) for i in range(7)] + ["short"], "(item 'short')"),
-        ([str(i) for i in range(7)] + ["y" * 100], "(a str)"),
-        ([[i] for i in range(7)] + [[7]], "(a list)"),
+        ([(i, None) for i in range(7)] + [(7, 2.5, True)], "(item (7, 2.5, True))"),
+        ([(i, "x") for i in range(7)] + [(7, b"ok")], "(a tuple of 2 items)"),
+        ([str(i) for i in range(7)] + ["short"], "(a str of 5 characters)"),
+        ([str(i) for i in range(7)] + ["y" * 100], "(a str of 100 characters)"),
+        ([b"%d" % i for i in range(7)] + [b"key"], "(a bytes of 3 bytes)"),
+        ([[i] for i in range(7)] + [[7]], "(a list of 1 item)"),
+        ([Point(i, i) for i in range(7)] + [Point(7, 7)], "(a Point of 2 items)"),
+        ([object() for _ in range(7)] + [Opaque()], "(an Opaque)"),
     ],
-    ids=["float", "tuple-of-plain", "short-str", "long-str", "list"],
+    ids=[
+        "float",
+        "tuple-of-plain",
+        "tuple-with-str",
+        "short-str",
+        "long-str",
+        "bytes",
+        "list",
+        "namedtuple",
+        "no-length",
+    ],
 )
-def test_the_note_shows_an_item_only_when_it_is_plain_and_short(values, shown):
+def test_the_note_shows_an_item_only_when_it_is_a_number_bool_or_none(values, shown):
     with pytest.raises(ValueError, match="diverged") as raised:
         split_run(fails_for_one_value, values, jobs=3, backend=in_worker_processes)
 
@@ -406,7 +435,7 @@ def test_a_token_held_by_an_item_does_not_reach_the_note():
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert "Raised in iteration 8 of 9 (a str)" in notes
+    assert "Raised in iteration 8 of 9 (a str of 98 characters)" in notes
     assert "token-" not in notes
 
 

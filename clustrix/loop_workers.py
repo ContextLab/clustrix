@@ -775,9 +775,13 @@ class WorkerPool:
             try:
                 payloads.append(cloudpickle.dumps((function, tuple(arguments))))
             except Exception as error:  # noqa: BLE001 - whatever pickling raises
+                # The part by its name and type, the error by its type: a
+                # pickling error's text can name the value it failed on,
+                # and this message is logged. The error is the cause.
                 raise NotPicklable(
                     f"{_what_cannot_be_pickled(function, arguments)} cannot be "
-                    f"pickled, so it cannot be sent to a worker process: {error}"
+                    "pickled, so it cannot be sent to a worker process "
+                    f"({type(error).__name__})"
                 ) from error
         if not payloads:
             return []

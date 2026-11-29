@@ -731,9 +731,9 @@ JUSTIFIED_SWALLOWS = {
     ),
     ("parallelize.py", "_shown_item"): (
         "It only describes an item in a note on an error already being "
-        "raised: an item whose repr raises is named by its type instead, "
-        "which is what the note does for any item it does not show. The "
-        "user's exception is re-raised unchanged either way."
+        "raised: an item whose len() raises is named by its type alone, "
+        "without a length. The user's exception is re-raised unchanged "
+        "either way."
     ),
     ("parallelize.py", "_failed_iteration"): (
         "It only labels an error already being raised: an item whose repr "

@@ -1020,6 +1020,7 @@ def test_a_loop_reading_something_that_cannot_be_pickled_runs_here(caplog):
     assert values_of(result) == [3, 6, 9, 12]
     assert pids_of(result) == {os.getpid()}
     assert "'self' (a Guarded)" in caplog.text
+    assert "_thread.lock" not in caplog.text, "what pickling said is not logged"
 
 
 def reads_where_it_is(names):

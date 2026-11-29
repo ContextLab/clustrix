@@ -271,7 +271,7 @@ def test_a_failing_iteration_is_named_in_the_error(slurm, project):
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert "Raised in iteration 8 of 12 (a dict)" in notes
+    assert "Raised in iteration 8 of 12 (a dict of 1 item)" in notes
     assert "alpha" not in notes
 
 
