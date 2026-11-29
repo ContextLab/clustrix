@@ -83,7 +83,11 @@ UNSUPPORTED = ("", 1)  # nfs4_getfacl: "Operation to request attribute not suppo
 
 
 def _discovery(
-    home_nfs4=DISCOVERY_HOME_NFS4, b_nfs4=DISCOVERY_MKHOME_NFS4, nfs=True, **acct
+    home_nfs4=DISCOVERY_HOME_NFS4,
+    b_nfs4=DISCOVERY_MKHOME_NFS4,
+    nfs=True,
+    extra="",
+    **acct,
 ):
     fs, df4 = ("nfs", "nfs4") if nfs else ("xfs", "xfs")
     home = "/dartfs-hpc/rc/home/b/f002d6b"
@@ -135,7 +139,7 @@ def _discovery(
         # Not captured: / on RHEL.
         {"path": "/", "ls": _ls("dr-xr-xr-x.", 0, 0, "/"), "statfs": "xfs"},
     ]
-    return parse_facts(_output({**DISCOVERY_ACCOUNT, **acct}, dirs), NONCE)
+    return parse_facts(_output({**DISCOVERY_ACCOUNT, **acct}, dirs) + extra, NONCE)
 
 
 def _refused(facts):
@@ -519,3 +523,209 @@ def test_the_host_refuses_a_work_dir_that_resolves_to_a_control_character(tmp_pa
     assert done.returncode == 1
     assert "control or line-separator character" in done.stderr
     assert f"{NONCE} root" not in done.stdout
+
+
+# --- second review round -------------------------------------------------------
+
+
+def _nfs_home(df, posix, home_mode="drwx------+"):
+    """/h on NFS whose nfs4_getfacl failed; below it a group-writable /h/c."""
+    return _plain(
+        [
+            {"path": "/h/c/w", "ls": _ls("drwx------", 1002, 1003, "/h/c/w")},
+            {"path": "/h/c", "ls": _ls("drwxrwxr-x", 1002, 500, "/h/c")},
+            {
+                "path": "/h",
+                "ls": _ls(home_mode, 1002, 1003, "/h"),
+                "statfs": "nfs",
+                "df": df,
+                "posix": (posix, 0),
+                "nfs4": UNSUPPORTED,
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/c/w",
+    )
+
+
+def test_on_nfs4_a_getfacl_entry_granting_write_still_refuses():
+    """Unread for trust, but what getfacl does show is used to refuse."""
+    facts = _plain(
+        [
+            {"path": "/h/w", "ls": _ls("drwx------", 1002, 1003, "/h/w")},
+            {
+                "path": "/h",
+                "ls": _ls("drwxr-xr-x+", 1002, 1003, "/h"),
+                "statfs": "nfs",
+                "df": "srv:/h nfs4 1 1 1 1% /h",
+                "posix": (
+                    "user::rwx\nuser:2001:rwx\ngroup::r-x\nmask::rwx\nother::r-x",
+                    0,
+                ),
+                "nfs4": UNSUPPORTED,
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/w",
+    )
+    assert "user:2001:rwx" in _refused(facts)
+
+
+def test_nfs3_is_judged_like_a_local_posix_acl():
+    """df says nfs, not nfs4: getfacl is what the server enforces, so the
+    0700 home with an ACL naming only this account is a barrier."""
+    facts = _nfs_home(
+        "srv:/h nfs 1 1 1 1% /h",
+        "user::rwx\nuser:1002:rwx\ngroup::---\nmask::rwx\nother::---",
+    )
+    assert judge(facts) == []
+
+
+def test_nfs_of_unknown_version_is_never_a_barrier_by_getfacl():
+    facts = _nfs_home("", "user::rwx\nuser:1002:rwx\ngroup::---\nmask::rwx\nother::---")
+    assert "/h/c, above the work directory" in _refused(facts)
+
+
+def _sticky_darwin(listing):
+    return _plain(
+        [
+            {"path": "/t/w", "ls": _ls("drwx------", 1002, 1003, "/t/w")},
+            {
+                "path": "/t",
+                "ls": _ls("drwxrwxrwt@", 0, 0, "/t"),
+                "darwin": (
+                    f"drwxrwxrwt@ 3 root wheel 96 Nov 28 21:47 /t\n{listing}",
+                    0,
+                ),
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/t/w",
+    )
+
+
+@pytest.mark.parametrize("right", ["delete_child", "delete", "writesecurity", "chown"])
+def test_a_sticky_ancestor_is_still_judged_by_its_macos_acl(right):
+    assert "user:alice" in _refused(_sticky_darwin(f" 0: user:alice allow {right}"))
+
+
+def test_a_sticky_ancestor_lets_others_add_entries():
+    assert judge(_sticky_darwin(" 0: user:alice allow add_file,add_subdirectory")) == []
+
+
+#: Captured with ``ls -lde`` on macOS 26 (Darwin 25.6.0), on a directory made
+#: under one given ``chmod +a "group:everyone deny delete,directory_inherit"``
+#: and then ``chmod +a "user:root allow add_file"``.
+DARWIN_INHERITED = (
+    " 0: user:root allow add_file\n"
+    " 1: group:everyone inherited deny delete,directory_inherit"
+)
+
+
+def test_a_real_inherited_macos_entry_is_read():
+    assert judge(_darwin_facts(DARWIN_INHERITED)) == []
+
+
+def test_an_inherited_entry_for_this_account_is_trusted():
+    """``inherited`` is a token, not part of the principal's name."""
+    facts = _darwin_facts(" 0: user:f002d6b inherited allow add_file,delete_child")
+    assert judge(facts) == []
+
+
+def test_an_inherited_entry_for_another_account_is_refused():
+    facts = _darwin_facts(" 0: user:alice inherited allow add_file")
+    assert "user:alice inherited allow" in _refused(facts)
+
+
+def _below(home):
+    """``home`` above a group-writable directory above a private work dir."""
+    return _plain(
+        [
+            {"path": "/h/c/w", "ls": _ls("drwx------", 1002, 1003, "/h/c/w")},
+            {"path": "/h/c", "ls": _ls("drwxrwxr-x", 1002, 500, "/h/c")},
+            {"path": "/h", **home},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/c/w",
+    )
+
+
+def test_an_at_marker_without_a_macos_listing_is_unread_and_no_barrier():
+    home = {"ls": _ls("drwx------@", 1002, 1003, "/h")}
+    assert "/h/c, above the work directory" in _refused(_below(home))
+    alone = _plain(
+        [
+            {"path": "/h/w", "ls": _ls("drwx------", 1002, 1003, "/h/w")},
+            {"path": "/h", **home},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/w",
+    )
+    assert judge(alone) == ["/h"]
+
+
+def test_a_plus_marker_whose_macos_listing_has_no_entry_is_unread_and_no_barrier():
+    home = {
+        "ls": _ls("drwx------+", 1002, 1003, "/h"),
+        "darwin": ("drwx------+ 3 f002d6b staff 96 Nov 28 21:47 /h", 0),
+    }
+    assert "/h/c, above the work directory" in _refused(_below(home))
+
+
+@pytest.mark.parametrize(
+    "who",
+    [
+        "KIEWIT\\Authenticated Users@KIEWIT.DARTMOUTH.EDU",
+        "KIEWIT\\Domain Users",
+        "nobody@X",
+        "nogroup@X",
+        "BATCH@X",
+        "Dialup@X",
+        "This Organization@X",
+        "Authenticated_Users@X",
+        "authenticated-users@X",
+    ],
+)
+def test_broad_principals_are_refused_whatever_their_domain_spelling(who):
+    acl = DISCOVERY_HOME_NFS4 + f"\nA:g:{who}:rwaxtncy"
+    assert who in _refused(_discovery(home_nfs4=acl))
+
+
+def test_membership_ignores_a_domain_prefix_on_the_principal():
+    acl = DISCOVERY_HOME_NFS4 + "\nA:g:KIEWIT\\rc-users@KIEWIT.DARTMOUTH.EDU:axtncy"
+    assert "a group you are in" in _refused(_discovery(home_nfs4=acl))
+
+
+def test_membership_ignores_a_domain_suffix_in_id_gn():
+    acl = DISCOVERY_HOME_NFS4 + "\nA:g:rc-users@KIEWIT.DARTMOUTH.EDU:axtncy"
+    facts = _discovery(home_nfs4=acl, groupnames="rc-users@kiewit.dartmouth.edu")
+    assert "a group you are in" in _refused(facts)
+
+
+def _grp(status, who):
+    return f"{NONCE} grp {status} {who}\n"
+
+
+def test_where_getent_knows_some_acl_groups_an_unknown_one_is_refused():
+    acl = DISCOVERY_HOME_NFS4 + "\nA:g:rc-ghost@KIEWIT.DARTMOUTH.EDU:rwaxtncy"
+    extra = _grp(0, "rc-DartFSadmin@KIEWIT.DARTMOUTH.EDU") + _grp(
+        2, "rc-ghost@KIEWIT.DARTMOUTH.EDU"
+    )
+    assert "getent does not know" in _refused(_discovery(home_nfs4=acl, extra=extra))
+
+
+def test_where_getent_knows_the_writing_groups_discovery_is_accepted():
+    extra = (
+        _grp(0, "rc-DartFSadmin@KIEWIT.DARTMOUTH.EDU")
+        + _grp(2, "rc-webserver@KIEWIT.DARTMOUTH.EDU")
+        + _grp(2, "Authenticated Users@KIEWIT.DARTMOUTH.EDU")
+    )
+    assert judge(_discovery(extra=extra)) == []
+
+
+def test_where_getent_knows_no_acl_group_the_membership_rule_stands():
+    """As for AD groups on hosts whose getent does not enumerate them."""
+    extra = _grp(2, "rc-DartFSadmin@KIEWIT.DARTMOUTH.EDU") + _grp(
+        2, "rc-webserver@KIEWIT.DARTMOUTH.EDU"
+    )
+    assert judge(_discovery(extra=extra)) == []

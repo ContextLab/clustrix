@@ -623,18 +623,25 @@ account's or root's; and none writable by others, where:
   refused.
 * **Other write** is refused, except on an ancestor with the sticky bit
   (``/tmp``), which is then not judged by its ACL.
-* **A POSIX ACL** (``ls`` shows ``+``, not on NFS) is read with
-  ``getfacl``, the rights left after the mask: write for a named user other
-  than this account or root is refused; for a named group, unless it is the
-  private group; for the owning group, by the group rule above. Output with
-  no named or mask entry counts as unread.
-* **A macOS ACL** (``+`` or ``@``) is read with ``ls -le``: an allow entry
-  granting ``write``, ``append``, ``add_file``, ``add_subdirectory``,
-  ``delete``, ``delete_child``, ``writesecurity`` or ``chown`` to anyone but
-  this account or root is refused.
-* **On NFS, the NFSv4 ACL decides**, read with ``nfs4_getfacl``; the mode
-  bits, a lossy view of it, are not used, and neither is ``getfacl``, whose
-  view there is synthesized. An Allow ACE (not inherit-only) granting
+* **A POSIX ACL** (``ls`` shows ``+``) is read with ``getfacl``, the rights
+  left after the mask: write for a named user other than this account or
+  root is refused; for a named group, unless it is the private group; for
+  the owning group, by the group rule above. NFSv3 (``df -T`` says ``nfs``)
+  is judged the same way. On NFSv4, or NFS whose version only ``stat -f``
+  reported, ``getfacl`` shows a view synthesized from the NFSv4 ACL, and
+  output with no named or mask entry is no ACL at all: either way the ACL
+  counts as unread, and what ``getfacl`` shows can still refuse but never
+  trust.
+* **A macOS ACL** (``+`` or ``@``) is read with ``ls -le`` (an
+  ``inherited`` entry is read as such): an allow entry granting ``write``,
+  ``append``, ``add_file``, ``add_subdirectory``, ``delete``,
+  ``delete_child``, ``writesecurity`` or ``chown`` to anyone but this
+  account or root is refused -- on a sticky ancestor, one granting
+  ``delete``, ``delete_child``, ``writesecurity`` or ``chown``. ``@`` with
+  no listing, or ``+`` whose listing has no entry, counts as unread.
+* **On NFS, the NFSv4 ACL decides** when ``nfs4_getfacl`` reads one; the
+  mode bits, a lossy view of it, are not used. An Allow ACE (not
+  inherit-only) granting
   write, append, delete-child, delete, write-ACL or write-owner (``w``,
   ``a``, ``D``, ``d``, ``C``, ``o``) is refused unless it is ``OWNER@``;
   ``GROUP@`` passing the group rule; a named group (``g`` flag) this account
@@ -643,8 +650,14 @@ account's or root's; and none writable by others, where:
   are refused, and so are named groups that hold everyone whether or not
   ``id -Gn`` lists them (``Authenticated Users``, ``Domain Users``,
   ``Everyone``, ``Users``, ``Domain Computers``, ``Interactive``,
-  ``Network``, ``Anonymous Logon``), an empty name, an unmapped number and a
-  SID. Deny ACEs are ignored, which can only refuse more.
+  ``Network``, ``Anonymous Logon``, ``nobody``, ``nogroup``, ``Batch``,
+  ``Dialup``, ``This Organization`` and similar, compared without spaces,
+  ``_`` or ``-``), an empty name, an unmapped number and a SID. Names are
+  compared with any ``DOMAIN\`` prefix and ``@DOMAIN`` suffix removed, on
+  both sides. Where ``getent group`` resolves any group the ACLs name, a
+  named group it does not resolve is refused; where it resolves none (as
+  for directory-service groups on some hosts), the membership rule alone
+  decides. Deny ACEs are ignored, which can only refuse more.
 * **A traversal barrier**: below an ancestor that only its owner can search
   (no ``x`` for group or others in the mode, and none for anyone but the
   owner in its ACL), group write on the ancestors in between is not
