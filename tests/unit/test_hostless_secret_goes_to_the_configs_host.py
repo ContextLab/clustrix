@@ -20,7 +20,7 @@ from clustrix.config import ClusterConfig, default_config_dir
 from clustrix.credential_release import CredentialTarget, release_credential
 from clustrix.profile_manager import ProfileManager
 
-SECRET = "hostless-sentinel-password"
+STORED_VALUE = "hostless-sentinel"
 MINE = "mine.example.invalid"
 OTHER = "other.example.invalid"
 
@@ -35,7 +35,7 @@ def hostless_password(monkeypatch):
     directory = default_config_dir()
     directory.mkdir(parents=True, exist_ok=True)
     env = directory / ".env"
-    env.write_text(f"SSH_PASSWORD={SECRET}\n", encoding="utf-8")
+    env.write_text(f"SSH_PASSWORD={STORED_VALUE}\n", encoding="utf-8")
     env.chmod(0o600)
     return env
 
@@ -75,7 +75,7 @@ def test_released_to_the_configs_own_host_whatever_file_it_came_from(
     print("release:", release.method, release.refusal)
     assert release.refusal is None
     assert release.method == "stored-credential"
-    assert release.password == SECRET
+    assert release.password == STORED_VALUE
     assert release.local_identities is True
 
 

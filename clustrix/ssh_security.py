@@ -412,8 +412,11 @@ def host_key_policy_name(config: Optional[object] = None) -> str:
     URL without ``sha256``), and a profile never applies it. Before that, a
     working-directory file naming a host and ``ssh_host_key_policy:
     auto_add`` and no credential of any kind had ``deploy_public_key``
-    authenticate with an identity out of the user's ``~/.ssh/config``. So
-    the value is honoured as given.
+    authenticate with an identity out of the user's ``~/.ssh/config``. So a
+    ``ClusterConfig``'s value is honoured as given. A plain mapping is not a
+    configuration any reader filtered, so it may verify host keys but not
+    turn verification off: its ``auto_add`` is downgraded to ``reject``
+    with a warning.
 
     Args:
         config: A ``ClusterConfig``, a mapping carrying an
@@ -433,6 +436,15 @@ def host_key_policy_name(config: Optional[object] = None) -> str:
             f"Invalid ssh_host_key_policy={policy_name!r}. "
             f"Valid values are {VALID_HOST_KEY_POLICIES!r}."
         )
+    if policy_name == WEAKENING_HOST_KEY_POLICY and isinstance(config, Mapping):
+        logger.warning(
+            "Ignoring ssh_host_key_policy=%r in a mapping: only a "
+            "ClusterConfig, whose settings came from configure() or a "
+            "configuration clustrix read, may turn host key verification off. "
+            "Host keys will be verified.",
+            policy_name,
+        )
+        return "reject"
     return policy_name
 
 
