@@ -1,9 +1,10 @@
 Tutorials
 =========
 
-Seven notebooks, meant to be read in order. Each was executed to produce the
+Eight notebooks, meant to be read in order. Each was executed to produce the
 output it shows: the first two on one machine, tutorials 3 to 5 against a
 single-node test cluster (a real OpenSSH server and a real SLURM scheduler),
+as was tutorial 8,
 so their timings show the shape of a result and are not a benchmark. The
 pictures in tutorial 6 are screenshots of a real session. Tutorial 7 submits
 to a paid service: only its cells that need no token were executed, and it
@@ -22,6 +23,7 @@ about Clustrix.
    05_data
    06_notebook_widget
    07_huggingface_jobs
+   08_resuming_jobs
 
 1. :doc:`01_first_steps` -- install, decorate a function, find out where it
    ran, ``configure()`` and ``clustrix.explain()``.
@@ -38,6 +40,8 @@ about Clustrix.
    ``%clustrix`` magic, with screenshots.
 7. :doc:`07_huggingface_jobs` -- Hugging Face Jobs: token, namespace,
    hardware, billing.
+8. :doc:`08_resuming_jobs` -- job records: status, a result collected
+   after the client was killed, ``reuse_results``, cancelling.
 
 A shorter page sits beside them:
 

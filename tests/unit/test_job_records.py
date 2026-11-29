@@ -1,0 +1,995 @@
+"""Call keys and job records (#183, stage 1).
+
+The key has to be the same for the same call in a *different process* --
+that is the whole point of it: the process that submitted the job is the
+one that is gone. Each stability case therefore runs a real script in fresh
+interpreters with different ``PYTHONHASHSEED`` values, which is what makes
+set iteration order (and cloudpickle output) differ between processes.
+"""
+
+import json
+import os
+import time
+import stat
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from clustrix import job_records
+from clustrix.config import ClusterConfig
+
+SCRIPT = textwrap.dedent("""
+    import sys
+    import numpy as np
+    from clustrix import job_records
+    from clustrix.config import ClusterConfig
+
+    SCALE = {"a": 1, "b": 2}
+    TAGS = {"x", "y", "z", "w"}
+
+    def helper(v):
+        return v * OFFSET
+
+    def f(n, data):
+        s = 0
+        for i in range(n):
+            s += helper(i) * SCALE["a"] + len(TAGS)
+        return s + float(np.sum(data))
+
+    OFFSET = int(sys.argv[2])
+    config = ClusterConfig(cluster_type="slurm", cluster_host="h", username="u")
+    print(job_records.call_key(
+        f, (int(sys.argv[1]), np.arange(4)), {"k": {"p", "q", "r"}},
+        config=config, job_config={"cores": 2, "memory": "1GB"},
+        requirements={"numpy": "2.0"},
+    ))
+    """)
+
+
+def _key_in_new_process(tmp_path: Path, seed: str, n: int = 3, offset: int = 2):
+    script = tmp_path / "call.py"
+    script.write_text(SCRIPT)
+    # This checkout, not whatever clustrix the interpreter would find.
+    root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONPATH=root)
+    out = subprocess.run(
+        [sys.executable, str(script), str(n), str(offset)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    return out.stdout.strip().splitlines()[-1]
+
+
+def test_same_call_same_key_in_different_processes(tmp_path):
+    keys = {_key_in_new_process(tmp_path, seed) for seed in ("0", "1", "12345")}
+    print("keys from three processes:", keys)
+    assert len(keys) == 1
+    (key,) = keys
+    assert len(key) == 64
+
+
+def test_changed_argument_or_code_gives_a_new_key(tmp_path):
+    base = _key_in_new_process(tmp_path, "1")
+    other_arg = _key_in_new_process(tmp_path, "1", n=4)
+    other_global = _key_in_new_process(tmp_path, "1", offset=3)
+    print(base, other_arg, other_global)
+    assert len({base, other_arg, other_global}) == 3
+
+
+def _key(func, config=None, job_config=None, **extra):
+    return job_records.call_key(
+        func,
+        (1,),
+        {},
+        config=config
+        or ClusterConfig(cluster_type="slurm", cluster_host="h", username="u"),
+        job_config=job_config or {"cores": 1},
+        requirements={},
+        **extra,
+    )
+
+
+def _plain(x):
+    return x + 1
+
+
+def test_code_target_resources_and_inputs_all_change_the_key(tmp_path):
+    def edited(x):
+        return x + 2
+
+    base = _key(_plain)
+    assert _key(_plain) == base
+    assert _key(edited) != base
+    other_host = ClusterConfig(cluster_type="slurm", cluster_host="h2", username="u")
+    assert _key(_plain, config=other_host) != base
+    assert _key(_plain, job_config={"cores": 2}) != base
+
+    data = tmp_path / "in.csv"
+    data.write_text("1,2\n")
+    with_input = _key(_plain, inputs=[data])
+    assert with_input != base
+    data.write_text("1,3\n")
+    assert _key(_plain, inputs=[data]) != with_input
+    with pytest.raises(FileNotFoundError):
+        _key(_plain, inputs=[tmp_path / "missing"])
+
+
+def _record_on_disk(key, config):
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    record.submitted("4242")
+    return job_records.record_path(key)
+
+
+SLURM = dict(cluster_type="slurm", cluster_host="h", username="u")
+
+
+def test_record_is_0600_holds_what_resume_needs():
+    # conftest points CLUSTRIX_CONFIG_DIR at $HOME/.clustrix, the default.
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    path = job_records.record_path(key)
+    assert path == Path.home() / ".clustrix" / "jobs" / f"{key}.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    data = json.loads(path.read_text())
+    assert data["state"] == "staged" and data["job_id"] is None
+    record.submitted("4242")
+    data = json.loads(path.read_text())
+    print(json.dumps({k: v for k, v in data.items() if k != "result_key"}))
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert data["backend"] == "slurm"
+    assert data["target"]["cluster_host"] == "h"
+    assert data["job_id"] == "4242"
+    assert data["remote_dir"] == "/remote/job_1_0123abcd"
+    assert data["result_key"] == "k" * 64
+    assert data["state"] == "submitted"
+    loaded = job_records.JobRecord.load(key, config)
+    assert loaded is not None
+    assert loaded.job_info()["result_key"] == "k" * 64
+    assert "k" * 64 not in repr(loaded)
+    assert job_records.JobRecord.load("0" * 64, config) is None
+    with pytest.raises(ValueError):
+        job_records.record_path("../../etc/passwd")
+
+
+def test_a_record_for_another_target_or_key_is_refused():
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    path = _record_on_disk(key, config)
+    other_host = ClusterConfig(**{**SLURM, "cluster_host": "h2"})
+    assert job_records.JobRecord.load(key, other_host) is None
+    other_backend = ClusterConfig(**{**SLURM, "cluster_type": "ssh"})
+    assert job_records.JobRecord.load(key, other_backend) is None
+    # A record copied to another key's name is not that key's record.
+    other_key = "f" * 64
+    job_records.write_text_securely(
+        job_records.record_path(other_key), path.read_text()
+    )
+    assert job_records.JobRecord.load(other_key, config) is None
+    # Not a JSON object at all.
+    job_records.write_text_securely(path, "[1, 2]")
+    assert job_records.JobRecord.load(key, config) is None
+
+
+def test_a_record_others_could_have_written_is_refused(tmp_path):
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    path = _record_on_disk(key, config)
+    assert job_records.JobRecord.load(key, config) is not None
+
+    path.chmod(0o640)
+    assert job_records.JobRecord.load(key, config) is None
+    path.chmod(0o600)
+
+    path.parent.chmod(0o770)
+    assert job_records.JobRecord.load(key, config) is None
+    path.parent.chmod(0o700)
+
+    # A symlink in the record's place is not followed.
+    target = tmp_path / "elsewhere.json"
+    target.write_text(path.read_text())
+    target.chmod(0o600)
+    path.unlink()
+    path.symlink_to(target)
+    assert job_records.JobRecord.load(key, config) is None
+
+
+def test_no_records_in_a_redirected_config_dir(tmp_path, monkeypatch):
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    _record_on_disk(key, config)
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "redirected"))
+    assert not job_records.records_are_trusted(config)
+    job_records.JobRecord.new(key, config).save(state="submitted")
+    assert job_records.JobRecord.load(key, config) is None
+
+
+def test_only_a_generated_job_dir_under_the_work_root_is_accepted():
+    ok = job_records.is_generated_job_dir
+    assert ok(
+        "/home/u/.clustrix/jobs/job_1700000000_0123abcd", "/home/u/.clustrix/jobs"
+    )
+    assert ok("/w/job_1_0123abcd", "/w/")
+    assert not ok("/w/job_1_0123abcd/../../etc", "/w")
+    assert not ok("/w/sub/job_1_0123abcd", "/w")
+    assert not ok("/elsewhere/job_1_0123abcd", "/w")
+    assert not ok("/w/job_1_0123abcd; rm -rf ~", "/w")
+    assert not ok(None, "/w")
+
+
+def test_input_tree_digest_is_framed(tmp_path):
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    (a / "x").mkdir(parents=True)
+    (b / "x").mkdir(parents=True)
+    # Same concatenation of names and bytes, different trees.
+    (a / "x" / "ab").write_bytes(b"c")
+    (b / "x" / "a").write_bytes(b"bc")
+    assert job_records.path_digest(a) != job_records.path_digest(b)
+    # A file and a one-file tree holding the same bytes differ.
+    (tmp_path / "f").write_bytes(b"c")
+    (tmp_path / "t").mkdir()
+    (tmp_path / "t" / "f").write_bytes(b"c")
+    assert job_records.path_digest(tmp_path / "f") != job_records.path_digest(
+        tmp_path / "t"
+    )
+    before = job_records.path_digest(a)
+    (a / "x" / "ab").write_bytes(b"d")
+    assert job_records.path_digest(a) != before
+
+
+def test_an_object_that_cannot_be_described_is_reported_as_unkeyable():
+    import threading
+
+    with pytest.raises(job_records.Unkeyable):
+        job_records.canonical_digest(threading.Lock())
+
+
+def test_jobs_lists_records_without_their_hmac_keys():
+    import clustrix
+
+    assert clustrix.jobs() == []
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    _record_on_disk(key, config)
+    (listed,) = clustrix.jobs()
+    print(listed)
+    assert listed["key"] == key and listed["job_id"] == "4242"
+    assert "result_key" not in listed
+    assert "k" * 64 not in json.dumps(listed)
+
+
+def test_resume_refuses_what_it_cannot_take_back():
+    import clustrix
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    with pytest.raises(LookupError, match="No job record"):
+        clustrix.resume("0" * 64)
+    key = _key(_plain)
+    record = job_records.JobRecord.new(key, ClusterConfig(**SLURM))
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    record.save(state=job_records.DELIVERED)
+    with pytest.raises(ValueError, match="'delivered'"):
+        clustrix.resume(key)
+    # A record for another host is not this configuration's to resume.
+    configure(cluster_host="h2")
+    with pytest.raises(LookupError):
+        clustrix.resume(key)
+
+
+def test_identical_pieces_of_one_loop_have_different_keys():
+    # A loop whose chunks are identical: [5, 5] and [5, 5].
+    def body(env, chunk):
+        return [x * x for x in chunk]
+
+    def piece_key(position):
+        return job_records.call_key(
+            body,
+            ({}, [5, 5]),
+            {},
+            config=ClusterConfig(**SLURM),
+            job_config={"cores": 1},
+            requirements={},
+            piece=(position, 2),
+        )
+
+    assert piece_key(0) != piece_key(1)
+    assert piece_key(0) == piece_key(0)
+    assert _key(_plain) != piece_key(0)
+
+
+def test_a_job_this_call_already_holds_is_not_adopted_twice():
+    from clustrix.executor_core import ClusterExecutor
+
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    _record_on_disk(key, config)
+    record = job_records.JobRecord.load(key, config)
+    executor = ClusterExecutor(config)
+    # As if an earlier, identical piece of this call had adopted job 4242.
+    executor.active_jobs["4242"] = {"manager": "scheduler", "job_id": "4242"}
+    # Refused before any connection is attempted (h does not resolve).
+    assert executor.adopt(record) is None
+
+
+# -- live status (clustrix.status / jobs(live=True)) ------------------------
+
+
+def test_status_of_a_record_for_another_target_is_not_checked():
+    import clustrix
+    from clustrix.config import configure
+
+    key = _key(_plain)
+    _record_on_disk(key, ClusterConfig(**SLURM))
+    # The configured target is another host: the record's own host is
+    # never connected to on the record's word.
+    configure(cluster_type="slurm", cluster_host="elsewhere.invalid", username="u")
+    started = time.monotonic()
+    found = clustrix.status(key)
+    print(found)
+    assert time.monotonic() - started < 2
+    assert found["live"] is None
+    assert found["note"] == (
+        "not checked: record is for slurm on h; configure that target to check it"
+    )
+    assert found["state"] == "submitted" and found["job_id"] == "4242"
+    assert "result_key" not in found
+    (listed,) = clustrix.jobs(live=True)
+    assert listed["note"] == found["note"]
+
+
+def test_status_on_an_unreachable_host_is_unknown_with_the_reason():
+    import socket
+
+    import clustrix
+    from clustrix.config import configure
+
+    # A port nothing listens on: bound, then closed.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    target = dict(
+        cluster_type="slurm",
+        cluster_host="127.0.0.1",
+        cluster_port=port,
+        username="u",
+        ssh_host_key_policy="auto_add",
+    )
+    configure(**target)
+    key = _key(_plain, config=ClusterConfig(**target))
+    _record_on_disk(key, ClusterConfig(**target))
+    started = time.monotonic()
+    found = clustrix.status(key)
+    print(found)
+    assert time.monotonic() - started < 10
+    assert found["live"] == "unknown"
+    assert found["note"].startswith("could not reach 127.0.0.1")
+    assert "k" * 64 not in json.dumps(found)
+
+
+def test_status_of_an_ended_or_unknown_record():
+    import clustrix
+
+    config = ClusterConfig(**SLURM)
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    key = _key(_plain)
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    # Staged, never given a job id: nothing to ask the scheduler.
+    found = clustrix.status(key)
+    assert found["live"] == "unknown" and "never submitted" in found["note"]
+    record.save(state=job_records.DELIVERED)
+    assert clustrix.status(key)["live"] == "completed"
+    record.save(state=job_records.CANCELLED)
+    assert clustrix.status(key)["live"] == "cancelled"
+    with pytest.raises(LookupError):
+        clustrix.status("e" * 64)
+
+
+def test_status_of_a_divided_loop_counts_its_pieces():
+    import clustrix
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    config = ClusterConfig(**SLURM)
+    group = job_records.group_key(config, _plain, {}, [[1], [2], [3]])
+    states = [job_records.DELIVERED, job_records.DELIVERED, job_records.CANCELLED]
+    for position, state in enumerate(states):
+        key = job_records.call_key(
+            _plain,
+            ({}, [position]),
+            {},
+            config=config,
+            job_config={"cores": 1},
+            requirements={},
+            piece=(position, 3),
+        )
+        record = job_records.JobRecord.new(
+            key, config, piece=(position, 3), group=group
+        )
+        record.staged(f"/remote/job_1_0000000{position}", "k" * 64)
+        record.save(state=state)
+    found = clustrix.status(group)
+    print(found["summary"], [p["live"] for p in found["pieces"]])
+    assert found["summary"] == "2 of 3 done"
+    assert (found["done"], found["total"]) == (2, 3)
+    assert [p["piece"][0] for p in found["pieces"]] == [0, 1, 2]
+    assert found["live"] == "cancelled"
+
+
+def test_cli_jobs_and_status_print_no_result_key():
+    from click.testing import CliRunner
+
+    from clustrix.cli import cli
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    key = _key(_plain)
+    _record_on_disk(key, ClusterConfig(**SLURM))
+    runner = CliRunner()
+    listed = runner.invoke(cli, ["jobs"])
+    print(listed.output)
+    assert listed.exit_code == 0 and key[:12] in listed.output
+    assert "job 4242" in listed.output and "k" * 64 not in listed.output
+    shown = runner.invoke(cli, ["status", "e" * 64])
+    assert shown.exit_code == 1
+
+
+# -- cancel (clustrix.cancel / clustrix cancel KEY) ---------------------------
+
+
+def test_cancel_refuses_a_record_for_another_target_without_connecting():
+    import clustrix
+    from clustrix.config import configure
+
+    key = _key(_plain)
+    _record_on_disk(key, ClusterConfig(**SLURM))
+    configure(cluster_type="slurm", cluster_host="elsewhere.invalid", username="u")
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="record is for slurm on h") as raised:
+        clustrix.cancel(key)
+    print(raised.value)
+    assert time.monotonic() - started < 2
+    # Still submitted: nothing was cancelled or recorded.
+    (listed,) = clustrix.jobs()
+    assert listed["state"] == "submitted"
+
+
+def test_cancel_on_an_unreachable_host_says_so_and_changes_nothing():
+    import socket
+
+    import clustrix
+    from clustrix.config import configure
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    target = dict(
+        cluster_type="slurm",
+        cluster_host="127.0.0.1",
+        cluster_port=port,
+        username="u",
+        ssh_host_key_policy="auto_add",
+    )
+    configure(**target)
+    key = _key(_plain, config=ClusterConfig(**target))
+    _record_on_disk(key, ClusterConfig(**target))
+    (outcome,) = clustrix.cancel(key)
+    print(outcome["outcome"])
+    assert outcome["outcome"].startswith("not cancelled: could not reach 127.0.0.1")
+    assert "result_key" not in outcome
+    assert clustrix.jobs()[0]["state"] == "submitted"
+
+
+def test_cancel_leaves_an_ended_or_unsubmitted_record_alone():
+    import clustrix
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    # No connection is needed to decide either: h does not resolve.
+    assert clustrix.cancel(key)[0]["outcome"] == (
+        "not cancelled: never submitted, so no job to stop"
+    )
+    record.save(state=job_records.DELIVERED)
+    assert clustrix.cancel(key)[0]["outcome"] == "not cancelled: recorded as delivered"
+    with pytest.raises(LookupError):
+        clustrix.cancel("e" * 64)
+
+
+def test_a_key_may_be_given_by_its_first_characters():
+    import clustrix
+    from clustrix.config import configure
+
+    configure(cluster_type="slurm", cluster_host="elsewhere.invalid", username="u")
+    first, second = _key(_plain), _key(_plain, job_config={"cores": 2})
+    for key in (first, second):
+        _record_on_disk(key, ClusterConfig(**SLURM))
+    assert clustrix.status(first[:12])["key"] == first
+    with pytest.raises(LookupError, match="No job record"):
+        clustrix.status(first[:7])  # shorter than SHORTEST_KEY
+    common = os.path.commonprefix([first, second])
+    if len(common) >= 8:  # astronomically unlikely, but then it is ambiguous
+        with pytest.raises(LookupError, match="give more of it"):
+            clustrix.status(common)
+
+
+def test_cli_cancel_exits_non_zero_when_nothing_was_cancelled():
+    from click.testing import CliRunner
+
+    from clustrix.cli import cli
+    from clustrix.config import configure
+
+    configure(cluster_type="slurm", cluster_host="elsewhere.invalid", username="u")
+    key = _key(_plain)
+    _record_on_disk(key, ClusterConfig(**SLURM))
+    runner = CliRunner()
+    elsewhere = runner.invoke(cli, ["cancel", key[:12]])
+    print(elsewhere.output)
+    assert elsewhere.exit_code == 1 and "record is for slurm on h" in elsewhere.output
+    assert runner.invoke(cli, ["cancel", "e" * 64]).exit_code == 1
+
+
+# -- HuggingFace Jobs ----------------------------------------------------------
+
+HF = dict(cluster_type="huggingface", hf_namespace="lab-a", hf_username="u")
+
+
+def test_a_huggingface_record_names_its_namespace_and_is_kept_to_it():
+    """The namespace is HF's "host": in the key, the target, the CLI line.
+
+    Two namespaces are two accounts billed separately; a record for one must
+    not be checked, cancelled or resumed under the other.
+    """
+    from click.testing import CliRunner
+
+    import clustrix
+    from clustrix.cli import cli
+    from clustrix.config import configure
+
+    config = ClusterConfig(**HF)
+    other = ClusterConfig(**{**HF, "hf_namespace": "lab-b"})
+    key = _key(_plain, config=config, job_config={"hf_flavor": "cpu-basic"})
+    assert key != _key(_plain, config=other, job_config={"hf_flavor": "cpu-basic"})
+    assert job_records.target_of(config)["hf_namespace"] == "lab-a"
+
+    record = job_records.JobRecord.new(key, config)
+    record.staged(None, "k" * 64, hf_staged=None)
+    record.submitted("6b0ba8256c5d61fff18ea793")
+    assert job_records.JobRecord.load(key, config).data["remote_dir"] is None
+    assert job_records.JobRecord.load(key, other) is None
+
+    configure(**{**HF, "hf_namespace": "lab-b"})
+    found = clustrix.status(key)
+    print(found["note"])
+    assert found["live"] is None
+    assert "on namespace lab-a" in found["note"]
+    with pytest.raises(ValueError, match="namespace lab-a"):
+        clustrix.cancel(key)
+    with pytest.raises(LookupError, match="kept in the record on the machine"):
+        clustrix.resume(key)
+
+    listed = CliRunner().invoke(cli, ["jobs"])
+    print(listed.output)
+    assert "huggingface@lab-a" in listed.output and "k" * 64 not in listed.output
+
+
+def _hf_staged_record(key, config, job_id, staged):
+    record = job_records.JobRecord.new(key, config)
+    record.staged(None, "k" * 64, hf_staged=staged)
+    record.submitted(job_id)
+    return record
+
+
+GOOD_HF_ID = "6b0ba8256c5d61fff18ea793"  # a real cpu-basic job's id
+GOOD_STAGED = {
+    "repo_id": "lab-a/clustrix-payloads",
+    "path_in_repo": "payloads/" + "0123456789abcdef" * 2 + ".b64",
+}
+
+
+@pytest.mark.parametrize(
+    "field, job_id, staged",
+    [
+        ("job id", "../../api/repos/delete", GOOD_STAGED),
+        ("job id", GOOD_HF_ID.upper(), None),
+        ("repo_id", GOOD_HF_ID, {**GOOD_STAGED, "repo_id": "lab-a/precious-model"}),
+        ("path_in_repo", GOOD_HF_ID, {**GOOD_STAGED, "path_in_repo": "README.md"}),
+        (
+            "path_in_repo",
+            GOOD_HF_ID,
+            {**GOOD_STAGED, "path_in_repo": GOOD_STAGED["path_in_repo"] + "/../x"},
+        ),
+    ],
+)
+def test_a_tampered_huggingface_record_is_refused(field, job_id, staged, caplog):
+    """A record's job id and staged payload are acted on -- asked about,
+    cancelled, deleted from a repo the token can write -- so a record that
+    names anything clustrix would not have written is refused, before any
+    call to HuggingFace, on every path that reads one."""
+    import logging
+
+    import clustrix
+    from clustrix.config import configure
+    from clustrix.executor_core import ClusterExecutor
+    from clustrix.hf_jobs import PAYLOAD_REPO_NAME
+
+    assert GOOD_STAGED["repo_id"] == f"lab-a/{PAYLOAD_REPO_NAME}"
+    configure(**HF)
+    config = ClusterConfig(**HF)
+    key = _key(_plain, config=config, job_config={"hf_flavor": "cpu-basic"})
+    record = _hf_staged_record(key, config, job_id, staged)
+
+    with ClusterExecutor(config) as executor:
+        # The genuine shape is accepted: the check is not refusing everything.
+        assert (
+            executor.hf_jobs_manager.recorded_job_problem(GOOD_HF_ID, GOOD_STAGED)
+            is None
+        )
+        problem = executor.hf_jobs_manager.recorded_job_problem(job_id, staged)
+        print(field, "->", problem)
+        assert problem is not None
+        with caplog.at_level(logging.WARNING, logger="clustrix.executor_core"):
+            assert executor.adopt(record) is None
+        assert any("Ignoring a job record" in r.getMessage() for r in caplog.records)
+        with pytest.raises(ValueError, match="is refused"):
+            executor.track_recorded(record)
+        assert executor.hf_jobs_manager._jobs == {}
+
+    found = clustrix.status(key)
+    print(found["live"], found["note"])
+    assert found["live"] == "unknown" and "is refused" in found["note"]
+    (outcome,) = clustrix.cancel(key)
+    assert (
+        outcome["outcome"].startswith("not cancelled")
+        and "is refused" in outcome["outcome"]
+    )
+
+
+def test_input_tree_digest_follows_a_symlinked_directory(tmp_path):
+    """A job reads through a symlinked subdirectory, so the key must too.
+
+    ``Path.rglob`` did not descend into one: editing a file under it left
+    the key unchanged, and an undelivered job was resumed for the old data.
+    A link back up the tree is named once, not walked for ever.
+    """
+    data = tmp_path / "data"
+    shared = tmp_path / "shared"
+    data.mkdir()
+    shared.mkdir()
+    (shared / "values.csv").write_text("1,2,3\n")
+    (data / "linked").symlink_to(shared, target_is_directory=True)
+    before = job_records.path_digest(data)
+    (shared / "values.csv").write_text("4,5,6\n")
+    after = job_records.path_digest(data)
+    print(before, after)
+    assert after != before
+    (shared / "loop").symlink_to(data, target_is_directory=True)
+    looped = job_records.path_digest(data)
+    assert looped not in (before, after)
+    assert job_records.path_digest(data) == looped
+
+
+def test_every_setting_is_either_in_the_key_or_left_out_for_a_reason():
+    """A new ``ClusterConfig`` field fails here until it is classified.
+
+    Five settings that change what a job computes were missing from the
+    key (``environment_variables`` among them), so a different call took
+    another's result. The two tuples are the whole list.
+    """
+    import dataclasses
+
+    fields = {f.name for f in dataclasses.fields(ClusterConfig)}
+    in_key = set(job_records.KEY_SETTINGS)
+    left_out = set(job_records.NOT_KEY_SETTINGS)
+    assert not in_key & left_out
+    assert fields == in_key | left_out, (fields - in_key - left_out) or (
+        (in_key | left_out) - fields
+    )
+
+
+CHANGED_SETTINGS = {
+    "plain_environment_variables": ["MODE=fast"],
+    "environment_variables": {"SEED": "2"},
+    "module_loads": ["gcc/12"],
+    "pre_execution_commands": ["export CLX_EXTRA=x"],
+    "hf_image": "python:3.12-slim",
+    "replicate_local_environment": False,
+    "excluded_packages": ["numpy"],
+    "cluster_packages": ["requests==2.32.3"],
+    "venv_post_install_commands": ["echo built"],
+}
+
+
+@pytest.mark.parametrize("name", sorted(CHANGED_SETTINGS))
+def test_each_setting_in_the_key_changes_it(name):
+    backend = (
+        dict(
+            cluster_type="huggingface",
+            hf_namespace="ns",
+            hf_image="python:3.12",
+        )
+        if name == "hf_image"
+        else dict(SLURM, environment_variables={"SEED": "1"})
+    )
+    before = job_records.call_key(
+        _plain,
+        (1,),
+        {},
+        config=ClusterConfig(**backend),
+        job_config={},
+        requirements={},
+    )
+    after = job_records.call_key(
+        _plain,
+        (1,),
+        {},
+        config=ClusterConfig(**{**backend, name: CHANGED_SETTINGS[name]}),
+        job_config={},
+        requirements={},
+    )
+    print(name, before[:12], after[:12])
+    assert before != after
+
+
+def test_resources_that_cannot_change_the_result_are_not_in_the_key():
+    def key(**job_config):
+        return job_records.call_key(
+            _plain,
+            (1,),
+            {},
+            config=ClusterConfig(**SLURM),
+            job_config=job_config,
+            requirements={},
+        )
+
+    base = key(cores=2, memory="1GB", time="01:00:00", gpus=1)
+    assert key(cores=2, memory="8GB", time="09:00:00", gpus=1) == base
+    assert key(cores=4, memory="1GB", time="01:00:00", gpus=1) != base
+    assert key(cores=2, memory="1GB", time="01:00:00", gpus=2) != base
+
+
+def test_a_secret_enters_the_key_only_as_a_keyed_digest():
+    """The key is shown (``clustrix.jobs()``); a secret hashed into it
+    plainly could be guessed from it. Keyed with this machine's records
+    secret, it cannot without that file -- and the value is in no file."""
+    config = ClusterConfig(**SLURM, environment_variables={"TOKEN": "s3cr3t-value"})
+    key = job_records.call_key(
+        _plain, (1,), {}, config=config, job_config={}, requirements={}
+    )
+    secret = job_records.records_dir() / ".secret"
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+    assert (
+        job_records.call_key(
+            _plain, (1,), {}, config=config, job_config={}, requirements={}
+        )
+        == key
+    )
+    job_records.JobRecord.new(key, config).save(state="submitted")
+    for path in job_records.records_dir().iterdir():
+        assert b"s3cr3t-value" not in path.read_bytes(), path
+    # Another machine's secret: another key for the same secret value.
+    secret.write_text(os.urandom(32).hex())
+    assert (
+        job_records.call_key(
+            _plain, (1,), {}, config=config, job_config={}, requirements={}
+        )
+        != key
+    )
+
+
+PROJECT_SCRIPT = textwrap.dedent("""
+    import sys
+    sys.path.insert(0, sys.argv[1])
+    import mod1
+    from clustrix import job_records
+    from clustrix.config import ClusterConfig
+
+    def g():
+        return mod1.helper()
+
+    def lazy():
+        import mod3
+        return mod3.value()
+
+    config = ClusterConfig(cluster_type="slurm", cluster_host="h", username="u")
+    def key(f):
+        return job_records.call_key(f, (), {}, config=config, job_config={},
+                                    requirements={})
+    import importlib
+    importlib.import_module("mod3")  # loaded, but no global names it
+    print(key(g), key(lazy))
+    mod1.STATE = 2
+    print(key(g), key(lazy))
+    """)
+
+
+def test_project_code_a_function_reaches_through_modules_is_in_the_key(tmp_path):
+    """``g`` calls ``mod1.helper()``, which calls ``mod2.f()``.
+
+    Only ``mod1``'s file was digested, so editing ``mod2.py`` -- or
+    setting ``mod1.STATE`` at run time -- left the key unchanged and an
+    undelivered job of the old code was taken back. A project module is
+    shipped by value, whole, so it is digested whole: its namespace as it
+    is now, and the modules that reaches. ``mod3`` is imported in the
+    function body and shipped as ``local_modules``.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "mod1.py").write_text(
+        "import mod2\nSTATE = 1\n\ndef helper():\n    return mod2.f() + STATE\n"
+    )
+    (project / "mod2.py").write_text("def f():\n    return 1\n")
+    (project / "mod3.py").write_text("def value():\n    return 1\n")
+    root = str(Path(__file__).resolve().parents[2])
+    script = tmp_path / "keys.py"
+    script.write_text(PROJECT_SCRIPT)
+
+    def keys():
+        out = subprocess.run(
+            [sys.executable, str(script), str(project)],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, PYTHONPATH=root),
+            timeout=120,
+        )
+        assert out.returncode == 0, out.stderr
+        print(out.stdout)
+        return [line.split() for line in out.stdout.splitlines()]
+
+    (g1, lazy1), (g_state, lazy_state) = keys()
+    assert g_state != g1, "a project module's run-time state is not in the key"
+    assert keys() == [[g1, lazy1], [g_state, lazy_state]], "not stable"
+    (project / "mod2.py").write_text("def f():\n    return 2\n")
+    (g2, lazy2), _ = keys()
+    assert g2 != g1, "an edit to a module mod1 reaches left the key unchanged"
+    assert lazy2 == lazy1
+    (project / "mod3.py").write_text("def value():\n    return 3\n")
+    (_, lazy3), _ = keys()
+    assert lazy3 != lazy1, "a module imported in the body is not in the key"
+
+
+def test_input_tree_digest_walks_every_alias_and_names_where_a_cycle_leads(tmp_path):
+    """Only an ancestor is a cycle; a directory reached twice side by side
+    is walked twice.
+
+    With one ``seen`` set for the whole walk, ``b`` -- a second way into a
+    directory already walked -- got a bare cycle marker, so pointing it at
+    ``shared`` or at ``shared/sub`` gave one digest for two different
+    inputs; so did a cycle link retargeted from one ancestor to another.
+    """
+    shared = tmp_path / "shared"
+    (shared / "sub").mkdir(parents=True)
+    (shared / "top.csv").write_text("top\n")
+    (shared / "sub" / "inner.csv").write_text("inner\n")
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "a").symlink_to(shared, target_is_directory=True)
+    (data / "b").symlink_to(shared, target_is_directory=True)
+    whole = job_records.path_digest(data)
+    (data / "b").unlink()
+    (data / "b").symlink_to(shared / "sub", target_is_directory=True)
+    part = job_records.path_digest(data)
+    print(whole, part)
+    assert whole != part, "a second alias was not walked"
+
+    tree = tmp_path / "tree"
+    (tree / "x" / "y").mkdir(parents=True)
+    loop = tree / "x" / "y" / "loop"
+    loop.symlink_to(tree, target_is_directory=True)
+    to_root = job_records.path_digest(tree)
+    loop.unlink()
+    loop.symlink_to(tree / "x", target_is_directory=True)
+    to_x = job_records.path_digest(tree)
+    assert to_root != to_x, "a cycle retargeted between ancestors went unseen"
+
+
+def _linked_levels(root, depth, back_to=None):
+    """``depth`` levels, each holding two links ``a`` and ``b`` to the next:
+    ``2 ** depth`` ways to the last level, whose file is ``leaf.csv``."""
+    levels = [root / f"level{i}" for i in range(depth + 1)]
+    for level in levels:
+        level.mkdir(parents=True)
+    for here, below in zip(levels, levels[1:]):
+        (here / "a").symlink_to(below, target_is_directory=True)
+        (here / "b").symlink_to(below, target_is_directory=True)
+    (levels[-1] / "leaf.csv").write_text("1\n")
+    if back_to is not None:
+        (levels[-1] / "up").symlink_to(back_to, target_is_directory=True)
+    return levels
+
+
+@pytest.mark.timeout(60)
+def test_a_tree_of_links_is_digested_once_per_directory(tmp_path):
+    """2**24 ways to one file: each directory is digested once and reused.
+
+    Walking every alias whole, as the ancestor-chain walk alone did, would
+    take hours here.
+    """
+    levels = _linked_levels(tmp_path / "data", 24)
+    started = time.monotonic()
+    first = job_records.path_digest(levels[0])
+    took = time.monotonic() - started
+    print(f"digested in {took:.2f}s")
+    assert took < 10
+    assert job_records.path_digest(levels[0]) == first
+    (levels[-1] / "leaf.csv").write_text("2\n")
+    assert job_records.path_digest(levels[0]) != first
+
+
+@pytest.mark.timeout(180)
+def test_a_tree_too_linked_to_fingerprint_is_unkeyable(tmp_path):
+    """With a cycle under every level nothing can be reused, and 2**24
+    ways would be walked: past MAX_TREE_ENTRIES it stops and says why."""
+    data = tmp_path / "data"
+    levels = _linked_levels(data, 24, back_to=data / "level0")
+    with pytest.raises(job_records.Unkeyable, match="too large or too linked") as e:
+        job_records.path_digest(levels[0])
+    print(e.value)
+
+
+def test_the_call_key_is_keyed_with_this_machine_s_secret():
+    """A key is an HMAC under ``.secret``: with another secret (another
+    machine) the same call has another key, so whoever reads a key cannot
+    test guesses at a command line or a global that went into it -- and a
+    record written under the earlier, unkeyed scheme names no call now."""
+    config = ClusterConfig(**SLURM, pre_execution_commands=["export K=guess"])
+    here = _key(_plain, config)
+    secret = job_records.records_dir() / ".secret"
+    assert len(bytes.fromhex(secret.read_text())) == 32
+    assert _key(_plain, config) == here
+    secret.write_text(os.urandom(32).hex())
+    assert _key(_plain, config) != here
+    group = job_records.group_key(config, _plain, {}, [[1]])
+    secret.write_text(os.urandom(32).hex())
+    assert job_records.group_key(config, _plain, {}, [[1]]) != group
+
+
+def test_a_job_is_taken_over_only_from_a_client_that_is_gone():
+    """Real processes: one alive, one ended, this one; and another host."""
+    import socket
+
+    key = _key(_plain)
+    here = socket.gethostname()
+
+    def state(owner):
+        return job_records.owner_state({"key": key, "owner": owner})
+
+    alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    ended = subprocess.Popen([sys.executable, "-c", "pass"])
+    ended.wait()
+    try:
+        assert state({"host": here, "pid": alive.pid}) == "live"
+        assert state({"host": here, "pid": ended.pid}) == "gone"
+        assert state({"host": "another-machine", "pid": alive.pid}) == "elsewhere"
+        assert state(None) == "gone"  # a record from before owners
+        assert state({"host": here, "pid": "-1"}) == "gone"
+    finally:
+        alive.kill()
+        alive.wait()
+
+    config = ClusterConfig(**SLURM)
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/w/job_1_0123abcd", "k" * 64)
+    assert record.data["owner"] == job_records.current_owner()
+    assert job_records.owner_state(record.data) == "this process"
+    record.release()
+    assert job_records.owner_state(record.data) == "gone"
+    assert record.claim()
+    assert job_records.owner_state(record.data) == "this process"
+    record.save(state=job_records.DELIVERED)
+    assert job_records.owner_state(record.data) == "gone"

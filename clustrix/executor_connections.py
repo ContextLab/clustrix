@@ -300,8 +300,12 @@ class ConnectionManager:
             channel.settimeout(REMOTE_COMMAND_TIMEOUT)
         return sftp
 
-    def execute_remote_command(self, command: str, check: bool = False) -> tuple:
+    def execute_remote_command(
+        self, command: str, check: bool = False, errors: str = "strict"
+    ) -> tuple:
         """Execute command on remote cluster.
+
+        ``errors`` is how its output is decoded from UTF-8 (``bytes.decode``).
 
         ``check`` raises when the command exits non-zero. It is off by default
         because most callers here inspect the output themselves and tolerate
@@ -322,8 +326,8 @@ class ConnectionManager:
             command, timeout=REMOTE_COMMAND_TIMEOUT
         )
         try:
-            out = stdout.read().decode()
-            err = stderr.read().decode()
+            out = stdout.read().decode(errors=errors)
+            err = stderr.read().decode(errors=errors)
         except TimeoutError as exc:
             stdout.channel.close()
             raise TimeoutError(

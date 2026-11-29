@@ -956,10 +956,12 @@ The three real messages:
 
 Read the first one carefully: **a missing key is a refusal, not a warning.**
 "No key recorded" and "forged" are indistinguishable from the caller's side, so
-both are refused. The practical consequence is that a job can only be collected
-by the process that submitted it -- the key lives in
-``SchedulerManager.active_jobs``, in memory. Restart your interpreter and the
-result is unreachable through clustrix.
+both are refused. The key is held in ``SchedulerManager.active_jobs`` while a
+job is waited for, and on ``ssh``/``slurm`` also in the job's record
+(``~/.clustrix/jobs/<key>.json``, mode 0600), which lets a later process collect
+the result: an identical call, or ``clustrix.resume(KEY)``. Without a record
+(HuggingFace Jobs, a redirected or untrusted configuration directory, a call
+that could not be keyed) a restarted interpreter cannot reach the result.
 
 ``error.pkl`` is signed and verified exactly the same way, for the same reason:
 it is also passed to ``dill.loads`` on your machine, so a failing job must not

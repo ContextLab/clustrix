@@ -30,13 +30,14 @@ from .utils import (
     build_directories,
     job_wants_cpu_torch,
     create_job_script,
-    process_tree_kill_command,
+    process_tree_cancel_command,
     refuse_uninstallable_imports,
     serializer_requirements,
     setup_two_venv_environment,
 )
 from .auto_stage import link_into_job_directory
 from .executor_scheduler_status import SchedulerStatusManager
+from .job_records import JobRecord
 
 logger = logging.getLogger(__name__)
 
@@ -274,10 +275,17 @@ class SchedulerManager:
         return venv_info
 
     def submit_slurm_job(
-        self, func_data: Dict[str, Any], job_config: Dict[str, Any]
+        self,
+        func_data: Dict[str, Any],
+        job_config: Dict[str, Any],
+        record: Optional[JobRecord] = None,
     ) -> str:
         """Submit job via SLURM."""
         remote_job_dir, result_key = self._stage_job_directory(func_data)
+        if record is not None:
+            # Before anything is submitted (#183): a client that dies from
+            # here on leaves a record that names the directory and its key.
+            record.staged(remote_job_dir, result_key)
         # Input files found for this call (clustrix.auto_stage) are linked
         # in at the relative paths the code names them by.
         link_into_job_directory(
@@ -315,6 +323,9 @@ class SchedulerManager:
                 f"script is at {remote_job_dir}/job.sh on the cluster."
             )
 
+        if record is not None:
+            record.submitted(job_id)
+
         # Store job info
         self.active_jobs[job_id] = {
             "remote_dir": remote_job_dir,
@@ -326,10 +337,17 @@ class SchedulerManager:
         return job_id
 
     def submit_ssh_job(
-        self, func_data: Dict[str, Any], job_config: Dict[str, Any]
+        self,
+        func_data: Dict[str, Any],
+        job_config: Dict[str, Any],
+        record: Optional[JobRecord] = None,
     ) -> str:
         """Submit job via direct SSH using two-venv approach."""
         remote_job_dir, result_key = self._stage_job_directory(func_data)
+        if record is not None:
+            # Before anything is submitted (#183): a client that dies from
+            # here on leaves a record that names the directory and its key.
+            record.staged(remote_job_dir, result_key)
         # Input files found for this call (clustrix.auto_stage) are linked
         # in at the relative paths the code names them by.
         link_into_job_directory(
@@ -384,6 +402,8 @@ class SchedulerManager:
         # gave two submissions in the same second the same id, and the second
         # silently replaced the first in active_jobs.
         job_id = "ssh_" + os.path.basename(remote_job_dir)[len("job_") :]
+        if record is not None:
+            record.submitted(job_id, int(pid))
 
         self.active_jobs[job_id] = {
             "remote_dir": remote_job_dir,
@@ -410,8 +430,9 @@ class SchedulerManager:
     def cancel_job(self, job_id: str):
         """Cancel a running job."""
         if self.config.cluster_type == "slurm":
+            # "--": an id is never read as an option, whatever it says.
             self.connection_manager.execute_remote_command(
-                f"scancel {shlex.quote(str(job_id))}", check=True
+                f"scancel -- {shlex.quote(str(job_id))}", check=True
             )
         elif self.config.cluster_type == "ssh":
             pid = (self.active_jobs.get(job_id) or {}).get("pid")
@@ -421,10 +442,40 @@ class SchedulerManager:
                     "so it does not know which remote process it is."
                 )
             # The recorded pid is the wrapper shell; job.sh and the Python
-            # running the function are under it.
-            self.connection_manager.execute_remote_command(
-                process_tree_kill_command(pid)
+            # running the function are under it. It was started in the job
+            # directory, and a pid whose working directory is anything else
+            # is a recycled one and not killed. Without /proc that cannot be
+            # checked, so nothing is killed: a recycled pid may be anyone's.
+            directory = self.active_jobs[job_id]["remote_dir"]
+            remote_dir = shlex.quote(directory)
+            pid = int(pid)
+            stdout, _ = self.connection_manager.execute_remote_command(
+                "if [ ! -d /proc/self ]; then echo noproc; "
+                f"elif [ ! -d /proc/{pid} ]; then echo gone; "
+                f'elif [ "$(readlink /proc/{pid}/cwd)" = {remote_dir} ]; then '
+                f"{process_tree_cancel_command(pid)}; "
+                "else echo recycled; fi",
+                check=True,
             )
+            lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+            outcome = lines[-1] if lines else ""
+            # Only an outcome that says the job is stopped counts; the job
+            # stays this executor's otherwise.
+            if outcome not in ("killed", "gone"):
+                why = {
+                    "noproc": f"{self.config.cluster_host} has no /proc, so "
+                    f"clustrix cannot check that process {pid} is still job "
+                    f"{job_id} and not a recycled pid belonging to something "
+                    "else",
+                    "recycled": f"process {pid} is no longer job {job_id} -- its "
+                    "working directory is elsewhere, so the pid was reused -- "
+                    "and it was left alone",
+                    "unsignalled": f"process {pid} could not be signalled",
+                }.get(outcome, f"the host answered {outcome!r}")
+                raise RuntimeError(
+                    f"Not cancelled: {why}. Stop it yourself if it is still "
+                    f"running: its directory is {directory}."
+                )
 
         if job_id in self.active_jobs:
             del self.active_jobs[job_id]

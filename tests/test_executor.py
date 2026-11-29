@@ -374,9 +374,9 @@ class TestClusterExecutor:
         finally:
             executor.disconnect()
 
-        assert "scancel 12345" in ssh_server.commands
+        assert "scancel -- 12345" in ssh_server.commands
         assert "exit 127" in str(refused.value)
-        assert "scancel 12345" in str(refused.value)
+        assert "scancel -- 12345" in str(refused.value)
         # Not cancelled, so not forgotten.
         assert "12345" in executor.active_jobs
 

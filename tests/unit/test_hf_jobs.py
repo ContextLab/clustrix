@@ -676,3 +676,20 @@ class TestAFailedCancelKeepsTheJob:
         jobs_api.cancel_status = 200
         assert manager.cancel_job("job-1") is True
         assert "job-1" not in manager._jobs
+
+
+def test_every_stage_huggingface_hub_defines_has_a_status():
+    """Read off the installed ``huggingface_hub``, not a list copied here.
+
+    ``SCHEDULING`` was missing, and a real job just submitted reported
+    ``unknown`` (seen on a ``cpu-basic`` job in ``contextlab``).
+    """
+    from huggingface_hub._jobs_api import JobStage
+
+    from clustrix.hf_jobs import stage_status
+
+    mapped = {stage.value: stage_status(str(stage.value).upper()) for stage in JobStage}
+    print(mapped)
+    assert "unknown" not in mapped.values()
+    assert mapped["SCHEDULING"] == "queued" and mapped["RUNNING"] == "running"
+    assert mapped["COMPLETED"] == "completed" and mapped["CANCELED"] == "failed"

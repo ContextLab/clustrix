@@ -78,17 +78,40 @@ class ResultTooLargeError(RuntimeError):
     and while they are read everywhere.
     """
 
-    def __init__(self, what: str, size: Optional[int], limit: int):
+    def __init__(
+        self,
+        what: str,
+        size: Optional[int],
+        limit: int,
+        remote_dir: Optional[str] = None,
+        key: Optional[str] = None,
+    ):
         self.size = size
         self.limit = limit
+        self.remote_dir = remote_dir
+        self.key = key
         amount = "more than" if size is None else f"{size:,} bytes, more than"
-        super().__init__(
+        message = (
             f"{what} is {amount} max_result_bytes={limit:,} allows, so it was "
             "not read: a result is held whole in memory to be verified and "
             "unpickled. Return less (write large output to a file on the "
             "cluster and return its path), or raise the limit with "
             "configure(max_result_bytes=...)."
         )
+        if remote_dir:
+            message += f" The result is kept on the cluster in {remote_dir}."
+        if key:
+            message += (
+                " To collect it without running the job again, raise the "
+                f"limit and call clustrix.resume({key!r})."
+            )
+        super().__init__(message)
+
+    def for_job(
+        self, what: str, remote_dir: Optional[str], key: Optional[str]
+    ) -> "ResultTooLargeError":
+        """The same refusal, naming the job's directory and record key."""
+        return ResultTooLargeError(what, self.size, self.limit, remote_dir, key)
 
 
 def _resolve_local_class(dill_create_type: Callable) -> Callable:
@@ -1642,36 +1665,19 @@ def unreproducible_module_owners() -> Dict[str, str]:
 
 
 def get_environment_info() -> str:
-    """Get current Python environment information as string (for compatibility)."""
-    try:
-        # pip list --format=freeze, which also lists what conda installed
-        # bandit B603: argv list, no shell; this interpreter's pip.
-        result = subprocess.run(  # nosec B603
-            [sys.executable, "-m", "pip", "list", "--format=freeze"],
-            capture_output=True,
-            text=True,
-        )
+    """The installed distributions, one ``name==version`` line each, sorted.
 
-        if result.returncode == 0:
-            return result.stdout.strip()
-        logger.warning(
-            "`pip list` exited %s while capturing the environment; reporting "
-            "no packages. stderr: %s",
-            result.returncode,
-            result.stderr.strip(),
+    Read from ``importlib.metadata`` (:func:`_distribution_records`), the
+    same walk the requirements sent to a worker come from. It used to run
+    ``python -m pip list``, which in a virtualenv made without pip -- ``uv
+    venv`` makes them so -- failed and reported no packages at all.
+    """
+    return "\n".join(
+        sorted(
+            f"{record['name']}=={record['version']}"
+            for record in _distribution_records().values()
         )
-    except Exception as exc:
-        # An empty string here reads downstream as "this environment has no
-        # packages", which is never true and is indistinguishable from the
-        # real answer. It stays empty -- the callers treat it as advisory --
-        # but the reason no longer disappears with it.
-        logger.warning(
-            "Could not capture the local environment with `pip list` (%s); "
-            "reporting no packages.",
-            exc,
-        )
-
-    return ""
+    )
 
 
 # Bump when the recipe below changes what actually lands in an environment.
@@ -2295,10 +2301,27 @@ def process_tree_kill_command(pid: int) -> str:
     leaves first is no better -- the shell would move on to its next command
     before its own turn came.
     """
+    return f"{_process_tree_signal(pid)} 2>/dev/null; true"
+
+
+def process_tree_cancel_command(pid: int) -> str:
+    """:func:`process_tree_kill_command` that reports whether it worked.
+
+    Prints ``killed`` only when ``kill`` signalled the tree or ``pid`` is
+    no longer alive afterwards, and ``unsignalled`` otherwise.
+    """
+    return (
+        f"if {_process_tree_signal(pid)} 2>/dev/null || "
+        f"! kill -0 {int(pid)} 2>/dev/null; then echo killed; "
+        "else echo unsignalled; fi"
+    )
+
+
+def _process_tree_signal(pid: int) -> str:
     return (
         '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
         '_clustrix_tree "$_c"; done; }; '
-        f"kill -TERM $(_clustrix_tree {int(pid)}) 2>/dev/null; true"
+        f"kill -TERM -- $(_clustrix_tree {int(pid)})"
     )
 
 
@@ -3067,8 +3090,8 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "    # is not rebuilt in this environment.",
             "    with open('result_raw.pkl', 'rb') as f:",
             "        _payload_bytes = f.read()",
-            "    with open('result.pkl', 'wb') as f:",
-            "        f.write(_payload_bytes)",
+            "    # Moved, not copied: a copy kept the result on the cluster twice.",
+            "    os.replace('result_raw.pkl', 'result.pkl')",
             "    ",
             "    # Tag the result so the caller can tell it apart from anything",
             "    # else that may have been written into this directory. Loading a",

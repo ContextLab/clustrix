@@ -38,7 +38,7 @@ Parameters
        loop when one qualifies. Default: ``auto_parallel`` (on). See
        :doc:`../parallel_loops`.
    * - ``async_submit``
-     - ``True`` returns an ``AsyncJobResult`` at once; call ``.get_result()``
+     - ``True`` returns an ``AsyncJobResult`` (see :ref:`async-calls`) at once; call ``.get_result()``
        on it. Locally the loop is divided as in a direct call; on a cluster,
        loop division and automatic input staging do not apply to an
        asynchronous call.
