@@ -563,3 +563,84 @@ def test_a_build_that_outlasts_the_timeout_is_stopped_on_the_host(account, tmp_p
         connection.ssh_client, str(job), dict(SERIALIZERS), config
     )
     assert layout["environment_reused"] is False
+
+
+def _time_out_after_three_seconds(config, tmp_path):
+    config.venv_setup_timeout = 3
+    config.venv_post_install_commands = [
+        f'python -c "import time; time.sleep(30)" {tmp_path}/post-install'
+    ]
+
+
+@pytest.mark.parametrize("replicate", [True, False])
+def test_a_timed_out_build_says_what_it_was_building_and_what_to_try(
+    account, tmp_path, replicate
+):
+    """A simulated user with ``replicate_local_environment=False`` was told
+    to set it to False, under a line saying "Replicating local environment",
+    and the error carried a note blaming an iteration of a divided loop.
+    The error names what was being built and which setting chose it,
+    advises only what is not already in effect, and is marked as not raised
+    by an iteration (``parallelize.NotFromAnIteration``)."""
+    from clustrix import parallelize
+    from clustrix.utils import EnvironmentBuildTimeout
+
+    connection, config, job = account
+    config.replicate_local_environment = replicate
+    _time_out_after_three_seconds(config, tmp_path)
+
+    with pytest.raises(TimeoutError) as timed_out:
+        setup_two_venv_environment(
+            connection.ssh_client, str(job), dict(SERIALIZERS), config
+        )
+
+    message = str(timed_out.value)
+    print(message)
+    assert isinstance(timed_out.value, EnvironmentBuildTimeout)
+    assert isinstance(timed_out.value, parallelize.NotFromAnIteration)
+    assert "Replicating" not in message
+    assert f"replicate_local_environment={replicate}" in message
+    if replicate:
+        assert "set replicate_local_environment=False" in message
+        assert "the whole local environment" in message
+    else:
+        assert "set replicate_local_environment=False" not in message
+        assert "excluded_packages" in message
+    assert "Nothing of the unfinished build will be used" in message
+    _wait_until(lambda: not _still_running(str(tmp_path)), seconds=10)
+
+
+def test_each_step_of_a_build_is_logged_at_info_as_it_starts(account, caplog):
+    """A first build of several minutes printed nothing at all until it
+    timed out. Each step is logged at INFO, with the time taken so far."""
+    import logging
+
+    connection, config, job = account
+    config.venv_post_install_commands = []
+    with caplog.at_level(logging.INFO, logger="clustrix.utils"):
+        setup_two_venv_environment(
+            connection.ssh_client, str(job), dict(SERIALIZERS), config
+        )
+    steps = [
+        r.getMessage()
+        for r in caplog.records
+        if "Environment build (" in r.getMessage()
+    ]
+    print("\n".join(steps))
+    assert any("Preparing the job's Python" in r.getMessage() for r in caplog.records)
+    assert any(f"installing Python {HERE}" in step for step in steps)
+    assert any("creating the two environments" in step for step in steps)
+    assert steps[-1].endswith("environment ready")
+
+
+def test_whether_torch_comes_from_the_cpu_index_is_part_of_the_environment_key():
+    """A work directory on a shared filesystem may be reached from a host
+    with a GPU and from one without; neither may reuse the other's torch."""
+    pins = dict(SERIALIZERS, torch="2.15.0")
+    config = ClusterConfig()
+    assert _environment_key(HERE, pins, config) != _environment_key(
+        HERE, pins, config, cpu_torch=True
+    )
+    assert _environment_key(HERE, pins, config) == _environment_key(
+        HERE, pins, config, cpu_torch=False
+    )

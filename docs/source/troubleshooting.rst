@@ -84,6 +84,66 @@ Scheduler output lands in the same directory:
    whole point. If you want to inspect a successful run, set
    ``cleanup_on_success=False`` before submitting.
 
+.. _troubleshooting-disk:
+
+Disk use, and cleaning up
+-------------------------
+
+Everything clustrix writes on an ``ssh`` or ``slurm`` host is under
+``remote_work_dir``. Nothing is deleted automatically except a successful
+job's own directory (``cleanup_on_success``):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 45 30
+
+   * - Path
+     - What it holds
+     - Safe to delete
+   * - ``job_<epoch>_<random>/``
+     - one job. Kept when it failed, was refused or was cancelled, and when
+       ``cleanup_on_success=False``
+     - any whose job is not running
+   * - ``envs/<key>/``
+     - one built environment per distinct set of packages, reused by every
+       job asking for the same set. A full mirror with torch is several GB
+     - any, when no job is running; the next job rebuilds it
+   * - ``tools/``
+     - the pinned uv, the Python it downloads, and uv's download cache
+       (``tools/uv-cache``), usually the largest item
+     - when no build is running; the next build downloads again
+   * - ``data/``
+     - input files staged by ``auto_stage``, read-only on purpose (below)
+     - when no job is running, with the command below
+
+See what is taking the space:
+
+.. code-block:: bash
+
+   du -sh ~/.clustrix/jobs/*        # your remote_work_dir
+
+Remove everything of one work directory (no job of yours may be running
+from it):
+
+.. code-block:: bash
+
+   chmod -R u+w ~/.clustrix/jobs/data   # staged inputs are read-only
+   rm -rf ~/.clustrix/jobs
+
+A plain ``rm -rf`` stops at ``data/`` with ``Permission denied``. That is
+deliberate: a staged copy is reused by later calls without being hashed again,
+so its files *and directories* are made read-only to make sure a job cannot
+change, delete or replace (``os.replace``, an atomic save) what the next call
+will read. Making the directories writable would let exactly that happen, so
+the store is removed with the ``chmod`` above.
+
+``tools/`` and ``envs/`` belong to one ``remote_work_dir``. Several projects
+that use the same ``remote_work_dir`` share one ``tools/`` and reuse each
+other's environments; every job still gets its own directory. They are not
+moved to one place per host because uv links an environment's files from its
+cache, which works only on one filesystem (a cache in a small home directory
+and environments on scratch would copy every file and fill the home quota).
+
 Reading a failure
 -----------------
 

@@ -255,6 +255,16 @@ class CannotShip(Exception):
     """
 
 
+class NotFromAnIteration(Exception):
+    """Mixed into an error a backend raises before any iteration could run.
+
+    An environment that could not be built, a connection that ended: no
+    iteration raised it, so :func:`run` does not add its note about
+    iterations that depend on earlier ones (that note once followed an
+    environment-build timeout and read as its cause).
+    """
+
+
 @dataclass(frozen=True)
 class Blocker:
     """One reason a loop cannot be split, and where."""
@@ -2862,6 +2872,10 @@ def run(
         results = map_chunks(split.body, body_env, chunks)
     except CannotShip as error:
         return unsplit(str(error))
+    except NotFromAnIteration:
+        # Running the loop in order would meet the same failure again (a
+        # second environment build, after the first timed out).
+        raise
     except Exception as error:
         collected = tuple(parallel_plan.chosen.accumulators)  # type: ignore[union-attr]
         handed_in = {f"argument {key}": value for key, value in arguments.items()}
