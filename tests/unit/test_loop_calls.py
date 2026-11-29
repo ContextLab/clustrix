@@ -6,11 +6,16 @@ the report so a failure shows what was found.
 """
 
 import ast
+import dataclasses
 import functools
 import inspect
+import itertools
 import json
 import logging
+import operator
+import os
 import textwrap
+import typing
 from pathlib import Path
 
 import numpy as np
@@ -369,3 +374,298 @@ def test_numpy_and_a_generator_s_methods_are_safe():
     calls = report("np.add(x, RNG.normal())")
 
     assert calls == loop_calls.Calls()
+
+
+# -- Fail closed (the coordinator's scan of layer A) ---------------------
+#
+# Each of these was passed as safe before: a wrong "safe" lets the witness
+# re-run an iteration whose effects happen twice, or compare state that no
+# longer means what it did. Every unknown must refuse.
+
+
+@pytest.mark.parametrize(
+    "call", ["x.frobnicate()", "str(x).replace('a', 'b')", "x.fit(xs)", "x.get(1)"]
+)
+def test_a_method_of_a_value_the_loop_makes_is_unresolved_unless_known_pure(call):
+    """``x`` is the loop's own value, of a type unknown before it runs.
+    ``replace`` is ``str.replace`` and ``Path.replace`` (a rename); ``get``
+    is ``dict.get`` and a requests Session's GET."""
+    calls = report(call)
+
+    assert calls.unresolved, calls
+    assert "cannot be resolved" in calls.why_not_witnessed()
+
+
+@pytest.mark.parametrize("call", ["str(x).strip()", "x.bit_length()", "[x].count(1)"])
+def test_a_method_known_pure_by_name_passes(call):
+    assert report(call) == loop_calls.Calls()
+
+
+def test_a_method_named_like_an_effect_is_one_whatever_its_receiver(tmp_path):
+    """``to_*``/``read_*`` on an object: a frame's ``to_csv``."""
+    calls = report("x.to_parquet(path)", {"path": tmp_path})
+
+    assert calls.effects == ["line 3: x.to_parquet()"]
+
+
+def test_a_module_function_named_with_an_effect_prefix_is_decided_by_the_table():
+    pandas = pytest.importorskip("pandas")
+
+    calls = report("pd.to_numeric(x)", {"pd": pandas})
+
+    assert calls == loop_calls.Calls()
+
+
+class MadeWithNew:
+    def __new__(cls, x):
+        raises_the_level(x)
+        return super().__new__(cls)
+
+
+class BaseThatLogs:
+    def __init__(self, x):
+        raises_the_level(x)
+
+
+class InheritsItsInit(BaseThatLogs):
+    pass
+
+
+class CallsSuperInit(BaseThatLogs):
+    def __init__(self, x):
+        super().__init__(x)
+
+
+class UsesItsOwnHelper:
+    def __init__(self, x):
+        self.helper(x)
+
+    def helper(self, x):
+        raises_the_level(x)
+
+
+class CallsWhatItWasGiven:
+    def __init__(self, f):
+        self.f = f
+        self.f(1)
+
+
+class CallableBase:
+    def __call__(self, x):
+        return raises_the_level(x)
+
+
+class CallableChild(CallableBase):
+    pass
+
+
+CALLABLE_CHILD = CallableChild()
+
+
+class CountingMeta(type):
+    def __call__(cls, *args):
+        raises_the_level(1)
+        return super().__call__(*args)
+
+
+class MadeByAMetaclass(metaclass=CountingMeta):
+    pass
+
+
+class CachedMethod:
+    @functools.lru_cache(maxsize=None)
+    def level(self, x):
+        return raises_the_level(x)
+
+
+CACHED = CachedMethod()
+
+
+@dataclasses.dataclass
+class PostInit:
+    x: int
+
+    def __post_init__(self):
+        raises_the_level(self.x)
+
+
+def a_new_file_list():
+    with open(os.devnull, "a") as handle:
+        handle.write("")
+    return []
+
+
+@dataclasses.dataclass
+class FactoryWithEffects:
+    items: list = dataclasses.field(default_factory=a_new_file_list)
+
+
+@dataclasses.dataclass
+class PlainData:
+    x: int
+    items: list = dataclasses.field(default_factory=list)
+
+
+class Point(typing.NamedTuple):
+    x: int
+    y: int
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "MadeWithNew(x)",
+        "InheritsItsInit(x)",
+        "CallsSuperInit(x)",
+        "UsesItsOwnHelper(x)",
+        "CALLABLE_CHILD(x)",
+        "MadeByAMetaclass()",
+        "CACHED.level(x)",
+        "PostInit(x)",
+    ],
+)
+def test_a_project_class_is_read_through_its_line_of_bases(call):
+    """``__new__``, an inherited ``__init__``, ``super().__init__``,
+    ``self.helper``, an inherited ``__call__``, a metaclass's ``__call__``,
+    an lru_cache'd method, a dataclass's ``__post_init__``: each reaches
+    ``LOG.setLevel``, and each was missed."""
+    calls = report(call)
+
+    line = line_of(raises_the_level)
+    assert calls.stateful == [f"line {line}: logging.Logger.setLevel()"], calls
+
+
+def test_a_dataclass_s_default_factory_is_classified():
+    calls = report("FactoryWithEffects()")
+
+    assert any("builtins.open" in entry for entry in calls.effects), calls
+
+
+@pytest.mark.parametrize("call", ["PlainData(x)", "Point(x, x)"])
+def test_a_generated_dataclass_or_namedtuple_constructor_is_safe(call):
+    """No source, but only field assignment: not refused for that."""
+    assert report(call) == loop_calls.Calls()
+
+
+def test_calling_what_an_object_was_handed_is_unresolved():
+    calls = report("CallsWhatItWasGiven(abs)")
+
+    assert any("self.f()" in entry for entry in calls.unresolved), calls
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "list(map(raises_the_level, xs))",
+        "list(filter(raises_the_level, xs))",
+        "sorted(xs, key=raises_the_level)",
+        "max(xs, key=raises_the_level)",
+        "functools.reduce(raises_the_level, xs)",
+        "functools.partial(raises_the_level)(x)",
+        "list(itertools.starmap(raises_the_level, [(x,)]))",
+        "np.vectorize(raises_the_level)(xs)",
+        "textwrap.indent('a', ' ', raises_the_level)",
+        "operator.methodcaller('setLevel', 1)(LOG)",
+    ],
+)
+def test_a_callable_a_library_call_is_handed_is_classified(call):
+    """The library function is safe; what it calls is not. The last two:
+    ``textwrap.indent`` calls its predicate though no table lists it, and
+    ``methodcaller`` calls a method by its name."""
+    calls = report(call, {"functools": functools, "itertools": itertools})
+    print(calls)
+
+    assert calls.stateful or calls.unresolved, calls
+    assert calls.why_not_witnessed() is not None or calls.stateful
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "f = abs\nsorted(xs, key=f)\n",
+        "g = abs\nfunctools.reduce(g, xs)\n",
+        "name = 'strip'\noperator.methodcaller(name)\n",
+        "f = abs\nlist(map(f, xs))\n",
+        "f = abs\nsorted(xs, **{'key': f})\n",
+    ],
+)
+def test_a_callable_argument_that_cannot_be_resolved_makes_the_call_unresolved(body):
+    calls = body_report(body, {"functools": functools, "operator": operator})
+
+    assert calls.unresolved, calls
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "sorted(xs, key=lambda v: -v)",
+        "isinstance(x, BaseThatLogs)",
+        "np.zeros(3, dtype=np.float32)",
+        "operator.methodcaller('strip')",
+    ],
+)
+def test_a_handed_value_that_is_never_called_or_is_safe_passes(call):
+    assert report(call, {"operator": operator}) == loop_calls.Calls()
+
+
+@pytest.mark.parametrize(
+    "name, tier",
+    [
+        ("io.open", "effects"),
+        ("io.FileIO", "effects"),
+        ("io.StringIO", "safe"),
+        ("pathlib.Path.write_text", "effects"),
+        ("pathlib.Path.replace", "effects"),
+        ("pathlib.Path.unlink", "effects"),
+        ("pathlib.Path.mkdir", "effects"),
+        ("pathlib.Path.link_to", "effects"),
+        ("pathlib.Path.exists", "varies"),
+        ("pathlib.PurePath.joinpath", "safe"),
+        ("pandas.read_csv", "effects"),
+        ("pandas.io.parquet.read_parquet", "effects"),
+        ("pandas.concat", "safe"),
+        ("pandas.api.extensions.register_dataframe_accessor", None),
+        ("torch.save", "effects"),
+        ("torch.load", "effects"),
+        ("torch.matmul", "safe"),
+        ("torch.hub.load", "effects"),
+        ("torch.utils.data.DataLoader", "effects"),
+        ("torch.cuda.synchronize", None),
+        ("logging.FileHandler", "effects"),
+        ("logging.handlers.RotatingFileHandler", "effects"),
+        ("logging.config.dictConfig", "effects"),
+        ("logging.basicConfig", "effects"),
+        ("logging.info", "stateful"),
+        ("logging.Logger.info", "safe"),
+        ("logging.getLogger", "safe"),
+        ("transformers.pipeline", "effects"),
+        ("transformers.AutoConfig", None),
+        ("os.path.join", "safe"),
+        ("os.path.exists", "varies"),
+        ("glob.glob", "varies"),
+    ],
+)
+def test_a_package_that_does_io_is_listed_function_by_function(name, tier):
+    assert loop_calls.tier_of(name) == tier
+
+
+def test_a_path_is_safe_to_make_and_not_to_write(tmp_path):
+    calls = report("Path(x)")
+    assert calls == loop_calls.Calls()
+
+    calls = report("PATH.write_text('a')", {"PATH": tmp_path / "a.txt"})
+    assert calls.effects, calls
+
+    calls = report("PATH.exists()", {"PATH": tmp_path / "a.txt"})
+    assert calls.varies, calls
+
+
+def test_a_frame_s_methods_are_decided_by_name_and_class():
+    pandas = pytest.importorskip("pandas")
+    frame = pandas.DataFrame({"a": [1, 2]})
+
+    assert report("DF.sum()", {"DF": frame}) == loop_calls.Calls()
+    assert report("DF.to_numpy()", {"DF": frame}) == loop_calls.Calls()
+    assert report("DF.to_csv('f.csv')", {"DF": frame}).effects
+    assert report("DF.apply(raises_the_level)", {"DF": frame}).stateful
+    assert report("DF.plot()", {"DF": frame}).why_not_witnessed() is not None

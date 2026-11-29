@@ -61,6 +61,7 @@ Loop parallelisation
 * **The overlap witness catches some of that, after the pieces ran.** When
   every call the loop makes is to your project's code or to a library
   function clustrix lists as safe or stateful (``clustrix/library_calls.json``),
+  and every function such a call is handed is too,
   each piece runs the next piece's first item once more after its own, with
   its output, logging and warnings thrown away, and the caller compares what
   that iteration wrote with what it wrote as the first of its own piece. A

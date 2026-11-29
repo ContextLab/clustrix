@@ -134,6 +134,7 @@ import functools
 import inspect
 import logging
 import re
+import sys
 import textwrap
 import time
 import tokenize
@@ -4091,7 +4092,9 @@ def _same_code(
     return True
 
 
-def _compiles_to(node: ast.FunctionDef, func: Callable) -> bool:
+def _compiles_to(
+    node: ast.FunctionDef, func: Callable, in_its_class: bool = False
+) -> bool:
     """Whether ``node``, compiled on its own, is the code ``func`` runs.
 
     It is not when the file was edited after it was imported, when the
@@ -4100,26 +4103,43 @@ def _compiles_to(node: ast.FunctionDef, func: Callable) -> bool:
     stored under another name there, and ``super()`` needs the class). The
     split is compiled from this source on its own, so in each of those cases
     it would be a different program.
+
+    ``in_its_class`` compiles it inside a class of its class's name instead,
+    for reading what it calls (``loop_calls``), never for running it: then
+    ``super()`` and private names mean what they do in its class.
     """
     code = func.__code__
-    if "__class__" in code.co_freevars:
+    owner = func.__qualname__.split(".")[-2] if "." in func.__qualname__ else ""
+    in_class = in_its_class and owner not in ("", "<locals>")
+    if "__class__" in code.co_freevars and not in_class:
         return False  # super(): only meaningful inside its class
     alone = copy.deepcopy(node)
     alone.decorator_list = []
-    statements: List[ast.stmt] = [alone]
-    if code.co_freevars:
+    inner: ast.stmt = alone
+    qualname = node.name
+    if in_class:
+        inner = ast.ClassDef(
+            name=owner, bases=[], keywords=[], body=[alone], decorator_list=[]
+        )
+        if sys.version_info >= (3, 12):
+            inner.type_params = []  # type: ignore[attr-defined]
+        qualname = f"{owner}.{node.name}"
+    statements: List[ast.stmt] = [inner]
+    closed_over = [
+        name for name in code.co_freevars if name != "__class__" or not in_class
+    ]
+    if closed_over:
         # Compile it as a closure over the same names, as it was.
         outer = _function(
             f"{_P}outer",
             [],
             [
-                *_parse_statements(
-                    "\n".join(f"{name} = None" for name in code.co_freevars)
-                ),
-                alone,
+                *_parse_statements("\n".join(f"{name} = None" for name in closed_over)),
+                inner,
             ],
         )
         statements = [outer]
+        qualname = f"{_P}outer.<locals>.{qualname}"
     module = ast.Module(body=statements, type_ignores=[])
     ast.fix_missing_locations(module)
     futures = 0
@@ -4139,10 +4159,7 @@ def _compiles_to(node: ast.FunctionDef, func: Callable) -> bool:
     while pending:
         candidate = pending.pop()
         if candidate.co_name == node.name and candidate is not compiled:
-            alone_qualname = (
-                f"{_P}outer.<locals>.{node.name}" if code.co_freevars else node.name
-            )
-            return _same_code(candidate, code, (alone_qualname, func.__qualname__))
+            return _same_code(candidate, code, (qualname, func.__qualname__))
         pending.extend(c for c in candidate.co_consts if isinstance(c, types.CodeType))
     return False
 
@@ -4151,7 +4168,7 @@ class _NotItsSource(Exception):
     """There is source, and it is not the program the function runs."""
 
 
-def _function_source(func: Callable) -> ast.FunctionDef:
+def _function_source(func: Callable, in_its_class: bool = False) -> ast.FunctionDef:
     lines, first_line = inspect.getsourcelines(func)
     tree = ast.parse(textwrap.dedent("".join(lines)))
     # Report lines as the user's editor numbers them, not relative to the def.
@@ -4183,7 +4200,7 @@ def _function_source(func: Callable) -> ast.FunctionDef:
             ]
             if list(declared) != written:
                 raise ValueError("the source found does not belong to this function")
-            if not _compiles_to(node, func):
+            if not _compiles_to(node, func, in_its_class):
                 raise _NotItsSource(
                     "the source found is not what the function runs: the "
                     "file changed after it was loaded, or the function uses "

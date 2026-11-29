@@ -68,7 +68,7 @@ Each of these exists because the mistake was made. Check every example you write
 - `clustrix/config.py` — singleton config; defaults → file → runtime.
 - `clustrix/utils.py` — serialization (cloudpickle/dill), environment capture and build, job scripts.
 - `clustrix/filesystem.py` — read-only `cluster_ls`, `cluster_find`, `cluster_stat`, `cluster_exists`, `cluster_isdir`, `cluster_isfile`, `cluster_glob`, `cluster_du`, `cluster_count_files`; `FileInfo`, `DiskUsage`; local or SSH by config.
-- `clustrix/parallelize.py` — loop splitting, the only analyser; `clustrix/loop_calls.py` — what the calls a loop makes do (tables in `clustrix/library_calls.json`), which decides whether the overlap witness runs; `clustrix/loop_workers.py` — local worker pool.
+- `clustrix/parallelize.py` — loop splitting, the only analyser; `clustrix/loop_calls.py` — what the calls a loop makes do (tables in `clustrix/library_calls.json`), which decides whether the overlap witness runs; it must fail closed (anything neither read nor listed is unresolved or unknown, and refuses the witness; no whole-package safe prefix for a package that does I/O); `clustrix/loop_workers.py` — local worker pool.
 - `clustrix/auto_stage.py` — input files; `clustrix/staging.py` — declared data packages (user guide: `docs/source/data_packages.rst`).
 
 ### Loop division (`clustrix/parallelize.py`)

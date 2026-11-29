@@ -10,7 +10,9 @@ a method of a module-level object, a dict of callables, a
 The routes are the rows of the design note in ``clustrix/AGENTS.md`` ("Loop
 division: design note"): each entry of :data:`ROUTES` names its class there
 (L, G, V, S, N, U, M, or C for what the caller set before the call, which
-the note's route table lists as open) and the review rows it stands for.
+the note's route table lists as open; E for an effect outside the process
+the call classification must see before the overlap witness re-runs an
+iteration) and the review rows it stands for.
 
 Nothing here runs a loop. :mod:`tests.property.differential` writes cases
 to files and runs them in fresh interpreters.
@@ -293,6 +295,55 @@ ROUTES: Dict[str, Tuple[str, str, str, str, str, Optional[str]]] = {
         "(W * x).sum().backward()\n    return round(float(W.grad.sum()), 6)",
         "None",
         "torch",
+    ),
+    # -- E: an effect outside the process that the call classification must
+    # see, or the overlap witness performs it a second time (a line written
+    # twice). One per fail-open hole the scan of loop_calls found. The file
+    # is in the interpreter's private working directory; observe() sorts its
+    # lines, since pieces write them concurrently.
+    "effect_through_unresolved_method": (
+        "E",
+        "scan 1",
+        "import os\nLOGFILE = os.path.abspath('{name}.log')\n"
+        "class Journal:\n    def note(self, x):\n"
+        "        with open(LOGFILE, 'a') as h:\n            h.write(f'{x}\\n')\n"
+        "        return x\n"
+        "def journal():\n    return Journal()",
+        "j = journal()\n    return j.note(x)",
+        "sorted(open(LOGFILE).read().split()) if os.path.exists(LOGFILE) else []",
+        None,
+    ),
+    "effect_in_inherited_init": (
+        "E",
+        "scan 2",
+        "import os\nLOGFILE = os.path.abspath('{name}.log')\n"
+        "class Noted:\n    def __init__(self, x):\n"
+        "        with open(LOGFILE, 'a') as h:\n            h.write(f'{x}\\n')\n"
+        "class Child(Noted):\n    pass",
+        "Child(x)\n    return x",
+        "sorted(open(LOGFILE).read().split()) if os.path.exists(LOGFILE) else []",
+        None,
+    ),
+    "effect_in_mapped_callable": (
+        "E",
+        "scan 3",
+        "import os\nLOGFILE = os.path.abspath('{name}.log')\n"
+        "def record(x):\n    with open(LOGFILE, 'a') as h:\n"
+        "        h.write(f'{x}\\n')\n    return x",
+        "return sum(map(record, [x]))",
+        "sorted(open(LOGFILE).read().split()) if os.path.exists(LOGFILE) else []",
+        None,
+    ),
+    # The whole logging package was listed safe: a FileHandler writes.
+    "effect_through_logging_handler": (
+        "E",
+        "scan 4",
+        "import logging\nimport os\nLOGFILE = os.path.abspath('{name}.log')",
+        "handler = logging.FileHandler(LOGFILE)\n"
+        "    handler.emit(logging.makeLogRecord({'msg': str(x)}))\n"
+        "    handler.close()\n    return x",
+        "sorted(open(LOGFILE).read().split()) if os.path.exists(LOGFILE) else []",
+        None,
     ),
     # -- C: what the caller set before the call ------------------------------
     "caller_set_module_attribute": (

@@ -627,9 +627,13 @@ The overlap witness
 ~~~~~~~~~~~~~~~~~~~
 
 When every call the loop makes is to your project's code (read from its
-source, through helpers, methods, ``functools.partial`` and lambdas) or to a
-library function listed as safe or stateful in
-``clustrix/library_calls.json``, each piece runs the first item of the
+source, through helpers, methods, ``functools.partial`` and lambdas; a
+class through the ``__new__``, ``__init__`` and ``__post_init__`` it
+inherits, ``self.method()`` and ``super()``) or to a library function
+listed as safe or stateful in ``clustrix/library_calls.json`` -- and every
+function such a library call is handed (``map(f, xs)``,
+``sorted(xs, key=f)``, ``df.apply(f)``) is one of those too -- each piece
+runs the first item of the
 piece after it once more, after its own items. What that extra iteration
 prints, logs or warns is thrown away, and it writes to a log of its own.
 The caller compares what it wrote with what the same iteration wrote as the
@@ -655,9 +659,16 @@ It costs one iteration per piece. It is a sample, not a proof: one
 iteration at each boundary, compared by what it wrote. A loop that calls
 anything with effects outside the process, or a function clustrix does not
 know, gets no witness (``logging.DEBUG`` says why), because the extra
-iteration would happen for real; so does one that records a process id, a
-clock, an ``id()``, the working directory, an environment variable or the
-host name, which would differ between the two runs by itself (each ssh or
+iteration would happen for real. That includes a method called on a value
+the loop makes, whose type is not known before it runs, unless its name is
+one no common type uses for anything but computing (``strip``, ``append``,
+``sum``, ``reshape``: ``pure_methods`` in the table): ``x.fit(...)`` or
+``row.get(...)`` gives no witness. Packages that read or write files are
+listed function by function (``pandas.concat`` is safe,
+``pandas.read_csv`` and a frame's ``to_*`` methods are not; a name the table
+does not list counts as unknown). The witness is skipped too for a loop
+that records a process id, a clock, an ``id()``, the working directory,
+an environment variable or the host name, which would differ between the two runs by itself (each ssh or
 slurm piece runs in its own job directory, with its own
 ``CUDA_VISIBLE_DEVICES``).
 
