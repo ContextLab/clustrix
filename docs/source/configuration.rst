@@ -115,7 +115,14 @@ another is tracked in
    *directory* being named by ``CLUSTRIX_CONFIG_DIR``, because an
    environment variable is inherited from whatever started the process and a
    repository-shipped ``.envrc``, ``Makefile`` or devcontainer definition
-   sets one for every command run inside the checkout. Neither the owner nor
+   sets one for every command run inside the checkout. (``HOME`` is
+   different: **the process environment is trusted -- whoever sets** ``HOME``
+   **chooses the configuration**, because it decides which ``~/.clustrix``
+   is read, just as whoever sets ``PATH`` or ``PYTHONPATH`` chooses what
+   runs. ``CLUSTRIX_CONFIG_DIR`` chooses where configuration is read and
+   written, and a directory it names is trusted only when that
+   ``~/.clustrix`` lists it. clustrix never sets either variable, or any
+   other, from what it reads: a ``.env`` is read, not exported.) Neither the owner nor
    the mode of the directory tells the two apart -- a clone's files are
    yours and mode 0644 like any checkout -- so the record that does is one
    the clone cannot write: ``~/.clustrix/trusted_config_dirs.json``, a JSON
@@ -131,11 +138,19 @@ another is tracked in
    and refuses ``/``, ``$HOME`` and any directory containing ``$HOME``, and
    a path with whitespace around it or any part of it or a control or
    line-separator character. A listed directory counts only while its path
-   is still that same directory and no part of the path is a symlink: a
-   directory listed inside a repository that a ``git pull`` replaces -- with
-   a symlink, or by turning a parent into one -- stops counting, with a
+   still reaches that same directory, by identity: a directory listed inside
+   a repository that a ``git pull`` replaces -- with another directory, a
+   symlink, or by turning a parent into one -- stops counting, with a
    warning saying to run the command again, and so does an entry written by
-   an older clustrix without the identity. Listing it vouches for that
+   an older clustrix without the identity. A file trusted because of the
+   directory it is in is read *from that directory*: clustrix opens the
+   directory, checks its identity again on the open descriptor, and opens
+   the file beneath it without following a symlink, so renaming the
+   directory or the file between the check and the read cannot put other
+   bytes in their place. (Where Python cannot open a file relative to a
+   directory -- Windows -- both identities are checked again after the read,
+   and the read is refused if either changed; that narrows the window to
+   the read itself rather than closing it.) Listing it vouches for that
    directory and its ``profiles/`` subdirectory only, and ``profiles/``
    (of a listed directory or of ``~/.clustrix``) only while it is a real
    directory inside it rather than a symlink: a file is trusted when the
@@ -266,6 +281,12 @@ another is tracked in
    a record said an untrusted source set. The first time clustrix opens a
    store it can read in full, it also rewrites it in its own format, keeping
    the original as ``profiles.yml.before-store-format-2.bak``.
+
+   A store is recognised by what it holds and where, not by its name: a
+   profile bundle without ``store_format: 2`` anywhere inside
+   ``~/.clustrix``, the configuration directory or a listed directory --
+   those ``.bak`` files included -- has its unrecorded profiles withheld
+   however it is read, ``load_from_file(path)`` included.
 
    **What** ``load_config(path)`` **does and does not mean.** A file named
    in a call -- ``load_config(path)``, ``ClusterConfig.load_from_file``,

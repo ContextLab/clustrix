@@ -562,13 +562,27 @@ _REMOVED_SETTINGS = (
 )
 
 
+def shown_key(key: Any) -> str:
+    """A key read from a document, as it may be printed in a message.
+
+    As written when it is a string of printable characters with something
+    besides whitespace in it; otherwise its ``repr``. A key is the
+    document's text, not clustrix's: an escape sequence in one would be
+    acted on by the terminal, and a newline would start a line that reads
+    as clustrix's own.
+    """
+    if isinstance(key, str) and key.strip() and key.isprintable():
+        return key
+    return repr(key)
+
+
 def _removed_setting_reason(name: str) -> Optional[str]:
     """Explain a setting that a removed backend used to own, or return None."""
     for key, what, issue in _REMOVED_SETTINGS:
         matches = name.startswith(key) if key.endswith("_") else name == key
         if matches:
             where = f" (see issue #{issue})" if issue else ""
-            return f"{name} configured {what}, which has been removed{where}"
+            return f"{shown_key(name)} configured {what}, which has been removed{where}"
     return None
 
 
@@ -724,12 +738,15 @@ def _validate_config_mapping(mapping: Mapping[str, Any], origin: str) -> None:
     the user wrote, and stops at the first offender.
     """
     known = ACCEPTED_SETTING_NAMES
-    unknown = sorted(set(mapping) - known)
+    unknown = sorted(set(mapping) - known, key=str)
     if unknown:
         import difflib
 
         hints = []
         for name in unknown:
+            if not isinstance(name, str):
+                hints.append(shown_key(name))
+                continue
             # A setting a removed backend owned gets a real explanation. The
             # did-you-mean path below would otherwise match "k8s_namespace"
             # against some unrelated field and send the reader after it.
@@ -738,7 +755,9 @@ def _validate_config_mapping(mapping: Mapping[str, Any], origin: str) -> None:
                 hints.append(removed)
                 continue
             close = difflib.get_close_matches(name, known, n=1, cutoff=0.6)
-            hints.append(f"{name}" + (f" (did you mean {close[0]}?)" if close else ""))
+            hints.append(
+                shown_key(name) + (f" (did you mean {close[0]}?)" if close else "")
+            )
         raise ValueError(f"{origin} contains unknown setting(s): {'; '.join(hints)}")
 
     # Named by the file, so the refusal names the file: a bare message
@@ -1907,13 +1926,13 @@ def configure(**kwargs) -> None:
                 # round-tripping a config actually means. Refusing without saying
                 # so sends them looking for a setting that does not exist.
                 raise ValueError(
-                    f"Unknown configuration parameter: {key} -- this is an "
+                    f"Unknown configuration parameter: {shown_key(key)} -- this is an "
                     f"internal attribute, not a setting, so this call is "
                     f"probably configure(**config.__dict__). Pass "
                     f"configure(**dataclasses.asdict(config)) instead: asdict() "
                     f"yields the declared fields and nothing else."
                 )
-            raise ValueError(f"Unknown configuration parameter: {key}")
+            raise ValueError(f"Unknown configuration parameter: {shown_key(key)}")
 
         if "ssh_port" in kwargs:
             # The deprecated spelling of ``cluster_port``. Naming it here is
@@ -2528,17 +2547,42 @@ def stricter_source(first: str, second: str) -> str:
 
 
 @dataclass(frozen=True)
+class Anchor:
+    """The trusted directory a file's location is judged by, by identity.
+
+    ``root`` is ``~/.clustrix`` or a directory ``~/.clustrix`` lists;
+    ``dev``/``ino`` the identity it must still have when the file is read --
+    for a listed directory the identity that was listed, for ``~/.clustrix``
+    the one it had when judged. ``subdirectory`` is ``"profiles"`` when the
+    file is in the root's ``profiles/``, else ``None``.
+    """
+
+    root: str
+    dev: int
+    ino: int
+    subdirectory: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class Origin:
     """Where configuration bytes come from, decided once by :func:`classify`.
 
     ``location`` is what the caller handed over, for messages; ``path`` the
     file it resolves to (``None`` for a URL), which is the one path checked,
     read, hashed and opened; ``source`` a ``CONFIG_SOURCE_*`` value.
+    ``anchor``: the trusted directory holding ``path`` when it is one
+    (:func:`read_settings` then reads the file beneath that directory, by
+    identity). ``in_config_dir``: ``path`` is inside ``~/.clustrix``, the
+    configuration directory or a listed one, where a profile store that
+    predates :data:`STORE_FORMAT_KEY` needs records or adoption under any
+    name.
     """
 
     location: str
     path: Optional[Path]
     source: str
+    anchor: Optional[Anchor] = None
+    in_config_dir: bool = False
 
     @property
     def trusted(self) -> bool:
@@ -2576,7 +2620,9 @@ def _inside(path: Path, root: Path) -> bool:
     return real == real_root or real_root in real.parents
 
 
-def _untrusted_by_location(path: Path, found: bool, search: bool) -> Optional[str]:
+def _untrusted_by_location(
+    path: Path, found: bool, search: bool, parent_trusted: Optional[bool] = None
+) -> Optional[str]:
     """The untrusted source ``path``'s location gives it, or ``None``.
 
     ``path`` is one spelling of the location; :func:`classify` asks about
@@ -2595,6 +2641,8 @@ def _untrusted_by_location(path: Path, found: bool, search: bool) -> Optional[st
       keeps the first rule's ``working-directory``.
 
     A comparison that raises is ``redirected-config-dir``, the strictest.
+    ``parent_trusted``, when given, is the caller's answer for whether
+    ``path``'s directory is trusted, judged once (see :func:`classify`).
     """
     source: Optional[str] = None
 
@@ -2603,7 +2651,8 @@ def _untrusted_by_location(path: Path, found: bool, search: bool) -> Optional[st
         source = more if source is None else stricter_source(source, more)
 
     try:
-        parent_trusted = trusted_config_directory(path.parent)
+        if parent_trusted is None:
+            parent_trusted = trusted_config_directory(path.parent)
         try:
             cwd: Optional[Path] = Path.cwd()
         except OSError:
@@ -2673,24 +2722,48 @@ def classify(
         path = expanded.resolve()
     except (OSError, RuntimeError, TypeError, ValueError):
         return Origin(shown, None, CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    # The resolved path's directory is judged once, and that answer is both
+    # what trusts it and what the read is pinned to: judged twice, the two
+    # could see different directories under the same name.
+    try:
+        anchor = trusted_directory_anchor(path.parent)
+    except (OSError, ValueError):
+        anchor = None
     answers = [
         answer
         for answer in (
             _untrusted_by_location(spelled, found, search),
-            _untrusted_by_location(path, found, search),
+            _untrusted_by_location(path, found, search, anchor is not None),
         )
         if answer is not None
     ]
+    in_config_dir = _in_a_config_dir(path)
     if answers:
         strictest = answers[0]
         for answer in answers[1:]:
             strictest = stricter_source(strictest, answer)
-        return Origin(shown, path, strictest)
+        return Origin(shown, path, strictest, anchor, in_config_dir)
     return Origin(
         shown,
         path,
         CONFIG_SOURCE_USER_CONFIG_DIR if found else CONFIG_SOURCE_EXPLICIT_FILE,
+        anchor,
+        in_config_dir,
     )
+
+
+def _in_a_config_dir(path: Path) -> bool:
+    """Whether ``path`` is inside ``~/.clustrix``, :func:`get_config_dir` or
+    a listed directory, by identity; yes when that cannot be told."""
+    try:
+        roots = [Path(root) for root, _, _ in _trusted_roots()]
+        try:
+            roots.append(get_config_dir())
+        except RuntimeError:
+            pass
+        return any(_inside(path, root) for root in roots)
+    except (OSError, ValueError):
+        return True
 
 
 #: The keys a profile bundle or store holds besides ``profiles``. The
@@ -3170,7 +3243,10 @@ def _canonical(document: Any, origin: Origin, *, dotenv: bool, report: bool) -> 
             else {}
         )
         current = document.get(STORE_FORMAT_KEY) == STORE_FORMAT
-        record_required = origin.source == CONFIG_SOURCE_USER_CONFIG_DIR and not current
+        # By content and location, not by the source's label: a store that
+        # predates the format, anywhere in a configuration directory and
+        # under any name -- its backups included -- is still that store.
+        record_required = origin.in_config_dir and not current
         built: List[Tuple[Any, Any]] = []
         held_back: List[Tuple[str, Dict[str, Any]]] = []
         for name, value in profiles.items():
@@ -3371,10 +3447,16 @@ def read_settings(
     else:
         if origin.path is None or not origin.path.exists():
             raise FileNotFoundError(f"Configuration file not found: {location}")
-        # Opened, not ``read_bytes``: a FIFO named like a configuration file
-        # is read as its writer supplies it.
-        with open(origin.path, "rb") as handle:
-            body = handle.read()
+        if origin.anchor is not None:
+            # Its trust rests on the directory it was judged in: read it
+            # from that directory, by identity, not from whatever the path
+            # names by now.
+            body = _read_anchored(origin.anchor, origin.path, origin.location)
+        else:
+            # Opened, not ``read_bytes``: a FIFO named like a configuration
+            # file is read as its writer supplies it.
+            with open(origin.path, "rb") as handle:
+                body = handle.read()
         name = origin.path.name
     if sha256 is not None:
         check_sha256(body, sha256, origin.location)
@@ -3416,6 +3498,97 @@ def read_settings(
     if type_found:
         suffix = f" (expected a mapping of settings, found {type_found})"
     raise ValueError(f"{origin.location} holds {problem}{suffix}")
+
+
+def _changed_while_read(location: str) -> ValueError:
+    return ValueError(
+        f"{location} was not read: the directory it was judged in was "
+        "replaced while it was being opened or read. Nothing from it was used."
+    )
+
+
+def _same_identity(st: os.stat_result, dev: int, ino: int) -> bool:
+    return (st.st_dev, st.st_ino) == (dev, ino)
+
+
+def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
+    """``path``'s bytes, read beneath ``anchor``'s directory.
+
+    Where ``os.open`` takes ``dir_fd``: the root is opened and its identity
+    compared with the anchor's, ``profiles/`` (when that is where the file
+    is) opened beneath it without following a symlink, and the file opened
+    beneath that without following one -- so the bytes are those of a file
+    in the directory that was judged, whatever is renamed meanwhile.
+    Elsewhere :func:`_read_then_recheck`. Raises ``ValueError`` when the
+    directory is no longer the one judged, ``OSError`` as ``open`` does.
+    """
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
+        return _read_then_recheck(anchor, path, location)
+    directory = os.open(anchor.root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if not _same_identity(os.fstat(directory), anchor.dev, anchor.ino):
+            raise _changed_while_read(location)
+        if anchor.subdirectory is not None:
+            inner = os.open(
+                anchor.subdirectory,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=directory,
+            )
+            os.close(directory)
+            directory = inner
+        # A FIFO named like a configuration file is read as its writer
+        # supplies it.
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+    finally:
+        os.close(directory)
+    return _read_descriptor(descriptor)
+
+
+def _read_descriptor(descriptor: int) -> bytes:
+    """Everything ``descriptor`` holds, read to the end; it is closed."""
+    chunks: List[bytes] = []
+    try:
+        while True:
+            chunk = os.read(descriptor, 1 << 16)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+
+
+def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
+    """Where ``os.open`` takes no ``dir_fd`` (Windows): ``path`` read by
+    name, then refused unless, after the read, the file at ``path`` is still
+    the one read and the anchor's directory still has its identity. This
+    narrows the window to the read itself; it does not close it as
+    :func:`_read_anchored` does."""
+    shown = location or str(path)
+    directory = Path(anchor.root)
+    if anchor.subdirectory is not None:
+        directory = directory / anchor.subdirectory
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(descriptor)
+    except OSError:
+        os.close(descriptor)
+        raise
+    body = _read_descriptor(descriptor)
+    try:
+        now = os.lstat(path)
+        root = os.stat(anchor.root)
+        here = os.lstat(directory)
+        held = os.lstat(directory / path.name)
+    except OSError:
+        raise _changed_while_read(shown) from None
+    if not (
+        _same_identity(now, opened.st_dev, opened.st_ino)
+        and _same_identity(held, opened.st_dev, opened.st_ino)
+        and _same_identity(root, anchor.dev, anchor.ino)
+        and stat.S_ISDIR(here.st_mode)
+    ):
+        raise _changed_while_read(shown)
+    return body
 
 
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:
@@ -3528,27 +3701,26 @@ def _ignore_listed_entry(path: str, why: str) -> None:
     )
 
 
-def _has_no_symlink_component(path: str) -> bool:
-    """``path`` is its own resolved path -- allowing for a different case on
-    a case-insensitive filesystem, where both name the same directory."""
-    real = os.path.realpath(path)
-    if real == path:
-        return True
-    return real.casefold() == path.casefold() and os.path.samefile(real, path)
-
-
 def trusted_config_dirs() -> List[str]:
     """The directories ``~/.clustrix`` lists as trusted and that still are.
 
     Each entry records the directory's real path and its ``st_dev`` /
     ``st_ino``. It counts only while that path ``lstat()``s as a directory
-    with the same identity and no part of it is a symlink: a directory
-    listed inside a repository can be replaced by a ``git pull`` -- with a
-    symlink, or a parent turned into one -- and the replacement is not what
-    the user listed. Such an entry, and one in the older format without an
-    identity, is ignored with a warning saying how to list it again.
-    Anything else that is not an absolute path is ignored silently.
+    with the same identity: a directory listed inside a repository can be
+    replaced by a ``git pull`` -- with another directory, a symlink, or a
+    parent turned into one -- and the replacement is not what the user
+    listed. (Identity decides it: a path that still reaches the listed
+    directory, however it is spelled, reaches what was listed.) Such an
+    entry, and one in the older format without an identity, is ignored with
+    a warning saying how to list it again. Anything else that is not an
+    absolute path is ignored silently. :func:`read_settings` checks the
+    identity again on the descriptor it reads through.
     """
+    return [path for path, _, _ in _trusted_config_dir_entries()]
+
+
+def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
+    """:func:`trusted_config_dirs`, each with the identity that was listed."""
     valid = []
     for entry in _listed_entries():
         path = _entry_path(entry)
@@ -3564,11 +3736,7 @@ def trusted_config_dirs() -> List[str]:
             continue
         try:
             st = os.lstat(path)
-            same = (
-                stat.S_ISDIR(st.st_mode)
-                and (st.st_dev, st.st_ino) == (dev, ino)
-                and _has_no_symlink_component(path)
-            )
+            same = stat.S_ISDIR(st.st_mode) and _same_identity(st, dev, ino)
         except OSError:
             same = False
         if not same:
@@ -3578,7 +3746,7 @@ def trusted_config_dirs() -> List[str]:
                 "replaced, removed, or a part of it is now a symlink)",
             )
             continue
-        valid.append(path)
+        valid.append((path, dev, ino))
     return valid
 
 
@@ -3624,18 +3792,34 @@ def trusted_config_directory(path: Any) -> bool:
     vouches for the configuration clustrix keeps there, not for everything
     beneath it.
     """
+    return trusted_directory_anchor(path) is not None
+
+
+def _trusted_roots() -> List[Tuple[str, int, int]]:
+    """``~/.clustrix`` (with its identity now, or ``-1, -1`` when it does
+    not exist) and each listed directory (with the identity listed)."""
     try:
-        roots: List[Any] = [default_config_dir()]
+        default = default_config_dir()
     except (OSError, RuntimeError, KeyError):
-        roots = []
-    roots += trusted_config_dirs()
-    for root in roots:
+        return _trusted_config_dir_entries()
+    try:
+        st = os.stat(default)
+        identity = (st.st_dev, st.st_ino)
+    except OSError:
+        identity = (-1, -1)
+    return [(str(default), *identity), *_trusted_config_dir_entries()]
+
+
+def trusted_directory_anchor(path: Any) -> Optional[Anchor]:
+    """The :class:`Anchor` that makes the directory ``path`` trusted
+    (:func:`trusted_config_directory`), or ``None``."""
+    for root, dev, ino in _trusted_roots():
         if _same_directory(path, root):
-            return True
+            return Anchor(root, dev, ino)
         profiles = _real_profiles_directory(root)
         if profiles is not None and _same_directory(path, profiles):
-            return True
-    return False
+            return Anchor(root, dev, ino, profiles.name)
+    return None
 
 
 def _unlistable_characters(text: str) -> bool:

@@ -29,6 +29,7 @@ from .config import (
     get_config_dir,
     read_settings,
     display_url,
+    shown_key,
     store_document,
     strip_secret_fields,
     without_defaults,
@@ -322,7 +323,7 @@ def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
         if unusable:
             raise ValueError(
                 f"{path} holds profiles that cannot be read "
-                f"({', '.join(unusable)}); fix or remove them, then run "
+                f"({', '.join(shown_key(n) for n in unusable)}); fix or remove them, then run "
                 f"{ADOPT_COMMAND} again"
             )
         active = (settings.records or {}).get("active_profile")
@@ -495,7 +496,9 @@ class ProfileManager:
             # The readable profiles are loaded; the others exist only in the
             # file, so the file is still not safe to write over.
             self._store_holds_unread_data = True
-            details = "; ".join(f"{name}: {why}" for name, why in problems.items())
+            details = "; ".join(
+                f"{shown_key(name)}: {why}" for name, why in problems.items()
+            )
             warnings.warn(
                 f"{len(problems)} saved profile(s) in {self.store_path} could "
                 f"not be read and were skipped ({details}). The file has not "
@@ -509,7 +512,8 @@ class ProfileManager:
     @staticmethod
     def _warn_withheld(names: List[str], path: Path, option: str) -> None:
         warnings.warn(
-            f"{len(names)} profile(s) in {path} ({', '.join(names)}) were "
+            f"{len(names)} profile(s) in {path} "
+            f"({', '.join(shown_key(n) for n in names)}) were "
             f"saved by an earlier development version of clustrix with no "
             f"record of where they came from, so they are not loaded: nothing "
             f"says who put them there. They stay in the file. If you "
@@ -973,7 +977,7 @@ class ProfileManager:
             raise ValueError(
                 f"{where} holds only profiles saved by an earlier development "
                 f"version of clustrix with no record of where they came from "
-                f"({', '.join(withheld)}), so none was loaded. If you "
+                f"({', '.join(shown_key(n) for n in withheld)}), so none was loaded. If you "
                 f"recognise every one, run: {adopt}"
             )
         self._adopt(loaded, active)

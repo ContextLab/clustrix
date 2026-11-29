@@ -212,6 +212,37 @@ def _open_violation(rel, call, what, index=1):
     return f"{rel}:{call.lineno}: {what} with mode {described}"
 
 
+#: The ``os`` flags that only read: an ``os.open`` whose flags are these
+#: alone, joined by ``|``, opens an existing file and cannot create one.
+READ_ONLY_OS_FLAGS = frozenset({"O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC"})
+
+
+def _read_only_os_flags(flags):
+    """Whether ``flags`` is spelled entirely from :data:`READ_ONLY_OS_FLAGS`:
+    ``os.O_X`` or ``getattr(os, "O_X", 0)``, joined by ``|``. Anything else
+    -- a variable, a call, another flag -- could hide ``O_CREAT``."""
+    if isinstance(flags, ast.BinOp) and isinstance(flags.op, ast.BitOr):
+        return _read_only_os_flags(flags.left) and _read_only_os_flags(flags.right)
+    if (
+        isinstance(flags, ast.Attribute)
+        and isinstance(flags.value, ast.Name)
+        and flags.value.id == "os"
+    ):
+        return flags.attr in READ_ONLY_OS_FLAGS
+    return (
+        isinstance(flags, ast.Call)
+        and isinstance(flags.func, ast.Name)
+        and flags.func.id == "getattr"
+        and len(flags.args) == 3
+        and not flags.keywords
+        and isinstance(flags.args[0], ast.Name)
+        and flags.args[0].id == "os"
+        and _literal(flags.args[1]) in READ_ONLY_OS_FLAGS
+        and isinstance(flags.args[2], ast.Constant)
+        and flags.args[2].value == 0
+    )
+
+
 def _mkdir_violation(rel, call, what):
     mode = _argument(call, 1 if _callee_name(call) == "makedirs" else 0, "mode")
     if mode is None:
@@ -264,8 +295,14 @@ def _file_creations(rel, text):  # noqa: C901 - one branch per creator family
 
         if owner and name in MODULE_CREATORS[owner]:
             if name == "open":
+                flags = _argument(node, 1, "flags")
+                if owner == "os" and flags is not None and _read_only_os_flags(flags):
+                    # Reading an existing file, spelled so that it visibly
+                    # cannot create one (a trusted configuration file read
+                    # beneath its directory's descriptor).
+                    continue
                 hit = _open_violation(rel, node, f"calls {owner}.open()")
-                # os.open() takes flags, not a mode string: always a hit.
+                # os.open() takes flags, not a mode string: otherwise a hit.
                 hits.append(hit or f"{rel}:{node.lineno}: calls {owner}.open()")
             else:
                 hits.append(f"{rel}:{node.lineno}: calls {owner}.{name}()")
@@ -766,6 +803,30 @@ BYPASSES = {
         "    os.write(fd, secret.encode())\n"
         "    os.close(fd)\n"
     ),
+    "os_open_read_flag_beside_create": (
+        "import os\n"
+        "\n"
+        "\n"
+        "def save(path, secret):\n"
+        "    fd = os.open(str(path), os.O_RDONLY | os.O_CREAT)\n"
+        "    os.close(fd)\n"
+    ),
+    "os_open_read_flag_beside_a_variable": (
+        "import os\n"
+        "\n"
+        "\n"
+        "def save(path, secret, more):\n"
+        "    fd = os.open(str(path), os.O_RDONLY | more)\n"
+        "    os.close(fd)\n"
+    ),
+    "os_open_getattr_create": (
+        "import os\n"
+        "\n"
+        "\n"
+        "def save(path, secret):\n"
+        '    fd = os.open(str(path), getattr(os, "O_CREAT", 0))\n'
+        "    os.close(fd)\n"
+    ),
     "wide_directory": (
         "def prepare(directory):\n" "    directory.mkdir(mode=0o755, exist_ok=True)\n"
     ),
@@ -903,6 +964,17 @@ INNOCENT = {
         "        return handle.read()\n"
     ),
     "read_text": ("def read(path):\n" '    return path.read_text(encoding="utf-8")\n'),
+    # config.read_settings reads a trusted file beneath its directory.
+    "os_open_read_only": (
+        "import os\n"
+        "\n"
+        "\n"
+        "def read(directory, name):\n"
+        "    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)\n"
+        "    return os.open(\n"
+        '        name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd\n'
+        "    )\n"
+    ),
     # The atomic write: the scratch file was created by the helper, and
     # replace() moves that inode rather than creating a new one.
     "atomic_replace": (

@@ -872,6 +872,25 @@ The test suite and CI:
 
 ### Security
 
+- **A trusted configuration file is read from the directory it was judged
+  in.** Trust was decided from the path, and the file then opened by the
+  path again; renaming a listed directory (or the file, for a symlink)
+  between the two gave 280 of 3000 racing reads the replacement's host,
+  trusted. `config.read_settings` now opens the trusted directory, compares
+  its identity with the one listed, and opens the file beneath that
+  descriptor with `O_NOFOLLOW`; where `os.open` takes no `dir_fd` it checks
+  both identities again after the read and refuses on a change.
+- **A backup of an old profile store is withheld like the store.** Whether
+  a profile store needs records or `clustrix adopt-profiles` was decided by
+  the source's label, so naming `profiles.yml.before-store-format-2.bak` to
+  `load_from_file` loaded what the store itself withheld. It is decided by
+  content and location now: a bundle without `store_format: 2` anywhere in
+  `~/.clustrix`, the configuration directory or a listed one.
+- **Names read from a file are shown escaped.** An unknown setting's name
+  (and a profile name in a warning) was printed as written, so an escape
+  sequence or a newline in it reached the terminal. `config.shown_key`
+  prints such a name as its `repr`.
+
 - **Remote-to-local code execution via `error.pkl`.** Results were
   HMAC-verified before deserialization; error payloads were not. A hostile or
   compromised cluster only had to make the job fail and write its own

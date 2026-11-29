@@ -56,6 +56,7 @@ from .config import (
     display_url,
     get_config,
     get_config_dir,
+    shown_key,
     split_config_kwargs,
     split_plain_environment_variable,
 )
@@ -1663,7 +1664,10 @@ class ModernClustrixWidget:
             for overlap in self._environment_overlap_notes():
                 print(overlap)
             if unrecognised:
-                print("Ignored, not a clustrix setting: " + ", ".join(unrecognised))
+                print(
+                    "Ignored, not a clustrix setting: "
+                    + ", ".join(shown_key(name) for name in unrecognised)
+                )
             self.set_status("ok", "applied")
         return True
 

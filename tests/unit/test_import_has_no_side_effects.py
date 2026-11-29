@@ -75,16 +75,26 @@ _PROBE = textwrap.dedent(r"""
     HOME = os.environ["HOME"]
     CWD = os.getcwd()
     opened = []
+    # A trusted configuration file is opened relative to its directory's
+    # descriptor (``dir_fd``), and the audit event carries only the name:
+    # it is joined to the directory under $HOME or the cwd opened just
+    # before it, so such a read is recorded like any other.
+    directory = [None]
 
     def _hook(event, args):
         if event != "open":
             return
         try:
             path = str(args[0])
+            flags = int(args[2]) if len(args) > 2 and args[2] is not None else 0
         except Exception:
             return
+        if not os.path.isabs(path) and directory[0] is not None:
+            path = os.path.join(directory[0], path)
         if path.startswith(HOME) or path.startswith(CWD):
             opened.append(path)
+            if flags & getattr(os, "O_DIRECTORY", 0):
+                directory[0] = path
 
     sys.addaudithook(_hook)
 

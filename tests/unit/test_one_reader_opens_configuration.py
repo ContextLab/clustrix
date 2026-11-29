@@ -56,6 +56,10 @@ INVENTORY = {
     ("config.py", "read_settings"): CONFIGURATION,
     ("config.py", "_parse_document"): CONFIGURATION,
     ("config.py", "_Fetch._fetch"): CONFIGURATION,
+    # read_settings' bytes, opened beneath the trusted directory they were
+    # judged in (dir_fd), or re-checked after the read where there is none.
+    ("config.py", "_read_anchored"): CONFIGURATION,
+    ("config.py", "_read_then_recheck"): CONFIGURATION,
     (
         "config.py",
         "_listed_entries",
@@ -155,6 +159,19 @@ def test_only_read_settings_reaches_the_configuration_parser_and_fetcher():
         ("config.py", "read_settings"),
         ("config.py", "_parse_document"),
         ("config.py", "_Fetch._fetch"),
+        ("config.py", "_read_anchored"),
+        ("config.py", "_read_then_recheck"),
+    }
+    # The anchored reads are read_settings' own: nothing else reaches them.
+    assert set(_functions_calling({"_read_anchored"})) == {
+        ("config.py", "read_settings")
+    }
+    assert set(_functions_calling({"_read_then_recheck"})) == {
+        ("config.py", "_read_anchored")
+    }
+    assert set(_functions_calling({"_read_descriptor"})) == {
+        ("config.py", "_read_anchored"),
+        ("config.py", "_read_then_recheck"),
     }
 
 

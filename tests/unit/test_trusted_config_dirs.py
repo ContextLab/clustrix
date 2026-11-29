@@ -731,8 +731,22 @@ def test_every_entry_point_gives_a_file_the_same_source_or_a_stricter_one(
             other["the search"] = _stamped(config_module.get_config())
 
         real.write_text(EVIL_BUNDLE)
-        manager.load_from_file(given)
-        named["ProfileManager.load_from_file"] = _stamped(manager.load_profile("lab"))
+        named_origin = config_module.classify(given, found=False)
+        if named_origin.trusted and named_origin.in_config_dir:
+            # A bundle that predates store_format inside a configuration
+            # directory is withheld pending adoption under any name, a named
+            # load included: stricter, which is allowed -- and every
+            # profile in it is withheld, so the load is refused. (From an
+            # untrusted origin nothing is withheld: its restricted settings
+            # are dropped instead.)
+            with pytest.raises(ValueError, match="clustrix adopt-profiles"):
+                manager.load_from_file(given)
+            other["ProfileManager.load_from_file"] = DROPPED_ALL
+        else:
+            manager.load_from_file(given)
+            named["ProfileManager.load_from_file"] = _stamped(
+                manager.load_profile("lab")
+            )
         # The widget anchors a bare name to the configuration directory.
         widget.widgets["config_filename"].value = str(real)
         widget._on_load_config(None)

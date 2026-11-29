@@ -296,7 +296,12 @@ def adopt_profiles_command(store):
         click.echo(f"Error: {e}", err=True)
         raise SystemExit(1)
     if adopted:
-        click.echo(f"Adopted {len(adopted)} profile(s): {', '.join(adopted)}")
+        from .config import shown_key
+
+        click.echo(
+            f"Adopted {len(adopted)} profile(s): "
+            + ", ".join(shown_key(name) for name in adopted)
+        )
     else:
         click.echo("Nothing to adopt: no profile in the store is withheld.")
 
