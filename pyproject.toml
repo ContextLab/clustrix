@@ -243,6 +243,9 @@ filterwarnings = [
 ]
 
 [tool.coverage.run]
+# Branch coverage (#101): a line whose condition only ever went one way is
+# counted as half-tested, not as covered.
+branch = true
 source = ["clustrix"]
 omit = [
     "*/tests/*",
@@ -255,10 +258,12 @@ omit = [
 ]
 
 [tool.coverage.report]
-# A floor, not a target. Measured coverage on the current tree is 68%
-# (7180 statements, 2311 missing); this sits two points under it so an
-# ordinary version-to-version difference across the 3.10/3.11/3.12 matrix
-# cannot turn a green run red, while a real regression still does.
+# A floor, not a target. Set when coverage measured 68% (7180 statements,
+# 2311 missing), two points under it so an ordinary version-to-version
+# difference across the 3.10/3.11/3.12 matrix cannot turn a green run red,
+# while a real regression still does. With branch coverage on (#101) the
+# same selection measured 77.9% on 2026-11-29 (macOS, Python 3.12; 9759
+# statements, 1941 missing, 3572 branches, 504 partial).
 #
 # It is deliberately NOT 90. The previous `fail_under = 90` was set against
 # a coverage number nobody could reproduce, so it was removed -- and then
