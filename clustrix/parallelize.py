@@ -1562,6 +1562,11 @@ def {_P}lazy({_P}items, {_P}env, {_P}read):
         if id(obj) in seen:
             continue
         seen.add(id(obj))
+        if isinstance(obj, type):
+            # From Python 3.12 the itertools classes are heap types, so an
+            # iterator's class is among its referents -- and a class has a
+            # ``__next__`` attribute without being an iterator itself.
+            continue
         if type(obj) is tuple:
             stack.extend(obj)
         elif hasattr(obj, "__next__"):

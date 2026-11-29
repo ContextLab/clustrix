@@ -11,6 +11,7 @@ are *not* independent must be refused, with a reason that names the line.
 """
 
 import copy
+import itertools
 import math
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
@@ -2169,3 +2170,52 @@ def test_the_error_a_postponed_write_would_have_raised_first_is_the_one_raised()
 
     with pytest.raises(ValueError):
         parallelize.run(plan, removes_then_fails_later, (12,), {}, in_process, 3)
+
+
+def _over(make):
+    def loops_over(a, b):
+        out = []
+        for item in make(a, b):
+            out.append(item)
+        return out
+
+    return loops_over
+
+
+_WALKERS = {
+    "zip": lambda a, b: zip(a, b),
+    "enumerate": lambda a, b: enumerate(a),
+    "reversed": lambda a, b: reversed(a),
+    "itertools.chain": lambda a, b: itertools.chain(a, b),
+    "itertools.islice": lambda a, b: itertools.islice(a, 1, None),
+    "itertools.product": lambda a, b: itertools.product(a, b),
+    "itertools.permutations": lambda a, b: itertools.permutations(a, 2),
+    "itertools.combinations": lambda a, b: itertools.combinations(a, 2),
+    "itertools.zip_longest": lambda a, b: itertools.zip_longest(a, b + [9]),
+}
+
+
+@pytest.mark.parametrize("walker", sorted(_WALKERS))
+def test_every_iterator_that_only_walks_containers_is_divided(walker):
+    """On Python 3.12 the itertools classes are heap types, so the class is
+    among an iterator's referents; it has ``__next__`` and was taken for an
+    unknown iterator ("it runs over a type"), so none of these was divided
+    there although the docs say they are."""
+    func = _over(_WALKERS[walker])
+    a, b = [1, 2, 3, 4], [5, 6, 7, 8]
+    expected = func(a, b)
+
+    how, result = outcome_of(func, a, b)
+
+    assert (how, result) == ("split", expected), result
+
+
+def test_an_itertools_walker_over_a_generator_still_runs_in_order():
+    def produce(a):
+        yield from a
+
+    func = _over(lambda a, b: itertools.chain(produce(a), b))
+    how, result = outcome_of(func, [1, 2], [3])
+
+    assert how == "fallback"
+    assert result == [1, 2, 3]
