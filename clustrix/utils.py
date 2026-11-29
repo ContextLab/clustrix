@@ -2292,10 +2292,27 @@ def process_tree_kill_command(pid: int) -> str:
     leaves first is no better -- the shell would move on to its next command
     before its own turn came.
     """
+    return f"{_process_tree_signal(pid)} 2>/dev/null; true"
+
+
+def process_tree_cancel_command(pid: int) -> str:
+    """:func:`process_tree_kill_command` that reports whether it worked.
+
+    Prints ``killed`` only when ``kill`` signalled the tree or ``pid`` is
+    no longer alive afterwards, and ``unsignalled`` otherwise.
+    """
+    return (
+        f"if {_process_tree_signal(pid)} 2>/dev/null || "
+        f"! kill -0 {int(pid)} 2>/dev/null; then echo killed; "
+        "else echo unsignalled; fi"
+    )
+
+
+def _process_tree_signal(pid: int) -> str:
     return (
         '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
         '_clustrix_tree "$_c"; done; }; '
-        f"kill -TERM -- $(_clustrix_tree {int(pid)}) 2>/dev/null; true"
+        f"kill -TERM -- $(_clustrix_tree {int(pid)})"
     )
 
 

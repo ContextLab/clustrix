@@ -29,7 +29,7 @@ from .utils import (
     build_directories,
     job_wants_cpu_torch,
     create_job_script,
-    process_tree_kill_command,
+    process_tree_cancel_command,
     refuse_uninstallable_imports,
     serializer_requirements,
     setup_two_venv_environment,
@@ -388,22 +388,35 @@ class SchedulerManager:
             # directory, and a pid whose working directory is anything else
             # is a recycled one and not killed. Without /proc that cannot be
             # checked, so nothing is killed: a recycled pid may be anyone's.
-            remote_dir = shlex.quote(self.active_jobs[job_id]["remote_dir"])
+            directory = self.active_jobs[job_id]["remote_dir"]
+            remote_dir = shlex.quote(directory)
             pid = int(pid)
             stdout, _ = self.connection_manager.execute_remote_command(
                 "if [ ! -d /proc/self ]; then echo noproc; "
                 f"elif [ ! -d /proc/{pid} ]; then echo gone; "
                 f'elif [ "$(readlink /proc/{pid}/cwd)" = {remote_dir} ]; then '
-                f"{process_tree_kill_command(pid)}; echo killed; "
-                "else echo recycled; fi"
+                f"{process_tree_cancel_command(pid)}; "
+                "else echo recycled; fi",
+                check=True,
             )
-            if stdout.strip() == "noproc":
-                raise RuntimeError(
-                    f"Not cancelled: {self.config.cluster_host} has no /proc, so "
+            lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+            outcome = lines[-1] if lines else ""
+            # Only an outcome that says the job is stopped counts; the job
+            # stays this executor's otherwise.
+            if outcome not in ("killed", "gone"):
+                why = {
+                    "noproc": f"{self.config.cluster_host} has no /proc, so "
                     f"clustrix cannot check that process {pid} is still job "
                     f"{job_id} and not a recycled pid belonging to something "
-                    "else. Stop it yourself if it is: its directory is "
-                    f"{self.active_jobs[job_id]['remote_dir']}."
+                    "else",
+                    "recycled": f"process {pid} is no longer job {job_id} -- its "
+                    "working directory is elsewhere, so the pid was reused -- "
+                    "and it was left alone",
+                    "unsignalled": f"process {pid} could not be signalled",
+                }.get(outcome, f"the host answered {outcome!r}")
+                raise RuntimeError(
+                    f"Not cancelled: {why}. Stop it yourself if it is still "
+                    f"running: its directory is {directory}."
                 )
 
         if job_id in self.active_jobs:

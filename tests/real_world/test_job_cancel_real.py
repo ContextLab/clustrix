@@ -365,3 +365,53 @@ def test_a_failing_piece_cancels_the_loop_s_other_jobs(error_name, host_facts):
         if mine:
             _remote("scancel " + " ".join(mine))
         _remote(f"rm -rf ~/{work}")
+
+
+def test_ssh_cancel_says_done_only_when_the_job_is_stopped(host_facts):
+    """Each outcome of the ssh cancel command, on a host with ``/proc``.
+
+    Before, any output -- a recycled pid left alone, nothing at all -- was
+    taken as cancelled and the job dropped from the executor. Now only
+    ``killed`` (signalled, confirmed) and ``gone`` return; anything else
+    raises and the job stays this executor's.
+    """
+    from clustrix.executor_core import ClusterExecutor
+    from clustrix.config import ClusterConfig
+
+    work = f"clustrix-cancelchk-{uuid.uuid4().hex[:10]}"
+    job_dir = f"{work}/job_1_0123abcd"
+    _remote(f"mkdir -p ~/{job_dir}")
+    started = _remote(
+        f"cd ~/{job_dir} && (nohup sleep 300 >/dev/null 2>&1 & echo $!); "
+        "cd /tmp && (nohup sleep 300 >/dev/null 2>&1 & echo $!)"
+    ).stdout.split()
+    in_job, elsewhere = (int(p) for p in started)
+    home = _remote("echo $HOME").stdout.strip()
+    try:
+        with ClusterExecutor(ClusterConfig(**_target("ssh", work))) as executor:
+            manager = executor.scheduler_manager
+            executor.connect()
+
+            def track(job_id, pid):
+                manager.active_jobs[job_id] = {
+                    "remote_dir": f"{home}/{job_dir}",
+                    "pid": pid,
+                }
+
+            track("ssh_1_0123abcd", elsewhere)
+            with pytest.raises(RuntimeError, match="pid was reused") as refused:
+                manager.cancel_job("ssh_1_0123abcd")
+            print(refused.value)
+            assert "ssh_1_0123abcd" in manager.active_jobs
+            assert _still_there("ssh", {"pid": elsewhere}), "a recycled pid was killed"
+
+            track("ssh_2_0123abcd", in_job)
+            manager.cancel_job("ssh_2_0123abcd")
+            assert "ssh_2_0123abcd" not in manager.active_jobs
+            assert _gone_soon("ssh", {"pid": in_job})
+
+            track("ssh_3_0123abcd", 4194000)  # above any pid in use
+            manager.cancel_job("ssh_3_0123abcd")
+            assert "ssh_3_0123abcd" not in manager.active_jobs
+    finally:
+        _remote(f"kill {in_job} {elsewhere} 2>/dev/null; rm -rf ~/{work}; true")

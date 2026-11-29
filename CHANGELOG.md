@@ -217,7 +217,9 @@ Remote jobs:
 - **Resuming an ssh, slurm or HuggingFace job whose result was never
   delivered** (#183). Each single-job call has a call key (`clustrix.job_records`:
   SHA-256 over the function, arguments, staged inputs, files named in the
-  new `@cluster(inputs=[...])`, target, resources and environment) and a
+  new `@cluster(inputs=[...])`, the project modules it reaches, target,
+  the resources that can change a result, the environment and the job's
+  settings; `docs/source/resuming_jobs.rst` lists exactly what) and a
   0600 job record in `~/.clustrix/jobs/<key>.json`, written before
   submission. A later identical call takes the job back -- a finished one's
   result is downloaded and HMAC-verified with the recorded key, a running

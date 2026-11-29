@@ -107,6 +107,8 @@ def test_without_proc_a_recorded_pid_is_not_killed(tmp_path):
                 with pytest.raises(RuntimeError, match="has no /proc") as refused:
                     executor.scheduler_manager.cancel_job(job_id)
                 print(refused.value)
+                # Not cancelled, so still this executor's job.
+                assert job_id in executor.scheduler_manager.active_jobs
         time.sleep(1)
         assert sleeper.poll() is None, "the recorded pid was killed unchecked"
     finally:

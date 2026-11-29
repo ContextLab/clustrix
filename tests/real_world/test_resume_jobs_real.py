@@ -512,3 +512,84 @@ def test_outputs_and_printed_lines_are_not_lost_silently(kind, host_facts, caplo
             assert "all of it is in" in notes and expected in notes
     finally:
         _remote(f"rm -rf ~/{work}")
+
+
+SETTINGS_DRIVER = """
+import logging, sys
+from clustrix import cluster, configure
+
+logging.basicConfig(level=logging.INFO)
+
+kind, work, seed, module_line = sys.argv[1:5]
+configure(cluster_type=kind, cluster_host={host!r}, cluster_port={port!r},
+          username={user!r}, key_file={key!r}, ssh_host_key_policy="auto_add",
+          remote_work_dir=work, replicate_local_environment=False,
+          job_poll_interval=1, cleanup_on_success=True, auto_stage=False,
+          environment_variables={{"SEED": seed}},
+          pre_execution_commands=[module_line])
+
+@cluster(cores=1, memory="200MB", time="00:10:00", parallel=False,
+         reuse_results=True)
+def seeded(runs):
+    import os
+    with open(os.path.expanduser(runs), "a") as log:
+        log.write("ran\\n")
+    return os.environ["SEED"] + "/" + os.environ.get("CLX_EXTRA", "-")
+
+print("RESULT", seeded(work + "/runs.log"), flush=True)
+"""
+
+
+@pytest.mark.parametrize("kind", ["slurm", "ssh"])
+def test_a_changed_setting_is_a_different_call(kind, host_facts, tmp_path):
+    """The settings that change what a job computes are in its key.
+
+    Reported against the branch: with reuse_results=True, SEED=1 returned
+    "1" and then SEED=2 returned "1" as well -- the delivered result of
+    the other call. ``environment_variables`` (which may hold a secret)
+    and ``pre_execution_commands`` are changed here in turn; each must run
+    the job again, and the unchanged call must still be reused.
+    """
+    if kind == "slurm" and not host_facts["slurm"]:
+        pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
+    work = f"clustrix-settings-{uuid.uuid4().hex[:10]}"
+    script = tmp_path / "settings.py"
+    script.write_text(
+        textwrap.dedent(SETTINGS_DRIVER).format(
+            host=HOST, port=PORT, user=USER, key=KEY
+        )
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        **os.environ,
+        "PYTHONPATH": PACKAGE_ROOT,
+        "HOME": str(home),
+        "CLUSTRIX_CONFIG_DIR": str(home / ".clustrix"),
+    }
+
+    def call(seed, line="true"):
+        done = subprocess.run(
+            [sys.executable, str(script), kind, f"~/{work}", seed, line],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=300,
+        )
+        print(done.stdout, done.stderr[-2000:])
+        assert done.returncode == 0, done.stderr
+        return done.stdout.split("RESULT ", 1)[1].strip(), done.stderr
+
+    try:
+        assert call("1")[0] == "1/-"
+        assert call("2")[0] == "2/-", "another SEED's result was reused"
+        assert _runs(work) == 2
+        result, log = call("1")
+        assert result == "1/-" and "Reusing the delivered result" in log
+        assert _runs(work) == 2
+        assert call("1", "export CLX_EXTRA=x")[0] == "1/x"
+        assert _runs(work) == 3
+        for record in _records(home):
+            assert "SEED" not in json.dumps(record), "a secret reached the record"
+    finally:
+        _remote(f"rm -rf ~/{work}")

@@ -15,12 +15,14 @@ laptop, a failed download -- left a finished result nobody could find or
 verify, and the next identical call computed everything again.
 
 **The call key** (:func:`call_key`) is a SHA-256 over a canonical digest
-of: the function (its code, defaults, closure and the globals and functions
-it reaches), the arguments, the content digests of the input files
-``auto_stage`` staged and of every path named in ``@cluster(inputs=[...])``,
-the target (backend, host, port, user, ``remote_work_dir``), the resources
-(cores, memory, time, partition, GPUs, HF flavor and timeout, assigned
-devices) and the environment (the requirements the job is built from).
+of: the function (its code, defaults, closure, the globals and functions
+it reaches, and each project module it reaches, whole), the arguments,
+the content digests of the input files ``auto_stage`` staged and of every
+path named in ``@cluster(inputs=[...])``, the target (backend, host, port,
+user, ``remote_work_dir``), the resources that can change a result
+(:data:`RESOURCE_FIELDS`), the environment (the requirements the job is
+built from and the recipe's version) and the settings in
+:data:`KEY_SETTINGS`.
 
 The serialized payload itself is *not* hashed: cloudpickle output for the
 same function differs between processes (measured: three runs of one script
@@ -30,8 +32,9 @@ salted per process). :func:`canonical_digest` instead walks the objects:
 code objects by their bytecode, constants and names (not line numbers or
 file names), sets by their sorted element digests, dicts in insertion
 order, NumPy arrays by dtype, shape and bytes, functions by code plus the
-digests of what they reference, modules by name (and, for a module outside
-the interpreter's installation, its file's bytes), and any other object by
+digests of what they reference, installed modules by name, a project
+module by its file's bytes and every attribute it holds now (cloudpickle
+ships it so, whole), and any other object by
 its ``__reduce_ex__`` state.
 
 **The job record** is ``<config dir>/jobs/<key>.json`` (``~/.clustrix/jobs``
@@ -93,7 +96,7 @@ logger = logging.getLogger(__name__)
 
 #: Bumped when anything that goes into a key changes meaning, so a record
 #: written by an older clustrix is never mistaken for this call.
-KEY_VERSION = 1
+KEY_VERSION = 2
 
 #: States a record moves through. Only ``submitted`` is resumed.
 STAGED, SUBMITTED, DELIVERED, FAILED, CANCELLED = (
@@ -104,16 +107,113 @@ STAGED, SUBMITTED, DELIVERED, FAILED, CANCELLED = (
     "cancelled",
 )
 
-#: The ``job_config`` entries that say what the job is given to run on.
+#: The ``job_config`` entries that can change what a job computes: the
+#: CPUs it is given (a thread pool's size, a reduction's order), the
+#: hardware (a partition, an HF flavor) and the devices. ``memory``,
+#: ``time`` and ``hf_timeout`` are left out: they decide whether a job
+#: finishes, not what it returns, and a job that ran out of either has
+#: failed, so the call is submitted again.
 RESOURCE_FIELDS = (
     "cores",
-    "memory",
-    "time",
     "partition",
     "gpus",
     "hf_flavor",
-    "hf_timeout",
     "cuda_visible_devices",
+)
+
+#: The configuration settings in the key: each changes what the job runs
+#: or the environment it runs in. ``environment_variables`` (which may
+#: hold secrets) goes in as a keyed digest (:func:`_secret_digest`), never
+#: as its values. ``tests/unit/test_job_records.py`` fails on a
+#: ``ClusterConfig`` field that is in neither tuple.
+KEY_SETTINGS = (
+    "plain_environment_variables",
+    "environment_variables",
+    "module_loads",
+    "pre_execution_commands",
+    "hf_image",
+    "replicate_local_environment",
+    "excluded_packages",
+    "cluster_packages",
+    "venv_post_install_commands",
+)
+
+#: The settings left out of the key, and why: where the job runs is the
+#: target (:func:`target_of`); credentials, timeouts, polling, staging
+#: limits, cleanup and the widget's GPU preferences do not change what a
+#: job computes; resources reach the key through ``job_config``
+#: (:data:`RESOURCE_FIELDS`), which the ``default_*`` settings fill;
+#: ``auto_stage`` and ``auto_parallel`` through what they produce
+#: (``data_links``, the piece); ``venv_info`` is not a setting.
+NOT_KEY_SETTINGS = (
+    "username",
+    "password",
+    "key_file",
+    "cluster_type",
+    "cluster_host",
+    "cluster_port",
+    "hf_hardware",
+    "hf_token",
+    "hf_username",
+    "hf_namespace",
+    "hf_flavor",
+    "hf_job_timeout",
+    "hf_allow_gpu_flavors",
+    "hf_data_repo",
+    "stage_inline_max_bytes",
+    "stage_warn_bytes",
+    "stage_max_bytes",
+    "default_cores",
+    "default_memory",
+    "default_time",
+    "default_partition",
+    "default_queue",
+    "remote_work_dir",
+    "local_work_dir",
+    "local_cache_dir",
+    "auto_parallel",
+    "auto_gpu_parallel",
+    "max_parallel_jobs",
+    "max_gpu_parallel_jobs",
+    "job_poll_interval",
+    "job_wait_timeout",
+    "cleanup_on_success",
+    "auto_stage",
+    "auto_stage_max_bytes",
+    "max_result_bytes",
+    "auto_stage_on_mismatch",
+    "prefer_local_parallel",
+    "async_submit",
+    "ssh_connect_timeout",
+    "venv_setup_timeout",
+    "use_env_password",
+    "password_env_var",
+    "cache_credentials",
+    "credential_cache_ttl",
+    "ssh_host_key_policy",
+    "gpu_detection_enabled",
+    "auto_gpu_packages",
+    "cuda_version_preference",
+    "gpu_memory_fraction",
+    "prefer_gpu_execution",
+    "gpu_requirements",
+    "rapids_ecosystem",
+    "venv_info",
+)
+
+#: Module attributes that say where a module came from, not what it holds.
+_MODULE_BOOKKEEPING = frozenset(
+    (
+        "__builtins__",
+        "__cached__",
+        "__doc__",
+        "__file__",
+        "__loader__",
+        "__name__",
+        "__package__",
+        "__path__",
+        "__spec__",
+    )
 )
 
 _INSTALLED_PREFIXES = tuple(
@@ -143,18 +243,6 @@ def _is_installed(module: Optional[types.ModuleType]) -> bool:
     if path is None:
         return module.__name__ != "__main__"
     return os.path.realpath(path).startswith(_INSTALLED_PREFIXES)
-
-
-def _module_digest(module: types.ModuleType) -> bytes:
-    """A module by name; a project module's file by its bytes as well."""
-    parts = [b"module", module.__name__.encode()]
-    path = getattr(module, "__file__", None)
-    if path and not _is_installed(module):
-        try:
-            parts.append(hashlib.sha256(Path(path).read_bytes()).digest())
-        except OSError:
-            pass
-    return hashlib.sha256(b"\0".join(parts)).digest()
 
 
 def _referenced_names(code: types.CodeType) -> List[str]:
@@ -194,8 +282,10 @@ class _Digester:
         if isinstance(obj, float):
             yield (b"nan" if math.isnan(obj) else obj.hex().encode())
             return
-        if isinstance(obj, types.ModuleType):
-            yield _module_digest(obj)
+        if isinstance(obj, types.ModuleType) and _is_installed(obj):
+            # Imported by name on the cluster; its version is in the
+            # environment part.
+            yield obj.__name__.encode()
             return
         if isinstance(obj, types.CodeType):
             yield from self._code_parts(obj)
@@ -208,7 +298,9 @@ class _Digester:
         self.seen[id(obj)] = len(self.seen)
         self.keep.append(obj)
 
-        if isinstance(obj, (list, tuple)):
+        if isinstance(obj, types.ModuleType):
+            yield from self._module_parts(obj)
+        elif isinstance(obj, (list, tuple)):
             yield from (self.digest(item) for item in obj)
         elif isinstance(obj, (set, frozenset)):
             yield from sorted(self.digest(item) for item in obj)
@@ -287,6 +379,34 @@ class _Digester:
             if name in globals_:
                 yield name.encode()
                 yield self.digest(globals_[name])
+            else:
+                # ``import mod`` in the function body: a project module
+                # loaded here is shipped with the job (``local_modules``).
+                module = sys.modules.get(name)
+                if isinstance(module, types.ModuleType) and not _is_installed(module):
+                    yield b"imported:" + name.encode()
+                    yield self.digest(module)
+
+    def _module_parts(self, module: types.ModuleType) -> Iterable[bytes]:
+        """A project module as it is shipped: by value, every attribute.
+
+        cloudpickle embeds a project module whole -- its namespace as it is
+        now, not its file -- so a value changed at run time
+        (``mod.STATE = 2``) and a function in another project module it
+        reaches are part of what runs. Its file's bytes are digested too.
+        """
+        yield module.__name__.encode()
+        path = getattr(module, "__file__", None)
+        if path:
+            try:
+                yield hashlib.sha256(Path(path).read_bytes()).digest()
+            except OSError:
+                yield b"no-file"
+        for name, value in sorted(vars(module).items()):
+            if name in _MODULE_BOOKKEEPING:
+                continue
+            yield name.encode()
+            yield self.digest(value)
 
     def _class_parts(self, cls: type) -> Iterable[bytes]:
         yield f"{cls.__module__}.{cls.__qualname__}".encode()
@@ -357,37 +477,47 @@ def path_digest(path: Any) -> str:
         frame(h, kind)
         if kind == b"f":
             frame(h, file_digest(item))
+        elif kind == b"c":
+            frame(h, str(item).encode("utf-8", "surrogateescape"))
     return h.hexdigest()
 
 
-def _tree_entries(root: Path) -> List[Tuple[str, bytes, Path]]:
-    """Every entry under ``root`` as ``(relative name, kind, path)``, sorted.
+def _tree_entries(root: Path) -> List[Tuple[str, bytes, Any]]:
+    """Every entry under ``root`` as ``(relative name, kind, what)``, sorted.
 
     A symlinked directory is followed, as the job would read through it
     (``Path.rglob`` did not, so editing a file under one left the key
-    unchanged). A directory met again -- a link back up the tree -- is
-    named as a cycle (kind ``c``) instead of walked for ever. Kinds: ``f``
-    file, ``d`` directory, ``o`` anything else (a dangling link, a socket).
+    unchanged). Only a directory that is one of its own ancestors -- a
+    link back up the tree -- is not walked again: it is a cycle (kind
+    ``c``), and ``what`` is the relative name of the ancestor it leads
+    to, so retargeting the link changes the digest. Two links to one
+    directory side by side are each walked whole. Other kinds: ``f`` file
+    (``what`` its path), ``d`` directory, ``o`` anything else (a dangling
+    link, a socket).
     """
-    entries: List[Tuple[str, bytes, Path]] = []
-    seen = set()
+    entries: List[Tuple[str, bytes, Any]] = []
+    ancestors: Dict[Tuple[int, int], str] = {}
 
     def walk(directory: Path, prefix: str) -> None:
         info = directory.stat()
-        if (info.st_dev, info.st_ino) in seen:
-            entries.append((prefix, b"c", directory))
+        identity = (info.st_dev, info.st_ino)
+        if identity in ancestors:
+            entries.append((prefix, b"c", ancestors[identity]))
             return
-        seen.add((info.st_dev, info.st_ino))
-        if prefix:
-            entries.append((prefix, b"d", directory))
-        for child in sorted(directory.iterdir(), key=lambda c: c.name):
-            name = f"{prefix}/{child.name}" if prefix else child.name
-            if child.is_dir():
-                walk(child, name)
-            elif child.is_file():
-                entries.append((name, b"f", child))
-            else:
-                entries.append((name, b"o", child))
+        ancestors[identity] = prefix
+        try:
+            if prefix:
+                entries.append((prefix, b"d", directory))
+            for child in sorted(directory.iterdir(), key=lambda c: c.name):
+                name = f"{prefix}/{child.name}" if prefix else child.name
+                if child.is_dir():
+                    walk(child, name)
+                elif child.is_file():
+                    entries.append((name, b"f", child))
+                else:
+                    entries.append((name, b"o", child))
+        finally:
+            del ancestors[identity]
 
     walk(root, "")
     return sorted(entries, key=lambda entry: entry[0])
@@ -484,12 +614,75 @@ def call_key(
             if job_config.get(name) is not None
         },
         "environment": sorted(requirements.items()),
-        "replicate_local_environment": bool(
-            getattr(config, "replicate_local_environment", True)
-        ),
+        "environment_recipe": _environment_recipe_version(),
+        "settings": _key_settings(config),
     }
     encoded = json.dumps(document, sort_keys=True, default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _environment_recipe_version() -> str:
+    from .utils import ENVIRONMENT_RECIPE_VERSION
+
+    return ENVIRONMENT_RECIPE_VERSION
+
+
+def _key_settings(config) -> Dict[str, Any]:
+    """The :data:`KEY_SETTINGS` of ``config``, secrets as a keyed digest."""
+    settings: Dict[str, Any] = {}
+    for name in KEY_SETTINGS:
+        value = getattr(config, name, None)
+        if name == "environment_variables":
+            value = _secret_digest(sorted((value or {}).items())) if value else None
+        elif name == "excluded_packages":
+            value = sorted(str(v).lower() for v in value or ())
+        elif name == "cluster_packages":
+            value = sorted(str(v) for v in value or ())
+        elif name == "replicate_local_environment":
+            value = bool(True if value is None else value)
+        elif isinstance(value, (list, tuple)):
+            # In the order given: commands and lines run in that order.
+            value = [str(v) for v in value]
+        settings[name] = value
+    return settings
+
+
+def _secret_digest(value: Any) -> str:
+    """An HMAC-SHA256 of ``value`` under this machine's records secret.
+
+    The call key is a plain SHA-256 and is shown (``clustrix.jobs()``,
+    the CLI); hashing a secret into it directly would let anyone holding a
+    key test guesses at the secret. Keyed with a secret that never leaves
+    ``<config dir>/jobs/``, the digest says only whether two calls'
+    secrets are equal.
+    """
+    import hmac
+
+    encoded = json.dumps(value, sort_keys=True, default=str).encode()
+    try:
+        secret = _records_secret()
+    except OSError as error:
+        raise Unkeyable(f"the records secret cannot be used: {error}") from error
+    return hmac.new(secret, encoded, hashlib.sha256).hexdigest()
+
+
+def _records_secret() -> bytes:
+    """This machine's 32-byte records secret, made once at mode 0600."""
+    from .profile_manager import _mkdir_private
+
+    _mkdir_private(records_dir())
+    path = records_dir() / ".secret"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(os.urandom(32).hex())
+    secret = _read_private_text(path).strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", secret):
+        raise PermissionError(f"{path} is not a records secret")
+    return bytes.fromhex(secret)
 
 
 def group_key(config, body: Any, env: Any, chunks: Any) -> Optional[str]:
@@ -525,6 +718,11 @@ def records_are_trusted(config) -> bool:
 
 def _read_private_json(path: Path) -> Any:
     """Parse ``path`` if it and its directory are this user's alone."""
+    return json.loads(_read_private_text(path))
+
+
+def _read_private_text(path: Path) -> str:
+    """``path``'s text if it and its directory are this user's alone."""
     uid = os.getuid()
     folder = os.lstat(path.parent)
     if (
@@ -543,7 +741,7 @@ def _read_private_json(path: Path) -> Any:
             raise PermissionError(
                 "it must be a regular file owned by you with mode 0600"
             )
-        return json.loads(handle.read().decode())
+        return handle.read().decode()
 
 
 #: What ``SchedulerManager._prepare_job_dir`` names a job directory.

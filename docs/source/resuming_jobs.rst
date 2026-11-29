@@ -32,14 +32,43 @@ written before the job is submitted and updated as the job goes:
    * - ``cancelled``
      - The job was cancelled.
 
-The **key** is a SHA-256 of the call: the function's code, its arguments,
-the resources asked for (``cores``, ``memory``, ``time``, ``partition``,
-``gpus``, ``hf_flavor``, ``hf_timeout``, ``cuda_visible_devices``), the
-packages it needs, the input files it names, and the target -- backend,
-host, port, user and ``remote_work_dir``, or for Hugging Face Jobs the
-namespace and user. Each piece of a divided loop is its own job with its
-own key, and the pieces share a ``group`` key. A call whose arguments
-cannot be hashed keeps no record and says so in a warning.
+The **key** is a SHA-256 of the call. It covers exactly:
+
+* the function: its code, defaults and closure, the globals and functions
+  it reaches, and every project module it reaches -- as shipped, by value:
+  the module's current namespace (a value set at run time counts), its
+  file's bytes, and the project modules *those* reach, including one
+  imported inside the function body;
+* the arguments, and the content of the input files it names
+  (``@cluster(inputs=[...])``, symlinked directories followed) or
+  ``auto_stage`` uploads;
+* the resources that can change a result: ``cores``, ``partition``,
+  ``gpus``, ``hf_flavor``, ``cuda_visible_devices``. ``memory``, ``time``
+  and ``hf_timeout`` are left out: they decide whether a job finishes, not
+  what it returns;
+* the environment: the packages and versions it is built from, the
+  Python minor version, the environment recipe's version, and the
+  settings ``replicate_local_environment``, ``excluded_packages``,
+  ``cluster_packages`` and ``venv_post_install_commands``;
+* the job's settings: ``plain_environment_variables``,
+  ``environment_variables``, ``module_loads``, ``pre_execution_commands``
+  and ``hf_image``. ``environment_variables`` may hold secrets, so it
+  enters as an HMAC under a random secret kept in
+  ``~/.clustrix/jobs/.secret`` (mode 0600), never as its values; no
+  record holds them;
+* the target: backend, host, port, user and ``remote_work_dir``, or for
+  Hugging Face Jobs the namespace and user.
+
+Every other setting -- credentials, timeouts, polling, staging limits,
+cleanup -- is left out, and ``job_records.NOT_KEY_SETTINGS`` lists them.
+Whether an ssh host installs CPU-only torch follows from its GPUs and the
+packages, so a host that gains or loses GPUs between two calls is not
+noticed. Not covered at all: installed libraries' code beyond their
+versions, and files the function reads that it does not name as inputs.
+
+Each piece of a divided loop is its own job with its own key, and the
+pieces share a ``group`` key. A call whose arguments cannot be hashed
+keeps no record and says so in a warning.
 
 A local call (``cluster_type="local"``) keeps none.
 
@@ -174,8 +203,8 @@ What is not covered
   authenticate. To collect it there, copy the record file privately to that
   machine's ``~/.clustrix/jobs/`` with mode ``0600``, with the same target
   configured.
-* **A changed call.** Any change to the function, its arguments, the
-  resources, the packages or the target is a different key, so a new job.
+* **A changed call.** Any change to what the key covers (above) is a
+  different key, so a new job.
 * **A client killed before the scheduler gave the job an id.** The record
   stays ``staged``; the identical call submits the job again.
 * **Output files** the job writes are not brought back, only the return

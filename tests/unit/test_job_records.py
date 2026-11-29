@@ -682,3 +682,217 @@ def test_input_tree_digest_follows_a_symlinked_directory(tmp_path):
     looped = job_records.path_digest(data)
     assert looped not in (before, after)
     assert job_records.path_digest(data) == looped
+
+
+def test_every_setting_is_either_in_the_key_or_left_out_for_a_reason():
+    """A new ``ClusterConfig`` field fails here until it is classified.
+
+    Five settings that change what a job computes were missing from the
+    key (``environment_variables`` among them), so a different call took
+    another's result. The two tuples are the whole list.
+    """
+    import dataclasses
+
+    fields = {f.name for f in dataclasses.fields(ClusterConfig)}
+    in_key = set(job_records.KEY_SETTINGS)
+    left_out = set(job_records.NOT_KEY_SETTINGS)
+    assert not in_key & left_out
+    assert fields == in_key | left_out, (fields - in_key - left_out) or (
+        (in_key | left_out) - fields
+    )
+
+
+CHANGED_SETTINGS = {
+    "plain_environment_variables": ["MODE=fast"],
+    "environment_variables": {"SEED": "2"},
+    "module_loads": ["gcc/12"],
+    "pre_execution_commands": ["export CLX_EXTRA=x"],
+    "hf_image": "python:3.12-slim",
+    "replicate_local_environment": False,
+    "excluded_packages": ["numpy"],
+    "cluster_packages": ["requests==2.32.3"],
+    "venv_post_install_commands": ["echo built"],
+}
+
+
+@pytest.mark.parametrize("name", sorted(CHANGED_SETTINGS))
+def test_each_setting_in_the_key_changes_it(name):
+    backend = (
+        dict(
+            cluster_type="huggingface",
+            hf_namespace="ns",
+            hf_image="python:3.12",
+        )
+        if name == "hf_image"
+        else dict(SLURM, environment_variables={"SEED": "1"})
+    )
+    before = job_records.call_key(
+        _plain,
+        (1,),
+        {},
+        config=ClusterConfig(**backend),
+        job_config={},
+        requirements={},
+    )
+    after = job_records.call_key(
+        _plain,
+        (1,),
+        {},
+        config=ClusterConfig(**{**backend, name: CHANGED_SETTINGS[name]}),
+        job_config={},
+        requirements={},
+    )
+    print(name, before[:12], after[:12])
+    assert before != after
+
+
+def test_resources_that_cannot_change_the_result_are_not_in_the_key():
+    def key(**job_config):
+        return job_records.call_key(
+            _plain,
+            (1,),
+            {},
+            config=ClusterConfig(**SLURM),
+            job_config=job_config,
+            requirements={},
+        )
+
+    base = key(cores=2, memory="1GB", time="01:00:00", gpus=1)
+    assert key(cores=2, memory="8GB", time="09:00:00", gpus=1) == base
+    assert key(cores=4, memory="1GB", time="01:00:00", gpus=1) != base
+    assert key(cores=2, memory="1GB", time="01:00:00", gpus=2) != base
+
+
+def test_a_secret_enters_the_key_only_as_a_keyed_digest():
+    """The key is shown (``clustrix.jobs()``); a secret hashed into it
+    plainly could be guessed from it. Keyed with this machine's records
+    secret, it cannot without that file -- and the value is in no file."""
+    config = ClusterConfig(**SLURM, environment_variables={"TOKEN": "s3cr3t-value"})
+    key = job_records.call_key(
+        _plain, (1,), {}, config=config, job_config={}, requirements={}
+    )
+    secret = job_records.records_dir() / ".secret"
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+    assert (
+        job_records.call_key(
+            _plain, (1,), {}, config=config, job_config={}, requirements={}
+        )
+        == key
+    )
+    job_records.JobRecord.new(key, config).save(state="submitted")
+    for path in job_records.records_dir().iterdir():
+        assert b"s3cr3t-value" not in path.read_bytes(), path
+    # Another machine's secret: another key for the same secret value.
+    secret.write_text(os.urandom(32).hex())
+    assert (
+        job_records.call_key(
+            _plain, (1,), {}, config=config, job_config={}, requirements={}
+        )
+        != key
+    )
+
+
+PROJECT_SCRIPT = textwrap.dedent("""
+    import sys
+    sys.path.insert(0, sys.argv[1])
+    import mod1
+    from clustrix import job_records
+    from clustrix.config import ClusterConfig
+
+    def g():
+        return mod1.helper()
+
+    def lazy():
+        import mod3
+        return mod3.value()
+
+    config = ClusterConfig(cluster_type="slurm", cluster_host="h", username="u")
+    def key(f):
+        return job_records.call_key(f, (), {}, config=config, job_config={},
+                                    requirements={})
+    import importlib
+    importlib.import_module("mod3")  # loaded, but no global names it
+    print(key(g), key(lazy))
+    mod1.STATE = 2
+    print(key(g), key(lazy))
+    """)
+
+
+def test_project_code_a_function_reaches_through_modules_is_in_the_key(tmp_path):
+    """``g`` calls ``mod1.helper()``, which calls ``mod2.f()``.
+
+    Only ``mod1``'s file was digested, so editing ``mod2.py`` -- or
+    setting ``mod1.STATE`` at run time -- left the key unchanged and an
+    undelivered job of the old code was taken back. A project module is
+    shipped by value, whole, so it is digested whole: its namespace as it
+    is now, and the modules that reaches. ``mod3`` is imported in the
+    function body and shipped as ``local_modules``.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "mod1.py").write_text(
+        "import mod2\nSTATE = 1\n\ndef helper():\n    return mod2.f() + STATE\n"
+    )
+    (project / "mod2.py").write_text("def f():\n    return 1\n")
+    (project / "mod3.py").write_text("def value():\n    return 1\n")
+    root = str(Path(__file__).resolve().parents[2])
+    script = tmp_path / "keys.py"
+    script.write_text(PROJECT_SCRIPT)
+
+    def keys():
+        out = subprocess.run(
+            [sys.executable, str(script), str(project)],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, PYTHONPATH=root),
+            timeout=120,
+        )
+        assert out.returncode == 0, out.stderr
+        print(out.stdout)
+        return [line.split() for line in out.stdout.splitlines()]
+
+    (g1, lazy1), (g_state, lazy_state) = keys()
+    assert g_state != g1, "a project module's run-time state is not in the key"
+    assert keys() == [[g1, lazy1], [g_state, lazy_state]], "not stable"
+    (project / "mod2.py").write_text("def f():\n    return 2\n")
+    (g2, lazy2), _ = keys()
+    assert g2 != g1, "an edit to a module mod1 reaches left the key unchanged"
+    assert lazy2 == lazy1
+    (project / "mod3.py").write_text("def value():\n    return 3\n")
+    (_, lazy3), _ = keys()
+    assert lazy3 != lazy1, "a module imported in the body is not in the key"
+
+
+def test_input_tree_digest_walks_every_alias_and_names_where_a_cycle_leads(tmp_path):
+    """Only an ancestor is a cycle; a directory reached twice side by side
+    is walked twice.
+
+    With one ``seen`` set for the whole walk, ``b`` -- a second way into a
+    directory already walked -- got a bare cycle marker, so pointing it at
+    ``shared`` or at ``shared/sub`` gave one digest for two different
+    inputs; so did a cycle link retargeted from one ancestor to another.
+    """
+    shared = tmp_path / "shared"
+    (shared / "sub").mkdir(parents=True)
+    (shared / "top.csv").write_text("top\n")
+    (shared / "sub" / "inner.csv").write_text("inner\n")
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "a").symlink_to(shared, target_is_directory=True)
+    (data / "b").symlink_to(shared, target_is_directory=True)
+    whole = job_records.path_digest(data)
+    (data / "b").unlink()
+    (data / "b").symlink_to(shared / "sub", target_is_directory=True)
+    part = job_records.path_digest(data)
+    print(whole, part)
+    assert whole != part, "a second alias was not walked"
+
+    tree = tmp_path / "tree"
+    (tree / "x" / "y").mkdir(parents=True)
+    loop = tree / "x" / "y" / "loop"
+    loop.symlink_to(tree, target_is_directory=True)
+    to_root = job_records.path_digest(tree)
+    loop.unlink()
+    loop.symlink_to(tree / "x", target_is_directory=True)
+    to_x = job_records.path_digest(tree)
+    assert to_root != to_x, "a cycle retargeted between ancestors went unseen"
