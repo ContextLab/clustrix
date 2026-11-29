@@ -722,6 +722,19 @@ GLOBAL_SILENCERS = frozenset(
 #: that happened to be called ``__del__`` was auto-allowed by the entry below,
 #: and renaming a function to ``__del__`` was a one-line way past the guard.
 JUSTIFIED_SWALLOWS = {
+    ("parallelize.py", "_helper"): (
+        "A helper whose source cannot be read is a helper the static reading "
+        "cannot see into, and None says exactly that; the caller then treats "
+        "it like any call of unknown effect, and the run-time checks (values "
+        "fingerprinted, generators compared) stand behind the loop as for "
+        "any other such call. Nothing is answered wrongly by not saying why."
+    ),
+    ("parallelize.py", "_failed_iteration"): (
+        "It only labels an error already being raised: an item whose repr "
+        "raises is not counted as a match, so the note names no number "
+        "rather than a wrong one. The user's exception is re-raised "
+        "unchanged either way."
+    ),
     ("loop_workers.py", "_survives_pickling"): (
         "A predicate: its whole answer is whether pickling and unpickling "
         "the value raises, and False is that answer. Both callers act on it "
