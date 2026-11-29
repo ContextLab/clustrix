@@ -2252,6 +2252,38 @@ def test_a_module_setting_changed_here_after_import_is_not_lost_in_the_pieces(
     assert "not what it is here" in caplog.text
 
 
+def records_each_step(xs, seen):
+    for x in xs:
+        seen.append(_reachable_state_model.step(x))
+    return len(seen)
+
+
+@needs_two_cpus
+def test_a_piece_unlike_the_caller_contributes_nothing_to_the_result(caplog):
+    """When a piece's state before its first iteration is not the caller's,
+    the pieces' results are dropped: the loop runs again, in order, from
+    the caller's own objects. ``seen`` is the caller's list; had the pieces'
+    logged appends been replayed as well, it would hold sixteen values, and
+    eight computed with the module's DT (0.1) rather than the caller's."""
+    xs = list(range(8))
+    seen = []
+    _reachable_state_model.DT = 0.01
+    try:
+        expected_seen = []
+        expected = records_each_step(xs, expected_seen)
+        with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+            result = cluster(cores=4)(records_each_step)(xs, seen)
+        dt_after = _reachable_state_model.DT
+    finally:
+        _reachable_state_model.DT = 0.1
+    print(caplog.text, seen)
+
+    assert "not what it is here" in caplog.text
+    assert result == expected == 8
+    assert seen == expected_seen == [x * 0.01 for x in xs]
+    assert dt_after == 0.01
+
+
 def bumps_the_last_of_many(x):
     """Through ``import_module``, which no static check follows."""
     import importlib

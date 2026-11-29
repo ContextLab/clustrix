@@ -1,14 +1,27 @@
-"""Run generated loops directly and divided, each in a fresh interpreter.
+"""Run generated loops directly and divided, many cases per interpreter.
 
 The oracle is the direct call. :func:`run_cases` writes each case module to
-a directory, then starts two interpreters with nothing but that directory
-and the code under test on ``sys.path``: one calls every case's ``f``
-directly, the other through ``@cluster(cores=4)``. Each case is a module of
-its own, imported once, so what one call leaves in its module cannot reach
-another; the global random generators are seeded the same way before each
-case in both. A case differs when the two interpreters print different
-``repr((result, observe()))`` -- a returned value, a raised exception
-(type and message), or what was left outside.
+a directory, then starts pairs of interpreters with nothing but that
+directory and the code under test on ``sys.path``: one of each pair calls
+its cases' ``f`` directly, the other through ``@cluster(cores=...)``, the
+case's own number of cores. ``shards`` pairs run at once, each over its
+share of the cases. A case differs when the two interpreters print
+different ``repr((result, observe()))`` -- a returned value, a raised
+exception (type and message), or what was left outside.
+
+Cases share an interpreter, so each is kept from the others: it is a module
+of its own, imported once, so what one call leaves in its module cannot
+reach another; and before each case the runner puts back what a case could
+leave in the process (``reset`` in :data:`RUNNER`: the random generators,
+reseeded; the environment, working directory, ``sys.path``, the
+``decimal`` context, warning filters, the root logger's level, names added
+to ``builtins``, open pyplot figures). That this works is checked, not
+assumed: every shard starts with a case that leaves all of these changed
+(:data:`LEAK_CASE`), and a canary case after it and after every
+:data:`CANARY_EVERY` cases compares the process with how it was before the
+first case. A canary that finds a difference raises :class:`StateLeaked`:
+the run is not evidence of anything. A change to a library module's own
+attributes is not among what is put back or compared.
 
 ``code`` is the directory holding the ``clustrix`` package to test; the
 differential script points it at an old commit's tree to check that the
@@ -20,6 +33,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
@@ -29,9 +43,10 @@ from tests.property.loop_cases import Case
 #: The program each interpreter runs. It reads the cases from stdin, one
 #: JSON object per line, and prints one JSON line per case.
 RUNNER = r"""
-import importlib, json, logging, random, sys
+import builtins, decimal, importlib, json, logging, os, random, sys, warnings
 
 mode = sys.argv[1]
+resetting = sys.argv[2] == "reset"
 records = []
 
 class Keep(logging.Handler):
@@ -45,15 +60,84 @@ print(json.dumps({"clustrix": clustrix.__file__}), flush=True)
 if mode == "divided":
     from clustrix import cluster
 
-for line in sys.stdin:
-    case = json.loads(line)
-    del records[:]
+try:
+    import numpy  # before saving: importing it adds warning filters
+except ImportError:
+    pass
+saved = {
+    "environ": dict(os.environ),
+    "cwd": os.getcwd(),
+    "path": list(sys.path),
+    "decimal": decimal.getcontext().copy(),
+    "filters": list(warnings.filters),
+    "level": logging.root.level,
+    "disable": logging.root.manager.disable,
+    "builtins": set(vars(builtins)),
+}
+
+
+def seed():
     random.seed(0)
     try:
         import numpy
         numpy.random.seed(0)
     except ImportError:
         pass
+    if "torch" in sys.modules:
+        sys.modules["torch"].manual_seed(0)
+
+
+def reset():
+    os.environ.clear()
+    os.environ.update(saved["environ"])
+    os.chdir(saved["cwd"])
+    sys.path[:] = saved["path"]
+    decimal.setcontext(saved["decimal"].copy())
+    warnings.filters[:] = saved["filters"]
+    warnings._filters_mutated()
+    logging.root.setLevel(saved["level"])
+    logging.disable(saved["disable"])
+    for name in set(vars(builtins)) - saved["builtins"]:
+        delattr(builtins, name)
+    if "matplotlib.pyplot" in sys.modules:
+        sys.modules["matplotlib.pyplot"].close("all")
+
+
+def world():
+    # What a case could leave in the process, as the canary compares it;
+    # the generators just after they are reseeded.
+    seed()
+    figures = []
+    if "matplotlib.pyplot" in sys.modules:
+        figures = sys.modules["matplotlib.pyplot"].get_fignums()
+    return {
+        "environ": sorted(os.environ.items()),
+        "cwd": os.getcwd(),
+        "path": list(sys.path),
+        "decimal": repr(decimal.getcontext()),
+        "filters": repr(warnings.filters),
+        "level": logging.root.level,
+        "disable": logging.root.manager.disable,
+        "builtins": sorted(set(vars(builtins)) - saved["builtins"]),
+        "figures": figures,
+        "random": repr(random.getstate()),
+    }
+
+
+before = world()
+
+for line in sys.stdin:
+    case = json.loads(line)
+    del records[:]
+    if resetting:
+        reset()
+    if case["name"].startswith("cx_canary"):
+        now = world()
+        changed = sorted(key for key in before if now.get(key) != before[key])
+        print(json.dumps({"name": case["name"], "shown": repr(changed), "said": []}),
+              flush=True)
+        continue
+    seed()
     if case["needs"] == "torch":
         import torch
         torch.manual_seed(0)
@@ -62,7 +146,7 @@ for line in sys.stdin:
         module = importlib.import_module(case["name"])
         function = module.f
         if mode == "divided":
-            function = cluster(cores=4)(function)
+            function = cluster(cores=case["cores"])(function)
         try:
             result = function(*module.ARGS())
         except Exception as error:
@@ -93,6 +177,58 @@ class Outcome:
         return bool(self.said)
 
 
+class StateLeaked(RuntimeError):
+    """A canary case found the process not as it was before the first case."""
+
+
+#: A case that leaves behind everything the runner puts back, so that the
+#: canary after it shows the reset works; it is run both ways like any.
+LEAK_CASE = """
+import builtins, decimal, logging, os, random, sys, tempfile, warnings
+def f():
+    os.environ["CX_LEAKED"] = "1"
+    os.chdir(tempfile.gettempdir())
+    sys.path.append("/cx/leaked")
+    decimal.getcontext().prec = 3
+    warnings.simplefilter("ignore")
+    logging.root.setLevel(1)
+    builtins.cx_leaked = 1
+    random.random()
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        plt.figure()
+    except ImportError:
+        pass
+ARGS = lambda: ()
+observe = lambda: None
+"""
+
+#: Never run: the runner answers for a ``cx_canary`` case itself.
+CANARY_CASE = "def f():\n    pass\nARGS = lambda: ()\nobserve = lambda: None\n"
+
+#: A canary after this many cases, in each shard.
+CANARY_EVERY = 100
+
+
+def _with_canaries(cases: List[Case], shard: int) -> List[Case]:
+    """``cases`` after the leak case and a canary, with a canary after every
+    :data:`CANARY_EVERY` of them and at the end."""
+
+    def special(kind: str, number: int, source: str) -> Case:
+        name = f"cx_{kind}_{shard}_{number}"
+        return Case(name, kind, "-", "-", "-", source, None, None, "")
+
+    out = [special("leak", 0, LEAK_CASE), special("canary", 0, CANARY_CASE)]
+    for position, case in enumerate(cases, 1):
+        out.append(case)
+        if position % CANARY_EVERY == 0:
+            out.append(special("canary", position, CANARY_CASE))
+    out.append(special("canary", len(cases) + 1, CANARY_CASE))
+    return out
+
+
 def _available(module: Optional[str]) -> bool:
     if module is None:
         return True
@@ -118,7 +254,13 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 def _run(
-    mode: str, cases: List[Case], directory: Path, code: Path, timeout: float
+    mode: str,
+    cases: List[Case],
+    directory: Path,
+    code: Path,
+    timeout: float,
+    shard: int = 0,
+    reset: bool = True,
 ) -> Dict[str, dict]:
     # Absolute: the interpreter runs in ``directory``, where a relative path
     # names nothing.
@@ -126,18 +268,28 @@ def _run(
     environment = dict(os.environ)
     environment["PYTHONPATH"] = os.pathsep.join(path)
     # No configuration of the user's, and no saved settings between runs.
-    home = directory / f"home_{mode}"
+    home = directory / f"home_{mode}_{shard}"
     home.mkdir(exist_ok=True)
     environment["HOME"] = str(home)
     environment["CLUSTRIX_CONFIG_DIR"] = str(home / "config")
     environment["MPLBACKEND"] = "Agg"
+    # One font cache for every run: matplotlib builds it under a new HOME,
+    # in each interpreter and worker, which took longer than the cases.
+    environment["MPLCONFIGDIR"] = str(Path(tempfile.gettempdir()) / "cx_mplconfig")
     lines = "".join(
-        json.dumps({"name": c.name, "needs": c.needs, "caller_setup": c.caller_setup})
+        json.dumps(
+            {
+                "name": c.name,
+                "needs": c.needs,
+                "caller_setup": c.caller_setup,
+                "cores": c.cores,
+            }
+        )
         + "\n"
         for c in cases
     )
     completed = subprocess.run(
-        [sys.executable, "-c", RUNNER, mode],
+        [sys.executable, "-c", RUNNER, mode, "reset" if reset else "keep"],
         input=lines,
         capture_output=True,
         text=True,
@@ -163,20 +315,75 @@ def _run(
             f"the {mode} interpreter stopped before {missing[0]} "
             f"(exit {completed.returncode}):\n{completed.stderr[-3000:]}"
         )
+    for name, record in shown.items():
+        if name.startswith("cx_canary") and record["shown"] != "[]":
+            raise StateLeaked(
+                f"the {mode} interpreter's canary {name} found changed: "
+                f"{record['shown']} -- a case left state that reached the next"
+            )
     return shown
 
 
+def _shards(cases: List[Case], shards: int) -> List[List[Case]]:
+    """``cases`` divided among ``shards`` interpreters, each shard's cases
+    with as few numbers of cores as can be: the workers' share of threads is
+    fixed when they start, so a change of cores restarts a pool's workers,
+    which cost more than the cases. With shards to spare, each number of
+    cores gets shards in proportion to its pieces (cases times cores)."""
+    groups: Dict[int, List[Case]] = {}
+    for case in cases:
+        groups.setdefault(case.cores, []).append(case)
+    values = sorted(groups)
+    if shards < len(values):
+        parts: List[List[Case]] = [[] for _ in range(shards)]
+        for position, value in enumerate(values):
+            parts[position % shards].extend(groups[value])
+        return parts
+    given = {value: 1 for value in values}
+    for _ in range(shards - len(values)):
+        neediest = max(values, key=lambda v: len(groups[v]) * v / given[v])
+        given[neediest] += 1
+    return [
+        groups[value][k :: given[value]]
+        for value in values
+        for k in range(given[value])
+    ]
+
+
 def run_cases(
-    cases: List[Case], code: Path = REPOSITORY, timeout: float = 1800.0
+    cases: List[Case],
+    code: Path = REPOSITORY,
+    timeout: float = 1800.0,
+    shards: int = 1,
+    reset: bool = True,
 ) -> List[Outcome]:
-    """Every case run directly and divided, with the clustrix in ``code``;
-    cases whose import is missing (torch, numpy) are left out."""
+    """Every case run directly and divided, with the clustrix in ``code``,
+    in ``shards`` pairs of interpreters at once; cases whose import is
+    missing (torch, numpy) are left out. ``reset=False`` leaves what each
+    case changed in the process, which the canaries must then report."""
     runnable = [c for c in cases if _available(c.needs)]
+    jobs = []
     with tempfile.TemporaryDirectory(prefix="cx_differential_") as name:
         directory = Path(name)
-        write_cases(runnable, directory)
-        direct = _run("direct", runnable, directory, code, timeout)
-        divided = _run("divided", runnable, directory, code, timeout)
+        for shard, part in enumerate(_shards(runnable, shards)):
+            if part:
+                part = _with_canaries(part, shard)
+                write_cases(part, directory)
+                jobs += [(mode, part, shard) for mode in ("direct", "divided")]
+        shown: Dict[str, Dict[str, dict]] = {"direct": {}, "divided": {}}
+        with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+            futures = [
+                (
+                    mode,
+                    pool.submit(
+                        _run, mode, part, directory, code, timeout, shard, reset
+                    ),
+                )
+                for mode, part, shard in jobs
+            ]
+            for mode, future in futures:
+                shown[mode].update(future.result())
+    direct, divided = shown["direct"], shown["divided"]
     return [
         Outcome(
             c,

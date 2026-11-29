@@ -17,8 +17,14 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from tests.property.differential import run_cases
-from tests.property.loop_cases import WHOLE_CASES, all_combinations, build_case
+from tests.property.differential import StateLeaked, _shards, run_cases
+from tests.property.loop_cases import (
+    WHOLE_CASES,
+    all_combinations,
+    build_case,
+    composed,
+    compositions,
+)
 
 #: Routes that give a wrong answer at this commit, and the step of the plan
 #: that is to close each.
@@ -86,6 +92,68 @@ def test_generated_loops_give_the_direct_answer(combinations):
     _outcomes, differing = _differences(combinations)
 
     assert not differing, _shown(differing)
+
+
+@settings(
+    max_examples=3,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+@given(st.lists(compositions(CLOSED), min_size=10, max_size=25))
+def test_composed_loops_give_the_direct_answer(drawn):
+    """Any closed combination at any length (one item to 32), divided among
+    two to six cores, over items starting anywhere: what
+    ``scripts/differential_loops.py --composed`` runs a million of."""
+    cases = [composed(composition, number) for number, composition in enumerate(drawn)]
+    outcomes = run_cases(cases, shards=2)
+    differing = [o for o in outcomes if o.differs]
+    for o in outcomes:
+        c = o.case
+        print(
+            f"{c.route}/{c.carrier}/{c.collector}/{c.iterable} n={c.n_items} "
+            f"cores={c.cores}: {'DIFFERS' if o.differs else 'same'}"
+        )
+
+    assert not differing, _shown(differing)
+
+
+def test_a_case_s_leftovers_reach_the_next_unless_put_back_and_the_canary_says_so():
+    """Cases share an interpreter. Without the reset, what the leak case
+    changes is still there for the next case, and the canary raises; with
+    it, nothing is left and the run goes on."""
+    cases = [build_case("pure", "direct", "append", "list", 0)]
+
+    with pytest.raises(StateLeaked) as leaked:
+        run_cases(cases, reset=False)
+    print(leaked.value)
+    for name in ("builtins", "cwd", "decimal", "environ", "filters", "level", "path"):
+        assert repr(name) in str(leaked.value)
+
+    outcomes = run_cases(cases)
+    assert [o.differs for o in outcomes] == [False]
+
+
+def test_shards_keep_each_number_of_cores_together():
+    cases = [
+        build_case("pure", "direct", "append", "list", n, cores=cores)
+        for n, cores in enumerate([2, 2, 2, 6, 6, 3])
+    ]
+
+    parts = _shards(cases, 4)
+
+    # Six cores times two cases outweighs two cores times three: the spare
+    # shard goes to the six.
+    assert sorted((len(p), p[0].cores) for p in parts) == [
+        (1, 3),
+        (1, 6),
+        (1, 6),
+        (3, 2),
+    ]
+    assert all(len({c.cores for c in part}) == 1 for part in parts)
+    assert sorted(c.name for part in parts for c in part) == sorted(
+        c.name for c in cases
+    )
+    assert len(_shards(cases, 2)) == 2
 
 
 @pytest.mark.parametrize("route", sorted(OPEN_ROUTES))

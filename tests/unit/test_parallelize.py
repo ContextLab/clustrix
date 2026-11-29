@@ -3044,3 +3044,65 @@ def test_items_under_the_limit_are_still_divided():
     how, result = outcome_of(lengths, rows, jobs=2)
 
     assert (how, result) == ("split", [1] * 1000)
+
+
+def counts_in_the_model(xs):
+    out = []
+    for x in xs:
+        out.append(_reachable_state_model_counts(x))
+    return out
+
+
+def _reachable_state_model_counts(x):
+    import _reachable_state_model as state
+
+    state.counter += 1
+    return state.counter
+
+
+def test_a_piece_left_state_by_an_earlier_one_in_its_process_is_caught_by_each_piece():
+    """The caller's-state comparison (C) is reported only when no piece
+    changed anything, because pieces run one after another in one process
+    leave each later piece a state unlike the caller's. That deferral hides
+    nothing: every piece that changes the state sees it in its own digest,
+    before and after its items, and says so. Here all pieces share the
+    module ``_reachable_state_model`` in one spawned worker process, as a
+    local worker that is handed more than one piece does; the caller's own
+    module is not touched, so the loop runs again from its state."""
+    import _reachable_state_model as state
+
+    state.reset()
+    expected = counts_in_the_model(list(range(8)))
+    state.reset()
+    per_piece = []
+
+    def backend(body, env, chunks):
+        payloads = [cloudpickle.dumps((body, env, chunk)) for chunk in chunks]
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=1, mp_context=context) as pool:
+            results = list(pool.map(_run_pickled, payloads))
+        per_piece.extend((list(changed), extra) for _, changed, _, _, extra in results)
+        return results
+
+    reasons = []
+    plan = parallelize.plan(counts_in_the_model)
+    try:
+        result = parallelize.run(
+            plan,
+            counts_in_the_model,
+            (list(range(8)),),
+            {},
+            backend,
+            4,
+            on_fallback=reasons.append,
+        )
+    finally:
+        state.reset()
+    print(reasons, per_piece)
+
+    assert result == expected == list(range(1, 9))
+    assert len(per_piece) == 4
+    assert all(changed for changed, _ in per_piece), "every piece saw its own change"
+    assert any(extra for _, extra in per_piece[1:]), "later pieces unlike the caller"
+    assert len(reasons) == 1 and "the loop changed" in reasons[0]
+    assert "_reachable_state_model" in reasons[0]

@@ -3640,12 +3640,20 @@ def _generate(
             """)
     keeps = _function(f"{_P}keeps", [f"{_P}env", f"{_P}pieces=()"], keeps_statements)
 
-    module = ast.Module(
-        body=[*_parse_statements(_HELPERS_SOURCE), pre, body, post, rest, keeps],
-        type_ignores=[],
-    )
-    ast.fix_missing_locations(module)
+    generated = [pre, body, post, rest, keeps]
+    for function in generated:
+        ast.fix_missing_locations(function)
+    module = ast.Module(body=[*_helper_statements(), *generated], type_ignores=[])
     return module, body_names, post_names
+
+
+@functools.lru_cache(maxsize=None)
+def _helper_statements() -> Tuple[ast.stmt, ...]:
+    """The helpers every split module starts with, parsed once: they are
+    the same each time, already have their locations, and ``compile`` only
+    reads a tree. Parsing them and walking them for locations was a fifth
+    of the time a short divided loop took to plan."""
+    return tuple(_parse_statements(_HELPERS_SOURCE))
 
 
 def _function(

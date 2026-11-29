@@ -16,8 +16,11 @@ Nothing here runs a loop. :mod:`tests.property.differential` writes cases
 to files and runs them in fresh interpreters.
 """
 
+import random
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+
+from hypothesis import strategies as st
 
 #: name -> (class, review rows, module-level setup, helper body, observe
 #: expression, needs). The helper takes ``x`` and returns a number. ``needs``
@@ -321,7 +324,7 @@ COLLECTORS: Dict[str, Tuple[str, str, str]] = {
 #: name -> (class, review rows, the loop's iterable, setup). Routes whose
 #: state is the iterable itself: the loop runs over it, the body is plain.
 ITERABLES: Dict[str, Tuple[str, str, str, str]] = {
-    "list": ("-", "-", "list(range(N_ITEMS))", ""),
+    "list": ("-", "-", "list(range(START, START + N_ITEMS))", ""),
     "chain_from_generators": (
         "L",
         "8",
@@ -490,6 +493,8 @@ class Case:
     sibling: Optional[Tuple[str, str]]  # (module name, source) or None
     needs: Optional[str]
     caller_setup: str  # run in the caller after importing, before the call
+    cores: int = 4  # the divided run's @cluster(cores=...)
+    n_items: int = N_ITEMS
 
 
 def _helper(route: str, body: str) -> str:
@@ -502,9 +507,18 @@ def _helper(route: str, body: str) -> str:
 
 
 def build_case(
-    route: str, carrier: str, collector: str, iterable: str, number: int
+    route: str,
+    carrier: str,
+    collector: str,
+    iterable: str,
+    number: int,
+    n_items: int = N_ITEMS,
+    cores: int = 4,
+    start: int = 0,
 ) -> Case:
-    """The module for one combination; ``number`` makes its name unique."""
+    """The module for one combination; ``number`` makes its name unique.
+    ``n_items`` is the loop's length, ``start`` the first item of a loop
+    over a list, ``cores`` the divided run's ``@cluster(cores=...)``."""
     name = f"cx_case_{number}"
     sibling_name = f"cx_case_{number}_model"
     sibling: Optional[Tuple[str, str]] = None
@@ -513,9 +527,19 @@ def build_case(
         sibling = (sibling_name, SIBLINGS[route])
     if route in WHOLE_CASES:
         _kind, _rows, module, needs = WHOLE_CASES[route]
-        source = f"N_ITEMS = {N_ITEMS}\n" + module.replace("{sibling}", sibling_name)
+        source = f"N_ITEMS = {n_items}\n" + module.replace("{sibling}", sibling_name)
         return Case(
-            name, route, "-", "-", "-", _named(source, name), sibling, needs, ""
+            name,
+            route,
+            "-",
+            "-",
+            "-",
+            _named(source, name),
+            sibling,
+            needs,
+            "",
+            cores,
+            n_items,
         )
     kind, _rows, setup, body, observe, needs = ROUTES[route]
     setup = setup.replace("{name}", name).replace("{sibling}", sibling_name)
@@ -528,7 +552,8 @@ def build_case(
     before, write, after = COLLECTORS[collector]
     call = CARRIERS[carrier].replace("{h}", "helper")
     lines: List[str] = [
-        f"N_ITEMS = {N_ITEMS}",
+        f"N_ITEMS = {n_items}",
+        f"START = {start}",
         "import functools",
         setup,
         iter_setup,
@@ -559,6 +584,8 @@ def build_case(
         sibling,
         needs,
         caller_setup,
+        cores,
+        n_items,
     )
 
 
@@ -608,3 +635,48 @@ def review_rows(route: str, iterable: str = "list") -> str:
     if iterable != "list":
         return ITERABLES[iterable][1]
     return ROUTES[route][1]
+
+
+#: Loop lengths a composed case draws from: every length up to 12, where
+#: pieces of one or two items and more pieces than items are, and a few
+#: longer ones.
+LENGTHS = list(range(1, 13)) + [16, 23, 32]
+#: The divided run's cores: how many pieces, and whether a worker is
+#: handed more than one.
+CORES = [2, 3, 4, 5, 6]
+
+
+#: One composed case's draw: (combination, length, cores, first item).
+Composition = Tuple[Tuple[str, str, str, str], int, int, int]
+
+
+def compose(rng: random.Random, number: int) -> Case:
+    """A case composed at random: any combination, at any length, divided
+    among any number of cores, over items starting anywhere."""
+    composition: Composition = (
+        rng.choice(_COMBINATIONS),
+        rng.choice(LENGTHS),
+        rng.choice(CORES),
+        rng.randrange(1000),
+    )
+    return composed(composition, number)
+
+
+def composed(composition: Composition, number: int) -> Case:
+    combo, n_items, cores, start = composition
+    return build_case(*combo, number, n_items=n_items, cores=cores, start=start)
+
+
+def compositions(combinations: List[Tuple[str, str, str, str]]):
+    """The same draw as :func:`compose`, as a hypothesis strategy over the
+    given combinations: it shrinks toward the first combination, the
+    shortest loop, two cores and the first item 0."""
+    return st.tuples(
+        st.sampled_from(combinations),
+        st.sampled_from(LENGTHS),
+        st.sampled_from(CORES),
+        st.integers(0, 999),
+    )
+
+
+_COMBINATIONS = all_combinations()

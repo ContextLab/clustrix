@@ -327,7 +327,7 @@ def worker_main() -> None:
     #: The environment the parent last sent. Enforced before every task, so
     #: a variable one task set is not still there for the next.
     environment: Optional[Dict[str, str]] = None
-    loaded: Dict[str, Tuple[int, int]] = {}
+    loaded: Dict[str, Optional[Tuple[int, int]]] = {}
     _note_loaded_modules(loaded)
     while True:
         # Ctrl-C in a terminal, and a notebook kernel shutting down, signal
@@ -404,23 +404,31 @@ def _file_stamp(path: str) -> Optional[Tuple[int, int]]:
     return status.st_mtime_ns, status.st_size
 
 
-def _note_loaded_modules(loaded: Dict[str, Tuple[int, int]]) -> None:
+def _note_loaded_modules(loaded: Dict[str, Optional[Tuple[int, int]]]) -> None:
     """Record the source file of each module imported since the last call,
-    as it is now: what this worker has loaded."""
+    as it is now: what this worker has loaded. An installed module's file is
+    recorded as not watched (``None``), so that it is not resolved again
+    after every task: that cost a ``realpath`` per module of a scientific
+    stack, some 20 ms a task with NumPy alone."""
     for module in list(sys.modules.values()):
         path = getattr(module, "__file__", None)
         if not isinstance(path, str) or path in loaded:
             continue
         if os.path.realpath(path).startswith(_INSTALLED):
+            loaded[path] = None
             continue
         stamp = _file_stamp(path)
         if stamp is not None:
             loaded[path] = stamp
 
 
-def _out_of_date(loaded: Dict[str, Tuple[int, int]]) -> bool:
+def _out_of_date(loaded: Dict[str, Optional[Tuple[int, int]]]) -> bool:
     """Whether a module this worker loaded has been changed on disk since."""
-    return any(_file_stamp(path) != stamp for path, stamp in loaded.items())
+    return any(
+        _file_stamp(path) != stamp
+        for path, stamp in loaded.items()
+        if stamp is not None
+    )
 
 
 def _adopt_path(path: List[str]) -> None:

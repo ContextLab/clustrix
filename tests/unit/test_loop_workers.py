@@ -898,3 +898,28 @@ def test_a_gpu_pool_for_other_devices_retires_the_last_one(no_shared_pool):
         with pytest.raises(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)  # reaped: the process has ended
     assert list(loop_workers._PINNED) == [("2",)]
+
+
+def test_an_installed_module_s_file_is_resolved_once_not_after_every_task():
+    """A worker notes the files of the modules it has loaded after each task,
+    to notice a project module edited on disk. Installed modules are not
+    watched, but were left out of the record, so every task resolved each of
+    their paths again (``realpath``: some 20 ms a task with NumPy loaded,
+    mostly in the kernel). Now each is recorded once, as not watched."""
+    import numpy  # noqa: F401 -- an installed package with hundreds of modules
+
+    loaded = {}
+    loop_workers._note_loaded_modules(loaded)
+    numpy_file = sys.modules["numpy"].__file__
+    print(
+        len(loaded),
+        "files noted;",
+        sum(v is None for v in loaded.values()),
+        "not watched",
+    )
+
+    assert numpy_file in loaded and loaded[numpy_file] is None
+    assert not loop_workers._out_of_date(loaded)
+    noted = dict(loaded)
+    loop_workers._note_loaded_modules(loaded)
+    assert loaded == noted, "nothing new was imported, so nothing changes"
