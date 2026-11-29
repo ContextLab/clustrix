@@ -1,5 +1,5 @@
 from .decorator import cluster, resume
-from .job_records import jobs
+from .job_status import jobs, status
 from .config import ClusterConfig, configure, get_config
 from .executor import ClusterExecutor
 from .parallelize import explain
@@ -53,6 +53,7 @@ __all__ = [
     "cluster",
     "jobs",
     "resume",
+    "status",
     "configure",
     "get_config",
     "ClusterConfig",

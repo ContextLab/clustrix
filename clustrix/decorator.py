@@ -673,12 +673,14 @@ def _submit_or_adopt(
     kwargs: dict,
     job_config: dict,
     piece: Optional[Tuple[int, int]] = None,
+    group: Optional[str] = None,
 ) -> Tuple[str, Optional[job_records.JobRecord]]:
     """Submit ``func(*args, **kwargs)``, or take back the job already running it.
 
     Returns the job id to wait on and the call's job record (``None`` when
     the call keeps none). Every job a call submits comes through here, a
-    whole function or one piece of a divided loop, so each has its own key.
+    whole function or one piece of a divided loop, so each has its own key;
+    a piece's record also names its loop's ``group`` key.
     """
     # Serialize function and dependencies
     func_data = serialize_function(func, args, kwargs)
@@ -717,7 +719,9 @@ def _submit_or_adopt(
             if record is not None:
                 job_id = executor.adopt(record, reuse=reuse)
             if job_id is None:
-                record = job_records.JobRecord.new(key, executor.config)
+                record = job_records.JobRecord.new(
+                    key, executor.config, piece=piece, group=group
+                )
 
     # Submit job
     if job_id is None:
@@ -963,6 +967,7 @@ def _run_split_remotely(
         )
         job_ids: List[str] = []
         results: list = []
+        group = job_records.group_key(executor.config, body, env, chunks)
         try:
             for position, chunk in enumerate(chunks):
                 chunk_config = job_config
@@ -981,6 +986,7 @@ def _run_split_remotely(
                     {},
                     chunk_config,
                     piece=(position, len(chunks)),
+                    group=group,
                 )
                 executor.hold_delivery(job_id)
                 job_ids.append(job_id)

@@ -9,6 +9,7 @@ set iteration order (and cloudpickle output) differ between processes.
 
 import json
 import os
+import time
 import stat
 import subprocess
 import sys
@@ -51,7 +52,9 @@ SCRIPT = textwrap.dedent("""
 def _key_in_new_process(tmp_path: Path, seed: str, n: int = 3, offset: int = 2):
     script = tmp_path / "call.py"
     script.write_text(SCRIPT)
-    env = dict(os.environ, PYTHONHASHSEED=seed)
+    # This checkout, not whatever clustrix the interpreter would find.
+    root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONPATH=root)
     out = subprocess.run(
         [sys.executable, str(script), str(n), str(offset)],
         capture_output=True,
@@ -316,3 +319,128 @@ def test_a_job_this_call_already_holds_is_not_adopted_twice():
     executor.active_jobs["4242"] = {"manager": "scheduler", "job_id": "4242"}
     # Refused before any connection is attempted (h does not resolve).
     assert executor.adopt(record) is None
+
+
+# -- live status (clustrix.status / jobs(live=True)) ------------------------
+
+
+def test_status_of_a_record_for_another_target_is_not_checked():
+    import clustrix
+    from clustrix.config import configure
+
+    key = _key(_plain)
+    _record_on_disk(key, ClusterConfig(**SLURM))
+    # The configured target is another host: the record's own host is
+    # never connected to on the record's word.
+    configure(cluster_type="slurm", cluster_host="elsewhere.invalid", username="u")
+    started = time.monotonic()
+    found = clustrix.status(key)
+    print(found)
+    assert time.monotonic() - started < 2
+    assert found["live"] is None
+    assert found["note"] == (
+        "not checked: record is for slurm on h; configure that target to check it"
+    )
+    assert found["state"] == "submitted" and found["job_id"] == "4242"
+    assert "result_key" not in found
+    (listed,) = clustrix.jobs(live=True)
+    assert listed["note"] == found["note"]
+
+
+def test_status_on_an_unreachable_host_is_unknown_with_the_reason():
+    import socket
+
+    import clustrix
+    from clustrix.config import configure
+
+    # A port nothing listens on: bound, then closed.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    target = dict(
+        cluster_type="slurm",
+        cluster_host="127.0.0.1",
+        cluster_port=port,
+        username="u",
+        ssh_host_key_policy="auto_add",
+    )
+    configure(**target)
+    key = _key(_plain, config=ClusterConfig(**target))
+    _record_on_disk(key, ClusterConfig(**target))
+    started = time.monotonic()
+    found = clustrix.status(key)
+    print(found)
+    assert time.monotonic() - started < 10
+    assert found["live"] == "unknown"
+    assert found["note"].startswith("could not reach 127.0.0.1")
+    assert "k" * 64 not in json.dumps(found)
+
+
+def test_status_of_an_ended_or_unknown_record():
+    import clustrix
+
+    config = ClusterConfig(**SLURM)
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    key = _key(_plain)
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    # Staged, never given a job id: nothing to ask the scheduler.
+    found = clustrix.status(key)
+    assert found["live"] == "unknown" and "never submitted" in found["note"]
+    record.save(state=job_records.DELIVERED)
+    assert clustrix.status(key)["live"] == "completed"
+    record.save(state=job_records.CANCELLED)
+    assert clustrix.status(key)["live"] == "cancelled"
+    with pytest.raises(LookupError):
+        clustrix.status("e" * 64)
+
+
+def test_status_of_a_divided_loop_counts_its_pieces():
+    import clustrix
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    config = ClusterConfig(**SLURM)
+    group = job_records.group_key(config, _plain, {}, [[1], [2], [3]])
+    states = [job_records.DELIVERED, job_records.DELIVERED, job_records.CANCELLED]
+    for position, state in enumerate(states):
+        key = job_records.call_key(
+            _plain,
+            ({}, [position]),
+            {},
+            config=config,
+            job_config={"cores": 1},
+            requirements={},
+            piece=(position, 3),
+        )
+        record = job_records.JobRecord.new(
+            key, config, piece=(position, 3), group=group
+        )
+        record.staged(f"/remote/job_1_0000000{position}", "k" * 64)
+        record.save(state=state)
+    found = clustrix.status(group)
+    print(found["summary"], [p["live"] for p in found["pieces"]])
+    assert found["summary"] == "2 of 3 done"
+    assert (found["done"], found["total"]) == (2, 3)
+    assert [p["piece"][0] for p in found["pieces"]] == [0, 1, 2]
+    assert found["live"] == "cancelled"
+
+
+def test_cli_jobs_and_status_print_no_result_key():
+    from click.testing import CliRunner
+
+    from clustrix.cli import cli
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    key = _key(_plain)
+    _record_on_disk(key, ClusterConfig(**SLURM))
+    runner = CliRunner()
+    listed = runner.invoke(cli, ["jobs"])
+    print(listed.output)
+    assert listed.exit_code == 0 and key[:12] in listed.output
+    assert "job 4242" in listed.output and "k" * 64 not in listed.output
+    shown = runner.invoke(cli, ["status", "e" * 64])
+    assert shown.exit_code == 1

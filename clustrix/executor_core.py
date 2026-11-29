@@ -141,6 +141,49 @@ class ClusterExecutor:
         if record is not None:
             self.records[job_id] = record
 
+    def _recorded_dir_is_ours(self, remote_dir: Any) -> bool:
+        """Whether a record's directory is one clustrix made in the work root.
+
+        Its target was checked against this configuration when the record
+        was loaded (``JobRecord.load``); its directory is checked here,
+        where the verified work root is known. Connects if need be.
+        """
+        self.connect()
+        work_root = self.connection_manager.verified_work_root(
+            self.connection_manager.resolve_remote_path(self.config.remote_work_dir)
+        )
+        if is_generated_job_dir(remote_dir, work_root):
+            return True
+        logger.warning(
+            "Ignoring a job record: %r is not a job directory clustrix made in %s.",
+            remote_dir,
+            work_root,
+        )
+        return False
+
+    def recorded_job_status(self, record: JobRecord) -> str:
+        """The scheduler's status of a recorded job; nothing is collected.
+
+        Asked through the same status paths as a job this client submitted
+        (``SchedulerManager.check_job_status``): ``queued``, ``running``,
+        ``completed``, ``failed`` or ``unknown``. No result is downloaded or
+        loaded, and the job is not kept: it is not this client's to wait for.
+
+        Raises:
+            ValueError: the record has no job id, or names a directory that
+                is not a job directory clustrix made in the work root.
+        """
+        job_id = record.data.get("job_id")
+        if not job_id:
+            raise ValueError("the record was never given a job id")
+        if not self._recorded_dir_is_ours(record.data.get("remote_dir")):
+            raise ValueError("the record names a directory clustrix did not make")
+        self.scheduler_manager.active_jobs[job_id] = record.job_info()
+        try:
+            return self.scheduler_manager.check_job_status(job_id)
+        finally:
+            self.scheduler_manager.active_jobs.pop(job_id, None)
+
     def adopt(self, record: JobRecord, reuse: bool = False) -> Optional[str]:
         """Take back a job an earlier client submitted, from its record.
 
@@ -166,21 +209,8 @@ class ClusterExecutor:
         if data["job_id"] in self.active_jobs:
             # Already this call's: one job is never two pieces' result.
             return None
-        # Its target was checked against this configuration when it was
-        # loaded (``JobRecord.load``); its directory is checked here, where
-        # the verified work root is known.
-        self.connect()
         remote_dir = data["remote_dir"]
-        work_root = self.connection_manager.verified_work_root(
-            self.connection_manager.resolve_remote_path(self.config.remote_work_dir)
-        )
-        if not is_generated_job_dir(remote_dir, work_root):
-            logger.warning(
-                "Ignoring the job record for this call: %r is not a job "
-                "directory clustrix made in %s.",
-                remote_dir,
-                work_root,
-            )
+        if not self._recorded_dir_is_ours(remote_dir):
             return None
         stdout, _ = self.connection_manager.execute_remote_command(
             f"test -d {shlex.quote(remote_dir)} && echo here || echo gone"

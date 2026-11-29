@@ -418,6 +418,22 @@ def call_key(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def group_key(config, body: Any, env: Any, chunks: Any) -> Optional[str]:
+    """The key every piece of one divided loop shares, or ``None``.
+
+    Over the loop's body, the environment it was handed and the chunks,
+    on this target: the same loop called again has the same group key.
+    ``None`` when they cannot be described canonically (:class:`Unkeyable`);
+    the pieces then keep their own records but are not grouped.
+    """
+    try:
+        return canonical_digest(
+            (KEY_VERSION, "group", target_of(config), body, env, chunks)
+        )
+    except Unkeyable:
+        return None
+
+
 def records_dir() -> Path:
     return get_config_dir() / "jobs"
 
@@ -482,7 +498,20 @@ class JobRecord:
         self.data = data
 
     @classmethod
-    def new(cls, key: str, config) -> "JobRecord":
+    def new(
+        cls,
+        key: str,
+        config,
+        piece: Optional[Tuple[int, int]] = None,
+        group: Optional[str] = None,
+    ) -> "JobRecord":
+        """A record not yet on disk.
+
+        ``piece`` and ``group`` are set for one piece of a divided loop:
+        its ``(position, count)`` and the key every piece of that loop
+        shares (:func:`group_key`), by which ``clustrix.status`` reports
+        the loop as a whole.
+        """
         return cls(
             key,
             {
@@ -495,6 +524,9 @@ class JobRecord:
                 "pid": None,
                 "state": None,
                 "created": time.time(),
+                "submitted_at": None,
+                "piece": list(piece) if piece is not None else None,
+                "group": group,
             },
         )
 
@@ -553,7 +585,7 @@ class JobRecord:
         self.save(remote_dir=remote_dir, result_key=result_key, state=STAGED)
 
     def submitted(self, job_id: str, pid: Optional[int] = None) -> None:
-        self.save(job_id=job_id, pid=pid, state=SUBMITTED)
+        self.save(job_id=job_id, pid=pid, state=SUBMITTED, submitted_at=time.time())
 
     def job_info(self) -> Dict[str, Any]:
         """What ``SchedulerManager.active_jobs`` holds for a job it submitted."""
@@ -574,7 +606,7 @@ class JobRecord:
         )
 
 
-def jobs() -> List[Dict[str, Any]]:
+def list_records() -> List[Dict[str, Any]]:
     """The job records on this machine, newest first, without their HMAC keys.
 
     Only records that pass the checks :meth:`JobRecord.load` makes on the

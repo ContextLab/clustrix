@@ -18,12 +18,59 @@ class AsyncJobResult:
     """Represents the result of an asynchronously submitted job."""
 
     def __init__(
-        self, future: Future, job_id: str, executor: Optional[ClusterExecutor]
+        self,
+        future: Future,
+        job_id: str,
+        config: Optional[ClusterConfig] = None,
+        progress: Optional[Dict[str, Any]] = None,
     ):
         self._future = future
         self.job_id = job_id
-        self._executor = executor
+        # The configuration the job was submitted under, and what the worker
+        # thread has learnt about the remote job (``_execute_job_sync``).
+        self._config = config
+        self._progress: Dict[str, Any] = progress if progress is not None else {}
         self._start_time = time.time()
+
+    @property
+    def key(self) -> Optional[str]:
+        """The call key of the job's record (ssh/slurm), once it is submitted."""
+        return self._progress.get("key")
+
+    def status(self) -> str:
+        """What the remote job is doing now, asked of the backend; never waits.
+
+        ``queued``, ``running``, ``completed``, ``failed``, ``cancelled`` or
+        ``unknown``. Where :meth:`get_status` reports this process's view --
+        ``running`` from the moment of submission -- this asks the scheduler
+        (ssh/slurm, through the job's record: ``clustrix.status``) or the
+        HuggingFace API, so a job still in the queue reads ``queued``.
+        Before the job reaches the backend it is ``queued``; a job run on
+        this machine has no backend and reports :meth:`get_status`.
+        """
+        if self._future.done() or self._config is None:
+            return self.get_status()
+        if self._config.cluster_type == "local":
+            return self.get_status()
+        from .job_status import status_under
+
+        key = self._progress.get("key")
+        if key is not None:
+            return status_under(key, self._config)["live"] or "unknown"
+        remote_id = self._progress.get("job_id")
+        if self._config.cluster_type == "huggingface" and remote_id:
+            from .hf_jobs import HFJobsManager
+
+            try:
+                return HFJobsManager(self._config).get_job_status(remote_id)
+            except Exception as error:  # noqa: BLE001 - a status is never fatal
+                logger.info("Could not ask for %s's status: %s", remote_id, error)
+                return "unknown"
+        if remote_id:
+            # Submitted, but no record to ask through (an untrusted
+            # configuration directory, or a call that could not be keyed).
+            return "unknown"
+        return "queued"
 
     def is_complete(self) -> bool:
         """Check if the job has completed."""
@@ -142,6 +189,7 @@ class SimpleAsyncClusterExecutor:
         # reached it. A deep copy keeps the instance's own attributes,
         # including the record of where its host came from.
         config = copy.deepcopy(self.config)
+        progress: Dict[str, Any] = {}
         future = self._thread_pool.submit(
             self._execute_job_sync,
             func,
@@ -151,10 +199,11 @@ class SimpleAsyncClusterExecutor:
             job_id,
             run_here,
             config,
+            progress,
         )
 
         # Create result object
-        result = AsyncJobResult(future, job_id, None)
+        result = AsyncJobResult(future, job_id, None if run_here else config, progress)
 
         # Track the job. With cleanup_on_success, which is the default, a
         # job that ran is forgotten as soon as it finishes: this executor is
@@ -181,6 +230,7 @@ class SimpleAsyncClusterExecutor:
         job_id: str,
         run_here: bool = False,
         config: Optional[ClusterConfig] = None,
+        progress: Optional[Dict[str, Any]] = None,
     ) -> Any:
         """
         Execute a job synchronously in a background thread.
@@ -209,13 +259,17 @@ class SimpleAsyncClusterExecutor:
                 executor = ClusterExecutor(config)
 
                 # Import here to avoid circular imports
-                from .utils import serialize_function
+                from .decorator import _submit_or_adopt
 
-                # Serialize function and dependencies
-                func_data = serialize_function(func, args, kwargs)
-
-                # Submit job and wait for result
-                actual_job_id = executor.submit_job(func_data, job_config)
+                # Submitted -- or taken back -- with a job record, as a
+                # waiting call is (#183): ``AsyncJobResult.status`` asks
+                # through it, and a lost process can be resumed.
+                actual_job_id, record = _submit_or_adopt(
+                    executor, func, args, kwargs, job_config
+                )
+                if progress is not None:
+                    progress["job_id"] = actual_job_id
+                    progress["key"] = record.key if record is not None else None
                 logger.debug(f"Job {job_id} submitted to cluster as {actual_job_id}")
 
                 # Wait for completion and get result
