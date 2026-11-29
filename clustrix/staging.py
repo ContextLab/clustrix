@@ -1531,7 +1531,7 @@ def _read_manifest(api, repo_id: str, path: str, config) -> Dict[str, Any]:
             token=_hf_token(config),
             **huggingface_client_kwargs(),
         )
-        with open(local) as handle:
+        with open(local, encoding="utf-8") as handle:
             raw = json.load(handle)
         if not isinstance(raw, dict):
             raise ValueError("manifest is not an object")

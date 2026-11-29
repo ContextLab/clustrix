@@ -2489,7 +2489,8 @@ def _wants_cpu_torch(
         return False
     if not any(name.lower() in _TORCH_FAMILY for name in mirrored):
         return False
-    _, stdout, _ = ssh_client.exec_command(GPU_PROBE_COMMAND)
+    # bandit B601: GPU_PROBE_COMMAND is a constant; nothing in it comes from input.
+    _, stdout, _ = ssh_client.exec_command(GPU_PROBE_COMMAND)  # nosec B601
     output = stdout.read().decode(errors="replace")
     stdout.channel.recv_exit_status()
     listing, _ = read_gpu_probe(output)

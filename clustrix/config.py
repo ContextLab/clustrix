@@ -3001,7 +3001,7 @@ def _load_config_locked(
 
 def parse_config_file(path: Path) -> Any:
     """The parsed content of a YAML (``.yml``/``.yaml``) or JSON file."""
-    with open(path, "r") as f:
+    with open(path, "r", encoding="utf-8") as f:
         if path.suffix.lower() in [".yml", ".yaml"]:
             return yaml.safe_load(f)
         return json.load(f)

@@ -767,7 +767,7 @@ def update_ssh_config(
         entry_lines.append(f"    Port {port}")
 
     if ssh_config_path.exists():
-        lines = ssh_config_path.read_text().splitlines()
+        lines = ssh_config_path.read_text(encoding="utf-8").splitlines()
         host_index = _ssh_config_host_line(lines, alias)
         if host_index is not None:
             marker_index = host_index - 1

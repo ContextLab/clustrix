@@ -88,7 +88,10 @@ class _Checker:
         record, problem = self._record_and_executor(entry)
         if problem is not None:
             return "unknown", problem
-        assert self.executor is not None
+        if self.executor is None:
+            raise RuntimeError(
+                "_record_and_executor reported no problem but left no executor"
+            )
         try:
             live = self.executor.recorded_job_status(record)
         except Exception as error:  # noqa: BLE001 - a status is never fatal
@@ -140,7 +143,10 @@ class _Checker:
         record, problem = self._record_and_executor(entry)
         if problem is not None:
             return f"not cancelled: {problem}"
-        assert self.executor is not None
+        if self.executor is None:
+            raise RuntimeError(
+                "_record_and_executor reported no problem but left no executor"
+            )
         from .decorator import _cancel_abandoned
 
         try:
