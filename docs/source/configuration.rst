@@ -103,8 +103,10 @@ another is tracked in
      refusal is otherwise the answer. That is you naming the recipient, in
      a file only you can write. ``SSH_HOST`` counts only in
      ``~/.clustrix/.env``: under ``CLUSTRIX_CONFIG_DIR`` the ``.env`` in the
-     redirected directory still supplies secrets, but its ``SSH_HOST`` names
-     no host, because it sits beside the file that named the host. Under a
+     redirected directory still supplies secrets, but its ``SSH_HOST`` does
+     not vouch for a host, because it sits beside the file that named the
+     host. It still restricts: its secrets go to no other host, and to that
+     one only when the host was chosen by you as above. Under a
      redirect ``~/.clustrix/.env`` is read first.
    - Name the host in ``clustrix.configure(cluster_host=...)`` as the first
      clustrix call of the process, before anything reads the configuration

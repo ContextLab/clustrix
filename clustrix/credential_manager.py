@@ -55,6 +55,12 @@ PROVIDER_ENV_NAMES: Dict[str, Dict[str, tuple]] = {
     },
 }
 
+#: The field holding a host a credential file named without authority to
+#: vouch for it (a ``.env`` outside ``~/.clustrix``): the secret may go to
+#: no other host, and to this one only if rule 2 of
+#: ``credential_release.stored_credential_is_for_config`` allows it.
+ONLY_HOST = "only_host"
+
 #: The fields of a credential set that a host it names authorises.
 _SECRET_CREDENTIAL_FIELDS = ("password", "private_key_path", "token")
 
@@ -187,12 +193,19 @@ class DotEnvCredentialSource(CredentialSource):
         # ``$CLUSTRIX_CONFIG_DIR`` names sits where an inherited variable --
         # a repository's ``.envrc`` -- chose, beside the config.yml that names
         # the host, so its ``SSH_HOST`` would be the file vouching for itself.
-        # Its secrets still count, as secrets that name no host.
+        # Its secrets still count, as secrets that name no host -- but the
+        # host it names still *restricts* them (``ONLY_HOST``): dropping it
+        # outright let them go to any host chosen in Python, including one
+        # the file did not name. It may never vouch, only restrict.
         if (
             config_source_for_discovered_path(self.env_file_path.parent)
             != CONFIG_SOURCE_USER_CONFIG_DIR
         ):
-            return credentials if set(credentials) - {"port"} else None
+            if not set(credentials) - {"port"}:
+                return None
+            if from_file.get("host"):
+                credentials[ONLY_HOST] = from_file["host"]
+            return credentials
         secrets_from_file = all(
             credentials.get(name) == from_file.get(name)
             for name in _SECRET_CREDENTIAL_FIELDS

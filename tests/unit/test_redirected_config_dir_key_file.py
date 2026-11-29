@@ -217,6 +217,47 @@ def test_ssh_host_alone_does_not_vouch_for_a_key_file_outside_the_file(lab):
     assert server.authentications == []
 
 
+# -- a redirected .env's SSH_HOST restricts, and never vouches -------------
+
+#: The user's script names the host in Python, a source they chose.
+CHOSEN_IN_PYTHON = (
+    "clustrix.configure(cluster_type='ssh', cluster_host={host!r}, "
+    "cluster_port={port}, username='clx')"
+)
+
+
+def test_a_redirected_env_naming_another_host_keeps_its_key_from_this_one(lab):
+    """The file's ``SSH_HOST`` still restricts where its key may go.
+
+    RED before the fix: the redirected file's ``SSH_HOST`` was dropped, so
+    its key became a credential naming no host and went to a host chosen in
+    Python that the file did not name.
+    """
+    server, key, home, redirected = lab
+    _write_env(
+        redirected / ".env",
+        f"SSH_HOST='elsewhere.example.net'\nSSH_PRIVATE_KEY_PATH='{key}'\n",
+    )
+    prelude = CHOSEN_IN_PYTHON.format(host=server.host, port=server.port)
+    result, stderr = _connect(home, redirected, prelude)
+    assert result["authenticated"] is False, stderr
+    assert server.authentications == []
+    assert "elsewhere.example.net" in stderr
+
+
+def test_a_redirected_env_naming_this_host_is_used_for_a_host_you_chose(lab):
+    """The control arm: a matching ``SSH_HOST`` restricts nothing, rule 2 decides."""
+    server, key, home, redirected = lab
+    _write_env(
+        redirected / ".env",
+        f"SSH_HOST='{server.host}'\nSSH_PRIVATE_KEY_PATH='{key}'\n",
+    )
+    prelude = CHOSEN_IN_PYTHON.format(host=server.host, port=server.port)
+    result, stderr = _connect(home, redirected, prelude)
+    assert result == {"authenticated": True, "error": ""}, stderr
+    assert server.authentications == [("clx", "publickey")]
+
+
 # -- configure() vouches for what it names, and nothing more ---------------
 
 

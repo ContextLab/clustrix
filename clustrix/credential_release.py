@@ -508,6 +508,17 @@ def stored_credential_is_for_config(
             f"connection is to {host!r}"
         )
 
+    from .credential_manager import ONLY_HOST
+
+    # A host named where it may not vouch (a ``.env`` outside
+    # ``~/.clustrix``) still restricts: no other host, and rule 2 for this one.
+    only_host = credentials.get(ONLY_HOST, "")
+    if normalize_hostname(only_host) and not hostname_matches(host, only_host):
+        return (
+            f"the stored credential comes from a file that names "
+            f"SSH_HOST={only_host!r}, and this connection is to {host!r}"
+        )
+
     provenance = derived_provenance(config, host)
     if provenance in TRUSTED_CONFIG_SOURCES:
         return None
