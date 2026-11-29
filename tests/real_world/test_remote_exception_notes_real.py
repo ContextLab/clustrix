@@ -58,7 +58,10 @@ def test_the_exception_names_its_job_directory_and_log(host_facts, backend):
 
     notes = getattr(raised.value, "__notes__", [])
     print("\n".join(notes))
-    assert len(notes) == 1, notes
+    # Where it ran, then what it printed (executor_core, #183).
+    assert len(notes) == 2, notes
+    assert notes[1].startswith("The last lines job "), notes
+    assert "bad input 17" in notes[1], notes
     note = notes[0]
     assert note.startswith("Raised in clustrix job ") and f" on {HOST}" in note
     job_dir = note.split("its directory is ")[1].split(" and its log is ")[0]
@@ -90,7 +93,9 @@ def test_a_module_imported_by_name_names_cluster_packages(host_facts):
 
     notes = getattr(raised.value, "__notes__", [])
     print("\n".join(notes))
-    assert len(notes) == 2, notes
+    # Where it ran, what to do about the module, then what it printed.
+    assert len(notes) == 3, notes
+    assert notes[2].startswith("The last lines job "), notes
     assert "'clustrix_absent_plugin_pkg'" in notes[1]
     assert (
         "clustrix.configure(cluster_packages=['clustrix_absent_plugin_pkg'])"
