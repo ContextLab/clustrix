@@ -50,6 +50,31 @@ def pytest_configure(config):
     )
 
 
+@pytest.fixture(autouse=True)
+def keep_the_coverage_tracer():
+    """A test that changes this thread's trace function must put it back.
+
+    One test set its own with ``sys.settrace`` and then cleared it with
+    ``sys.settrace(None)``, which removed coverage's tracer: in a serial run
+    nothing after that test was measured, and coverage read 77.9% where the
+    same tests under pytest-xdist read 85.1% (#101). This fails the test
+    that does it, and puts the tracer back so the rest of the run is still
+    measured.
+    """
+    import sys
+
+    tracer = sys.gettrace()
+    yield
+    if sys.gettrace() is not tracer:
+        found = sys.gettrace()
+        sys.settrace(tracer)
+        pytest.fail(
+            f"the test left trace function {found!r} where {tracer!r} was; "
+            "save sys.gettrace() and restore it instead of sys.settrace(None)",
+            pytrace=False,
+        )
+
+
 @pytest.fixture
 def temp_dir():
     """Create a temporary directory for test files."""
