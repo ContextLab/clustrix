@@ -311,6 +311,10 @@ def _raised(message):
         return error
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "openpty"),
+    reason="needs a real pseudo-terminal; Windows has no os.openpty",
+)
 def test_a_failure_is_recorded_in_full_privately_and_shown_redacted(
     redaction, tmp_path, monkeypatch
 ):
