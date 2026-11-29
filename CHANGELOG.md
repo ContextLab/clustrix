@@ -103,7 +103,12 @@ Backends and configuration:
   `$CLUSTRIX_CONFIG_DIR` is untrusted, not only its `config.yml`. A location
   is judged as spelled and as resolved, the stricter winning, and directories
   are compared by identity, so a symlink or a different-case spelling does
-  not make an untrusted file trusted. `local_cache_dir` and `local_work_dir`
+  not make an untrusted file trusted.
+  `clustrix trust-config-dir` records each directory's identity
+  (`st_dev`, `st_ino`); an entry counts only while its path is still that
+  directory with no symlink in it, and `profiles/` only while it is a real
+  directory inside the root. Entries written without an identity are
+  ignored with a warning to list them again. `local_cache_dir` and `local_work_dir`
   are restricted too. The `settings_checked_at_read` mark is per entry and
   written only where the drop ran. A profile store in `~/.clustrix` written
   before provenance records is kept, with one logged warning naming the

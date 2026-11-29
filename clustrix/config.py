@@ -3611,7 +3611,8 @@ def default_config_dir() -> Path:
 
 
 #: The file in ``~/.clustrix`` listing the redirected configuration
-#: directories the user trusts: a JSON array of resolved absolute paths. A
+#: directories the user trusts: a JSON array of ``{"path", "dev", "ino"}``,
+#: each a resolved absolute path and the directory's identity. A
 #: repository's ``.envrc`` can point ``$CLUSTRIX_CONFIG_DIR`` at a directory
 #: inside the clone, whose files are the user's own and mode 0644 like any
 #: checkout, so neither ownership nor mode tells the two apart; only a record
@@ -3623,23 +3624,92 @@ def trusted_config_dirs_path() -> Path:
     return default_config_dir() / TRUSTED_CONFIG_DIRS_FILENAME
 
 
-def trusted_config_dirs() -> List[str]:
-    """The directories ``~/.clustrix`` lists as trusted.
-
-    Anything that is not an absolute path string is ignored, and so is a
-    file that is not a JSON array: an unreadable list trusts nothing.
-    """
+def _listed_entries() -> List[Any]:
+    """The list file's entries as written, or ``[]`` when it is unreadable
+    or not a JSON array: an unreadable list trusts nothing."""
     try:
         listed = json.loads(trusted_config_dirs_path().read_text(encoding="utf-8"))
     except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
         return []
-    if not isinstance(listed, list):
-        return []
-    return [
-        entry
-        for entry in listed
-        if isinstance(entry, str) and os.path.isabs(entry) and entry == entry.strip()
-    ]
+    return listed if isinstance(listed, list) else []
+
+
+def _entry_path(entry: Any) -> Optional[str]:
+    """The absolute path an entry names, in either format, or ``None``."""
+    path = entry.get("path") if isinstance(entry, dict) else entry
+    if isinstance(path, str) and os.path.isabs(path) and path == path.strip():
+        return path
+    return None
+
+
+#: Entries already warned about in this process: the list is read on every
+#: classification, and one warning per entry is enough.
+_WARNED_LIST_ENTRIES: set = set()
+
+
+def _ignore_listed_entry(path: str, why: str) -> None:
+    if path in _WARNED_LIST_ENTRIES:
+        return
+    _WARNED_LIST_ENTRIES.add(path)
+    warn_about_configuration(
+        f"Ignoring {path} in {trusted_config_dirs_path()}: {why}. If it is "
+        f"still your configuration directory, run: clustrix trust-config-dir "
+        f"{shlex.quote(path)}"
+    )
+
+
+def _has_no_symlink_component(path: str) -> bool:
+    """``path`` is its own resolved path -- allowing for a different case on
+    a case-insensitive filesystem, where both name the same directory."""
+    real = os.path.realpath(path)
+    if real == path:
+        return True
+    return real.casefold() == path.casefold() and os.path.samefile(real, path)
+
+
+def trusted_config_dirs() -> List[str]:
+    """The directories ``~/.clustrix`` lists as trusted and that still are.
+
+    Each entry records the directory's real path and its ``st_dev`` /
+    ``st_ino``. It counts only while that path ``lstat()``s as a directory
+    with the same identity and no part of it is a symlink: a directory
+    listed inside a repository can be replaced by a ``git pull`` -- with a
+    symlink, or a parent turned into one -- and the replacement is not what
+    the user listed. Such an entry, and one in the older format without an
+    identity, is ignored with a warning saying how to list it again.
+    Anything else that is not an absolute path is ignored silently.
+    """
+    valid = []
+    for entry in _listed_entries():
+        path = _entry_path(entry)
+        if path is None:
+            continue
+        if not isinstance(entry, dict):
+            _ignore_listed_entry(
+                path, "it was listed by an older clustrix, without its identity"
+            )
+            continue
+        dev, ino = entry.get("dev"), entry.get("ino")
+        if not isinstance(dev, int) or not isinstance(ino, int):
+            continue
+        try:
+            st = os.lstat(path)
+            same = (
+                stat.S_ISDIR(st.st_mode)
+                and (st.st_dev, st.st_ino) == (dev, ino)
+                and _has_no_symlink_component(path)
+            )
+        except OSError:
+            same = False
+        if not same:
+            _ignore_listed_entry(
+                path,
+                "it is no longer the directory that was listed (it was "
+                "replaced, removed, or a part of it is now a symlink)",
+            )
+            continue
+        valid.append(path)
+    return valid
 
 
 def _same_directory(path: Any, other: Any) -> bool:
@@ -3660,23 +3730,42 @@ def config_dir_is_trusted(path: Any) -> bool:
     return any(_same_directory(path, entry) for entry in trusted_config_dirs())
 
 
+def _real_profiles_directory(root: Any) -> Optional[Path]:
+    """``root/profiles`` when it is a real directory -- not a symlink --
+    whose parent is ``root`` itself, by identity; otherwise ``None``."""
+    profiles = Path(os.fspath(root)) / "profiles"
+    try:
+        if not stat.S_ISDIR(os.lstat(profiles).st_mode):
+            return None
+        if not os.path.samefile(profiles / os.pardir, root):
+            return None
+    except OSError:
+        return None
+    return profiles
+
+
 def trusted_config_directory(path: Any) -> bool:
     """Whether the *directory* ``path`` is one whose files clustrix trusts.
 
-    Exactly ``~/.clustrix``, exactly a directory ``~/.clustrix`` lists, or
-    exactly the ``profiles/`` of either, compared by identity. Never a
-    directory under one: listing a directory vouches for the configuration
-    clustrix keeps there, not for everything beneath it.
+    Exactly ``~/.clustrix``, exactly a directory ``~/.clustrix`` lists
+    (:func:`trusted_config_dirs`), or exactly the ``profiles/`` of either
+    when that is a real directory inside it (:func:`_real_profiles_directory`),
+    compared by identity. Never a directory under one: listing a directory
+    vouches for the configuration clustrix keeps there, not for everything
+    beneath it.
     """
     try:
         roots: List[Any] = [default_config_dir()]
     except (OSError, RuntimeError, KeyError):
         roots = []
     roots += trusted_config_dirs()
-    return any(
-        _same_directory(path, root) or _same_directory(path, Path(root) / "profiles")
-        for root in roots
-    )
+    for root in roots:
+        if _same_directory(path, root):
+            return True
+        profiles = _real_profiles_directory(root)
+        if profiles is not None and _same_directory(path, profiles):
+            return True
+    return False
 
 
 def _unlistable_characters(text: str) -> bool:
@@ -3715,27 +3804,36 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
                 f"{resolved} is your home directory or contains it; list the "
                 "configuration directory itself"
             )
-    listed_now = trusted_config_dirs()
+    # Every entry as written, in either format, so that --remove can take
+    # off one that no longer counts; a rewrite keeps only current-format ones.
+    listed_now = [e for e in _listed_entries() if _entry_path(e) is not None]
     if remove:
         literal = os.path.abspath(given)
 
-        def names_it(entry: str) -> bool:
-            if entry in (literal, str(resolved)):
+        def names_it(entry: Any) -> bool:
+            path = _entry_path(entry)
+            if path is None:
+                return False
+            if path in (literal, str(resolved)):
                 return True
             try:
-                return os.path.exists(entry) and os.path.samefile(entry, given)
+                return os.path.exists(path) and os.path.samefile(path, given)
             except OSError:
                 return False
 
         kept = [entry for entry in listed_now if not names_it(entry)]
         if len(kept) == len(listed_now):
+            shown = [str(_entry_path(entry)) for entry in listed_now]
             raise ValueError(
                 f"{given} is not listed in {trusted_config_dirs_path()}; listed: "
-                + (", ".join(listed_now) if listed_now else "(nothing)")
+                + (", ".join(shown) if shown else "(nothing)")
             )
     else:
-        kept = [entry for entry in listed_now if entry != str(resolved)]
-        kept.append(str(resolved))
+        st = os.lstat(resolved)
+        kept = [entry for entry in listed_now if _entry_path(entry) != str(resolved)]
+        kept.append({"path": str(resolved), "dev": st.st_dev, "ino": st.st_ino})
+        _WARNED_LIST_ENTRIES.discard(str(resolved))
+    kept = [entry for entry in kept if isinstance(entry, dict)]
     target = trusted_config_dirs_path()
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_text_securely(target, json.dumps(kept, indent=2) + "\n")

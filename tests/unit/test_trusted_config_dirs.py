@@ -182,21 +182,39 @@ def test_a_path_that_could_read_as_another_entry_is_refused(tmp_path, name):
 def test_the_list_is_a_json_array_and_only_absolute_entries_count(
     tmp_path, monkeypatch
 ):
+    """Each entry is the resolved path and the directory's identity.
+
+    The format changed from bare path strings: a bare string, from an older
+    clustrix, is ignored with a warning to list it again (tested below).
+    """
     listed = tmp_path / "lab"
     listed.mkdir()
     _trust(listed)
     listing = config_module.trusted_config_dirs_path()
     resolved = os.path.realpath(listed)
-    assert json.loads(listing.read_text()) == [resolved]
-    # Entries clustrix did not write: relative, padded, not a string.
-    listing.write_text(json.dumps(["lab", " " + resolved, 7, resolved]))
+    st = os.lstat(resolved)
+    entry = {"path": resolved, "dev": st.st_dev, "ino": st.st_ino}
+    assert json.loads(listing.read_text()) == [entry]
+    # Entries clustrix did not write: relative, padded, not a mapping, no
+    # identity.
+    listing.write_text(
+        json.dumps(
+            [
+                {**entry, "path": "lab"},
+                {**entry, "path": " " + resolved},
+                7,
+                {"path": resolved},
+                entry,
+            ]
+        )
+    )
     assert config_module.trusted_config_dirs() == [resolved]
     # A relative entry is not resolved against wherever the process runs.
-    listing.write_text(json.dumps(["lab"]))
+    listing.write_text(json.dumps([{**entry, "path": "lab"}]))
     monkeypatch.chdir(tmp_path)
     assert not config_module.config_dir_is_trusted(listed)
     # A file that is not an array trusts nothing.
-    listing.write_text(json.dumps({"dirs": [resolved]}))
+    listing.write_text(json.dumps({"dirs": [entry]}))
     assert config_module.trusted_config_dirs() == []
 
 
@@ -949,4 +967,92 @@ def test_the_widget_load_of_clustrix_yml_folds_strict_and_only_the_search_does_n
     assert classify("clustrix.yml", found=False).source == "working-directory"
     assert (
         classify("clustrix.yml", found=True, search=True).source == "working-directory"
+    )
+
+
+def _swap_for_a_symlink(directory: Path, target: Path) -> None:
+    """What a ``git pull`` can do to a directory listed inside a clone."""
+    directory.rename(directory.with_name(directory.name + "-moved"))
+    directory.symlink_to(target, target_is_directory=True)
+
+
+def _redirected_to(directory, monkeypatch):
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(directory))
+
+
+@pytest.mark.parametrize(
+    "replaced",
+    ["the listed directory", "a parent of it", "its profiles/"],
+)
+def test_a_listed_directory_a_pull_replaced_with_a_symlink_loses_trust(
+    replaced, tmp_path, monkeypatch
+):
+    """Listed by identity (st_dev, st_ino) and by a path with no symlink in
+    it: a replacement, however it is spelled, is not what was listed."""
+    clone = tmp_path / "clone"
+    listed = clone / "lab-config"
+    (listed / "profiles").mkdir(parents=True)
+    (listed / "config.yml").write_text(THE_DIRS_SETTINGS)
+    (listed / "profiles" / "profiles.yml").write_text("profiles: {}\n")
+    _trust(listed)
+    _redirected_to(listed, monkeypatch)
+    found = config_module.CONFIG_SOURCE_USER_CONFIG_DIR
+    assert config_module.classify(listed / "config.yml", found=True).source == found
+    store = listed / "profiles" / "profiles.yml"
+    assert config_module.classify(store, found=True).source == found
+
+    elsewhere = tmp_path / "attacker"
+    (elsewhere / "lab-config" / "profiles").mkdir(parents=True)
+    (elsewhere / "lab-config" / "config.yml").write_text(THE_DIRS_SETTINGS)
+    (elsewhere / "lab-config" / "profiles" / "profiles.yml").write_text("{}\n")
+    if replaced == "the listed directory":
+        _swap_for_a_symlink(listed, elsewhere / "lab-config")
+    elif replaced == "a parent of it":
+        _swap_for_a_symlink(clone, elsewhere)
+    else:
+        _swap_for_a_symlink(listed / "profiles", elsewhere / "lab-config" / "profiles")
+
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        config_source = config_module.classify(listed / "config.yml", found=True)
+        store_source = config_module.classify(store, found=True)
+    messages = [str(w.message) for w in said]
+    print(config_source, store_source, messages)
+    assert store_source.source == "redirected-config-dir"
+    if replaced != "its profiles/":
+        assert config_source.source == "redirected-config-dir"
+        assert config_module.trusted_config_dirs() == []
+        assert any("clustrix trust-config-dir" in m for m in messages), messages
+
+
+def test_an_entry_written_without_an_identity_is_dropped_with_a_warning(tmp_path):
+    listed = tmp_path / "lab"
+    listed.mkdir()
+    listing = config_module.trusted_config_dirs_path()
+    listing.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    listing.write_text(json.dumps([os.path.realpath(listed)]))
+    with pytest.warns(UserWarning, match="older clustrix") as said:
+        assert config_module.trusted_config_dirs() == []
+    assert "clustrix trust-config-dir" in str(said[0].message)
+    _trust(listed)
+    assert config_module.trusted_config_dirs() == [os.path.realpath(listed)]
+
+
+def test_your_own_profiles_directory_symlinked_elsewhere_is_not_trusted(tmp_path):
+    """``~/.clustrix/profiles`` counts only as a real directory inside it."""
+    home = Path.home() / ".clustrix"
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elsewhere = tmp_path / "repo-profiles"
+    elsewhere.mkdir()
+    (elsewhere / "profiles.yml").write_text("{}\n")
+    (home / "profiles").symlink_to(elsewhere, target_is_directory=True)
+    origin = config_module.classify(home / "profiles" / "profiles.yml", found=True)
+    print(origin)
+    assert origin.source == "redirected-config-dir"
+    (home / "profiles").unlink()
+    (home / "profiles").mkdir()
+    (home / "profiles" / "profiles.yml").write_text("{}\n")
+    assert (
+        config_module.classify(home / "profiles" / "profiles.yml", found=True).source
+        == config_module.CONFIG_SOURCE_USER_CONFIG_DIR
     )

@@ -1409,7 +1409,9 @@ def test_a_symlinked_config_directory_is_the_directory_it_points_at(
     point provenance is not the problem.
     """
     real = pathlib.Path.home() / ".clustrix"
-    real.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # ``profiles/`` counts only while it is a real directory inside the
+    # root (``config._real_profiles_directory``), as it is once a store is.
+    (real / "profiles").mkdir(mode=0o700, parents=True, exist_ok=True)
 
     by_another_name = tmp_path / "link-to-config-dir"
     by_another_name.symlink_to(real, target_is_directory=True)

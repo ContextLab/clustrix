@@ -136,8 +136,8 @@ another is tracked in
    the mode of the directory tells the two apart -- a clone's files are
    yours and mode 0644 like any checkout -- so the record that does is one
    the clone cannot write: ``~/.clustrix/trusted_config_dirs.json``, a JSON
-   array of resolved absolute paths, written 0600 (in a directory created
-   0700) by
+   array recording each directory's resolved absolute path and its identity
+   (``st_dev``, ``st_ino``), written 0600 (in a directory created 0700) by
 
    .. code-block:: console
 
@@ -147,12 +147,17 @@ another is tracked in
    (see :ref:`cli`). The command never writes into the directory it lists,
    and refuses ``/``, ``$HOME`` and any directory containing ``$HOME``, and
    a path with whitespace around it or any part of it or a control or
-   line-separator character. A directory is listed by its resolved path, so
-   a symlink counts while it points at the listed directory and stops
-   counting when it is re-aimed. Listing it vouches for that directory and
-   its ``profiles/`` subdirectory only: a file is trusted when the directory
-   it is in is ``~/.clustrix``, a listed directory, or the ``profiles/`` of
-   one, and never because a directory further up is listed -- that includes
+   line-separator character. A listed directory counts only while its path
+   is still that same directory and no part of the path is a symlink: a
+   directory listed inside a repository that a ``git pull`` replaces -- with
+   a symlink, or by turning a parent into one -- stops counting, with a
+   warning saying to run the command again, and so does an entry written by
+   an older clustrix without the identity. Listing it vouches for that
+   directory and its ``profiles/`` subdirectory only, and ``profiles/``
+   (of a listed directory or of ``~/.clustrix``) only while it is a real
+   directory inside it rather than a symlink: a file is trusted when the
+   directory it is in is ``~/.clustrix``, a listed directory, or the
+   ``profiles/`` of one, and never because a directory further up is listed -- that includes
    a ``.env``, whose ``SSH_HOST`` names a host only from such a directory.
    ``--remove`` matches the path as given, its resolved path, or (while it
    exists) the same directory under another name, and exits 1, printing the
