@@ -76,6 +76,19 @@ jobs:
         flake8 clustrix/ tests/ scripts/
 
     - name: Test with pytest
+      env:
+        # Unbuffered, so a job cut off at its time limit shows the test it was
+        # really in: block-buffered output lost the last ~8 KB, and three
+        # macOS jobs appeared to stop at the same test because they stopped at
+        # the same byte boundary.
+        PYTHONUNBUFFERED: "1"
+        # The coverage floor (pyproject.toml, fail_under) is enforced where
+        # the whole suite runs. On Windows 196 POSIX-only tests skip (fork,
+        # signals, the in-process sshd's shell), so its coverage is lower
+        # for that reason alone: 62.3% on 58b45e3 with all 1772 tests
+        # passing. Windows still runs and must pass every test.
+        COV_FAIL_UNDER: ${{ matrix.os != 'windows-latest' && '66' || '0' }}
+      shell: bash
       run: |
         # Runs the whole suite that needs no cluster, not just tests/unit/
         # (issue #113). tests/real_world/conftest.py auto-applies the
@@ -85,7 +98,13 @@ jobs:
         #
         # --timeout=300: five times Fast CI's 60s bound on tests/unit, for
         # the slower runners and the modules outside tests/unit.
-        pytest tests/ -v --timeout=300 --cov=clustrix --cov-report=xml --cov-report=html --cov-report=term-missing --cov-report=json -m "not real_world" --ignore=tests/real_world
+        #
+        # -o faulthandler_timeout=300: a test still running after 300 s gets
+        # every thread's stack printed, without the run being stopped. On
+        # macOS a thread blocked on a lock is not woken by --timeout's
+        # SIGALRM, so --timeout alone can leave a hang unexplained until the
+        # job's own limit. --durations=25 lists the slowest tests.
+        pytest tests/ -v --timeout=300 -o faulthandler_timeout=300 --durations=25 --cov-fail-under="$COV_FAIL_UNDER" --cov=clustrix --cov-report=xml --cov-report=html --cov-report=term-missing --cov-report=json -m "not real_world" --ignore=tests/real_world
 
     - name: Update coverage badge
       if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' && github.ref == 'refs/heads/master'
