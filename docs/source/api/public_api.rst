@@ -100,7 +100,7 @@ not the interval. ``job_wait_timeout`` bounds the whole wait.
 Job records
 -----------
 
-An ``ssh`` or ``slurm`` call keeps a record of its job in
+An ``ssh``, ``slurm`` or ``huggingface`` call keeps a record of its job in
 ``~/.clustrix/jobs/<key>.json`` (mode 0600), written before the job is
 submitted. A later identical call takes back a job whose result was never
 delivered instead of running it again. These functions read the records.
@@ -119,7 +119,9 @@ reason.
 
 A result too large for ``max_result_bytes`` is left on the cluster with its
 record, and the error names the directory and the key: raise the limit and
-``clustrix.resume(KEY)`` collects it. HuggingFace Jobs keep no records yet.
+``clustrix.resume(KEY)`` collects it. A record is used only on the
+machine that holds it: the result's key is in it and nowhere else.
+:doc:`../resuming_jobs` covers all of this.
 
 .. autofunction:: clustrix.jobs
 
@@ -144,7 +146,7 @@ attributes:
 * ``scheduler_job_id`` -- the SLURM job id, the ssh job id or the
   HuggingFace job id, once the job is submitted; ``None`` before, and for a
   call run on this machine.
-* ``key`` -- the job's record key on ``ssh``/``slurm``, for
+* ``key`` -- the job's record key on ``ssh``/``slurm``/``huggingface``, for
   :func:`clustrix.status`, :func:`clustrix.cancel`, :func:`clustrix.resume`
   and the CLI.
 
@@ -157,7 +159,7 @@ as a call that waits does.
 
 Ctrl-C in ``get_result()`` cancels the job. A script that ends with jobs
 outstanding logs which jobs Python waits for before it exits, and Ctrl-C
-then cancels them. ``cancel()`` stops the job on the cluster (``scancel``,
+or SIGTERM then cancels them (after SIGTERM the process still ends by it). ``cancel()`` stops the job on the cluster (``scancel``,
 a kill of its process on an ssh host, or a HuggingFace cancel) and records
 it as cancelled.
 

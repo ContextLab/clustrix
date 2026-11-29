@@ -265,7 +265,7 @@ After checking the fingerprint and adding the key:
 ``clustrix jobs`` and ``clustrix status KEY``
 ---------------------------------------------
 
-An ``ssh`` or ``slurm`` call keeps a record of its job in
+An ``ssh``, ``slurm`` or ``huggingface`` call keeps a record of its job in
 ``~/.clustrix/jobs/<key>.json`` (see :doc:`api/public_api`). ``clustrix
 jobs`` lists those records. ``--live`` also asks the scheduler what each job
 is doing, and ``clustrix status KEY`` asks about one job. Neither command
@@ -319,8 +319,9 @@ other record is not checked, and its host is not connected to:
 For a divided loop, each piece is a job with a record of its own, and the
 pieces share a group key (``group`` in :func:`clustrix.jobs`).
 ``clustrix status GROUP`` shows the loop as a whole (``loop e81cb1dfaa77: 4 of 4
-done, live completed`` for one that has finished), then one line per piece. HuggingFace Jobs keep
-no records yet.
+done, live completed`` for one that has finished), then one line per piece.
+A HuggingFace job's line shows its namespace where a host would be
+(``huggingface@contextlab``). See :doc:`resuming_jobs`.
 
 ``clustrix cancel KEY``
 -----------------------

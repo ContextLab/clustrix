@@ -214,8 +214,8 @@ Remote jobs:
 
 ### Added
 
-- **Resuming an ssh or slurm job whose result was never delivered** (#183,
-  first stage). Each single-job call has a call key (`clustrix.job_records`:
+- **Resuming an ssh, slurm or HuggingFace job whose result was never
+  delivered** (#183). Each single-job call has a call key (`clustrix.job_records`:
   SHA-256 over the function, arguments, staged inputs, files named in the
   new `@cluster(inputs=[...])`, target, resources and environment) and a
   0600 job record in `~/.clustrix/jobs/<key>.json`, written before
@@ -246,7 +246,23 @@ Remote jobs:
   `clustrix.resume` collects it with; a job directory keeps the result once
   (`result_raw.pkl` is moved, not copied). Files a job wrote are named in a
   warning before `cleanup_on_success` removes them, and a failed job's
-  exception carries the last lines it printed. Not yet: HuggingFace Jobs and resuming on another machine. The
+  exception carries the last lines it printed. HuggingFace Jobs keep the
+  same records, status, cancel and resume (run on real `cpu-basic` jobs,
+  `tests/real_world/test_hf_job_records_real.py`). Resuming on another
+  machine needs a private copy of the record, which alone holds the
+  result key; without one `resume` raises `LookupError` saying so. The
+  user guide is `docs/source/resuming_jobs.rst`, with tutorial 8.
+  `get_environment_info()` reads `importlib.metadata`, so a pip-less venv
+  lists its packages. A HuggingFace job waiting for hardware (stage
+  `SCHEDULING`) reports `queued`; it reported `unknown`. SIGTERM while
+  Python waits at exit for async jobs cancels them, as Ctrl-C does (one
+  HF job was left billing that way). When one piece of a divided ssh or
+  slurm loop fails with any `TimeoutError` -- the environment build's
+  `venv_setup_timeout`, a socket timeout, or one the function raised --
+  the loop's other queued or running pieces are cancelled, as for any
+  other failure; they were all left running. Only `job_wait_timeout`
+  (now `JobWaitTimeout`, a `TimeoutError`) leaves them, as it leaves a
+  single job. The
   key cannot see what the function reads that no argument or `inputs`
   entry names.
 - **Loading a configuration from an `https://` URL**:
