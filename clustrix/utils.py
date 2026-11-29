@@ -1735,6 +1735,9 @@ _ENV_SKIPPED_FILE = ".clustrix_skipped"
 _ENV_REUSED_SENTINEL = "clustrix-environment-reused"
 _ENV_SKIPPED_SENTINEL = "clustrix-skipped-package"
 _ENV_UNRESOLVED_SENTINEL = "clustrix-dependencies-unresolved"
+#: Printed when torch could not be installed from :data:`TORCH_CPU_INDEX`
+#: and the build went on with the pins as mirrored.
+_CPU_TORCH_FAILED_SENTINEL = "clustrix-cpu-torch-unavailable"
 _UV_NEEDED_SENTINEL = "clustrix-uv-needed"
 #: A step of the build, reported to the submitting side as it starts, so a
 #: build of several minutes is not silent (``_run_environment_build`` logs
@@ -1864,6 +1867,112 @@ def _mirrored_requirements(
         for k, v in requirements.items()
         if k not in _ESSENTIAL_PACKAGES and k.lower() not in excluded
     }
+
+
+def _installed_requires(name: str) -> List[str]:
+    """The ``Requires-Dist`` lines of the distribution ``name`` installed here."""
+    record = _distribution_records().get(_canonical_package_name(name))
+    return list((record["dist"].requires or []) if record else [])
+
+
+def _is_cuda_only(name: str) -> bool:
+    """A distribution that holds CUDA libraries or GPU kernels and nothing else.
+
+    torch 2.15 on Linux requires ``nvidia-*``, ``cuda-toolkit``,
+    ``cuda-bindings``, ``cuda-pathfinder`` and ``triton``.
+    """
+    canonical = _canonical_package_name(name)
+    return canonical.startswith(("nvidia-", "cuda-")) or canonical in (
+        "triton",
+        "pytorch-triton",
+    )
+
+
+def _requirement_name(requirement: str) -> Optional[str]:
+    """The distribution a ``Requires-Dist`` line names, unless it is an extra's."""
+    spec, _, marker = requirement.partition(";")
+    if re.search(r"\bextra\b", marker):
+        return None
+    match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
+    return _canonical_package_name(match.group(1)) if match else None
+
+
+def cuda_only_for_torch(
+    pins: Dict[str, str], requires: Callable[[str], List[str]]
+) -> Set[str]:
+    """The pins in ``pins`` that are there only for a CUDA build of torch.
+
+    A Linux torch from PyPI requires a dozen ``nvidia-*`` distributions and
+    ``triton``; following its ``Requires-Dist`` (or mirroring a Linux
+    environment) puts several GB of them into the set. The CPU-only torch
+    needs none of them. They are dropped only if nothing else in ``pins``
+    -- other than torch, torchvision, torchaudio and each other -- requires
+    them, so a package that uses CUDA itself keeps what it needs.
+
+    Args:
+        pins: Distribution name -> version, as mirrored.
+        requires: Name -> its ``Requires-Dist`` lines (the installed
+            metadata: :func:`_installed_requires`).
+    """
+    candidates = {name for name in pins if _is_cuda_only(name)}
+    family = {name for name in pins if _canonical_package_name(name) in _TORCH_FAMILY}
+    while True:
+        needed = {
+            wanted
+            for name in pins
+            if name not in family and name not in candidates
+            for wanted in map(_requirement_name, requires(name))
+            if wanted
+        }
+        kept = {name for name in candidates if _canonical_package_name(name) in needed}
+        if not kept:
+            return candidates
+        candidates -= kept
+
+
+class _BuildPins(NamedTuple):
+    """What an environment build installs into the execution environment."""
+
+    #: Installed as one set (after ``torch`` when that comes from the CPU index).
+    mirrored: Dict[str, str]
+    #: torch, torchvision, torchaudio for :data:`TORCH_CPU_INDEX`; else empty.
+    cpu_torch: Dict[str, str]
+    #: The set as it would be without the CPU index: installed instead when
+    #: the CPU index cannot provide torch.
+    without_cpu_torch: Dict[str, str]
+
+
+def _build_pins(
+    requirements: Dict[str, str],
+    config: Optional[ClusterConfig],
+    cpu_torch: bool,
+    requires: Callable[[str], List[str]] = _installed_requires,
+) -> _BuildPins:
+    """Split the job's packages into the sets the build script installs.
+
+    With ``cpu_torch``, the torch family is pinned at its public version
+    (``2.15.0+cu132`` locally is ``2.15.0`` -- ``2.15.0+cpu`` -- on the CPU
+    index, which has no ``+cu132``; written verbatim it failed the whole
+    build), and what only a CUDA torch needs is left out
+    (:func:`cuda_only_for_torch`). The rest keeps ``torch==<public>``, which
+    the CPU build satisfies, so a package that depends on torch (accelerate,
+    timm) does not pull PyPI's CUDA build back in.
+    """
+    full = _mirrored_requirements(requirements, config)
+    family = {
+        name: version.split("+")[0]
+        for name, version in full.items()
+        if _canonical_package_name(name) in _TORCH_FAMILY
+    }
+    if not cpu_torch or not family:
+        return _BuildPins(full, {}, full)
+    dropped = cuda_only_for_torch(full, requires)
+    mirrored = {
+        name: family.get(name, version)
+        for name, version in full.items()
+        if name not in dropped
+    }
+    return _BuildPins(mirrored, family, full)
 
 
 def _private_directory_lines(directory: str) -> List[str]:
@@ -2067,12 +2176,8 @@ def environment_build_script(
         return f"echo {shlex.quote(_ENV_PHASE_SENTINEL + ' ' + text)}"
 
     serializers = " ".join(pinned(pkg) for pkg in _ESSENTIAL_PACKAGES)
-    mirrored = _mirrored_requirements(requirements, config)
-    torch_pins = (
-        {k: v for k, v in mirrored.items() if k.lower() in _TORCH_FAMILY}
-        if cpu_torch
-        else {}
-    )
+    planned = _build_pins(requirements, config, cpu_torch)
+    mirrored, torch_pins = planned.mirrored, planned.cpu_torch
     lines = [
         "set -e",
         # Nothing the build writes -- uv, the Python, both environments, the
@@ -2125,42 +2230,53 @@ def environment_build_script(
         install(venv2, serializers),
     ]
 
+    def pin_file(path: str, chosen: Dict[str, str]) -> List[str]:
+        return [
+            f"cat > {path} <<'CLUSTRIX_PINS'",
+            *(f"{name}=={found}" for name, found in sorted(chosen.items())),
+            "CLUSTRIX_PINS",
+        ]
+
+    # The set installed below; the CPU-index step may switch it.
+    lines.append(f"_cx_pins={pins}")
     if torch_pins:
         torch_file = shlex.quote(f"{env_root}/torch-requirements.txt")
+        without = shlex.quote(f"{env_root}/requirements-without-cpu-torch.txt")
         lines += [
-            f"cat > {torch_file} <<'CLUSTRIX_PINS'",
-            *(f"{name}=={found}" for name, found in sorted(torch_pins.items())),
-            "CLUSTRIX_PINS",
+            *pin_file(torch_file, torch_pins),
+            *pin_file(without, planned.without_cpu_torch),
             step(
-                "this host has no NVIDIA GPU: installing "
+                "installing "
                 + ", ".join(sorted(torch_pins))
                 + f" from the CPU-only index {TORCH_CPU_INDEX}"
             ),
             # The extra index is preferred over the default one, so torch
             # comes from it; what it does not carry comes from PyPI. The pin
             # `torch==2.15.0` is satisfied by `2.15.0+cpu`, so the full set
-            # installed next keeps it.
-            install(venv2, f"--extra-index-url {TORCH_CPU_INDEX} -r {torch_file}"),
+            # installed next keeps it. If the index cannot provide it
+            # (unreachable, no build for this platform), the build goes on
+            # as it would have without it -- never stops for it.
+            f"if ! {install(venv2, f'--extra-index-url {TORCH_CPU_INDEX} -r {torch_file}')}; then",
+            f"  echo {_CPU_TORCH_FAILED_SENTINEL}",
+            f"  _cx_pins={without}",
+            "fi",
         ]
 
     if mirrored:
         lines += [
-            f"cat > {pins} <<'CLUSTRIX_PINS'",
-            *(f"{name}=={found}" for name, found in sorted(mirrored.items())),
-            "CLUSTRIX_PINS",
+            *pin_file(pins, mirrored),
             step(f"installing {len(mirrored)} packages"),
-            f"if ! {install(venv2, f'-r {pins}')}; then",
+            f"if ! {install(venv2, '-r "$_cx_pins"')}; then",
             "  "
             + step(
-                f"the {len(mirrored)} packages did not install as one set; "
-                "installing each on its own"
+                "the packages did not install as one set; installing each on its own"
             ),
             f"  : > {skipped}",
             "  while IFS= read -r _cx_pin; do",
             f"    {install(venv2, '--no-deps')} \"$_cx_pin\" "
             f'>/dev/null 2>&1 </dev/null || echo "$_cx_pin" >> {skipped}',
-            f"  done < {pins}",
-            f"  grep -vxFf {skipped} {pins} > {pins}.kept || true",
+            '  done < "$_cx_pins"',
+            f'  grep -vxFf {skipped} "$_cx_pins" > {pins}.kept || true',
             f"  {install(venv2, f'-r {pins}.kept')} || echo {_ENV_UNRESOLVED_SENTINEL}",
             "fi",
         ]
@@ -2379,33 +2495,93 @@ def _sentinel_values(output: str, sentinel: str) -> List[str]:
     ]
 
 
+#: Printed by :func:`gpu_presence_probe` before ``nvidia-smi``'s status, or
+#: ``absent`` when there is no ``nvidia-smi`` to run.
+_GPU_PROBE_SENTINEL = "clustrix-gpu-probe"
+
+#: Seconds ``nvidia-smi`` is given on the host, and the connection after it.
+_GPU_PROBE_TIMEOUT = 20
+
+
+def gpu_presence_probe(config: Optional[ClusterConfig]) -> str:
+    """Shell that reports whether the host has an NVIDIA GPU.
+
+    ``nvidia-smi -L`` after the configured ``module load`` commands (a
+    host may have ``nvidia-smi`` only once a module is loaded), bounded by
+    ``timeout`` where the host has it. Read by :func:`read_gpu_presence`.
+    """
+    smi = "nvidia-smi -L"
+    return (
+        f"{_module_load_prefix(config)}"
+        "if command -v nvidia-smi >/dev/null 2>&1; then "
+        "if command -v timeout >/dev/null 2>&1; then "
+        f"timeout {_GPU_PROBE_TIMEOUT} {smi}; else {smi}; fi; "
+        f'echo "{_GPU_PROBE_SENTINEL} $?"; '
+        f'else echo "{_GPU_PROBE_SENTINEL} absent"; fi'
+    )
+
+
+def read_gpu_presence(output: str) -> Optional[bool]:
+    """What :func:`gpu_presence_probe` printed: GPU, no GPU, or ``None``.
+
+    ``None`` -- not known -- for anything but a clear answer: ``nvidia-smi``
+    that failed, timed out, or printed nothing that ends the probe.
+    """
+    status = _sentinel_values(output, _GPU_PROBE_SENTINEL)
+    if not status:
+        return None
+    if status[-1] == "absent":
+        return False
+    if status[-1] != "0":
+        return None
+    return any(line.startswith("GPU ") for line in output.splitlines())
+
+
 def _wants_cpu_torch(
     ssh_client, mirrored: Dict[str, str], config: Optional[ClusterConfig]
 ) -> bool:
     """Whether torch should come from :data:`TORCH_CPU_INDEX` on this host.
 
-    Only on an ``ssh`` host, where the environment is built on the machine
-    the job runs on, and only when that machine lists no NVIDIA GPU
-    (``nvidia-smi -L``; ``CUDA_VISIBLE_DEVICES`` is not consulted, since it
-    hides GPUs that are there). A SLURM environment is built on the login
-    node, which often has no GPU when the compute nodes do, so there torch
-    is installed as pinned; ``docs/source/troubleshooting.rst`` gives the
-    recipe for a cluster without GPUs.
+    ``torch_index="cpu"`` says so for any backend; ``"pypi"`` never. With
+    the default ``"auto"`` only an ``ssh`` host, where the environment is
+    built on the machine the job runs on, and only when
+    :func:`gpu_presence_probe` says it has no NVIDIA GPU
+    (``CUDA_VISIBLE_DEVICES`` is not consulted: it hides GPUs that are
+    there). A SLURM environment is built on the login node, which often has
+    no GPU when the compute nodes do, so there it takes ``torch_index="cpu"``.
+    A probe that fails or times out keeps torch as pinned.
     """
+    if not any(_canonical_package_name(name) in _TORCH_FAMILY for name in mirrored):
+        return False
+    choice = getattr(config, "torch_index", "auto") or "auto"
+    if choice != "auto":
+        return choice == "cpu"
     if getattr(config, "cluster_type", None) != "ssh":
         return False
-    if not any(name.lower() in _TORCH_FAMILY for name in mirrored):
+    host = getattr(config, "cluster_host", None) or "the host"
+    try:
+        _, stdout, _ = ssh_client.exec_command(
+            gpu_presence_probe(config), timeout=_GPU_PROBE_TIMEOUT + 10
+        )
+        output = stdout.read().decode(errors="replace")
+    except (socket.timeout, paramiko.SSHException, EOFError, OSError) as exc:
+        output = ""
+        logger.debug("The GPU probe on %s did not finish: %s", host, exc)
+    present = read_gpu_presence(output)
+    if present is None:
+        logger.info(
+            "Whether %s has an NVIDIA GPU could not be told (nvidia-smi failed "
+            "or did not answer), so torch is installed as pinned. Set "
+            "torch_index='cpu' for the CPU-only build.",
+            host,
+        )
         return False
-    _, stdout, _ = ssh_client.exec_command(GPU_PROBE_COMMAND)
-    output = stdout.read().decode(errors="replace")
-    stdout.channel.recv_exit_status()
-    listing, _ = read_gpu_probe(output)
-    if usable_gpu_devices(listing, None):
+    if present:
         return False
     logger.info(
-        "%s lists no NVIDIA GPU, so torch is installed from the CPU-only "
+        "%s has no NVIDIA GPU, so torch is installed from the CPU-only "
         "index (%s) rather than PyPI's CUDA build.",
-        getattr(config, "cluster_host", None) or "The host",
+        host,
         TORCH_CPU_INDEX,
     )
     return True
@@ -2474,8 +2650,13 @@ def setup_two_venv_environment(
         config = get_config()
 
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    mirrored = _mirrored_requirements(requirements, config)
-    cpu_torch = _wants_cpu_torch(ssh_client, mirrored, config)
+    # From here: the GPU probe counts against venv_setup_timeout too.
+    timeout = config.venv_setup_timeout
+    deadline = time.monotonic() + timeout
+    cpu_torch = _wants_cpu_torch(
+        ssh_client, _mirrored_requirements(requirements, config), config
+    )
+    mirrored = _build_pins(requirements, config, cpu_torch).mirrored
     env_root = _virtualenv_cache_root(
         work_dir, _environment_key(python_version, requirements, config, cpu_torch)
     )
@@ -2498,8 +2679,6 @@ def setup_two_venv_environment(
         building,
         getattr(config, "cluster_host", None) or "the cluster",
     )
-    timeout = config.venv_setup_timeout
-    deadline = time.monotonic() + timeout
     status, output = _run_environment_build(
         ssh_client, script_path, deadline, timeout, building, advice
     )
@@ -2538,6 +2717,14 @@ def setup_two_venv_environment(
             "%s is installed here but could not be installed on the cluster; "
             "the job's environment is built without it.",
             pin,
+        )
+    if _CPU_TORCH_FAILED_SENTINEL in output.splitlines():
+        logger.warning(
+            "torch could not be installed from the CPU-only index (%s), so the "
+            "environment was built with the packages as mirrored; a pin with "
+            "a local label such as +cu132 is then skipped, each named in a "
+            "warning of its own.",
+            TORCH_CPU_INDEX,
         )
     if _ENV_UNRESOLVED_SENTINEL in output.splitlines():
         logger.warning(

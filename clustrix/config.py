@@ -330,6 +330,13 @@ class ClusterConfig:
     # install on the cluster, or anything simply not needed there.
     excluded_packages: Optional[list] = None
     cluster_packages: Optional[list] = None  # Additional packages to install in VENV2
+    # Where a mirrored torch/torchvision/torchaudio comes from on ssh and
+    # slurm. "cpu": PyTorch's CPU-only index, with the CUDA-only packages a
+    # Linux torch pulls in left out (several GB, unusable without a GPU).
+    # "pypi": as pinned. "auto": "cpu" on an ssh host whose `nvidia-smi -L`
+    # lists no GPU, else "pypi" -- a SLURM environment is built on the login
+    # node, which tells nothing about the compute nodes.
+    torch_index: str = "auto"
     venv_post_install_commands: Optional[list] = (
         None  # Commands to run after package installation
     )
@@ -923,6 +930,13 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
                 f"(insecure, trusts unknown host keys automatically)."
             )
 
+    if "torch_index" in values and values["torch_index"] not in TORCH_INDEX_CHOICES:
+        raise ValueError(
+            f"Invalid {label('torch_index')}={values['torch_index']!r}. Valid "
+            "values are 'auto' (the CPU-only build on an ssh host without a "
+            "GPU), 'cpu' (always the CPU-only build) and 'pypi' (as pinned)."
+        )
+
     if "cluster_port" in values and not 1 <= values["cluster_port"] <= 65535:
         raise ValueError(
             f"{label('cluster_port')}={values['cluster_port']!r} is not a TCP "
@@ -1114,6 +1128,9 @@ _FIELD_RUNTIME_TYPES: Dict[str, Tuple[type, ...]] = {
     for types in [_runtime_types(f.type)]
     if types is not None
 }
+
+#: The values ``torch_index`` accepts.
+TORCH_INDEX_CHOICES = ("auto", "cpu", "pypi")
 
 #: Old names still accepted on input, mapped to the field that replaced them.
 DEPRECATED_SETTING_ALIASES: Dict[str, str] = {"ssh_port": "cluster_port"}

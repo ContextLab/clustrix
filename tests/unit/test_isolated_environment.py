@@ -658,7 +658,12 @@ def test_the_build_after_a_stopped_one_clears_what_it_left_and_is_used(
     import logging
 
     connection, config, job = account
-    _time_out_after_three_seconds(config, tmp_path)
+    # Long enough to get past creating the environments (the deadline
+    # includes uploading the script), and stopped in the post-install sleep.
+    config.venv_setup_timeout = 20
+    config.venv_post_install_commands = [
+        f'python -c "import time; time.sleep(60)" {tmp_path}/post-install'
+    ]
     with pytest.raises(TimeoutError):
         setup_two_venv_environment(
             connection.ssh_client, str(job), dict(SERIALIZERS), config
@@ -688,3 +693,182 @@ def test_the_build_after_a_stopped_one_clears_what_it_left_and_is_used(
     )
     assert not orphan.exists()
     assert (env_root / _ENV_READY_MARKER).exists()
+
+
+# --------------------------------------------------------------------------
+# torch from the CPU-only index
+# --------------------------------------------------------------------------
+
+
+def _pypi_requires(name, _cache={}):
+    """``Requires-Dist`` of the latest release of ``name``, as PyPI has it."""
+    import json
+    import urllib.request
+
+    if name not in _cache:
+        url = f"https://pypi.org/pypi/{name}/json"
+        with urllib.request.urlopen(url, timeout=30) as response:
+            _cache[name] = json.load(response)["info"]["requires_dist"] or []
+    return _cache[name]
+
+
+def _linux_closure(root):
+    """``root`` and what it requires on Linux x86_64, CPython 3.12, from PyPI."""
+    from packaging.requirements import Requirement
+
+    linux = {
+        "sys_platform": "linux",
+        "platform_system": "Linux",
+        "platform_machine": "x86_64",
+        "python_version": "3.12",
+        "python_full_version": "3.12.14",
+        "os_name": "posix",
+        "implementation_name": "cpython",
+        "platform_python_implementation": "CPython",
+        "extra": "",
+    }
+    found, pending = set(), [root]
+    while pending:
+        name = pending.pop()
+        if name in found:
+            continue
+        found.add(name)
+        for line in _pypi_requires(name):
+            requirement = Requirement(line)
+            if requirement.marker is None or requirement.marker.evaluate(linux):
+                pending.append(requirement.name.lower())
+    return found
+
+
+def test_what_only_a_cuda_torch_needs_is_dropped_and_another_users_cuda_kept(
+    network,
+):
+    """From a Linux client, torch's own Requires-Dist (and a full mirror)
+    hold the nvidia-*, cuda-* and triton distributions of PyPI's CUDA build:
+    several GB, still downloaded after the CPU-only torch. Here the set is
+    the real Linux closure of torch on PyPI, plus a package that uses CUDA
+    itself (cuml-cu12 requires nvidia-nvjitlink-cu12), read from PyPI's
+    real metadata."""
+    from clustrix.utils import _build_pins, cuda_only_for_torch
+
+    pins = {name: "1" for name in _linux_closure("torch")}
+    pins.update(
+        {"torch": "2.15.0+cu132", "cuml-cu12": "1", "nvidia-nvjitlink-cu12": "1"}
+    )
+    cuda = {n for n in pins if n.startswith(("nvidia-", "cuda-")) or n == "triton"} - {
+        "nvidia-nvjitlink-cu12"
+    }
+    print("torch on Linux brings:", sorted(cuda))
+    assert len(cuda) >= 5, "the test proves nothing"
+
+    # Without the CUDA user, all of it goes.
+    alone = {
+        n: v for n, v in pins.items() if n not in ("cuml-cu12", "nvidia-nvjitlink-cu12")
+    }
+    assert cuda_only_for_torch(alone, _pypi_requires) == cuda
+
+    # cuml-cu12 itself requires nvidia-nvjitlink-cu12, cuda-bindings (which
+    # requires cuda-pathfinder) and cuda-toolkit: those stay.
+    dropped = cuda_only_for_torch(pins, _pypi_requires)
+    print("dropped:", sorted(dropped))
+    kept_for_cuml = {
+        "nvidia-nvjitlink-cu12",
+        "cuda-bindings",
+        "cuda-pathfinder",
+        "cuda-toolkit",
+    }
+    assert dropped == cuda - kept_for_cuml
+    assert {"sympy", "filelock", "networkx"} <= set(pins) - dropped
+
+    planned = _build_pins(alone, ClusterConfig(), True, _pypi_requires)
+    assert planned.cpu_torch == {"torch": "2.15.0"}
+    assert planned.mirrored["torch"] == "2.15.0"
+    assert not set(planned.mirrored) & cuda
+    assert planned.without_cpu_torch["torch"] == "2.15.0+cu132"
+    assert set(cuda) <= set(planned.without_cpu_torch)
+
+
+def test_the_build_script_asks_the_cpu_index_by_public_version_and_cannot_stop_on_it():
+    """``torch==2.15.0+cu132`` (a Linux client with torch from PyTorch's CUDA
+    index) was written verbatim for the CPU index, which has no such build,
+    and the unguarded install ended the whole build under ``set -e``."""
+    script = environment_build_script(
+        "/w/job_1",
+        HERE,
+        dict(SERIALIZERS, torch="2.15.0+cu132", numpy="2.3.3"),
+        ClusterConfig(),
+        cpu_torch=True,
+    )
+    torch_pins = script.split("torch-requirements.txt <<'CLUSTRIX_PINS'\n", 1)[1]
+    assert torch_pins.split("\nCLUSTRIX_PINS", 1)[0] == "torch==2.15.0"
+    install = next(line for line in script.splitlines() if "/whl/cpu -r" in line)
+    print(install)
+    assert install.startswith("if ! ")
+
+
+def test_a_torch_the_cpu_index_cannot_provide_is_skipped_not_fatal(account, caplog):
+    """The CPU index has no ``torch==0.0.1``: the build goes on with the pins
+    as mirrored, where ``0.0.1+cu132`` cannot be installed either, so it is
+    skipped and named, as it was before the CPU index was used -- and a job
+    that does not import torch runs."""
+    import logging
+
+    connection, config, job = account
+    config.torch_index = "cpu"
+    requirements = dict(SERIALIZERS, torch="0.0.1+cu132", six="1.17.0")
+    with caplog.at_level(logging.INFO, logger="clustrix.utils"):
+        layout = setup_two_venv_environment(
+            connection.ssh_client, str(job), requirements, config
+        )
+    print(layout["skipped_packages"])
+    assert layout["skipped_packages"] == ["torch==0.0.1+cu132"]
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("CPU-only index" in r.getMessage() for r in warned)
+    six = subprocess.run(
+        [layout["venv2_python"], "-c", "import six; print(six.__version__)"],
+        capture_output=True,
+        text=True,
+    )
+    assert six.stdout.strip() == "1.17.0"
+
+
+@pytest.mark.parametrize(
+    "backend, choice, module_loads, expected",
+    [
+        ("ssh", "auto", None, True),  # no nvidia-smi on this host
+        ("ssh", "pypi", None, False),
+        ("slurm", "auto", None, False),  # built on a login node
+        ("slurm", "cpu", None, True),
+        # The module load fails on this host, so the probe gives no answer:
+        # unknown, and torch is installed as pinned.
+        ("ssh", "auto", ["cuda/12.4"], False),
+    ],
+)
+def test_whether_torch_comes_from_the_cpu_index(
+    account, backend, choice, module_loads, expected
+):
+    from clustrix.utils import _wants_cpu_torch
+
+    connection, config, job = account
+    config.cluster_type = backend
+    config.torch_index = choice
+    config.module_loads = module_loads
+    assert (
+        _wants_cpu_torch(connection.ssh_client, {"torch": "2.15.0"}, config) is expected
+    )
+    assert _wants_cpu_torch(connection.ssh_client, {"six": "1.17.0"}, config) is False
+
+
+def test_the_gpu_probe_is_bounded_and_runs_after_the_module_loads():
+    from clustrix.utils import gpu_presence_probe, read_gpu_presence
+
+    probe = gpu_presence_probe(ClusterConfig(module_loads=["cuda/12.4"]))
+    print(probe)
+    assert probe.index("module load cuda/12.4") < probe.index("nvidia-smi -L")
+    assert "timeout 20 nvidia-smi -L" in probe
+    # What nvidia-smi -L prints on the eight-GPU ssh host.
+    listing = "GPU 0: NVIDIA RTX A6000 (UUID: GPU-5b1c)\nclustrix-gpu-probe 0\n"
+    assert read_gpu_presence(listing) is True
+    assert read_gpu_presence("clustrix-gpu-probe absent\n") is False
+    assert read_gpu_presence("clustrix-gpu-probe 124\n") is None  # timed out
+    assert read_gpu_presence("") is None  # no answer at all

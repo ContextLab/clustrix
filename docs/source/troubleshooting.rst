@@ -230,15 +230,15 @@ compute nodes have no GPU, ask for it:
 
 .. code-block:: python
 
-   configure(
-       excluded_packages=["torch"],
-       cluster_packages=[{
-           "package": "torch==2.15.0",   # your local version
-           "pip_args": "--extra-index-url https://download.pytorch.org/whl/cpu",
-       }],
-   )
+   configure(torch_index="cpu")
 
-Exclude ``torchvision`` and ``torchaudio`` the same way, if you have them.
+This installs ``torch``, ``torchvision`` and ``torchaudio`` at your versions
+from ``https://download.pytorch.org/whl/cpu`` and leaves out the ``nvidia-*``,
+``cuda-*`` and ``triton`` packages that only PyPI's CUDA build of torch needs;
+a package that depends on torch (``accelerate``, ``timm``) keeps the CPU
+build. Hand-made recipes with ``excluded_packages`` and ``cluster_packages``
+do not do this: the CUDA packages stay in the set, and a package that depends
+on torch installs PyPI's build before ``cluster_packages`` runs.
 
 **Exit 127, no other output**
 

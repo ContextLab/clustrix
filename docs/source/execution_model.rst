@@ -567,14 +567,21 @@ the detected packages first and the rest of the mirror later, while jobs
 run, is not done either: a job would see the environment change under it,
 and the environment's key would no longer name its contents.
 
-On an ``ssh`` host that lists no NVIDIA GPU (``nvidia-smi -L``), a mirrored
-``torch``, ``torchvision`` or ``torchaudio`` is installed from PyTorch's
-CPU-only index (``https://download.pytorch.org/whl/cpu``) at the same version,
-and the log says so: PyPI's Linux build carries several GB of CUDA libraries
-that such a host cannot use. On ``slurm`` this is not done, because the
-environment is built on the login node, which often has no GPU when the
-compute nodes do; :ref:`troubleshooting-disk` gives the recipe for a cluster
-without GPUs.
+``torch_index`` decides where a mirrored ``torch``, ``torchvision`` or
+``torchaudio`` comes from. With ``"cpu"`` it is PyPI's version without its
+local label (``2.15.0+cu132`` here is ``2.15.0``) from PyTorch's CPU-only
+index (``https://download.pytorch.org/whl/cpu``), and the ``nvidia-*``,
+``cuda-*`` and ``triton`` distributions that nothing else in the set requires
+are left out: PyPI's Linux build carries several GB of them, which a host
+without a GPU cannot use. If the CPU index cannot provide it (unreachable, no
+such version) the build goes on with the packages as mirrored and says so in
+a WARNING. ``"pypi"`` installs torch as pinned. The default, ``"auto"``, is
+``"cpu"`` on an ``ssh`` host where ``nvidia-smi -L`` -- run after
+``module_loads``, and given 20 seconds -- lists no GPU, and ``"pypi"``
+everywhere else, including when that probe fails or does not answer. On
+``slurm`` it is ``"pypi"`` because the environment is built on the login
+node, which often has no GPU when the compute nodes do; set
+``torch_index="cpu"`` for a cluster without GPUs.
 
 What is installed
 ~~~~~~~~~~~~~~~~~

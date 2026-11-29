@@ -774,6 +774,13 @@ Paths and the remote environment
        installed on the cluster is skipped and named in a warning without
        this (see :ref:`two-venv`); listing it here leaves it out before the
        install is tried.
+   * - ``torch_index``
+     - ``"auto"``
+     - Where a mirrored ``torch``/``torchvision``/``torchaudio`` comes from on
+       ``ssh`` and ``slurm``. ``"cpu"``: PyTorch's CPU-only index, without the
+       CUDA-only packages PyPI's Linux torch requires. ``"pypi"``: as pinned.
+       ``"auto"``: ``"cpu"`` on an ``ssh`` host where ``nvidia-smi -L`` lists
+       no GPU, otherwise ``"pypi"``. See :ref:`two-venv`.
    * - ``cluster_packages``
      - ``[]``
      - Extra installs for VENV2. Either a string (``"torch"``,
