@@ -21,6 +21,7 @@ except ImportError:  # everywhere but Windows
     msvcrt = None  # type: ignore[assignment]
 from dataclasses import asdict
 
+from .config import PROFILE_SOURCES_KEY as _CONFIG_PROFILE_SOURCES_KEY
 from .config import (
     CHECKED_AT_READ_ATTR,
     CHECKED_AT_READ_KEY,
@@ -260,7 +261,7 @@ def _clustrix_owned(directory: Path):
 #: now *was* -- ``user-config-dir``, trusted -- and released the credential.
 #: The credential gate was not bypassed: it was asked a question whose answer
 #: had already been destroyed.
-PROFILE_SOURCES_KEY = "profile_sources"
+PROFILE_SOURCES_KEY = _CONFIG_PROFILE_SOURCES_KEY
 
 
 def _restored_profile_source(file_source: str, recorded: Any) -> str:

@@ -60,6 +60,14 @@ def _shaped(shape, settings_mapping, depth):
         return dict(settings_mapping)
     if shape == "named":
         return {"lab": dict(settings_mapping)}
+    if shape == "settings-named":
+        # Profile names that are setting names and aliases: data, not settings.
+        return {
+            "profiles": {
+                name: dict(settings_mapping)
+                for name in RESTRICTED_NAMES + ["default_partition"]
+            }
+        }
     if shape == "bundle":
         return {"active_profile": "lab", "profiles": {"lab": dict(settings_mapping)}}
     # Deeper: restricted names beside and inside further mappings and lists.
@@ -97,13 +105,13 @@ ENTRY_POINTS = [
 ]
 #: The shapes each consumer takes; read_settings takes any.
 CONSUMES = {
-    "read_settings": ("flat", "named", "bundle", "deep"),
+    "read_settings": ("flat", "named", "bundle", "deep", "settings-named"),
     "the search": ("flat",),
     "load_config": ("flat",),
     "ClusterConfig.load_from_file": ("flat",),
     "ProfileManager.import_profile": ("flat",),
-    "ProfileManager.load_from_file": ("bundle", "deep"),
-    "ProfileManager restore of an unlisted store": ("bundle", "deep"),
+    "ProfileManager.load_from_file": ("bundle", "deep", "settings-named"),
+    "ProfileManager restore of an unlisted store": ("bundle", "deep", "settings-named"),
 }
 
 
@@ -194,7 +202,7 @@ def test_the_attacker_names_cover_every_restricted_setting_and_alias():
     assert "ssh_port" in RESTRICTED_NAMES
 
 
-@pytest.mark.parametrize("shape", ["flat", "named", "bundle", "deep"])
+@pytest.mark.parametrize("shape", ["flat", "named", "bundle", "deep", "settings-named"])
 def test_each_shape_holds_every_name_before_the_read(shape):
     """The generator puts the sentinels where a reader would look."""
     payload = {name: _sentinel(name) for name in RESTRICTED_NAMES}

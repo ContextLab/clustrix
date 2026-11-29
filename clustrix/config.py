@@ -3481,13 +3481,91 @@ def classify(
     )
 
 
+#: The keys a profile bundle or store holds besides ``profiles``. The
+#: profile-source record is named here so the reader needs nothing from
+#: ``profile_manager`` (which imports it from here).
+PROFILE_SOURCES_KEY = "profile_sources"
+_BUNDLE_RECORD_KEYS = ("active_profile", PROFILE_SOURCES_KEY, CHECKED_AT_READ_KEY)
+
+#: Keys of a settings mapping that are records about it, not settings.
+_SETTINGS_RECORD_KEYS = (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
+
+
 @dataclass(frozen=True)
 class Settings:
-    """What :func:`read_settings` read: where it came from, and the parsed
-    document (a mapping for any file clustrix can use)."""
+    """What :func:`read_settings` read, in its canonical form.
+
+    ``shape`` is one of:
+
+    * ``"empty"`` -- the file holds nothing (``document`` is ``None``);
+    * ``"settings"`` -- one settings mapping, ``settings``;
+    * ``"profiles"`` -- a profile bundle or store: ``profiles`` is a tuple of
+      ``(name, settings mapping)`` pairs and ``records`` its
+      ``active_profile`` and per-profile records;
+    * ``"named"`` -- the old ``{name: settings}`` shape, as pairs;
+    * ``"dotenv"`` -- a ``.env``'s ``KEY=value`` mapping, in ``settings``.
+
+    A profile's name is data, never a setting. For an untrusted origin every
+    settings mapping here has already lost what only a trusted source may
+    set. :attr:`document` is this form as the mapping consumers take.
+    """
 
     origin: Origin
-    document: Any
+    shape: str
+    settings: Optional[Dict[str, Any]] = None
+    profiles: Tuple[Tuple[Any, Any], ...] = ()
+    records: Optional[Dict[str, Any]] = None
+
+    @property
+    def document(self) -> Any:
+        if self.shape == "empty":
+            return None
+        if self.shape in ("settings", "dotenv"):
+            return dict(self.settings or {})
+        profiles = {name: settings for name, settings in self.profiles}
+        if self.shape == "named":
+            return profiles
+        return {**(self.records or {}), "profiles": profiles}
+
+
+#: Bounds on any parsed document: deeper nesting or more values than this
+#: is not a configuration. Checked by :func:`_check_bounds` on every parse.
+MAX_DOCUMENT_DEPTH = 64
+MAX_DOCUMENT_NODES = 100_000
+
+
+class _DocumentTooLarge(ValueError):
+    """A parsed document beyond :data:`MAX_DOCUMENT_DEPTH` or
+    :data:`MAX_DOCUMENT_NODES`."""
+
+
+class _UnrecognisedShape(ValueError):
+    """A document that is neither settings nor profiles."""
+
+
+class _WronglyTyped(ValueError):
+    """An untrusted settings mapping giving a setting a value of a type the
+    setting does not take. ``args[0]`` is the sorted setting names --
+    clustrix's own names, never the document's text."""
+
+
+def _check_bounds(document: Any) -> None:
+    """Raise :class:`_DocumentTooLarge` past the bounds. Iterative, and it
+    counts the document as consumers would see it -- an alias counted as
+    many times as it is reached -- so a few aliased lines standing for a
+    billion values (which a trusted file's YAML may still build), or a
+    cycle, stops at :data:`MAX_DOCUMENT_NODES` steps rather than looping."""
+    stack = [(document, 1)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_DOCUMENT_NODES or depth > MAX_DOCUMENT_DEPTH:
+            raise _DocumentTooLarge()
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in (*node, *node.values()))
+        elif isinstance(node, list):
+            stack.extend((child, depth + 1) for child in node)
 
 
 class UndecodableConfigError(ValueError):
@@ -3504,8 +3582,15 @@ _PARSE_FAILURES: Tuple[Tuple[type, str], ...] = (
     (
         _AnchorOrAliasRefused,
         "YAML anchors and aliases, which are not accepted in a configuration "
-        "fetched from a URL",
+        "fetched from a URL or read from a file clustrix does not trust",
     ),
+    (
+        _DocumentTooLarge,
+        f"more than {MAX_DOCUMENT_DEPTH} levels of nesting or "
+        f"{MAX_DOCUMENT_NODES} values",
+    ),
+    (_UnrecognisedShape, "neither a mapping of settings nor one of profiles"),
+    (_WronglyTyped, "a setting given a value of a type it does not take"),
     (yaml.scanner.ScannerError, "a YAML token that cannot be scanned"),
     (yaml.parser.ParserError, "YAML structure that does not parse"),
     (yaml.composer.ComposerError, "a YAML alias or anchor that does not compose"),
@@ -3540,7 +3625,13 @@ def _parse_problem(error: BaseException) -> str:
 
 
 def _parse_settings(
-    body: bytes, name: str, *, from_url: bool, dotenv: bool, shown: str
+    body: bytes,
+    name: str,
+    *,
+    from_url: bool,
+    dotenv: bool,
+    shown: str,
+    no_aliases: bool,
 ) -> Any:
     """See :func:`_parse_document`. Any failure -- a ``RecursionError`` from
     deep nesting or a constructor's ``ValueError`` included -- is reported
@@ -3549,9 +3640,11 @@ def _parse_settings(
     ``ValueError`` otherwise. Raised *after* the ``except`` block, so the
     new exception has no ``__context__`` and no traceback holds the text."""
     try:
-        return _parse_document(
-            body, name, from_url=from_url, dotenv=dotenv, shown=shown
+        document = _parse_document(
+            body, name, dotenv=dotenv, no_aliases=no_aliases or from_url
         )
+        _check_bounds(document)
+        return document
     except Exception as e:  # noqa: BLE001 -- reported below in fixed words
         problem = _parse_problem(e)
         undecodable = isinstance(e, UnicodeDecodeError)
@@ -3566,18 +3659,14 @@ def _parse_settings(
     raise yaml.YAMLError(f"{shown} is not a valid YAML document: {problem}")
 
 
-def _parse_document(
-    body: bytes, name: str, *, from_url: bool, dotenv: bool, shown: str
-) -> Any:
+def _parse_document(body: bytes, name: str, *, dotenv: bool, no_aliases: bool) -> Any:
     """``body`` parsed: with ``dotenv`` (a ``.env``) as ``KEY=value``
-    lines, ``.json`` as JSON, anything else as YAML (a URL's without anchors
-    or aliases). Called only by :func:`read_settings`."""
+    lines, ``.json`` as JSON, anything else as YAML -- without anchors or
+    aliases when ``no_aliases`` (any origin clustrix does not trust, and
+    every URL): an alias repeats a node without repeating its bytes, so a
+    few lines can stand for a billion values. Called only through
+    :func:`_parse_settings`."""
     text = body.decode("utf-8")
-    if from_url:
-        if name.lower().endswith(".json"):
-            return json.loads(text)
-        # _NoAliasesLoader is a SafeLoader that also refuses aliases.
-        return yaml.load(text, Loader=_NoAliasesLoader)
     if dotenv:
         # ``dotenv_values`` rather than ``load_dotenv``: the latter copies
         # the whole file into ``os.environ``, a process-wide export clustrix
@@ -3592,51 +3681,134 @@ def _parse_document(
         }
     if name.lower().endswith(".json"):
         return json.loads(text)
+    if no_aliases:
+        # _NoAliasesLoader is a SafeLoader that also refuses aliases.
+        return yaml.load(text, Loader=_NoAliasesLoader)
     return yaml.safe_load(text)
 
 
-def _filtered_document(
+def _canonical(
     document: Any, origin: Origin, *, dotenv: bool, report: bool
-) -> Any:
-    """``document`` without a setting only a trusted source may set, when
-    ``origin`` is untrusted -- in every mapping, at any depth, that is not
-    the value of a setting (a flat file, a bundle's ``profiles``, an old
-    store's ``{name: settings}``, anything nested further), each mapping's
-    deprecated names translated to their settings first
-    (:func:`_canonical_names`), so the filter only sees the names a consumer
-    reads. Each removal is warned about unless ``report`` is False. A
-    trusted origin's document and a ``.env`` (credentials, not settings)
-    are returned as they are."""
-    if origin.trusted or dotenv:
-        return document
+) -> Tuple[str, Optional[Dict[str, Any]], Tuple[Tuple[Any, Any], ...], Any]:
+    """``document`` in the canonical form :class:`Settings` holds: its
+    shape, settings mapping, profile pairs and bundle records.
+
+    Recognised shapes, in order: a ``.env`` (``dotenv``); nothing (an empty
+    file); a mapping with a ``profiles`` mapping (a bundle or store); a
+    non-empty mapping of mappings none of whose keys is a setting (the old
+    ``{name: settings}`` shape); any other mapping (one settings mapping).
+    Anything else raises :class:`_UnrecognisedShape`, reported in fixed
+    words. Profile names are data: only each profile's settings mapping is
+    filtered, by :func:`_settings_mapping`. A bundle keeps only
+    ``profiles`` and :data:`_BUNDLE_RECORD_KEYS`; any other top-level key is
+    dropped.
+    """
+    if dotenv:
+        return "dotenv", dict(document), (), None
+    if document is None:
+        return "empty", None, (), None
+    if not isinstance(document, dict):
+        raise _UnrecognisedShape()
+    untrusted = not origin.trusted
     directory = origin.path.parent if origin.path is not None else None
-    return _without_restricted_anywhere(document, origin.source, directory, report)
+
+    def settings_of(value: Any) -> Any:
+        return _settings_mapping(value, origin.source, directory, untrusted, report)
+
+    def profile_of(value: Any) -> Any:
+        # One profile with a mistyped setting is that profile's problem:
+        # ``None``, which the profile reader reports; the others load.
+        try:
+            return settings_of(value)
+        except _WronglyTyped:
+            return None
+
+    profiles = document.get("profiles")
+    if isinstance(profiles, dict):
+        records = {
+            key: _record(document[key], untrusted)
+            for key in _BUNDLE_RECORD_KEYS
+            if key in document
+        }
+        pairs = tuple((name, profile_of(value)) for name, value in profiles.items())
+        return "profiles", None, pairs, records
+    if (
+        document
+        and not any(key in ACCEPTED_SETTING_NAMES for key in document)
+        and all(isinstance(value, dict) for value in document.values())
+    ):
+        pairs = tuple((name, profile_of(value)) for name, value in document.items())
+        return "named", None, pairs, None
+    return "settings", settings_of(document), (), None
 
 
-def _without_restricted_anywhere(
-    node: Any, source: str, directory: Optional[Path], report: bool
+def _record(value: Any, untrusted: bool) -> Any:
+    """A bundle's record, kept as written from a trusted origin; from an
+    untrusted one only a scalar or a mapping of scalars (what clustrix
+    writes there), else ``None``."""
+    if not untrusted:
+        return value
+    scalar = (str, int, float, bool, type(None))
+    if isinstance(value, scalar):
+        return value
+    if isinstance(value, dict) and all(
+        isinstance(k, scalar) and isinstance(v, scalar) for k, v in value.items()
+    ):
+        return dict(value)
+    return None
+
+
+def _settings_mapping(
+    value: Any,
+    source: str,
+    directory: Optional[Path],
+    untrusted: bool,
+    report: bool,
 ) -> Any:
-    """See :func:`_filtered_document`: lists and mappings walked, the value
-    of a declared setting kept whole (it is that setting's, and a
-    restricted one is removed before this looks inside)."""
-    if isinstance(node, list):
-        return [
-            _without_restricted_anywhere(item, source, directory, report)
-            for item in node
-        ]
-    if not isinstance(node, dict):
-        return node
+    """One settings mapping in canonical form.
+
+    From a trusted origin, as written: the consumer applies its own rules
+    to it, the deprecated ``ssh_port`` included (it has rules a plain rename
+    would lose). From an untrusted one: each deprecated name translated to
+    its setting (:func:`_canonical_names`), every setting only a trusted
+    source may set removed (warned about unless ``report`` is False), a
+    record kept only as a scalar or mapping of scalars, and an *unknown*
+    key kept with its value removed (``None``) -- so ``from_file_content``
+    still rejects it by name exactly as before, and nothing under it is
+    passed on. A setting whose value is not of a type it takes raises
+    :class:`_WronglyTyped` (the consumer would refuse it too), so nothing
+    nested under a setting's name -- a "profile" named ``default_partition``
+    holding a host, say -- is passed on as that setting's value. A profile
+    that is not a mapping becomes ``None``, which the profile reader reports
+    as it always has.
+    """
+    if not untrusted:
+        return value
+    if not isinstance(value, dict):
+        return None
     kept = _without_settings_only_a_trusted_source_may_set(
-        _canonical_names(node), source, directory, report
+        _canonical_names(value), source, directory, report
     )
-    return {
-        key: (
-            value
-            if key in DECLARED_FIELD_NAMES
-            else _without_restricted_anywhere(value, source, directory, report)
+    wrong = sorted(
+        str(key)
+        for key, item in kept.items()
+        if key in _FIELD_RUNTIME_TYPES
+        and not (
+            isinstance(item, _FIELD_RUNTIME_TYPES[key])
+            and (not isinstance(item, bool) or bool in _FIELD_RUNTIME_TYPES[key])
         )
-        for key, value in kept.items()
-    }
+    )
+    if wrong:
+        raise _WronglyTyped(wrong)
+    canonical: Dict[str, Any] = {}
+    for key, item in kept.items():
+        if key in _SETTINGS_RECORD_KEYS:
+            canonical[key] = _record(item, untrusted)
+        elif key in ACCEPTED_SETTING_NAMES:
+            canonical[key] = item
+        else:
+            canonical[key] = None
+    return canonical
 
 
 def _canonical_names(mapping: Mapping[str, Any]) -> Dict[str, Any]:
@@ -3721,7 +3893,12 @@ def read_settings(
     if sha256 is not None:
         check_sha256(body, sha256, origin.location)
     document = _parse_settings(
-        body, name, from_url=from_url, dotenv=dotenv, shown=origin.location
+        body,
+        name,
+        from_url=from_url,
+        dotenv=dotenv,
+        shown=origin.location,
+        no_aliases=not origin.trusted,
     )
     if isinstance(document, dict) and not dotenv:
         if from_url:
@@ -3735,12 +3912,19 @@ def read_settings(
             _warn_if_secrets_are_readable_by_others(
                 Path(location).expanduser(), document
             )
-    # The one construction of Settings, and its document is always this
-    # call's answer: no caller ever holds what an untrusted origin set.
-    return Settings(
-        origin,
-        _filtered_document(document, origin, dotenv=dotenv, report=report),
-    )
+    # The one construction of Settings, from the canonical form: no caller
+    # ever holds what an untrusted origin set, or a shape nothing reads.
+    try:
+        return Settings(
+            origin, *_canonical(document, origin, dotenv=dotenv, report=report)
+        )
+    except (_UnrecognisedShape, _WronglyTyped) as e:
+        problem = _parse_problem(e)
+        named = e.args[0] if isinstance(e, _WronglyTyped) else []
+    # Outside the ``except``: no context, so nothing of the document rides
+    # along. The names are clustrix's settings, never the document's text.
+    suffix = f" ({', '.join(named)})" if named else ""
+    raise ValueError(f"{origin.location} holds {problem}{suffix}")
 
 
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:

@@ -167,9 +167,16 @@ class TestConfigFileOperations:
 
         config = get_config()
         assert config.cluster_type == "huggingface"
-        assert config.cluster_host == "default.test.com"
-        # A working-directory file may not choose the account: the username
-        # is not applied, and the warning names it and where to set it.
+        # A working-directory file may not choose the host or the account:
+        # neither is applied (the host used to be kept, tainted), and the
+        # warnings name them and where to set them.
+        assert config.cluster_host is None
+        assert any(
+            str(w.message).startswith(
+                "Ignoring cluster_host from the working-directory configuration"
+            )
+            for w in said
+        )
         assert config.username is None
         naming = [
             str(w.message)

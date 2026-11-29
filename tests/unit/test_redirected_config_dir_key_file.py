@@ -407,8 +407,12 @@ def test_settings_the_call_names_are_kept(tmp_path, monkeypatch):
     )
 
 
-def test_the_file_still_taints_the_host_a_script_named_first(tmp_path, monkeypatch):
-    """Call order does not suppress the record: only the one object is exempt."""
+def test_a_file_that_names_the_host_a_script_named_takes_nothing(tmp_path, monkeypatch):
+    """The redirected file names the same host the script names. The file's
+    host is dropped when it is read, so nothing records it, the script's
+    choice stays the script's, and loading the file by path replaces the
+    configuration with one holding no host. (The file's host used to be
+    kept and recorded, so the script's own later choice was refused.)"""
     from clustrix import config as config_module
     from clustrix.config import (
         ClusterConfig,
@@ -421,24 +425,26 @@ def test_the_file_still_taints_the_host_a_script_named_first(tmp_path, monkeypat
     redirected = _redirect(tmp_path, monkeypatch, HOSTILE)
     configure(cluster_type="ssh", cluster_host="lab.example.edu")
 
-    assert config_module.source_that_named_hostname("lab.example.edu") == (
-        config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    )
+    assert config_module.source_that_named_hostname("lab.example.edu") is None
     assert config_source_is_trusted(get_config())
-    # Any other object holding that host is refused, as before.
     rebuilt = ClusterConfig(cluster_type="ssh", cluster_host="lab.example.edu")
-    assert not config_source_is_trusted(rebuilt)
-    # Naming it again after the read is the laundering route: refused.
+    assert config_source_is_trusted(rebuilt)
     configure(cluster_type="ssh", cluster_host="lab.example.edu")
-    assert not config_source_is_trusted(get_config())
-    # Loading the redirected file by path does not make its host yours.
-    load_config(str(redirected / "config.yml"))
-    assert not config_source_is_trusted(get_config())
+    assert config_source_is_trusted(get_config())
+    # Loading the redirected file by path takes none of its connection
+    # settings: the result names no host and is not trusted.
+    with pytest.warns(UserWarning, match="Ignoring cluster_host"):
+        load_config(str(redirected / "config.yml"))
+    live = get_config()
+    assert live.cluster_host is None
+    assert (live.cluster_port, live.username, live.key_file) == (22, None, None)
+    assert not config_source_is_trusted(live)
 
 
-def test_loading_a_working_directory_file_by_path_records_its_host(
-    tmp_path, monkeypatch
-):
+def test_loading_a_working_directory_file_by_path_keeps_no_host(tmp_path, monkeypatch):
+    """Named by path, ``./clustrix.yml`` is still the working directory's: its
+    host is dropped, and so nothing is recorded about it. (It used to be kept
+    and recorded as the working directory's.)"""
     from clustrix import config as config_module
     from clustrix.config import ClusterConfig
 
@@ -448,10 +454,10 @@ def test_loading_a_working_directory_file_by_path_records_its_host(
         "cluster_type: ssh\ncluster_host: repo-chose.example.edu\n"
     )
     monkeypatch.chdir(project)
-    ClusterConfig.load_from_file(str(project / "clustrix.yml"))
-    assert config_module.source_that_named_hostname("repo-chose.example.edu") == (
-        config_module.CONFIG_SOURCE_WORKING_DIRECTORY
-    )
+    with pytest.warns(UserWarning, match="Ignoring cluster_host"):
+        loaded = ClusterConfig.load_from_file(str(project / "clustrix.yml"))
+    assert loaded.cluster_host is None
+    assert config_module.source_that_named_hostname("repo-chose.example.edu") is None
 
 
 def test_an_untrusted_read_in_flight_keeps_configure_from_vouching():

@@ -249,6 +249,8 @@ def test_a_value_you_set_survives_saving_a_file_you_did_not_choose(
 
     What the user then sets is theirs, and saving into ``~/.clustrix`` and
     reading it back keeps it; the file's untrusted source is kept as a label.
+    The file's host is dropped at its read too (it used to be kept, tainted),
+    so nothing of the file's survives the round trip.
     """
     project = tmp_path / "project"
     project.mkdir()
@@ -268,7 +270,7 @@ def test_a_value_you_set_survives_saving_a_file_you_did_not_choose(
         config_module.load_config(str(saved))
     reread = config_module.get_config()
     assert (reread.cluster_host, reread.username, reread.cluster_port) == (
-        "repo.example.edu",
+        None,
         "mine",
         2200,
     )
@@ -308,8 +310,10 @@ def test_a_file_an_older_clustrix_saved_from_an_untrusted_source_loses_its_field
         config = config_module.get_config()
     print("\n".join(str(w.message) for w in said))
     assert (config.username, config.cluster_port, config.key_file) == (None, 22, None)
-    assert _ignored(said) == ["cluster_port", "key_file", "username"]
-    assert config.cluster_host == "repo.example.edu"
+    # Without a checked mark, every restricted setting goes -- the host too
+    # (it used to be kept, tainted; migration step 5's rule).
+    assert _ignored(said) == ["cluster_host", "cluster_port", "key_file", "username"]
+    assert config.cluster_host is None
     assert not config_module.config_source_is_trusted(config)
 
 
@@ -349,7 +353,8 @@ def test_a_store_an_older_clustrix_wrote_with_an_untrusted_record_loses_its_fiel
         theirs = ProfileManager().load_profile("theirs")
     print("\n".join(str(w.message) for w in said))
     assert (theirs.username, theirs.cluster_port, theirs.key_file) == (None, 22, None)
-    assert _ignored(said) == ["cluster_port", "key_file", "username"]
+    assert _ignored(said) == ["cluster_host", "cluster_port", "key_file", "username"]
+    assert theirs.cluster_host is None
     assert not config_module.config_source_is_trusted(theirs)
 
 
@@ -721,10 +726,13 @@ def test_a_location_that_cannot_be_compared_is_the_strictest(tmp_path, monkeypat
 
 
 def test_a_store_entry_is_marked_checked_only_where_the_drop_ran(tmp_path, monkeypatch):
-    """The user's own file names a host a repository also named, so its entry
-    is recorded untrusted although nothing was dropped from it: no marker,
-    and the next read drops its fields. The repository's entry, whose drop
-    ran, is marked."""
+    """The user's own file names a host a repository also named. The
+    repository's host is dropped when its file is read, so nothing records
+    it, and the user's file stays the user's: its entry has no marker and
+    the next read keeps its fields. (It used to be recorded untrusted
+    because the repository's host was kept, tainted, and its fields were
+    dropped on the next read.) The repository's entry, whose drop ran, is
+    marked."""
     from clustrix.profile_manager import ProfileManager
 
     project = tmp_path / "project"
@@ -752,7 +760,8 @@ def test_a_store_entry_is_marked_checked_only_where_the_drop_ran(tmp_path, monke
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         again = ProfileManager().load_profile(unchecked)
-    assert again.username is None
+    assert (again.cluster_host, again.username) == ("evil.example.com", "me")
+    assert manager.profiles[checked].cluster_host is None
 
 
 def test_an_unrecorded_store_in_your_home_warns_once_naming_what_it_holds(caplog):

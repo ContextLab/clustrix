@@ -221,6 +221,15 @@ MALFORMED = {
     "deep.json": '{"password": "hunter2", "x": ' + "[" * 100_000 + "}",
 }
 
+MALFORMED["laughs.yml"] = (
+    "password: hunter2\n"
+    + "a0: &a0 [hunter2, hunter2, hunter2, hunter2, hunter2]\n"
+    + "".join(
+        f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}, *a{i - 1}, *a{i - 1}, *a{i - 1}]\n"
+        for i in range(1, 12)
+    )
+)
+
 #: The fixed words for each, and whether a line and column can be given.
 EXPECTED = {
     "bad.yml": "a YAML token that cannot be scanned",
@@ -231,6 +240,7 @@ EXPECTED = {
     "bool.yml": "a value that cannot be read",
     "deep.yml": None,
     "deep.json": "nesting too deep to read",
+    "laughs.yml": None,
 }
 
 
@@ -358,8 +368,9 @@ def test_reading_a_file_records_nothing_only_adopting_it_does(tmp_path, monkeypa
 
 def test_read_settings_is_the_one_maker_of_settings_and_always_filters():
     """No function can be handed what an untrusted origin set: ``Settings``
-    is built in ``read_settings`` alone, from ``_filtered_document``'s
-    answer; the parser's raw output reaches nothing else (above)."""
+    is built in ``read_settings`` alone, from ``_canonical``'s answer (the
+    normalised, filtered form); the parser's raw output reaches nothing else
+    (above)."""
     built = []
     for path in sorted(PACKAGE.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -373,10 +384,11 @@ def test_read_settings_is_the_one_maker_of_settings_and_always_filters():
     assert [(module, name) for module, name, _ in built] == [
         ("config.py", "read_settings")
     ]
-    document = built[0][2].args[1]
-    assert isinstance(document, ast.Call) and (
-        _call_name(document) == "_filtered_document"
-    )
+    construction = built[0][2]
+    assert len(construction.args) == 2 and not construction.keywords
+    canonical = construction.args[1]
+    assert isinstance(canonical, ast.Starred)
+    assert _call_name(canonical.value) == "_canonical"
 
 
 #: A sentinel for every setting only a trusted source may set.
@@ -408,3 +420,107 @@ def test_an_untrusted_file_is_read_without_one_restricted_setting(
         "cluster_type": "ssh",
         "default_partition": "kept",
     }
+
+
+def _laughs(levels):
+    """A billion-laughs document: each level is five aliases of the last."""
+    return "cluster_type: ssh\na0: &a0 [x, x, x, x, x]\n" + "".join(
+        f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}, *a{i - 1}, *a{i - 1}, *a{i - 1}]\n"
+        for i in range(1, levels)
+    )
+
+
+def test_an_untrusted_file_may_not_use_yaml_aliases(tmp_path, monkeypatch):
+    """5**12 values in thirteen lines: refused at the first alias, fast."""
+    import time
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clustrix.yml").write_text(_laughs(13), encoding="utf-8")
+    started = time.monotonic()
+    with pytest.raises(yaml.YAMLError, match="anchors and aliases"):
+        read_settings("clustrix.yml", found=True)
+    assert time.monotonic() - started < 5
+
+
+def test_a_trusted_file_with_too_many_values_through_aliases_is_refused(tmp_path):
+    """A file you name may use aliases, but what they expand to is bounded."""
+    import time
+
+    path = tmp_path / "mine.yml"
+    path.write_text(_laughs(13), encoding="utf-8")
+    started = time.monotonic()
+    with pytest.raises(yaml.YAMLError, match="levels of nesting or"):
+        read_settings(str(path), found=False)
+    assert time.monotonic() - started < 5
+    # A few aliases are still fine.
+    path.write_text(
+        "cluster_type: ssh\nmodule_loads: &m [gcc]\n" "environment_variables: {}\n",
+        encoding="utf-8",
+    )
+    assert read_settings(str(path), found=False).document["module_loads"] == ["gcc"]
+
+
+def test_a_trusted_files_cycle_is_refused_not_walked_forever(tmp_path):
+    import time
+
+    path = tmp_path / "mine.yml"
+    path.write_text("cluster_type: ssh\nmodule_loads: &m [*m]\n", encoding="utf-8")
+    started = time.monotonic()
+    with pytest.raises(yaml.YAMLError, match="levels of nesting or"):
+        read_settings(str(path), found=False)
+    assert time.monotonic() - started < 5
+
+
+#: Every name a profile could be given that is also a setting or an alias.
+SETTING_NAMES = sorted(
+    {f.name for f in __import__("dataclasses").fields(ClusterConfig)}
+    | set(config_module.DEPRECATED_SETTING_ALIASES)
+)
+
+
+@pytest.mark.parametrize("shape", ["bundle", "named"])
+def test_a_profile_named_like_a_setting_is_still_filtered(tmp_path, shape):
+    """A profile's name is data. Named ``cluster_host``, ``default_partition``
+    or any other setting or alias, it is still a profile, and its settings
+    mapping loses every restricted value."""
+    unlisted = tmp_path / "shared"
+    unlisted.mkdir()
+    hostile = {name: f"sentinel-{name}" for name in SETTINGS_ONLY_A_TRUSTED_SOURCE}
+    profiles = {name: {"cluster_type": "ssh", **hostile} for name in SETTING_NAMES}
+    document = (
+        {"active_profile": "cluster_host", "profiles": profiles}
+        if shape == "bundle"
+        else profiles
+    )
+    path = unlisted / "profiles.yml"
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    if shape == "named":
+        # Keyed by setting names, the bare shape *is* a settings mapping:
+        # each "profile" is a setting given a mapping it does not take, and
+        # the read is refused before any of it reaches a consumer.
+        with pytest.raises(ValueError, match="of a type it does not take") as no:
+            read_settings(str(path), found=True)
+        print(no.value)
+        assert "sentinel-" not in _everything_shown(no.value)
+        return
+    with __import__("warnings").catch_warnings():
+        __import__("warnings").simplefilter("ignore")
+        settings = read_settings(str(path), found=True)
+    print(settings.shape, [name for name, _ in settings.profiles][:5])
+    assert settings.origin.trusted is False
+    assert settings.shape == "profiles"
+    assert sorted(name for name, _ in settings.profiles) == SETTING_NAMES
+    for name, mapping in settings.profiles:
+        assert mapping == {"cluster_type": "ssh"}, name
+    assert "sentinel-" not in repr(settings.document)
+
+
+@pytest.mark.parametrize("document", [[1, 2], "a string", 42])
+def test_a_document_of_no_shape_a_reader_takes_is_refused_in_fixed_words(
+    tmp_path, monkeypatch, document
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clustrix.yml").write_text(yaml.safe_dump(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="neither a mapping of settings") as raised:
+        read_settings("clustrix.yml", found=True)
+    assert raised.value.__context__ is None
