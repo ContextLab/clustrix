@@ -1,0 +1,610 @@
+"""Generated loops for the differential harness: one route to state each.
+
+A case is a module of its own. It holds some state a loop can reach other
+than through its own locals, a helper that reaches it, and a function ``f``
+whose top-level loop calls that helper through a *carrier* -- a plain call,
+a method of a module-level object, a dict of callables, a
+``functools.partial``, a lambda -- and writes the result to a *collector*.
+``observe()`` returns what the call left behind outside its return value.
+
+The routes are the rows of the design note in ``clustrix/AGENTS.md`` ("Loop
+division: design note"): each entry of :data:`ROUTES` names its class there
+(L, G, V, S, N, U, M, or C for what the caller set before the call, which
+the note's route table lists as open) and the review rows it stands for.
+
+Nothing here runs a loop. :mod:`tests.property.differential` writes cases
+to files and runs them in fresh interpreters.
+"""
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+#: name -> (class, review rows, module-level setup, helper body, observe
+#: expression, needs). The helper takes ``x`` and returns a number. ``needs``
+#: names an optional import the case cannot run without.
+ROUTES: Dict[str, Tuple[str, str, str, str, str, Optional[str]]] = {
+    # -- a control: nothing outside the iteration --------------------------
+    "pure": ("-", "-", "", "return repr(x)", "None", None),
+    # For the loops over a producer (ITERABLES): what the producer has
+    # logged so far, which listing it before the loop changes.
+    "reads_producer_log": ("-", "-", "", "return (repr(x), len(LOG))", "None", None),
+    # -- G: a random generator reached through code -------------------------
+    "numpy_generator_global": (
+        "G",
+        "1",
+        "import numpy as np\nRNG = np.random.default_rng(7)",
+        "return round(float(RNG.random()), 12)",
+        "None",
+        "numpy",
+    ),
+    "random_instance_global": (
+        "G",
+        "1",
+        "import random\nRNG = random.Random(7)",
+        "return round(RNG.random(), 12)",
+        "None",
+        None,
+    ),
+    "generator_in_default": (
+        "G",
+        "3",
+        "import random",
+        None,  # the helper is written with the default; see _helper()
+        "None",
+        None,
+    ),
+    "generator_in_object": (
+        "G",
+        "4",
+        "import random\nclass Net:\n    def __init__(self):\n"
+        "        self.rng = random.Random(7)\n    def run(self, x):\n"
+        "        return round(self.rng.random() + x, 12)\nNET = Net()",
+        "return NET.run(x)",
+        "None",
+        None,
+    ),
+    "random_subclass": (
+        "G",
+        "11",
+        "import random\nclass Counting(random.Random):\n"
+        "    def __init__(self):\n        super().__init__(7)\n        self.n = 0\n"
+        "    def random(self):\n        self.n += 1\n        return self.n\n"
+        "RNG = Counting()",
+        "return RNG.random()",
+        "None",
+        None,
+    ),
+    "generator_as_dict_key": (
+        "G",
+        "12",
+        "import random\nclass Key:\n    def __init__(self):\n"
+        "        self.rng = random.Random(7)\n    def __hash__(self):\n"
+        "        return 1\nTABLE = {Key(): 'v'}",
+        "return round(next(iter(TABLE)).rng.random(), 12)",
+        "None",
+        None,
+    ),
+    "generator_by_globals": (
+        "G",
+        "13",
+        "import random\nRNG = random.Random(7)",
+        "return round(globals()['RNG'].random(), 12)",
+        "None",
+        None,
+    ),
+    "generator_behind_weakref": (
+        "G",
+        "17",
+        "import random, weakref\nclass Box:\n    pass\nBOX = Box()\n"
+        "BOX.rng = random.Random(7)\nREF = weakref.ref(BOX)",
+        "return round(REF().rng.random(), 12)",
+        "None",
+        None,
+    ),
+    "global_random_module": (
+        "G",
+        "7",
+        "import random",
+        "return round(random.random(), 12)",
+        "None",
+        None,
+    ),
+    "torch_generator_global": (
+        "G",
+        "-",
+        "import torch\nGEN = torch.Generator().manual_seed(7)",
+        "return round(float(torch.rand(1, generator=GEN)), 6)",
+        "None",
+        "torch",
+    ),
+    # -- S: shared state reached through code --------------------------------
+    "global_dict_item": (
+        "S",
+        "18",
+        "STATE = {'n': 0}",
+        "STATE['n'] += 1\n    return STATE['n']",
+        "STATE['n']",
+        None,
+    ),
+    "global_statement": (
+        "S",
+        "18",
+        "N = 0",
+        "global N\n    N += 1\n    return N",
+        "N",
+        None,
+    ),
+    "itertools_count": (
+        "S",
+        "18",
+        "import itertools\nIDS = itertools.count()",
+        "return next(IDS)",
+        "None",
+        None,
+    ),
+    "class_attribute": (
+        "S",
+        "20",
+        "class Counter:\n    n = 0\n    def bump(self):\n"
+        "        type(self).n += 1\n        return type(self).n\nC = Counter()",
+        "return C.bump()",
+        "Counter.n",
+        None,
+    ),
+    "classmethod_registry": (
+        "S",
+        "20",
+        "class Reg:\n    items = []\n    @classmethod\n"
+        "    def add(cls, v):\n        cls.items.append(v)\n        return len(cls.items)",
+        "return Reg.add(x)",
+        "list(Reg.items)",
+        None,
+    ),
+    "staticmethod_counter": (
+        "S",
+        "20",
+        "class K:\n    n = 0\n    @staticmethod\n    def bump():\n"
+        "        K.n += 1\n        return K.n",
+        "return K.bump()",
+        "K.n",
+        None,
+    ),
+    "closure_nonlocal": (
+        "S",
+        "21",
+        "def _make():\n    n = 0\n    def bump():\n        nonlocal n\n"
+        "        n += 1\n        return n\n    return bump\nBUMP = _make()",
+        "return BUMP()",
+        "None",
+        None,
+    ),
+    "mutable_default": (
+        "S",
+        "22",
+        "def remember(v, seen=[]):\n    seen.append(v)\n    return len(seen)",
+        "return remember(x)",
+        "None",
+        None,
+    ),
+    "keyword_default": (
+        "S",
+        "22",
+        "def remember(v, *, seen=[]):\n    seen.append(v)\n    return len(seen)",
+        "return remember(x)",
+        "None",
+        None,
+    ),
+    "function_attribute": (
+        "S",
+        "-",
+        "def tally():\n    tally.n = getattr(tally, 'n', 0) + 1\n    return tally.n",
+        "return tally()",
+        "None",
+        None,
+    ),
+    "imported_module_global": (
+        "S",
+        "23",
+        "",
+        "import {sibling}\n    {sibling}.COUNT += 1\n    return {sibling}.COUNT",
+        "__import__('{sibling}').COUNT",
+        None,
+    ),
+    "with_global_alias": (
+        "S",
+        "15",
+        "ACC = []\nclass Ctx:\n    def __init__(self, o):\n        self.o = o\n"
+        "    def __enter__(self):\n        return self.o\n    def __exit__(self, *a):\n"
+        "        return False\ndef get_acc():\n    return ACC",
+        "with Ctx(get_acc()) as o:\n        o.append(x)\n    return len(ACC)",
+        "list(ACC)",
+        None,
+    ),
+    "lru_cache_mutable": (
+        "S",
+        "probe",
+        "import functools\n@functools.lru_cache(maxsize=None)\n"
+        "def table():\n    return []",
+        "t = table()\n    t.append(x)\n    return len(t)",
+        "None",
+        None,
+    ),
+    "pyplot_current_figure": (
+        "S",
+        "probe (pyplot)",
+        "import matplotlib\nmatplotlib.use('Agg')\n"
+        "import matplotlib.pyplot as plt\nplt.figure()",
+        "plt.plot([0, 1], [x, x])\n    return x",
+        "len(plt.gca().get_lines())",
+        "matplotlib",
+    ),
+    # -- N: state reached by computed name -----------------------------------
+    "sys_modules_lookup": (
+        "N",
+        "probe",
+        "import sys\nCOUNT = 0",
+        "m = sys.modules[__name__]\n    m.COUNT += 1\n    return m.COUNT",
+        "COUNT",
+        None,
+    ),
+    "frame_lookup": (
+        "N",
+        "probe",
+        "import inspect\nFRAMEN = 0",
+        "g = inspect.currentframe().f_globals\n    g['FRAMEN'] += 1\n    return g['FRAMEN']",
+        "FRAMEN",
+        None,
+    ),
+    # -- U: state that cannot be read ----------------------------------------
+    "queue_global": (
+        "U",
+        "24",
+        "import queue\nQ = queue.Queue()\nfor _i in range(100):\n    Q.put(_i)",
+        "return Q.get() * 100 + x",
+        "Q.qsize()",
+        None,
+    ),
+    # -- V: a value changed where the digest could not see it ----------------
+    "logger_level": (
+        "V",
+        "probe",
+        "import logging\nLOG = logging.getLogger('{name}')\nLOG.setLevel(1)",
+        "LOG.setLevel(LOG.level + 1)\n    return LOG.level",
+        "None",
+        None,
+    ),
+    "reduce_omits_state": (
+        "V",
+        "14, 19",
+        "class Hidden:\n    def __init__(self):\n        self.n = 0\n"
+        "    def get(self):\n        self.n += 1\n        return self.n\n"
+        "    def __reduce__(self):\n        return (Hidden, ())\nH = Hidden()",
+        "return H.get()",
+        "H.n",
+        None,
+    ),
+    "torch_grad": (
+        "V",
+        "25",
+        "import torch\nW = torch.ones(3, requires_grad=True)",
+        "(W * x).sum().backward()\n    return round(float(W.grad.sum()), 6)",
+        "None",
+        "torch",
+    ),
+    # -- C: what the caller set before the call ------------------------------
+    "caller_set_module_attribute": (
+        "C",
+        "probe (route 9)",
+        "",
+        "import {sibling}\n    return {sibling}.DT * x",
+        "None",
+        None,
+    ),
+}
+
+#: name -> the call expression the loop body makes, given the helper's name.
+CARRIERS: Dict[str, str] = {
+    "direct": "{h}(x)",
+    "method": "CARRIER.call(x)",
+    "dict_of_callables": "CALLS['h'](x)",
+    "partial": "PARTIAL(x)",
+    "lambda": "(lambda v: {h}(v))(x)",
+}
+
+#: name -> (before the loop, the write, after the loop).
+COLLECTORS: Dict[str, Tuple[str, str, str]] = {
+    "append": ("out = []", "out.append({call})", "return out"),
+    "dict": ("out = {}", "out[x] = {call}", "return sorted(out.items())"),
+    "plus_equals": ("out = []", "out += [{call}]", "return out"),
+}
+
+#: name -> (class, review rows, the loop's iterable, setup). Routes whose
+#: state is the iterable itself: the loop runs over it, the body is plain.
+ITERABLES: Dict[str, Tuple[str, str, str, str]] = {
+    "list": ("-", "-", "list(range(N_ITEMS))", ""),
+    "chain_from_generators": (
+        "L",
+        "8",
+        "itertools.chain.from_iterable([produce(LOG)])",
+        "import itertools\nLOG = []\ndef produce(log):\n    for t in range(N_ITEMS):\n"
+        "        log.append(t)\n        yield t",
+    ),
+    "zip_with_generator": (
+        "L",
+        "16",
+        "zip(produce(LOG), range(N_ITEMS))",
+        "LOG = []\ndef produce(log):\n    for t in range(N_ITEMS):\n"
+        "        log.append(t)\n        yield t",
+    ),
+    "chain_with_lazy_iterable": (
+        "L",
+        "10",
+        "itertools.chain(range(2), Lazy(LOG))",
+        "import itertools\nLOG = []\nclass Lazy:\n    def __init__(self, log):\n"
+        "        self.log = log\n    def __iter__(self):\n"
+        "        for t in range(N_ITEMS - 2):\n            self.log.append(t)\n"
+        "            yield t",
+    ),
+}
+
+#: Cases whose loop is not "call a helper, collect its result": name ->
+#: (class, review rows, the whole module, needs). Each defines ``f``,
+#: ``ARGS`` and ``observe``; ``{sibling}`` is a project module beside it
+#: whose source is in :data:`SIBLINGS`.
+WHOLE_CASES: Dict[str, Tuple[str, str, str, Optional[str]]] = {
+    "torch_view_of_collector": (
+        "M",
+        "26",
+        "import numpy as np\nimport torch\n"
+        "def f(xs):\n    acc = np.zeros(N_ITEMS)\n    view = torch.from_numpy(acc)\n"
+        "    for x in xs:\n        acc[x] = float(view.sum()) + 1\n    return acc.tolist()\n"
+        "ARGS = lambda: (list(range(N_ITEMS)),)\nobserve = lambda: None\n",
+        "torch",
+    ),
+    "module_rng_in_body": (
+        "G",
+        "5",
+        "import {sibling}\n"
+        "def f(xs):\n    out = []\n    for x in xs:\n"
+        "        out.append(round(float({sibling}.RNG.random()), 12))\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)),)\nobserve = lambda: None\n",
+        "numpy",
+    ),
+    "module_rng_in_helper": (
+        "G",
+        "2",
+        "import {sibling}\n"
+        "def noisy(x):\n    return round(float({sibling}.RNG.random()) + x, 12)\n"
+        "def f(xs):\n    out = []\n    for x in xs:\n        out.append(noisy(x))\n"
+        "    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)),)\nobserve = lambda: None\n",
+        "numpy",
+    ),
+    "helper_changes_its_argument": (
+        "V",
+        "6, 14",
+        "class Hidden:\n    def __init__(self):\n        self.n = 0\n"
+        "    def __reduce__(self):\n        return (Hidden, ())\n"
+        "def step(o):\n    setattr(o, 'n', o.n + 1)\n    return o.n\n"
+        "def f(o, xs):\n    out = []\n    for x in xs:\n        out.append(step(o))\n"
+        "    return out, o.n\n"
+        "ARGS = lambda: (Hidden(), list(range(N_ITEMS)))\nobserve = lambda: None\n",
+        None,
+    ),
+    "train_epoch_comprehension": (
+        "V",
+        "6",
+        "import torch\n"
+        "def train_epoch(model, opt, X, y):\n    opt.zero_grad()\n"
+        "    loss = ((model(X).squeeze(-1) - y) ** 2).mean()\n    loss.backward()\n"
+        "    opt.step()\n    return round(loss.item(), 6)\n"
+        "def f(model, opt, X, y):\n    return [train_epoch(model, opt, X, y) for _ in range(N_ITEMS)]\n"
+        "def ARGS():\n    torch.manual_seed(0)\n    model = torch.nn.Linear(3, 1)\n"
+        "    opt = torch.optim.SGD(model.parameters(), lr=0.1)\n"
+        "    return model, opt, torch.ones(16, 3), torch.zeros(16)\n"
+        "observe = lambda: None\n",
+        "torch",
+    ),
+    "manual_seed_in_helper": (
+        "G",
+        "7",
+        "import torch\n"
+        "def draw(x):\n    torch.manual_seed(x % 2)\n    return round(float(torch.rand(1)), 6)\n"
+        "def f(xs):\n    out = []\n    for x in xs:\n        out.append(draw(x) + float(torch.rand(1)))\n"
+        "    return [round(v, 6) for v in out]\n"
+        "ARGS = lambda: (list(range(N_ITEMS)),)\nobserve = lambda: None\n",
+        "torch",
+    ),
+    # The producer's log handed to the function, as reviews 1 and 2 wrote
+    # them (rows 8, 10, 16): the body reads how far the producer has run.
+    "chain_from_generators_reading_log": (
+        "L",
+        "8",
+        "import itertools\n"
+        "def produce(log):\n    for t in range(N_ITEMS):\n        log.append(t)\n"
+        "        yield t\n"
+        "def f(log):\n    out = []\n"
+        "    for x in itertools.chain.from_iterable([produce(log)]):\n"
+        "        out.append((x, len(log)))\n    return out\n"
+        "ARGS = lambda: ([],)\nobserve = lambda: None\n",
+        None,
+    ),
+    "chain_with_lazy_iterable_reading_log": (
+        "L",
+        "10",
+        "import itertools\n"
+        "class Lazy:\n    def __init__(self, log):\n        self.log = log\n"
+        "    def __iter__(self):\n        for t in range(N_ITEMS - 2):\n"
+        "            self.log.append(t)\n            yield t\n"
+        "def f(log):\n    out = []\n"
+        "    for x in itertools.chain(range(2), Lazy(log)):\n"
+        "        out.append((x, len(log)))\n    return out\n"
+        "ARGS = lambda: ([],)\nobserve = lambda: None\n",
+        None,
+    ),
+    "zip_with_generator_reading_log": (
+        "L",
+        "16",
+        "def produce(log):\n    for t in range(N_ITEMS):\n        log.append(t)\n"
+        "        yield t\n"
+        "def f(log):\n    out = []\n"
+        "    for a, b in zip(produce(log), range(N_ITEMS)):\n"
+        "        out.append((a, b, len(log)))\n    return out\n"
+        "ARGS = lambda: ([],)\nobserve = lambda: None\n",
+        None,
+    ),
+    "generator_raises_midway": (
+        "L",
+        "9",
+        "def produce():\n    for t in range(N_ITEMS):\n        if t == 2:\n"
+        "            raise ValueError('producer failed')\n        yield t\n"
+        "import itertools\n"
+        "def f(seen):\n    for x in itertools.chain.from_iterable([produce()]):\n"
+        "        seen.append(x * 10)\n    return seen\n"
+        "SEEN = []\nARGS = lambda: (SEEN,)\nobserve = lambda: list(SEEN)\n",
+        None,
+    ),
+}
+
+#: route -> the source of the project module the case imports.
+SIBLINGS: Dict[str, str] = {
+    "imported_module_global": "COUNT = 0\n",
+    "caller_set_module_attribute": "DT = 0.1\n",
+    "module_rng_in_body": "import numpy as np\nRNG = np.random.default_rng(7)\n",
+    "module_rng_in_helper": "import numpy as np\nRNG = np.random.default_rng(7)\n",
+}
+
+N_ITEMS = 8
+
+
+@dataclass(frozen=True)
+class Case:
+    """One generated loop: the module's name, its source and a sibling's."""
+
+    name: str
+    route: str
+    carrier: str
+    collector: str
+    iterable: str
+    source: str
+    sibling: Optional[Tuple[str, str]]  # (module name, source) or None
+    needs: Optional[str]
+    caller_setup: str  # run in the caller after importing, before the call
+
+
+def _helper(route: str, body: str) -> str:
+    if route == "generator_in_default":
+        return (
+            "def helper(x, rng=random.Random(7)):\n"
+            "    return round(rng.random(), 12)\n"
+        )
+    return "def helper(x):\n    " + body + "\n"
+
+
+def build_case(
+    route: str, carrier: str, collector: str, iterable: str, number: int
+) -> Case:
+    """The module for one combination; ``number`` makes its name unique."""
+    name = f"cx_case_{number}"
+    sibling_name = f"cx_case_{number}_model"
+    sibling: Optional[Tuple[str, str]] = None
+    caller_setup = ""
+    if route in SIBLINGS:
+        sibling = (sibling_name, SIBLINGS[route])
+    if route in WHOLE_CASES:
+        _kind, _rows, module, needs = WHOLE_CASES[route]
+        source = f"N_ITEMS = {N_ITEMS}\n" + module.replace("{sibling}", sibling_name)
+        return Case(
+            name, route, "-", "-", "-", _named(source, name), sibling, needs, ""
+        )
+    kind, _rows, setup, body, observe, needs = ROUTES[route]
+    setup = setup.replace("{name}", name).replace("{sibling}", sibling_name)
+    observe = observe.replace("{sibling}", sibling_name)
+    if body is not None:
+        body = body.replace("{sibling}", sibling_name)
+    if route == "caller_set_module_attribute":
+        caller_setup = f"import {sibling_name}\n{sibling_name}.DT = 0.01\n"
+    _ikind, _irows, iter_expr, iter_setup = ITERABLES[iterable]
+    before, write, after = COLLECTORS[collector]
+    call = CARRIERS[carrier].replace("{h}", "helper")
+    lines: List[str] = [
+        f"N_ITEMS = {N_ITEMS}",
+        "import functools",
+        setup,
+        iter_setup,
+        _helper(route, body or ""),
+        "class _Carrier:\n    def call(self, x):\n        return helper(x)\n",
+        "CARRIER = _Carrier()",
+        "CALLS = {'h': helper}",
+        "PARTIAL = functools.partial(helper)",
+        "def f():",
+        f"    {before}",
+        f"    for x in {iter_expr}:",
+        "        " + write.replace("{call}", call).replace("\n", "\n        "),
+        f"    {after}",
+        "ARGS = lambda: ()",
+        f"observe = lambda: {observe}",
+    ]
+    if iterable != "list":
+        # The loop's item is not a number the helper can use as an index;
+        # keep it a number, and observe the producer's log.
+        lines[-1] = f"observe = lambda: ({observe}, list(LOG))"
+    return Case(
+        name,
+        route,
+        carrier,
+        collector,
+        iterable,
+        _named("\n".join(lines) + "\n", name),
+        sibling,
+        needs,
+        caller_setup,
+    )
+
+
+def _named(source: str, name: str) -> str:
+    """``source`` with a docstring naming the case added to ``f``.
+
+    clustrix remembers what it decided about a loop by its code object, and
+    two code objects compile equal when their code is, whatever module they
+    are in: without this, a fallback in one case was applied to every other
+    case whose ``f`` reads the same."""
+    lines = source.split("\n")
+    at = next(i for i, line in enumerate(lines) if line.startswith("def f("))
+    lines.insert(at + 1, f'    """{name}"""')
+    return "\n".join(lines)
+
+
+def all_combinations() -> List[Tuple[str, str, str, str]]:
+    """Every (route, carrier, collector, iterable) the generator can make."""
+    combos = [
+        (route, carrier, collector, "list")
+        for route in ROUTES
+        if route != "reads_producer_log"
+        for carrier in CARRIERS
+        for collector in COLLECTORS
+    ]
+    combos += [
+        ("reads_producer_log", "direct", collector, iterable)
+        for iterable in ITERABLES
+        if iterable != "list"
+        for collector in COLLECTORS
+    ]
+    combos += [(route, "-", "-", "-") for route in WHOLE_CASES]
+    return combos
+
+
+def route_class(route: str, iterable: str = "list") -> str:
+    if route in WHOLE_CASES:
+        return WHOLE_CASES[route][0]
+    if iterable != "list":
+        return ITERABLES[iterable][0]
+    return ROUTES[route][0]
+
+
+def review_rows(route: str, iterable: str = "list") -> str:
+    if route in WHOLE_CASES:
+        return WHOLE_CASES[route][1]
+    if iterable != "list":
+        return ITERABLES[iterable][1]
+    return ROUTES[route][1]

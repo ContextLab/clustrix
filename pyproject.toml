@@ -93,6 +93,12 @@ dev = [
     # tests/ uses @pytest.mark.timeout and several deadlock regression tests
     # hang forever without it.
     "pytest-timeout>=2.0",
+    # tests/property/ draws generated loops with hypothesis and runs one
+    # route through pyplot's current figure; mutmut checks that those tests
+    # notice a change to clustrix/parallelize.py.
+    "hypothesis>=6.100",
+    "matplotlib>=3.5",
+    "mutmut>=3.0",
     # tests/unit/test_docs_notebook_checker.py drives the docs example
     # checker over notebook targets, and the checker's kernel path imports
     # nbformat/nbclient directly. Without them CI fails with

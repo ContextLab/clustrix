@@ -100,3 +100,4 @@ tests/real_world/screenshots/
 # Local agent tooling (worktrees, compound lessons)
 .claude/worktrees/
 .claude/compound/
+.hypothesis/
