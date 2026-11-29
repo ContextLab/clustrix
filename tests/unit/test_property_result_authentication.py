@@ -289,9 +289,16 @@ def _block(payload: bytes, tag: str, width: int = 76):
     ]
 
 
+@pytest.fixture(scope="module")
+def hf_marker(tmp_path_factory):
+    """One path for every example: its length is part of the payload, and a
+    payload whose length changed between examples made the strategy flaky."""
+    return tmp_path_factory.mktemp("hf") / "unpickled"
+
+
 @given(data=st.data(), key=keys)
-def test_a_forged_huggingface_block_is_never_loaded(data, key, tmp_path_factory):
-    marker = tmp_path_factory.mktemp("hf") / "unpickled"
+def test_a_forged_huggingface_block_is_never_loaded(data, key, hf_marker):
+    marker = hf_marker
     payload = dill.dumps(_Marker(str(marker)), protocol=4)
     genuine = _sign(payload, key)
     if data.draw(st.booleans()):
