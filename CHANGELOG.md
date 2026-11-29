@@ -81,11 +81,22 @@ Backends and configuration:
   `~/.clustrix/config.yml`. A file in `~/.clustrix` or a listed directory
   keeps every field, unless it records an untrusted source and was written
   before this check: such a file or profile store (no
-  `settings_checked_at_read: true` beside the record) has those settings
+  `settings_checked_at_read` mark for the entry) has those settings
   removed when read. `configure(cluster_host=...)` on a configuration
   recorded as untrusted removes every restricted setting the call does not
   change. `clustrix trust-config-dir --remove` of a path not on the list exits
-  1 and prints the list.
+  1 and prints the list. Every API taking a path
+  (`load_config`, `ClusterConfig.load_from_file`,
+  `ProfileManager.import_profile`/`load_from_file`, the widget's `load_url`
+  and Load) classifies it one way, so `import_profile("clustrix.yml")` is
+  untrusted as the search's read is. `local_cache_dir` and `local_work_dir`
+  are restricted too. The `settings_checked_at_read` mark is per entry and
+  written only where the drop ran. A profile store in `~/.clustrix` written
+  before provenance records is kept, with one logged warning naming the
+  restricted settings it holds.
+- **`ClusterConfig.venv_info` is removed.** Nothing read it. A saved file
+  holding it at `null` still loads; any other value raises `ValueError`, and
+  `ClusterConfig(venv_info=...)` raises `TypeError`.
 - **`ssh` and `slurm` jobs always run in an environment clustrix builds
   itself, from a Python of the submitting interpreter's minor version that
   it downloads; the settings that chose another are removed.** No Python,

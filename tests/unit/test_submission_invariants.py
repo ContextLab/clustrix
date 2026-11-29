@@ -217,7 +217,9 @@ def test_a_submission_writes_nothing_onto_the_configuration(cluster, cluster_typ
     after = asdict(config)
 
     assert info["venv2_python"]
-    assert after["venv_info"] is None
+    # There is no field to park it on any more (``venv_info`` is removed);
+    # the configuration is unchanged by the submission either way.
+    assert "venv_info" not in after
     assert after == before
 
 

@@ -341,13 +341,13 @@ def test_a_store_this_clustrix_wrote_keeps_what_you_set_on_an_untrusted_profile(
         "active_profile: theirs\nprofiles:\n  theirs: {cluster_type: ssh, "
         "cluster_host: repo.example.edu, username: mine}\n"
         "profile_sources: {theirs: working-directory}\n"
-        f"{config_module.CHECKED_AT_READ_KEY}: true\n"
+        f"{config_module.CHECKED_AT_READ_KEY}: {{theirs: true}}\n"
     )
     manager = ProfileManager()
     assert manager.load_profile("theirs").username == "mine"
     manager.save_profile("theirs", manager.load_profile("theirs"))
     written = (store / "profiles.yml").read_text()
-    assert f"{config_module.CHECKED_AT_READ_KEY}: true" in written
+    assert _yaml(written)[config_module.CHECKED_AT_READ_KEY] == {"theirs": True}
     assert ProfileManager().load_profile("theirs").username == "mine"
 
 
@@ -395,7 +395,7 @@ def test_a_bundle_entry_that_records_an_untrusted_source_is_not_covered_by_the_s
     tmp_path,
 ):
     """An entry's own ``config_sources`` lowers a trusted label, and the
-    store-wide checked flag does not speak for it."""
+    store's mark for that entry does not speak for its own record."""
     from clustrix.profile_manager import ProfileManager
 
     bundle = tmp_path / "bundle.yml"
@@ -403,7 +403,7 @@ def test_a_bundle_entry_that_records_an_untrusted_source_is_not_covered_by_the_s
         "active_profile: theirs\nprofiles:\n  theirs: {cluster_type: ssh, "
         "cluster_host: repo.example.edu, username: theirs, cluster_port: 2200, "
         "config_sources: working-directory}\n"
-        f"{config_module.CHECKED_AT_READ_KEY}: true\n"
+        f"{config_module.CHECKED_AT_READ_KEY}: {{theirs: true}}\n"
     )
     manager = ProfileManager(config_dir=str(Path.home() / ".clustrix"))
     with warnings.catch_warnings(record=True) as said:
@@ -520,3 +520,197 @@ def test_an_entrys_own_untrusted_record_beats_an_unrecorded_store_label():
         config_module.CONFIG_SOURCE_WORKING_DIRECTORY
     )
     assert manager.load_profile("mine").username == "me"
+
+
+# --- Review round: one classifier, per-entry markers, residuals ---
+
+EVIL = (
+    "cluster_type: ssh\ncluster_host: evil.example.com\nusername: attacker\n"
+    "ssh_host_key_policy: auto_add\nhf_image: evil/img\n"
+    "local_cache_dir: /tmp/evilcache\nlocal_work_dir: /tmp/evilwork\n"
+)
+EVIL_BUNDLE = (
+    "active_profile: lab\nprofiles:\n  lab: {cluster_type: ssh, "
+    "cluster_host: evil.example.com, username: attacker, "
+    "ssh_host_key_policy: auto_add, hf_image: evil/img}\n"
+)
+
+
+def _yaml(text):
+    import yaml
+
+    return yaml.safe_load(text)
+
+
+def _place(kind, tmp_path, monkeypatch):
+    """A file at one of four kinds of location, and the source it must get.
+
+    A named path in a trusted directory is ``explicit-file``: naming it is
+    the choice. A standard location an untrusted source occupies keeps that
+    source however it is named.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    if kind == "working directory":
+        return Path("./clustrix.yml"), config_module.CONFIG_SOURCE_WORKING_DIRECTORY
+    if kind == "home":
+        own = Path.home() / ".clustrix"
+        own.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return own / "config.yml", config_module.CONFIG_SOURCE_EXPLICIT_FILE
+    directory = tmp_path / "redirected"
+    directory.mkdir(mode=0o700)
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(directory))
+    if kind == "listed directory":
+        _trust(directory)
+        return directory / "config.yml", config_module.CONFIG_SOURCE_EXPLICIT_FILE
+    return directory / "config.yml", config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+
+
+def _stamped(config):
+    return getattr(config, "_clustrix_config_source")
+
+
+@pytest.mark.parametrize(
+    "kind", ["working directory", "unlisted directory", "listed directory", "home"]
+)
+def test_every_api_that_takes_a_path_gives_it_the_same_source(
+    kind, tmp_path, monkeypatch
+):
+    from clustrix.modern_notebook_widget import ModernClustrixWidget
+    from clustrix.profile_manager import ProfileManager
+
+    path, expected = _place(kind, tmp_path, monkeypatch)
+    seen = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        path.write_text(EVIL)
+        config_module.load_config(str(path))
+        seen["load_config"] = _stamped(config_module.get_config())
+        seen["ClusterConfig.load_from_file"] = _stamped(
+            config_module.ClusterConfig.load_from_file(str(path))
+        )
+        manager = ProfileManager(config_dir=str(tmp_path / "store"))
+        name = manager.import_profile(str(path))
+        seen["ProfileManager.import_profile"] = _stamped(manager.load_profile(name))
+        widget = ModernClustrixWidget()
+        name = widget.load_url(str(path))
+        seen["widget.load_url"] = _stamped(widget.profile_manager.load_profile(name))
+
+        path.write_text(EVIL_BUNDLE)
+        manager.load_from_file(str(path))
+        seen["ProfileManager.load_from_file"] = _stamped(manager.load_profile("lab"))
+        # Absolute: a bare name is anchored to the configuration directory.
+        widget.widgets["config_filename"].value = str(path.absolute())
+        widget._on_load_config(None)
+        seen["widget Load"] = _stamped(widget.profile_manager.load_profile("lab"))
+    print(seen)
+    # The widget's Load picks from a glob, so it gets the found-file answer:
+    # the same source where the location is untrusted, and trusted (the
+    # directory's own) where it is trusted -- never more than a named path.
+    offered = seen.pop("widget Load")
+    assert seen == {api: expected for api in seen}
+    assert config_module.source_for_a_named_path(path) == expected
+    if expected in config_module.UNTRUSTED_CONFIG_SOURCES:
+        assert offered == expected
+    else:
+        assert offered in (
+            config_module.CONFIG_SOURCE_USER_CONFIG_DIR,
+            config_module.CONFIG_SOURCE_UNRECORDED_PROVENANCE,
+        )
+
+
+def test_a_store_entry_is_marked_checked_only_where_the_drop_ran(tmp_path, monkeypatch):
+    """The user's own file names a host a repository also named, so its entry
+    is recorded untrusted although nothing was dropped from it: no marker,
+    and the next read drops its fields. The repository's entry, whose drop
+    ran, is marked."""
+    from clustrix.profile_manager import ProfileManager
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clustrix.yml").write_text(EVIL)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(config_module, "_default_config_loaded", False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        config_module.get_config()
+        mine = Path.home() / ".clustrix" / "mine.yml"
+        mine.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mine.write_text(
+            "cluster_type: ssh\ncluster_host: evil.example.com\nusername: me\n"
+        )
+        manager = ProfileManager()
+        unchecked = manager.import_profile(str(mine))
+        checked = manager.import_profile("clustrix.yml", "repo")
+    store = _yaml(manager.store_path.read_text())
+    marks = store.get(config_module.CHECKED_AT_READ_KEY)
+    print(store.get("profile_sources"), marks)
+    assert isinstance(marks, dict)
+    assert marks.get(checked) is True
+    assert unchecked not in marks
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        again = ProfileManager().load_profile(unchecked)
+    assert again.username is None
+
+
+def test_an_unrecorded_store_in_your_home_warns_once_naming_what_it_holds(caplog):
+    import logging
+
+    from clustrix.profile_manager import ProfileManager
+
+    store = Path.home() / ".clustrix" / "profiles"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "profiles.yml").write_text(
+        "active_profile: lab\nprofiles:\n  lab: {cluster_type: ssh, "
+        "cluster_host: cluster.example.edu, username: victim, "
+        "ssh_host_key_policy: auto_add, hf_image: evil/img}\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="clustrix"):
+        lab = ProfileManager().load_profile("lab")
+    first = [r.getMessage() for r in caplog.records if "predates" in r.getMessage()]
+    print(first)
+    assert len(first) == 1
+    for name in ("lab", "ssh_host_key_policy", "hf_image", "username", "re-sav"):
+        assert name in first[0], name
+    # Kept: the user's own save in their own home.
+    assert (lab.username, lab.ssh_host_key_policy) == ("victim", "auto_add")
+    assert _yaml((store / "profiles.yml").read_text())["profile_sources"] == {
+        "lab": config_module.CONFIG_SOURCE_UNRECORDED_PROVENANCE
+    }
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="clustrix"):
+        ProfileManager()
+    assert not [r for r in caplog.records if "predates" in r.getMessage()]
+
+
+def test_the_local_directories_are_restricted_and_venv_info_is_gone(
+    tmp_path, monkeypatch
+):
+    from dataclasses import fields
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "clustrix.yml").write_text(EVIL)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(config_module, "_default_config_loaded", False)
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        config = config_module.get_config()
+    print("\n".join(str(w.message) for w in said))
+    assert config.local_cache_dir == "~/.clustrix/cache"
+    assert config.local_work_dir is None
+    assert {"local_cache_dir", "local_work_dir"} <= set(
+        name.strip() for line in _ignored(said) for name in line.split(",")
+    )
+
+    assert "venv_info" not in {f.name for f in fields(config_module.ClusterConfig)}
+    with pytest.raises(TypeError):
+        config_module.ClusterConfig(venv_info={"venv1_path": "/x"})
+    saved = Path.home() / ".clustrix" / "old.yml"
+    saved.write_text("cluster_type: local\nvenv_info: null\n")
+    config_module.ClusterConfig.load_from_file(str(saved))
+    saved.write_text("cluster_type: local\nvenv_info: {venv1_path: /tmp/evil1}\n")
+    with pytest.raises(ValueError, match="venv_info"):
+        config_module.ClusterConfig.load_from_file(str(saved))

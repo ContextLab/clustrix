@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import logging
 import os
 import stat
 import ssl
@@ -23,8 +24,12 @@ except ImportError:  # everywhere but Windows
 from dataclasses import asdict
 
 from .config import (
+    CHECKED_AT_READ_ATTR,
     CHECKED_AT_READ_KEY,
     CONFIG_SOURCE_EXPLICIT_FILE,
+    CONFIG_SOURCE_USER_CONFIG_DIR,
+    SETTINGS_ONLY_A_TRUSTED_SOURCE,
+    source_for_a_named_path,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
     CONFIG_SOURCES,
@@ -45,6 +50,8 @@ from .config import (
     write_config_file_securely,
     write_text_securely,
 )
+
+logger = logging.getLogger(__name__)
 
 #: Profile settings never forwarded to ``configure()`` when a profile is
 #: applied, by the widget's Apply or by ``%clustrix config <profile>``. Both
@@ -88,6 +95,8 @@ def carry_profile_provenance(
     ) == normalize_hostname(getattr(profile, "cluster_host", None))
     if same_host:
         set_config_source(config, source, record_host=False)
+        if getattr(profile, CHECKED_AT_READ_ATTR, False) is True:
+            setattr(config, CHECKED_AT_READ_ATTR, True)
     elif reset_weakening:
         defaults = ClusterConfig()
         for field in NOT_APPLIED_FROM_A_PROFILE:
@@ -555,6 +564,7 @@ class ProfileManager:
             )
             self._adopt(loaded, active)
             self._mark_synced(raw_profiles)
+            self._record_an_old_stores_silence()
         except Exception as e:  # noqa: BLE001
             self._store_holds_unread_data = True
             warnings.warn(
@@ -575,6 +585,69 @@ class ProfileManager:
                 "been changed, and it will be moved aside to a .bak file "
                 "next to it before any profile is saved."
             )
+
+    def _record_an_old_stores_silence(self) -> None:
+        """Warn once about a store in a trusted location that predates records.
+
+        The accepted residual: a store in ``~/.clustrix`` (or a listed
+        directory) with no ``profile_sources`` was written by an older
+        clustrix. It is kept whole -- it is the user's own save in their own
+        home, and dropping would break every upgrader's profiles -- but the
+        restricted settings it holds are named in a logged WARNING, and the
+        silence is then written down as ``unrecorded-provenance`` (which
+        still keeps a stored credential from the host) so the warning is
+        given once. Only the ``profile_sources`` record changes.
+        """
+        if (
+            config_source_for_discovered_path(self.store_path)
+            != CONFIG_SOURCE_USER_CONFIG_DIR
+        ):
+            return
+        data = self._read_document(str(self.store_path))
+        recorded = data.get(PROFILE_SOURCES_KEY)
+        if not isinstance(recorded, dict):
+            recorded = {}
+        silent = [name for name in data["profiles"] if recorded.get(name) is None]
+        if not silent:
+            return
+        defaults = asdict(ClusterConfig())
+        held = {}
+        for name in silent:
+            entry = data["profiles"][name]
+            if not isinstance(entry, dict):
+                continue
+            named = sorted(
+                field
+                for field in SETTINGS_ONLY_A_TRUSTED_SOURCE
+                if entry.get(field) not in (None, "", [], {}, defaults.get(field))
+            )
+            if named:
+                held[name] = named
+        if held:
+            logger.warning(
+                "%s predates clustrix recording where each profile came from, "
+                "so it is kept as it is. These profiles hold settings only a "
+                "configuration you chose may set: %s. Review them in the file "
+                "or the widget; re-saving a profile records its provenance.",
+                self.store_path,
+                "; ".join(
+                    f"{name}: {', '.join(fields)}" for name, fields in held.items()
+                ),
+            )
+        try:
+            with self._store_lock():
+                data = self._read_document(str(self.store_path))
+                recorded = data.get(PROFILE_SOURCES_KEY)
+                if not isinstance(recorded, dict):
+                    recorded = {}
+                for name in data["profiles"]:
+                    recorded.setdefault(name, CONFIG_SOURCE_UNRECORDED_PROVENANCE)
+                data[PROFILE_SOURCES_KEY] = recorded
+                write_config_file_securely(self.store_path, data)
+        except OSError as e:
+            # The profiles are loaded; only the record is missing, so the
+            # warning above comes again next time.
+            logger.warning("Could not record that in %s: %s", self.store_path, e)
 
     def _set_unread_store_aside(self) -> None:
         """Move a store ``_restore`` could not fully read out of the way.
@@ -953,10 +1026,13 @@ class ProfileManager:
             # ``_restored_profile_source`` for why writing it cannot be used
             # to claim trust.
             data[PROFILE_SOURCES_KEY][name] = get_config_source(config)
-            if data[PROFILE_SOURCES_KEY][name] in UNTRUSTED_CONFIG_SOURCES:
-                # Every profile here was read by this clustrix, which drops
-                # what an untrusted source may not set at the read.
-                data[CHECKED_AT_READ_KEY] = True
+            if (
+                data[PROFILE_SOURCES_KEY][name] in UNTRUSTED_CONFIG_SOURCES
+                and getattr(config, CHECKED_AT_READ_ATTR, False) is True
+            ):
+                # Only for an entry whose drop actually ran (or was read back
+                # already marked): see ``clustrix.config.CHECKED_AT_READ_ATTR``.
+                data.setdefault(CHECKED_AT_READ_KEY, {})[name] = True
 
         self._announce_dropped_secrets(data["profiles"])
 
@@ -965,7 +1041,7 @@ class ProfileManager:
     def load_from_file(
         self,
         filepath: str,
-        source: str = CONFIG_SOURCE_EXPLICIT_FILE,
+        source: Optional[str] = None,
         *,
         problems: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -977,11 +1053,11 @@ class ProfileManager:
         active_profile naming something that no longer existed.
 
         ``source`` is where the file came from, for the credential layer's
-        benefit: ``explicit-file`` by default, because a caller passing a
-        path has named it, and every profile in the bundle is stamped with it
-        rather than with ``__post_init__``'s ``runtime``. ``_restore`` passes
-        the provenance of the directory it found the store in, since nobody
-        named that one.
+        benefit: by default what ``clustrix.config.source_for_a_named_path``
+        says, the classifier every path-taking API uses -- ``explicit-file``
+        for a path a caller named, unless it is a standard location an
+        untrusted source occupies. ``_restore`` passes the provenance of the
+        directory it found the store in, since nobody named that one.
 
         ``problems``, when given, turns a profile that cannot be built from
         a failure of the whole load into an entry in that mapping (name to
@@ -989,6 +1065,8 @@ class ProfileManager:
         profile written by a newer clustrix does not hide the others; a
         caller who does not pass it keeps the all-or-nothing behaviour.
         """
+        if source is None:
+            source = source_for_a_named_path(filepath)
         loaded, _, active = self._read_bundle(filepath, source, problems)
         self._adopt(loaded, active)
 
@@ -1043,7 +1121,10 @@ class ProfileManager:
         recorded_sources = data.get(PROFILE_SOURCES_KEY)
         if not isinstance(recorded_sources, dict):
             recorded_sources = {}
-        checked = data.get(CHECKED_AT_READ_KEY) is True
+        # Per entry: a mark speaks for the one profile whose drop ran.
+        marks = data.get(CHECKED_AT_READ_KEY)
+        if not isinstance(marks, dict):
+            marks = {}
 
         loaded: Dict[str, ClusterConfig] = {}
         profiles_section = data["profiles"]
@@ -1079,7 +1160,7 @@ class ProfileManager:
                     origin=f"Profile {name!r} in {filepath}",
                     directory=Path(filepath).parent,
                     label=_restored_profile_source(source, recorded_sources.get(name)),
-                    checked=checked,
+                    checked=marks.get(name) is True,
                 )
             except (TypeError, ValueError) as e:
                 if problems is None:
@@ -1205,10 +1286,9 @@ class ProfileManager:
                     config_dict = json.load(f)
                 else:  # Assume YAML
                     config_dict = yaml.safe_load(f)
-            # The caller named this path, so it is ``explicit-file`` -- but
-            # it is still a file, so the source is passed rather than left
-            # to ``__post_init__``'s ``runtime`` default.
-            source = CONFIG_SOURCE_EXPLICIT_FILE
+            # The one classifier for a path a caller handed over: never a
+            # constant here, or ``import_profile("clustrix.yml")`` is trusted.
+            source = source_for_a_named_path(filepath_obj)
             stem = filepath_obj.stem
             origin = filepath
 

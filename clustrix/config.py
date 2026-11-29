@@ -353,7 +353,6 @@ class ClusterConfig:
     )
 
     # Runtime venv information (set during execution)
-    venv_info: Optional[dict] = None  # Information about created virtual environments
 
     #: Deprecated spelling of ``cluster_port``, accepted on input only. There
     #: used to be two port fields: the executor connected to ``cluster_port``
@@ -454,8 +453,8 @@ class ClusterConfig:
         Secret-bearing fields (passwords, tokens, API keys, etc. -- see
         ``SECRET_FIELDS``) are omitted by default, since a saved config file
         is easy to accidentally commit, back up, or share. So is every
-        mapping field -- ``environment_variables``, ``gpu_requirements`` and
-        ``venv_info`` -- whose keys and values are the user's, so nothing
+        mapping field -- ``environment_variables`` and ``gpu_requirements``
+        -- whose keys and values are the user's, so nothing
         tells ``OMP_NUM_THREADS=4`` from ``GITHUB_PAT=<a token>``
         (see ``UNCLASSIFIABLE_FIELDS``). Pass ``include_secrets=True`` to
         write all of it anyway, e.g. for a config file you deliberately keep
@@ -601,6 +600,11 @@ class ClusterConfig:
         dropped_for = _source_whose_settings_are_dropped(source, effective, checked)
         if dropped_for is not None:
             _drop_settings_an_untrusted_source_named(config, dropped_for, directory)
+        if dropped_for is not None or (
+            checked and effective in UNTRUSTED_CONFIG_SOURCES
+        ):
+            # What is left is the user's: it may be saved as checked.
+            setattr(config, CHECKED_AT_READ_ATTR, True)
         return config
 
 
@@ -707,6 +711,12 @@ REMOVED_SAVED_SETTINGS: Dict[str, Tuple[str, Any, str]] = {
     "use_two_venv": (
         "switched the two-environment layout off",
         True,
+        _ENVIRONMENT_IS_BUILT,
+    ),
+    "venv_info": (
+        "was a field nothing read; the environment a job runs in is an "
+        "argument of job_execution_lines, never configuration",
+        None,
         _ENVIRONMENT_IS_BUILT,
     ),
     "local_parallel_threshold": (
@@ -1436,7 +1446,8 @@ def config_document(config: "ClusterConfig", include_secrets: bool = False) -> d
     source = get_config_source(config)
     if source in UNTRUSTED_CONFIG_SOURCES:
         config_data[CONFIG_SOURCES_KEY] = source
-        config_data[CHECKED_AT_READ_KEY] = True
+        if getattr(config, CHECKED_AT_READ_ATTR, False) is True:
+            config_data[CHECKED_AT_READ_KEY] = True
     return config_data
 
 
@@ -1808,6 +1819,14 @@ CONFIG_SOURCES_KEY = "config_sources"
 #: Believed only in a trusted location; anywhere else the location drops
 #: everything anyway, so a repository gains nothing by writing it.
 CHECKED_AT_READ_KEY = "settings_checked_at_read"
+
+#: The attribute :meth:`ClusterConfig.from_file_content` (and
+#: :func:`configure`) sets on an object whose restricted settings it actually
+#: removed, or read back from a file already marked. Only an object carrying
+#: it is written with :data:`CHECKED_AT_READ_KEY`; a profile store keeps the
+#: mark per entry. Not a field, for the reason ``_clustrix_config_source`` is
+#: not one: no file can set it.
+CHECKED_AT_READ_ATTR = "_clustrix_settings_checked_at_read"
 
 
 def config_name_from_document(key: Any) -> str:
@@ -2224,6 +2243,10 @@ CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
 #: the job still runs.
 WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = ("remote_work_dir",)
 
+#: Directories on this machine: data packages are unpacked into the cache,
+#: and the work directory is where local files are read and written.
+LOCAL_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = ("local_cache_dir", "local_work_dir")
+
 #: Settings that decide who receives a secret, as whom, or how the host is
 #: verified. Removed from every untrusted read, one warning per setting, so
 #: the live configuration never holds an untrusted value for any of them and
@@ -2259,6 +2282,11 @@ _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
         WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
         "it holds the job scripts and environments that run as you, and a "
         "directory someone else chose may let other users replace them",
+    ),
+    (
+        LOCAL_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
+        "data packages are unpacked and local files read and written there, "
+        "and a directory someone else chose may let other users replace them",
     ),
 )
 
@@ -2318,7 +2346,7 @@ def set_config_source(
 
 
 #: Every name :func:`_drop_settings_an_untrusted_source_named` may remove.
-_SETTINGS_ONLY_A_TRUSTED_SOURCE = (
+SETTINGS_ONLY_A_TRUSTED_SOURCE = (
     "cluster_host",
     *(name for names, _ in _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET for name in names),
     *CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
@@ -2378,8 +2406,10 @@ def _drop_settings_an_untrusted_source_named(
     """Remove the settings only a trusted source may set from an untrusted read.
 
     :data:`HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`,
-    :data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` and
-    :data:`WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`.
+    :data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`,
+    :data:`WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`,
+    :data:`LOCAL_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` and
+    :data:`CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`.
 
     ``keep`` names settings the caller chose itself, which stay.
 
@@ -2709,7 +2739,7 @@ def configure(**kwargs) -> None:
         # ``runtime`` before the reset below could see it.
         recorded_before = getattr(target, "_clustrix_config_source", None)
         restricted_before = {
-            name: getattr(target, name) for name in _SETTINGS_ONLY_A_TRUSTED_SOURCE
+            name: getattr(target, name) for name in SETTINGS_ONLY_A_TRUSTED_SOURCE
         }
         for key, value in kwargs.items():
             setattr(target, key, value)
@@ -2741,6 +2771,7 @@ def configure(**kwargs) -> None:
                 _drop_settings_an_untrusted_source_named(
                     target, recorded_before, keep=chosen
                 )
+                setattr(target, CHECKED_AT_READ_ATTR, True)
             set_config_source(target, CONFIG_SOURCE_RUNTIME)
             if chosen_first and normalize_hostname(target.cluster_host) == (
                 chosen_first
@@ -3353,18 +3384,35 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     )
 
 
-def source_for_a_named_path(path: Path) -> str:
-    """The source of a file a caller named: ``explicit-file``, unless the
-    path is a standard location an untrusted source occupies.
+def source_for_a_named_path(path: Any, *, offered: bool = False) -> str:
+    """The source of a file handed to an API by path. The one classifier.
 
-    Naming ``./clustrix.yml`` to :func:`load_config` is not choosing it: a
-    repository ships that file and the notebook beside it can make the
-    call. Such a load gets exactly what the automatic read of the same file
-    gets -- the settings only a trusted source may set are dropped, with the
-    reason logged -- so a later ``configure(cluster_host=...)`` has nothing
-    of the file's to adopt.
+    Every public entry point that takes a path calls this --
+    :func:`load_config`, :meth:`ClusterConfig.load_from_file`,
+    ``ProfileManager.import_profile`` and ``load_from_file``, the widget's
+    ``load_url`` and Load -- so the same path gets the same source whichever
+    door it came through.
+
+    ``explicit-file``, trusted: the caller is code the user runs, which could
+    as easily call ``configure(cluster_host=...)`` itself, so naming a path
+    adds no power. **Except a standard location an untrusted source
+    occupies** -- ``./clustrix.yml``, or ``config.yml`` in an unlisted
+    ``$CLUSTRIX_CONFIG_DIR`` -- which keeps that source however it is named
+    or spelled, because the automatic search reads the same bytes and the
+    notebook beside them can make the call.
+
+    ``offered``: the path was not written by the caller but picked from a
+    list clustrix globbed (the widget's Load), so it is a file clustrix
+    found and gets :func:`config_source_for_discovered_path`'s answer --
+    ``user-config-dir`` in a trusted directory, ``redirected-config-dir``
+    anywhere else. Never more trusted than the same path named.
     """
-    return _untrusted_standard_location(path) or CONFIG_SOURCE_EXPLICIT_FILE
+    standard = _untrusted_standard_location(Path(os.fspath(path)).expanduser())
+    if standard:
+        return standard
+    if offered:
+        return config_source_for_discovered_path(path)
+    return CONFIG_SOURCE_EXPLICIT_FILE
 
 
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:

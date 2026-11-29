@@ -231,13 +231,16 @@ another is tracked in
    The record can only ever *lower* trust: a file claiming ``runtime`` for
    itself is ignored. The record keeps a stored credential from the host.
    Beside it clustrix writes ``settings_checked_at_read: true``
-   (``config.CHECKED_AT_READ_KEY``): the untrusted read already removed what
-   that source could not set, so what the file holds was set by you, and a
-   file saved into ``~/.clustrix`` or a listed directory keeps the port,
-   account or key you set after the untrusted read. A file or profile store
-   recording an untrusted source **without** it -- written by a clustrix
-   from before this check, which kept the source's settings -- has them
-   removed when it is read, with the same warnings.
+   (``config.CHECKED_AT_READ_KEY``; in a profile store, a mapping from
+   profile name to ``true``), and only for a configuration whose restricted
+   settings it actually removed when reading the untrusted source, or read
+   back already marked: what such a file holds was set by you, so a file
+   saved into ``~/.clustrix`` or a listed directory keeps the port, account
+   or key you set after the untrusted read. A file or profile entry
+   recording an untrusted source **without** its own mark -- written by a
+   clustrix from before this check, or a configuration recorded untrusted
+   only because an untrusted source named the same host -- has them removed
+   when it is read, with the same warnings.
 
    **Every writer of a configuration file does this.**
    ``ClusterConfig.save_to_file(path)``, ``clustrix.config.save_config(path)``,
@@ -254,9 +257,15 @@ another is tracked in
        config_sources: working-directory
 
    Reading such a file -- by the automatic search, ``load_config(path)``,
-   ``ClusterConfig.load_from_file(path)`` or ``import_profile(path)`` -- says
-   so and refuses the credential, and the automatic search names the file and
-   the line to delete if the settings are in fact yours.
+   ``ClusterConfig.load_from_file(path)``,
+   ``ProfileManager.import_profile(path)`` or ``load_from_file(path)``, or
+   the widget's ``load_url`` or Load -- says so, removes the settings only a
+   trusted source may set unless the file says this clustrix already removed
+   them (below), and refuses the credential; the automatic search names the
+   file and the line to delete if the settings are in fact yours. Every one
+   of those calls classifies the path the same way
+   (``config.source_for_a_named_path``), so ``import_profile("clustrix.yml")``
+   is the working-directory file exactly as the search reads it.
 
    **To adopt a project's configuration on purpose**, do what
    ``clustrix`` already tells you to do for a working-directory file: put
@@ -297,9 +306,16 @@ another is tracked in
    What you see the first time you open such a store is a warning naming the
    profiles concerned, and, if you go on to use one with a stored credential
    that names no host, a refusal explaining the same thing. Nothing is
-   deleted, every profile still loads with every field -- in ``~/.clustrix``
-   or a listed directory the location vouches for what the file holds --
-   and every other way of connecting --
+   deleted and every profile still loads with every field: a store in
+   ``~/.clustrix`` or a listed directory is your own save in your own
+   directory, and dropping its settings would silently break every
+   upgrader's profiles. That is the **accepted residual**, and it is made
+   visible: the first read also logs a ``WARNING`` naming each setting only
+   a trusted source may set that each such profile holds, saying the store
+   predates provenance records and that re-saving a profile records it.
+   clustrix then writes ``unrecorded-provenance`` for those profiles into
+   the store's ``profile_sources``, so the warning is given once and the
+   credential is still refused. Every other way of connecting --
    SSH keys, a credential that names its host, ``configure()`` in your own
    Python -- is unaffected.
 
@@ -320,17 +336,18 @@ another is tracked in
    profile you do not recognise is the thing this is protecting you from.
 
    **What** ``load_config(path)`` **does and does not mean.** A file named
-   in a call -- ``load_config(path)``, ``ClusterConfig.from_file``,
-   ``ProfileManager.load_from_file`` -- is trusted, because the call is code
+   in a call -- ``load_config(path)``, ``ClusterConfig.load_from_file``,
+   ``ProfileManager.import_profile`` and ``load_from_file``, the widget's
+   ``load_url`` -- is trusted, because the call is code
    you run, and that code could as easily call
    ``configure(cluster_host=...)`` itself: naming a path adds no power. What
    clustrix guards against is configuration *picked up without being asked
    for* -- a ``clustrix.yml`` in the working directory, a directory a
    repository's ``.envrc`` points ``CLUSTRIX_CONFIG_DIR`` at, a ``.env``, a
    bundle the widget finds, a URL. So ``./clustrix.yml`` (or a ``config.yml``
-   in an unlisted ``CLUSTRIX_CONFIG_DIR``) stays untrusted even when named
-   to ``load_config`` or ``ClusterConfig.from_file``, by any spelling of its
-   path, since the search would read the same bytes.
+   in an unlisted ``CLUSTRIX_CONFIG_DIR``) stays untrusted even when named,
+   to any of them and by any spelling of its path, since the search would
+   read the same bytes.
    Trust is not a check on the contents: ``load_config`` on a file shipped
    under any other name trusts it. Point ``load_config`` at files you wrote.
 
@@ -752,20 +769,23 @@ names where to set it instead, so no later rebuild of the configuration
 brings it back. They are listed in
 ``config.HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
 ``CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
-``WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`` and
+``WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
+``LOCAL_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`` (``local_cache_dir``,
+where data packages are unpacked, and ``local_work_dir``) and
 ``CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``. An unlisted
 ``$CLUSTRIX_CONFIG_DIR`` (or a bundle the widget found) also loses
 ``cluster_host``; the other untrusted sources keep it, recorded as untrusted.
 
 An untrusted *location* removes them whatever the file says. In a trusted
 location, a ``config_sources`` (or ``profile_sources``) record naming an
-untrusted source removes them too, unless the file also carries
-``settings_checked_at_read: true``, which this clustrix writes because it
+untrusted source removes them too, unless that entry carries its own
+``settings_checked_at_read`` mark, which this clustrix writes only where it
 removed them at the untrusted read. A profile store in ``~/.clustrix`` or a
-listed directory that records nothing about a profile keeps every field,
-unless the profile's own entry carries a ``config_sources`` naming an
-untrusted source: the least trusted of the location, the store's record
-and the entry's own record is the one that counts.
+listed directory that records nothing about a profile keeps every field
+(the accepted residual above, logged once), unless the profile's own entry
+carries a ``config_sources`` naming an untrusted source: the least trusted
+of the location, the store's record and the entry's own record is the one
+that counts.
 
 ``username``, ``cluster_port``, ``key_file``, ``password``, ``use_env_password``, ``password_env_var``
    They decide which account logs in, on which port, with which key or
