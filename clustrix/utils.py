@@ -1032,6 +1032,9 @@ DEFAULT_JOB_NAME = "clustrix"
 JOB_SCRIPT_NAME = "job.sh"
 JOB_FUNCTION_DATA_NAME = "function_data.pkl"
 JOB_RESULT_KEY_NAME = ".clustrix_result_key"
+#: The 0600 file that carries ``environment_variables`` -- which may hold
+#: secrets -- into a job. See :func:`secret_environment_load_line`.
+JOB_SECRET_ENVIRONMENT_NAME = ".clustrix_environment"
 JOB_STDOUT_NAME = "job.out"
 JOB_STDERR_NAME = "job.err"
 JOB_EXIT_NAME = "job.exit"
@@ -1047,6 +1050,7 @@ RESERVED_JOB_DIRECTORY_NAMES = frozenset(
         JOB_SCRIPT_NAME,
         JOB_FUNCTION_DATA_NAME,
         JOB_RESULT_KEY_NAME,
+        JOB_SECRET_ENVIRONMENT_NAME,
         JOB_STDOUT_NAME,
         JOB_STDERR_NAME,
         JOB_EXIT_NAME,
@@ -2703,7 +2707,40 @@ def job_environment_variables(config) -> Dict[str, str]:
     return variables
 
 
-def environment_setup_lines(config) -> list:
+def secret_environment_file(config) -> str:
+    """The contents of the file that carries ``environment_variables`` to a job.
+
+    ``""`` when there are none. One ``export NAME='value'`` line each, the
+    name validated and the value quoted exactly as an inline export was.
+    Written by the submitting side over SFTP with mode 0600, never into
+    ``job.sh``: the job script is 0644 and the values may be secrets.
+    """
+    return "".join(
+        f"export {validate_env_var_name(name)}={shlex.quote(str(value))}\n"
+        for name, value in (
+            getattr(config, "environment_variables", None) or {}
+        ).items()
+    )
+
+
+def secret_environment_load_line(remote_job_dir: str) -> str:
+    """Shell line that sets ``environment_variables`` from their 0600 file.
+
+    Sources the file, then deletes it before anything the user wrote runs,
+    so the values are in the job's environment and nowhere on disk -- the
+    same treatment as the result key (:func:`result_key_capture_line`).
+    A missing file stops the job rather than running it without the
+    variables it was given; failing to delete it stops the job too.
+    """
+    path = shlex.quote(f"{remote_job_dir}/{JOB_SECRET_ENVIRONMENT_NAME}")
+    return (
+        f"if [ ! -f {path} ]; then echo 'clustrix: the file carrying "
+        f"environment_variables is missing from the job directory, so the "
+        f"job was not run.' >&2; exit 1; fi; . {path}; rm -f {path} || exit 1"
+    )
+
+
+def environment_setup_lines(config, remote_job_dir: Optional[str] = None) -> list:
     """The module-load / export / pre-execution lines every generator emits.
 
     Four script generators each carried their own copy, so a fix to one
@@ -2722,10 +2759,29 @@ def environment_setup_lines(config) -> list:
     * ``pre_execution_commands`` are shell commands by definition; quoting or
       restricting them would delete the feature, so they pass through. A user
       who writes a command there is asking for it to run.
+
+    ``environment_variables`` are not written here at all: their values may
+    be secrets, and ``job.sh`` is world-readable. They travel in a 0600 file
+    (:func:`secret_environment_file`) that one line here sources and
+    deletes, which is why ``remote_job_dir`` is required when there are any.
+    ``plain_environment_variables`` are declared not secret and stay inline;
+    a name in both takes the mapping's value, as before.
     """
     lines: list = module_load_lines(config)
+    secret = getattr(config, "environment_variables", None) or {}
     for var, value in job_environment_variables(config).items():
-        lines.append(f"export {validate_env_var_name(var)}={shlex.quote(str(value))}")
+        if var not in secret:
+            lines.append(
+                f"export {validate_env_var_name(var)}={shlex.quote(str(value))}"
+            )
+    if secret:
+        secret_environment_file(config)  # a bad name is refused by name first
+        if not remote_job_dir:
+            raise ValueError(
+                "environment_variables are delivered in a file in the job "
+                "directory, so environment_setup_lines needs remote_job_dir."
+            )
+        lines.append(secret_environment_load_line(remote_job_dir))
     for cmd in getattr(config, "pre_execution_commands", None) or []:
         lines.append(cmd)
     return lines
@@ -3273,7 +3329,9 @@ def _create_slurm_script(
     )
 
     script_lines.extend(
-        job_execution_lines(remote_job_dir, venv_info, environment_setup_lines(config))
+        job_execution_lines(
+            remote_job_dir, venv_info, environment_setup_lines(config, remote_job_dir)
+        )
     )
 
     return "\n".join(script_lines)
@@ -3305,7 +3363,9 @@ def _create_ssh_script(
         script_lines.append("")
 
     script_lines.extend(
-        job_execution_lines(remote_job_dir, venv_info, environment_setup_lines(config))
+        job_execution_lines(
+            remote_job_dir, venv_info, environment_setup_lines(config, remote_job_dir)
+        )
     )
 
     return "\n".join(script_lines)

@@ -484,7 +484,12 @@ class TestPlainEnvironmentVariables:
         ).plain_environment_variables == ["OMP_NUM_THREADS=4", "MODE=fast run"]
 
     def test_a_job_gets_both_and_the_hidden_value_wins(self):
-        from clustrix.utils import environment_setup_lines, job_environment_variables
+        from clustrix.utils import (
+            environment_setup_lines,
+            job_environment_variables,
+            secret_environment_file,
+            secret_environment_load_line,
+        )
 
         config = ClusterConfig(
             plain_environment_variables=["A=1", "SHARED=plain", "EMPTY="],
@@ -497,12 +502,15 @@ class TestPlainEnvironmentVariables:
             "EMPTY": "",
             "B": "2",
         }
-        assert environment_setup_lines(config) == [
+        # The mapping may hold secrets, so its entries are not inline in
+        # job.sh: they are in the 0600 file the last line sources and deletes.
+        # This asserted them inline before that was fixed.
+        assert environment_setup_lines(config, "/jobs/j1") == [
             "export A=1",
-            "export SHARED=hidden",
             "export EMPTY=''",
-            "export B=2",
+            secret_environment_load_line("/jobs/j1"),
         ]
+        assert secret_environment_file(config) == ("export SHARED=hidden\nexport B=2\n")
 
     @pytest.mark.parametrize("line", ["NOEQUALS", "1BAD=x", "A B=x", "=x", 7])
     def test_an_entry_that_is_not_name_equals_value_is_refused(self, line):

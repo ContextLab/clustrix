@@ -11,7 +11,7 @@ _clustrix_key=; if [ -e /remote/job/.clustrix_result_key ]; then IFS= read -r _c
 if ! type module >/dev/null 2>&1; then for _clustrix_m in /etc/profile.d/modules.sh /usr/share/modules/init/bash /etc/profile.d/lmod.sh /etc/profile.d/z00_lmod.sh /usr/share/lmod/lmod/init/bash; do if [ -r "$_clustrix_m" ]; then . "$_clustrix_m"; break; fi; done; fi
 module load python/3.11 || { echo 'clustrix: module load python/3.11 failed, so the job was not run. Check module_loads.' >&2; exit 1; }
 module load cuda/12.1 || { echo 'clustrix: module load cuda/12.1 failed, so the job was not run. Check module_loads.' >&2; exit 1; }
-export OMP_NUM_THREADS=4
+if [ ! -f /remote/job/.clustrix_environment ]; then echo 'clustrix: the file carrying environment_variables is missing from the job directory, so the job was not run.' >&2; exit 1; fi; . /remote/job/.clustrix_environment; rm -f /remote/job/.clustrix_environment || exit 1
 echo hello
 cd /remote/job
 # Two-venv approach for cross-version compatibility

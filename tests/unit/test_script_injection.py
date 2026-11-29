@@ -23,6 +23,8 @@ import pytest
 
 from clustrix.config import ClusterConfig
 from clustrix.utils import (
+    JOB_SECRET_ENVIRONMENT_NAME,
+    secret_environment_file,
     create_job_script,
     environment_setup_lines,
     result_key_capture_line,
@@ -145,14 +147,26 @@ class TestQuotedSites:
 
         assert not marker.exists(), f"injection ran:\n{prologue}"
 
+    # environment_variables no longer appear in job.sh at all; they arrive in
+    # a 0600 file the script sources and deletes. These two used to run the
+    # inline export, and run the file's content through the same real bash.
+    @staticmethod
+    def _run_with_secret_file(config, tmp_path, tail):
+        (tmp_path / JOB_SECRET_ENVIRONMENT_NAME).write_text(
+            secret_environment_file(config)
+        )
+        lines = environment_setup_lines(config, str(tmp_path))
+        return lines, _bash("\n".join(lines) + "\n" + tail, tmp_path)
+
     def test_environment_variable_value_is_quoted_not_executed(self, tmp_path):
         marker = tmp_path / "pwn_env"
         config = ClusterConfig(
             environment_variables={"SAFE": f"bar; touch {marker}"},
         )
 
-        lines = environment_setup_lines(config)
-        result = _bash("\n".join(lines) + '\nprintf %s "$SAFE"', tmp_path)
+        lines, result = self._run_with_secret_file(
+            config, tmp_path, 'printf %s "$SAFE"'
+        )
 
         assert not marker.exists(), f"injection ran: {lines}"
         assert result.stdout == f"bar; touch {marker}"
@@ -160,8 +174,7 @@ class TestQuotedSites:
     def test_a_value_with_spaces_survives_quoting(self, tmp_path):
         config = ClusterConfig(environment_variables={"SPACED": "a b c"})
 
-        lines = environment_setup_lines(config)
-        result = _bash("\n".join(lines) + '\nprintf %s "$SPACED"', tmp_path)
+        _, result = self._run_with_secret_file(config, tmp_path, 'printf %s "$SPACED"')
 
         assert result.stdout == "a b c"
 

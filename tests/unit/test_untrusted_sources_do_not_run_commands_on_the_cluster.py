@@ -46,6 +46,7 @@ from clustrix.utils import (
     create_job_script,
     environment_build_script,
     environment_setup_lines,
+    secret_environment_file,
 )
 
 ENVIRONMENT = {
@@ -96,7 +97,9 @@ def _scripts(config):
         "slurm", dict(JOB_CONFIG), "/scratch/jobs/job_1", config, venv_info=ENVIRONMENT
     )
     build = environment_build_script("/scratch/jobs/job_1", here, requirements, config)
-    return job + "\n" + build
+    # environment_variables reach the job in a 0600 file beside job.sh, not
+    # in it, so what the job is handed is the script plus that file.
+    return job + "\n" + build + "\n" + secret_environment_file(config)
 
 
 def _content():
