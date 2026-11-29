@@ -499,7 +499,7 @@ class TestPlainEnvironmentVariables:
         assert "OMP_NUM_THREADS=4" in text and "MODE=fast run" in text
         assert "s3cret-value" not in text and "API_TOKEN" not in text
         assert ClusterConfig.from_file_content(
-            yaml.safe_load(text), "explicit-file"
+            yaml.safe_load(text), origin="explicit-file"
         ).plain_environment_variables == ["OMP_NUM_THREADS=4", "MODE=fast run"]
 
     def test_a_job_gets_both_and_the_hidden_value_wins(self):

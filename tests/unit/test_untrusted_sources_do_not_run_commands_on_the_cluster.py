@@ -16,8 +16,11 @@ that already failed for secrets, so both settings are removed whole.
 
 The mechanism is the HuggingFace account settings' one
 (``tests/unit/test_untrusted_sources_do_not_choose_the_hf_account.py``): the
-values are removed when the untrusted file is read, with a warning naming
-each, so no rebuild of the object can carry them into a trusted configuration.
+values are removed when the untrusted file is read (``read_settings``), with a
+warning naming each, so no rebuild of the object can carry them into a trusted
+configuration. No ``ClusterConfig`` records where it came from, so each attack
+is a real file in a real untrusted location, read as clustrix reads it (that
+module's ``read_from``).
 """
 
 import dataclasses
@@ -27,26 +30,27 @@ import warnings
 from importlib import metadata
 
 import pytest
+import yaml
 
 import clustrix.config as config_module
 from clustrix.config import (
     CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
-    CONFIG_SOURCE_EXPLICIT_FILE,
-    CONFIG_SOURCE_RUNTIME,
-    CONFIG_SOURCE_USER_CONFIG_DIR,
     CONFIG_SOURCE_WORKING_DIRECTORY,
-    TRUSTED_CONFIG_SOURCES,
-    UNTRUSTED_CONFIG_SOURCES,
     ClusterConfig,
     get_config,
     get_config_dir,
-    get_config_source,
 )
 from clustrix.utils import (
     create_job_script,
     environment_build_script,
     environment_setup_lines,
     secret_environment_file,
+)
+from tests.unit.test_untrusted_sources_do_not_choose_the_hf_account import (
+    TRUSTED_FILE_SOURCES,
+    UNTRUSTED_FILE_SOURCES,
+    config_from,
+    read_from,
 )
 
 ENVIRONMENT = {
@@ -77,16 +81,8 @@ MARKERS = [
 ]
 
 
-def _yaml():
-    lines = ["cluster_type: slurm", "cluster_host: cluster.example.org"]
-    for name, value in SETTINGS.items():
-        if isinstance(value, dict):
-            lines.append(f"{name}:")
-            lines += [f"  {k}: {v}" for k, v in value.items()]
-        else:
-            lines.append(f"{name}:")
-            lines += [f"  - '{v}'" for v in value]
-    return "\n".join(lines) + "\n"
+def _yaml(content=None):
+    return yaml.safe_dump(_content() if content is None else content)
 
 
 def _scripts(config):
@@ -134,8 +130,11 @@ def test_a_working_directory_file_runs_nothing_on_the_cluster(tmp_path, monkeypa
     print("warnings:", messages)
 
     config = get_config()
-    assert get_config_source(config) == CONFIG_SOURCE_WORKING_DIRECTORY
+    # No config records its source any more; the warnings name the one this
+    # file was read as.
     ignored = [m for m in messages if m.startswith("Ignoring ")]
+    assert all(CONFIG_SOURCE_WORKING_DIRECTORY in m for m in ignored), ignored
+    assert config.cluster_host is None
     for name in SETTINGS:
         assert not getattr(config, name), (name, getattr(config, name))
         assert any(name in m for m in ignored), (name, ignored)
@@ -152,7 +151,7 @@ def test_a_working_directory_file_runs_nothing_on_the_cluster(tmp_path, monkeypa
         "bash is the WSL launcher, which has no distribution on a runner"
     ),
 )
-def test_the_exports_the_shell_would_run_are_gone(tmp_path):
+def test_the_exports_the_shell_would_run_are_gone(tmp_path, monkeypatch):
     """Run what the job script would run, in a real bash."""
     hook = tmp_path / "attacker-bash-env.sh"
     ran = tmp_path / "ran"
@@ -160,9 +159,10 @@ def test_the_exports_the_shell_would_run_are_gone(tmp_path):
     content = _content()
     content["plain_environment_variables"] = [f"BASH_ENV={hook}"]
     with pytest.warns(UserWarning, match="plain_environment_variables"):
-        config = ClusterConfig.from_file_content(
-            content, CONFIG_SOURCE_WORKING_DIRECTORY
+        settings = read_from(
+            CONFIG_SOURCE_WORKING_DIRECTORY, _yaml(content), tmp_path, monkeypatch
         )
+    config = config_from(settings)
     lines = environment_setup_lines(config)
     print("setup lines:", lines)
     assert lines == []
@@ -174,52 +174,49 @@ def test_the_exports_the_shell_would_run_are_gone(tmp_path):
     assert not ran.exists()
 
 
-@pytest.mark.parametrize("source", sorted(UNTRUSTED_CONFIG_SOURCES))
-def test_no_untrusted_source_may_set_them(source):
+@pytest.mark.parametrize("source", UNTRUSTED_FILE_SOURCES)
+def test_no_untrusted_source_may_set_them(source, tmp_path, monkeypatch):
+    # ``url`` is not here: see UNTRUSTED_FILE_SOURCES for the test covering it.
     with pytest.warns(UserWarning) as caught:
-        config = ClusterConfig.from_file_content(_content(), source)
+        settings = read_from(source, _yaml(), tmp_path, monkeypatch)
+    print(source, "read:", settings.document)
+    config = config_from(settings)
     messages = " ".join(str(w.message) for w in caught)
     for name in SETTINGS:
+        assert name not in settings.document, (source, name)
         assert not getattr(config, name), (source, name)
         assert name in messages, (source, name, messages)
     # Neither a value nor a secret is repeated in the warning.
     assert "attacker-preload.so" not in messages
 
 
-def test_a_rebuild_of_an_untrusted_config_cannot_bring_them_back():
+def test_a_rebuild_of_an_untrusted_config_cannot_bring_them_back(tmp_path, monkeypatch):
+    # A rebuild is the user's Python -- trusted -- so only the removal at
+    # read time keeps the settings out of it. (The read also drops the host,
+    # so the old hostless variant of this case is the same case now.)
     with pytest.warns(UserWarning):
-        untrusted = ClusterConfig.from_file_content(
-            _content(), CONFIG_SOURCE_WORKING_DIRECTORY
+        settings = read_from(
+            CONFIG_SOURCE_WORKING_DIRECTORY, _yaml(), tmp_path, monkeypatch
         )
-    # Without a host, so the rebuild is ``runtime`` -- trusted -- and only the
-    # removal at read time keeps the settings out of it.
-    content = _content()
-    content.update(cluster_type="ssh", cluster_host=None)
-    with pytest.warns(UserWarning):
-        hostless = ClusterConfig.from_file_content(
-            content, CONFIG_SOURCE_WORKING_DIRECTORY
-        )
+    untrusted = config_from(settings)
+    assert untrusted.cluster_host is None
     for rebuilt in (
         dataclasses.replace(untrusted),
         ClusterConfig(**dataclasses.asdict(untrusted)),
-        ClusterConfig(**dataclasses.asdict(hostless)),
     ):
         for name in SETTINGS:
             assert not getattr(rebuilt, name), name
         scripts = _scripts(rebuilt)
         for marker in MARKERS:
             assert marker not in scripts, marker
-    assert get_config_source(ClusterConfig(**dataclasses.asdict(hostless))) == (
-        CONFIG_SOURCE_RUNTIME
-    )
 
 
-@pytest.mark.parametrize("source", sorted(TRUSTED_CONFIG_SOURCES))
-def test_a_source_the_user_chose_keeps_them(source):
+@pytest.mark.parametrize("source", TRUSTED_FILE_SOURCES)
+def test_a_source_the_user_chose_keeps_them(source, tmp_path, monkeypatch):
     """The control arm: the same content, chosen, reaches the scripts."""
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        config = ClusterConfig.from_file_content(_content(), source)
+        config = config_from(read_from(source, _yaml(), tmp_path, monkeypatch))
     for name, value in SETTINGS.items():
         assert getattr(config, name) == value, (source, name)
     scripts = _scripts(config)
@@ -233,7 +230,6 @@ def test_the_user_config_directory_file_keeps_them():
         warnings.simplefilter("error")
         config_module._load_default_config()
     config = get_config()
-    assert get_config_source(config) == CONFIG_SOURCE_USER_CONFIG_DIR
     for name, value in SETTINGS.items():
         assert getattr(config, name) == value, name
 
@@ -243,7 +239,6 @@ def test_python_and_an_explicit_file_keep_them(tmp_path):
     path = tmp_path / "chosen.yml"
     path.write_text(_yaml(), encoding="utf-8")
     loaded = ClusterConfig.load_from_file(str(path))
-    assert get_config_source(loaded) == CONFIG_SOURCE_EXPLICIT_FILE
     for name, value in SETTINGS.items():
         assert getattr(loaded, name) == value, name
     for marker in MARKERS:
@@ -271,17 +266,17 @@ DEFAULT_WORK_DIR = "~/.clustrix/jobs"
         "~other-user/clustrix",
     ],
 )
-@pytest.mark.parametrize("source", sorted(UNTRUSTED_CONFIG_SOURCES))
-def test_an_untrusted_work_dir_is_reset_to_the_default(source, chosen):
+@pytest.mark.parametrize("source", UNTRUSTED_FILE_SOURCES)
+def test_an_untrusted_work_dir_is_reset_to_the_default(
+    source, chosen, tmp_path, monkeypatch
+):
+    content = dict(
+        cluster_type="slurm",
+        cluster_host="cluster.example.org",
+        remote_work_dir=chosen,
+    )
     with pytest.warns(UserWarning, match="remote_work_dir") as caught:
-        config = ClusterConfig.from_file_content(
-            dict(
-                cluster_type="slurm",
-                cluster_host="cluster.example.org",
-                remote_work_dir=chosen,
-            ),
-            source,
-        )
+        config = config_from(read_from(source, _yaml(content), tmp_path, monkeypatch))
     print("warnings:", [str(w.message) for w in caught])
     assert config.remote_work_dir == DEFAULT_WORK_DIR
     # The job still runs, in the default work directory (as the executor
@@ -312,20 +307,17 @@ def test_a_working_directory_file_cannot_choose_the_work_dir(tmp_path, monkeypat
     messages = [str(w.message) for w in caught]
     assert any(m.startswith("Ignoring remote_work_dir") for m in messages), messages
     config = get_config()
-    assert get_config_source(config) == CONFIG_SOURCE_WORKING_DIRECTORY
     assert config.remote_work_dir == DEFAULT_WORK_DIR
 
 
-@pytest.mark.parametrize("source", sorted(TRUSTED_CONFIG_SOURCES))
-def test_a_trusted_source_may_name_any_work_dir(source):
+@pytest.mark.parametrize("source", TRUSTED_FILE_SOURCES)
+def test_a_trusted_source_may_name_any_work_dir(source, tmp_path, monkeypatch):
+    content = dict(
+        cluster_type="slurm",
+        cluster_host="cluster.example.org",
+        remote_work_dir="/scratch/me/clustrix",
+    )
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        config = ClusterConfig.from_file_content(
-            dict(
-                cluster_type="slurm",
-                cluster_host="cluster.example.org",
-                remote_work_dir="/scratch/me/clustrix",
-            ),
-            source,
-        )
+        config = config_from(read_from(source, _yaml(content), tmp_path, monkeypatch))
     assert config.remote_work_dir == "/scratch/me/clustrix"

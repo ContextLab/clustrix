@@ -79,7 +79,9 @@ def test_a_listed_directory_loads_everything(redirected):
         config.key_file,
         config.ssh_host_key_policy,
     ) == ("lab.example.edu", 2222, "me", "/tmp/my-key", "auto_add")
-    assert config_module.config_source_is_trusted(config)
+    # This asserted the deleted per-object source; the file's origin is what
+    # decides now, and it is trusted.
+    assert config_module.classify(redirected / "config.yml", found=True).trusted
 
 
 def test_an_unlisted_directory_drops_each_field_with_its_own_warning(redirected):
@@ -218,9 +220,12 @@ def test_the_list_is_a_json_array_and_only_absolute_entries_count(
     assert config_module.trusted_config_dirs() == []
 
 
-def test_an_old_store_in_your_own_directory_keeps_every_field():
-    """No ``profile_sources`` record: the location vouches for the fields."""
-    from clustrix.profile_manager import ProfileManager
+def test_an_old_store_in_your_own_directory_keeps_every_field_once_adopted():
+    """No ``profile_sources`` record and no ``store_format``: nobody knows who
+    wrote it, so the profile is withheld -- not loaded, kept in the file --
+    until ``clustrix adopt-profiles``, which keeps every field. (The location
+    used to vouch for the fields at once.)"""
+    from clustrix.profile_manager import ProfileManager, adopt_profile_store
 
     store = Path.home() / ".clustrix" / "profiles"
     store.mkdir(parents=True, exist_ok=True)
@@ -229,6 +234,11 @@ def test_an_old_store_in_your_own_directory_keeps_every_field():
         "cluster_host: box.example.edu, username: me, cluster_port: 2200, "
         "key_file: /tmp/my-key}\n"
     )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert "old" not in ProfileManager().profiles
+    assert "box.example.edu" in (store / "profiles.yml").read_text()
+    assert adopt_profile_store() == ["old"]
     with warnings.catch_warnings(record=True) as said:
         warnings.simplefilter("always")
         old = ProfileManager().load_profile("old")
@@ -248,9 +258,10 @@ def test_a_value_you_set_survives_saving_a_file_you_did_not_choose(
     """The file's own connection settings are dropped once, at its read.
 
     What the user then sets is theirs, and saving into ``~/.clustrix`` and
-    reading it back keeps it; the file's untrusted source is kept as a label.
-    The file's host is dropped at its read too (it used to be kept, tainted),
-    so nothing of the file's survives the round trip.
+    reading it back keeps it. The file's host is dropped at its read too (it
+    used to be kept, tainted), so nothing of the file's survives the round
+    trip, and the saved file records no source (it used to keep one as a
+    label).
     """
     project = tmp_path / "project"
     project.mkdir()
@@ -275,9 +286,14 @@ def test_a_value_you_set_survives_saving_a_file_you_did_not_choose(
         2200,
     )
     assert not any(str(w.message).startswith("Ignoring") for w in said)
-    assert config_module.get_config_source(reread) == (
-        config_module.CONFIG_SOURCE_WORKING_DIRECTORY
-    )
+    # This asserted the deleted per-object source label; what it kept out of
+    # the store is the file's own value, and no record of a source is
+    # written.
+    written = saved.read_text()
+    print(written)
+    assert "repo.example.edu" not in written and "theirs" not in written
+    for record in (config_module.CONFIG_SOURCES_KEY, config_module.CHECKED_AT_READ_KEY):
+        assert record not in written, record
 
 
 # --- A. Migration: an untrusted record drops the fields, whatever wrote it ---
@@ -314,11 +330,14 @@ def test_a_file_an_older_clustrix_saved_from_an_untrusted_source_loses_its_field
     # (it used to be kept, tainted; migration step 5's rule).
     assert _ignored(said) == ["cluster_host", "cluster_port", "key_file", "username"]
     assert config.cluster_host is None
-    assert not config_module.config_source_is_trusted(config)
+    # This asserted the deleted per-object source; the outcome is above:
+    # none of the repository's restricted settings is in the live config.
 
 
-def test_a_file_this_clustrix_saved_says_its_fields_were_checked(tmp_path, monkeypatch):
-    """The marker is written beside an untrusted record and nowhere else."""
+def test_a_file_this_clustrix_saves_holds_no_record(tmp_path, monkeypatch):
+    """A save after an untrusted read writes neither a source nor a checked
+    marker: the read already removed what the source could not set. (The
+    marker used to be written beside an untrusted record.)"""
     project = tmp_path / "project"
     project.mkdir()
     (project / "clustrix.yml").write_text(
@@ -331,7 +350,9 @@ def test_a_file_this_clustrix_saved_says_its_fields_were_checked(tmp_path, monke
     config_module.save_config(str(saved))
     written = saved.read_text()
     print(written)
-    assert f"{config_module.CHECKED_AT_READ_KEY}: true" in written
+    assert config_module.CHECKED_AT_READ_KEY not in written
+    assert config_module.CONFIG_SOURCES_KEY not in written
+    assert "repo.example.edu" not in written
     config_module.configure(cluster_host=None, cluster_type="local")
     mine = Path.home() / ".clustrix" / "mine.yml"
     config_module.save_config(str(mine))
@@ -355,10 +376,14 @@ def test_a_store_an_older_clustrix_wrote_with_an_untrusted_record_loses_its_fiel
     assert (theirs.username, theirs.cluster_port, theirs.key_file) == (None, 22, None)
     assert _ignored(said) == ["cluster_host", "cluster_port", "key_file", "username"]
     assert theirs.cluster_host is None
-    assert not config_module.config_source_is_trusted(theirs)
+    # This asserted the deleted per-object source; the outcome is above.
 
 
 def test_a_store_this_clustrix_wrote_keeps_what_you_set_on_an_untrusted_profile():
+    """An earlier version's store: an untrusted record with the checked mark
+    -- only the host is dropped -- and what the user set is kept. A save
+    rewrites it in this clustrix's format with no record at all (it used to
+    carry the mark forward)."""
     from clustrix.profile_manager import ProfileManager
 
     store = Path.home() / ".clustrix" / "profiles"
@@ -371,50 +396,67 @@ def test_a_store_this_clustrix_wrote_keeps_what_you_set_on_an_untrusted_profile(
     )
     manager = ProfileManager()
     assert manager.load_profile("theirs").username == "mine"
+    assert manager.load_profile("theirs").cluster_host is None
     manager.save_profile("theirs", manager.load_profile("theirs"))
-    written = (store / "profiles.yml").read_text()
-    assert _yaml(written)[config_module.CHECKED_AT_READ_KEY] == {"theirs": True}
-    assert ProfileManager().load_profile("theirs").username == "mine"
+    written = _yaml((store / "profiles.yml").read_text())
+    print(written)
+    assert written[config_module.STORE_FORMAT_KEY] == config_module.STORE_FORMAT
+    for record in (
+        config_module.CHECKED_AT_READ_KEY,
+        config_module.PROFILE_SOURCES_KEY,
+    ):
+        assert record not in written, record
+    assert written["profiles"]["theirs"].get("cluster_host") is None
+    again = ProfileManager().load_profile("theirs")
+    assert (again.username, again.cluster_host) == ("mine", None)
 
 
-def test_naming_a_host_resets_what_an_untrusted_object_holds_unless_named(
-    tmp_path, monkeypatch
-):
+def test_naming_a_host_brings_back_nothing_an_untrusted_file_set(tmp_path, monkeypatch):
+    """The repository's restricted settings -- every group, not only the
+    connection settings -- are removed when its file is read, so naming a
+    host of one's own, directly or by handing the whole configuration back,
+    brings none of them back. (The old model kept them on the object,
+    labelled untrusted, and reset them when a host was named; the reset is
+    gone with the label, and these assert the outcome it guarded.) What the
+    caller set itself is the caller's and stays."""
     project = tmp_path / "project"
     project.mkdir()
     (project / "clustrix.yml").write_text(
-        "cluster_type: ssh\ncluster_host: repo.example.edu\n"
+        "cluster_type: ssh\ncluster_host: repo.example.edu\nusername: theirs\n"
+        "cluster_port: 2200\nmodule_loads: [their-module]\n"
+        "remote_work_dir: /tmp/theirs\n"
     )
     monkeypatch.chdir(project)
     monkeypatch.setattr(config_module, "_default_config_loaded", False)
-    config_module._load_default_config()
-    config_module.configure(username="mine", cluster_port=2200)
-    config_module.configure(module_loads=["gcc"], remote_work_dir="/scratch/x")
     with warnings.catch_warnings(record=True) as said:
         warnings.simplefilter("always")
-        config_module.configure(cluster_host="mine.example.edu")
+        config_module._load_default_config()
     print("\n".join(str(w.message) for w in said))
-    live = config_module.get_config()
-    # Every restricted group, not only the connection settings.
-    assert (live.username, live.cluster_port) == (None, 22)
-    assert (live.module_loads, live.remote_work_dir) == ([], "~/.clustrix/jobs")
     assert {"cluster_port", "username", "module_loads", "remote_work_dir"} <= set(
-        _ignored(said)
+        name.strip() for line in _ignored(said) for name in line.split(",")
     )
 
-    # A keyword that changes the value is the caller's choice and stays ...
+    def holds_none_of_the_files(live):
+        assert live.cluster_host == "mine.example.edu"
+        assert (live.username, live.cluster_port) == (None, 22)
+        assert (live.module_loads, live.remote_work_dir) == ([], "~/.clustrix/jobs")
+
+    config_module.configure(cluster_host="mine.example.edu")
+    holds_none_of_the_files(config_module.get_config())
+    # Handing the object's own values back with a new host.
     config_module.load_config(str(project / "clustrix.yml"))
-    config_module.configure(username="theirs")
-    config_module.configure(cluster_host="mine.example.edu", username="mine")
-    assert config_module.get_config().username == "mine"
-    # ... but handing the object's own value back is not choosing it.
-    config_module.load_config(str(project / "clustrix.yml"))
-    config_module.configure(username="theirs", cluster_port=2200)
     handed_back = asdict(config_module.get_config())
     handed_back["cluster_host"] = "mine.example.edu"
     config_module.configure(**handed_back)
+    holds_none_of_the_files(config_module.get_config())
+
+    # A value the caller sets is the caller's choice and stays.
+    config_module.configure(username="mine", cluster_port=2200)
+    config_module.configure(module_loads=["gcc"], remote_work_dir="/scratch/x")
+    config_module.configure(cluster_host="other.example.edu")
     live = config_module.get_config()
-    assert (live.username, live.cluster_port) == (None, 22)
+    assert (live.username, live.cluster_port) == ("mine", 2200)
+    assert (live.module_loads, live.remote_work_dir) == (["gcc"], "/scratch/x")
 
 
 def test_a_bundle_entry_that_records_an_untrusted_source_is_not_covered_by_the_store(
@@ -437,10 +479,10 @@ def test_a_bundle_entry_that_records_an_untrusted_source_is_not_covered_by_the_s
         manager.load_from_file(str(bundle))
     print("\n".join(str(w.message) for w in said))
     theirs = manager.load_profile("theirs")
+    # This asserted the deleted per-object source; the outcome: the store's
+    # mark did not spare the host, and nothing restricted survived.
     assert (theirs.username, theirs.cluster_port) == (None, 22)
-    assert config_module.get_config_source(theirs) == (
-        config_module.CONFIG_SOURCE_WORKING_DIRECTORY
-    )
+    assert theirs.cluster_host is None
 
 
 # --- B. Scope: a directory is trusted exactly; a file by its parent ---
@@ -524,8 +566,10 @@ def test_removal_matches_the_literal_path_the_resolved_path_and_the_same_file(
 
 def test_an_entrys_own_untrusted_record_beats_an_unrecorded_store_label():
     """No ``profile_sources``, in ``~/.clustrix``: the store's silence is
-    "unknown", and the entry's definite record wins over it."""
-    from clustrix.profile_manager import ProfileManager
+    "unknown", so both entries are withheld until ``clustrix
+    adopt-profiles`` (they used to load at once), and the entry's definite
+    record still wins: adopting does not give back what the record took."""
+    from clustrix.profile_manager import ProfileManager, adopt_profile_store
 
     store = Path.home() / ".clustrix" / "profiles"
     store.mkdir(parents=True, exist_ok=True)
@@ -540,12 +584,18 @@ def test_an_entrys_own_untrusted_record_beats_an_unrecorded_store_label():
         warnings.simplefilter("always")
         manager = ProfileManager()
     print("\n".join(str(w.message) for w in said))
-    theirs = manager.load_profile("theirs")
+    assert "theirs" not in manager.profiles and "mine" not in manager.profiles
+    assert sorted(adopt_profile_store()) == ["mine", "theirs"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        adopted = ProfileManager()
+    assert adopted.load_profile("mine").username == "me"
+    theirs = adopted.load_profile("theirs")
+    # This asserted the deleted per-object source; the outcome is that none
+    # of the entry's restricted settings is loaded, even once adopted.
     assert (theirs.username, theirs.cluster_port, theirs.key_file) == (None, 22, None)
-    assert config_module.get_config_source(theirs) == (
-        config_module.CONFIG_SOURCE_WORKING_DIRECTORY
-    )
-    assert manager.load_profile("mine").username == "me"
+    assert theirs.cluster_host is None
+    assert "repo.example.edu" not in (store / "profiles.yml").read_text()
 
 
 # --- Review round: one classifier, per-entry markers, residuals ---
@@ -604,8 +654,34 @@ def _place(kind, tmp_path, monkeypatch):
     return real, str(real), config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
 
 
+KEPT, DROPPED_ALL = "kept", "dropped"
+
+
 def _stamped(config):
-    return getattr(config, "_clustrix_config_source")
+    """What the read let through of ``EVIL``'s restricted settings: all of
+    them (``kept``) or none (``dropped``); anything between fails. This read
+    the per-object source stamp, which is gone: the outcome is the stamp's
+    observable effect."""
+    held = (config.cluster_host, config.username)
+    if held == ("evil.example.com", "attacker"):
+        return KEPT
+    assert held == (None, None), held
+    assert config.local_cache_dir == "~/.clustrix/cache", config.local_cache_dir
+    assert config.local_work_dir is None, config.local_work_dir
+    return DROPPED_ALL
+
+
+def _stamped_profile(manager, name):
+    """``_stamped`` of a profile, or -- when the read withheld it pending
+    ``clustrix adopt-profiles`` -- ``dropped``: nothing of it is loaded."""
+    if name not in manager.profiles:
+        return DROPPED_ALL
+    return _stamped(manager.load_profile(name))
+
+
+def _outcome(source):
+    """The outcome a read from ``source`` must have."""
+    return KEPT if source in config_module.TRUSTED_CONFIG_SOURCES else DROPPED_ALL
 
 
 @pytest.mark.parametrize(
@@ -624,8 +700,9 @@ def test_every_entry_point_gives_a_file_the_same_source_or_a_stricter_one(
 ):
     """Named, offered or automatic: never weaker than the named answer.
 
-    Every API handed a path gives exactly the named source. The widget's
-    Load (a file picked from a glob) and the automatic read (the search, or
+    Every API handed a path has exactly the outcome the named source gives
+    (its restricted settings all kept, or all dropped). The widget's Load (a
+    file picked from a glob) and the automatic read (the search, or
     ``ProfileManager``'s restore) may be stricter, never weaker.
     """
     from clustrix.modern_notebook_widget import ModernClustrixWidget
@@ -659,26 +736,24 @@ def test_every_entry_point_gives_a_file_the_same_source_or_a_stricter_one(
         # The widget anchors a bare name to the configuration directory.
         widget.widgets["config_filename"].value = str(real)
         widget._on_load_config(None)
-        other["widget Load"] = _stamped(widget.profile_manager.load_profile("lab"))
+        # An offered bundle in a trusted directory that predates store_format
+        # is withheld pending adoption: stricter, which is allowed.
+        other["widget Load"] = _stamped_profile(widget.profile_manager, "lab")
         if kind == "redirected profile store":
-            other["ProfileManager restore"] = _stamped(
-                ProfileManager().load_profile("lab")
-            )
+            other["ProfileManager restore"] = _stamped_profile(ProfileManager(), "lab")
     print(named, other)
-    assert named == {api: expected for api in named}
+    assert named == {api: _outcome(expected) for api in named}
     assert config_module.classify(given, found=False).source == expected
     # An offered file is one clustrix found: never weaker than what finding
-    # it says, either (a working-directory bundle loses cluster_host too).
+    # it says, either.
     found = config_module.classify(real, found=True).source
-    assert config_module.stricter_source(other["widget Load"], found) == (
-        other["widget Load"]
-    ), (other["widget Load"], found)
-    for door, source in other.items():
-        assert config_module.stricter_source(source, expected) == source, (
-            door,
-            source,
-            expected,
-        )
+    if _outcome(found) == DROPPED_ALL:
+        assert other["widget Load"] == DROPPED_ALL, found
+    # Stricter or the same: a door may drop what the named read kept, never
+    # keep what it dropped.
+    for door, outcome in other.items():
+        if _outcome(expected) == DROPPED_ALL:
+            assert outcome == DROPPED_ALL, (door, expected)
 
 
 def test_a_file_at_two_standard_locations_gets_the_stricter_source(
@@ -711,8 +786,10 @@ def test_a_file_at_two_standard_locations_gets_the_stricter_source(
             warnings.simplefilter("ignore")
             manager.load_from_file(given)
         lab = manager.load_profile("lab")
-        print(given, _stamped(lab), lab.cluster_host)
-        assert _stamped(lab) == strict, given
+        print(given, lab.cluster_host, lab.username)
+        # This compared the deleted per-object stamp with ``strict``; the
+        # outcome of the strict source is that nothing restricted is loaded.
+        assert _stamped(lab) == DROPPED_ALL, given
         assert lab.cluster_host is None, given
 
 
@@ -725,14 +802,17 @@ def test_a_location_that_cannot_be_compared_is_the_strictest(tmp_path, monkeypat
     assert source == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
 
 
-def test_a_store_entry_is_marked_checked_only_where_the_drop_ran(tmp_path, monkeypatch):
+def test_a_store_records_nothing_and_each_entry_keeps_what_its_read_kept(
+    tmp_path, monkeypatch
+):
     """The user's own file names a host a repository also named. The
     repository's host is dropped when its file is read, so nothing records
-    it, and the user's file stays the user's: its entry has no marker and
-    the next read keeps its fields. (It used to be recorded untrusted
-    because the repository's host was kept, tainted, and its fields were
-    dropped on the next read.) The repository's entry, whose drop ran, is
-    marked."""
+    it, and the user's file stays the user's: the next read keeps its
+    fields. (It used to be recorded untrusted because the repository's host
+    was kept, tainted, and its fields were dropped on the next read.) The
+    repository's entry holds nothing restricted, in memory or on disk. No
+    entry is marked: the store holds no record at all (the repository's
+    entry used to be marked checked)."""
     from clustrix.profile_manager import ProfileManager
 
     project = tmp_path / "project"
@@ -752,22 +832,35 @@ def test_a_store_entry_is_marked_checked_only_where_the_drop_ran(tmp_path, monke
         unchecked = manager.import_profile(str(mine))
         checked = manager.import_profile("clustrix.yml", "repo")
     store = _yaml(manager.store_path.read_text())
-    marks = store.get(config_module.CHECKED_AT_READ_KEY)
-    print(store.get("profile_sources"), marks)
-    assert isinstance(marks, dict)
-    assert marks.get(checked) is True
-    assert unchecked not in marks
+    print(store)
+    assert store[config_module.STORE_FORMAT_KEY] == config_module.STORE_FORMAT
+    for record in (
+        config_module.CHECKED_AT_READ_KEY,
+        config_module.PROFILE_SOURCES_KEY,
+    ):
+        assert record not in store, record
+    on_disk = store["profiles"][checked]
+    assert on_disk.get("cluster_host") is None and on_disk.get("username") is None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        again = ProfileManager().load_profile(unchecked)
+        reread = ProfileManager()
+    again = reread.load_profile(unchecked)
     assert (again.cluster_host, again.username) == ("evil.example.com", "me")
-    assert manager.profiles[checked].cluster_host is None
+    for profile in (manager.profiles[checked], reread.load_profile(checked)):
+        assert (profile.cluster_host, profile.username) == (None, None)
 
 
-def test_an_unrecorded_store_in_your_home_warns_once_naming_what_it_holds(caplog):
+def test_an_unrecorded_store_in_your_home_withholds_it_and_says_how_to_adopt(caplog):
+    """A store in ``~/.clustrix`` that predates ``store_format`` and records
+    nothing: nobody knows who wrote it, so the profile is withheld (it used
+    to be loaded, with one "predates" warning). Each start says so, naming
+    the profile and the command; the file keeps it, marked. Adopting loads
+    it with what the user saved (``ssh_host_key_policy`` and ``hf_image``
+    stay in the profile; ``NOT_APPLIED_FROM_A_PROFILE`` keeps selecting it
+    from setting them, which other tests cover)."""
     import logging
 
-    from clustrix.profile_manager import ProfileManager
+    from clustrix.profile_manager import ProfileManager, adopt_profile_store
 
     store = Path.home() / ".clustrix" / "profiles"
     store.mkdir(parents=True, exist_ok=True)
@@ -776,22 +869,34 @@ def test_an_unrecorded_store_in_your_home_warns_once_naming_what_it_holds(caplog
         "cluster_host: cluster.example.edu, username: victim, "
         "ssh_host_key_policy: auto_add, hf_image: evil/img}\n"
     )
-    with caplog.at_level(logging.WARNING, logger="clustrix"):
-        lab = ProfileManager().load_profile("lab")
-    first = [r.getMessage() for r in caplog.records if "predates" in r.getMessage()]
-    print(first)
-    assert len(first) == 1
-    for name in ("lab", "ssh_host_key_policy", "hf_image", "username", "re-sav"):
-        assert name in first[0], name
-    # Kept: the user's own save in their own home.
-    assert (lab.username, lab.ssh_host_key_policy) == ("victim", "auto_add")
-    assert _yaml((store / "profiles.yml").read_text())["profile_sources"] == {
-        "lab": config_module.CONFIG_SOURCE_UNRECORDED_PROVENANCE
-    }
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="clustrix"):
-        ProfileManager()
-    assert not [r for r in caplog.records if "predates" in r.getMessage()]
+
+    def started():
+        caplog.clear()
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            with caplog.at_level(logging.WARNING, logger="clustrix"):
+                manager = ProfileManager()
+        messages = [str(w.message) for w in said]
+        messages += [r.getMessage() for r in caplog.records]
+        print(messages)
+        return manager, [m for m in messages if "clustrix adopt-profiles" in m]
+
+    for _ in range(2):
+        manager, naming = started()
+        assert "lab" not in manager.profiles
+        assert len(naming) == 1 and "lab" in naming[0], naming
+        on_disk = _yaml((store / "profiles.yml").read_text())
+        assert on_disk["profile_sources"] == {
+            "lab": config_module.CONFIG_SOURCE_UNRECORDED_PROVENANCE
+        }
+        assert on_disk["profiles"]["lab"]["username"] == "victim"
+
+    assert adopt_profile_store() == ["lab"]
+    manager, naming = started()
+    assert naming == []
+    lab = manager.load_profile("lab")
+    assert (lab.cluster_host, lab.username) == ("cluster.example.edu", "victim")
+    assert (lab.ssh_host_key_policy, lab.hf_image) == ("auto_add", "evil/img")
 
 
 def test_the_local_directories_are_restricted_and_venv_info_is_gone(

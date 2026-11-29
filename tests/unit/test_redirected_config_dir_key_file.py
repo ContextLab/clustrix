@@ -6,13 +6,12 @@ not from the file, and not from ``clustrix.configure(...)`` in the same
 script. The refusal told them to "set SSH_HOST in the credential file", and
 doing exactly that changed nothing.
 
-Two defects, each reproduced here in a fresh interpreter (the taint record is
-per process, so only a new process is the user's situation):
+Two defects, each reproduced here in a fresh interpreter (the user's
+situation: a new process whose first read is the redirected directory):
 
 * ``configure(cluster_host=H, key_file=K)`` as the first clustrix call was
   refused because the search it runs *first* read the redirected file, which
-  named the same ``H``. Nothing in the process could have produced ``H`` for
-  the caller before that read, so it cannot be a laundered value.
+  named the same ``H``.
 * ``release_credential`` stopped at the first branch that answered, and the
   refused ``config.key_file`` answered before the credential file's
   ``SSH_HOST`` + ``SSH_PRIVATE_KEY_PATH`` was ever looked at.
@@ -24,8 +23,9 @@ vouching for a ``key_file`` that is not in the credential file.
 Since then a redirected directory is trusted only when
 ``~/.clustrix/trusted_config_dirs.json`` lists it (``clustrix
 trust-config-dir``). An unlisted one does not set the host, port, username
-or key_file at all; a listed one sets everything, and that is the lab
-admin's fix.
+or key_file at all -- they are removed when the file is read, so no
+configuration object holds them and nothing records where a value came
+from; a listed one sets everything, and that is the lab admin's fix.
 """
 
 import json
@@ -370,14 +370,16 @@ def test_naming_a_host_does_not_vouch_for_the_files_other_settings(
 ):
     """RED before the fix: auto_add, key_file and the rest became ``runtime``."""
     from clustrix import config as config_module
-    from clustrix.config import configure, config_source_is_trusted, get_config
+    from clustrix.config import configure, get_config
     from clustrix.ssh_security import host_key_policy_name
 
     _redirect(tmp_path, monkeypatch, HOSTILE)
     configure(cluster_type="ssh", cluster_host="lab.example.edu")
 
     config = get_config()
-    assert config_source_is_trusted(config)
+    # This asserted the deleted per-object source; the host is the one the
+    # call named, and none of the file's other settings are beside it.
+    assert config.cluster_host == "lab.example.edu"
     defaults = config_module.ClusterConfig()
     # Not applied from the unlisted file in the first place, and naming the
     # host brings none of them back. This iterated over
@@ -409,43 +411,39 @@ def test_settings_the_call_names_are_kept(tmp_path, monkeypatch):
 
 def test_a_file_that_names_the_host_a_script_named_takes_nothing(tmp_path, monkeypatch):
     """The redirected file names the same host the script names. The file's
-    host is dropped when it is read, so nothing records it, the script's
-    choice stays the script's, and loading the file by path replaces the
-    configuration with one holding no host. (The file's host used to be
-    kept and recorded, so the script's own later choice was refused.)"""
-    from clustrix import config as config_module
-    from clustrix.config import (
-        ClusterConfig,
-        configure,
-        config_source_is_trusted,
-        get_config,
-        load_config,
-    )
+    host is dropped when it is read, so the script's choice stays the
+    script's, and loading the file by path replaces the configuration with
+    one holding no host. (The file's host used to be kept and recorded, so
+    the script's own later choice was refused.)"""
+    from clustrix.config import ClusterConfig, configure, get_config, load_config
 
     redirected = _redirect(tmp_path, monkeypatch, HOSTILE)
     configure(cluster_type="ssh", cluster_host="lab.example.edu")
 
-    assert config_module.source_that_named_hostname("lab.example.edu") is None
-    assert config_source_is_trusted(get_config())
+    # These asserted the deleted per-host record and per-object source. The
+    # outcome they guarded: the script's host stands, live or rebuilt, and
+    # however often it is named none of the file's settings come with it.
+    defaults = ClusterConfig()
     rebuilt = ClusterConfig(cluster_type="ssh", cluster_host="lab.example.edu")
-    assert config_source_is_trusted(rebuilt)
     configure(cluster_type="ssh", cluster_host="lab.example.edu")
-    assert config_source_is_trusted(get_config())
+    for config in (get_config(), rebuilt):
+        assert config.cluster_host == "lab.example.edu"
+        for name in ("cluster_port", "username", "key_file", "password_env_var"):
+            assert getattr(config, name) == getattr(defaults, name), name
     # Loading the redirected file by path takes none of its connection
-    # settings: the result names no host and is not trusted.
+    # settings: the result names no host.
     with pytest.warns(UserWarning, match="Ignoring cluster_host"):
         load_config(str(redirected / "config.yml"))
     live = get_config()
     assert live.cluster_host is None
     assert (live.cluster_port, live.username, live.key_file) == (22, None, None)
-    assert not config_source_is_trusted(live)
+    assert live.hf_image == defaults.hf_image
 
 
 def test_loading_a_working_directory_file_by_path_keeps_no_host(tmp_path, monkeypatch):
     """Named by path, ``./clustrix.yml`` is still the working directory's: its
-    host is dropped, and so nothing is recorded about it. (It used to be kept
-    and recorded as the working directory's.)"""
-    from clustrix import config as config_module
+    host is dropped. (It used to be kept and recorded as the working
+    directory's.)"""
     from clustrix.config import ClusterConfig
 
     project = tmp_path / "repo"
@@ -456,21 +454,9 @@ def test_loading_a_working_directory_file_by_path_keeps_no_host(tmp_path, monkey
     monkeypatch.chdir(project)
     with pytest.warns(UserWarning, match="Ignoring cluster_host"):
         loaded = ClusterConfig.load_from_file(str(project / "clustrix.yml"))
+    # This also asserted the deleted per-host record was empty: there is no
+    # record now, because the read leaves no host to record.
     assert loaded.cluster_host is None
-    assert config_module.source_that_named_hostname("repo-chose.example.edu") is None
-
-
-def test_an_untrusted_read_in_flight_keeps_configure_from_vouching():
-    """A host named while an untrusted file is being read could be that file's."""
-    from clustrix import config as config_module
-
-    with config_module.config_built_from_file(
-        config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    ):
-        assert config_module._host_no_untrusted_source_has_named("x.example") == ""
-    assert config_module._host_no_untrusted_source_has_named("x.example") == (
-        "x.example"
-    )
 
 
 def test_a_configure_call_that_fails_validation_vouches_for_nothing(

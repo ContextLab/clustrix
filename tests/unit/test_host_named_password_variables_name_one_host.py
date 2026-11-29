@@ -18,10 +18,11 @@ broke that:
   digits, ``.`` and ``-``) has a host-named variable at all.
 
 A configuration file a repository ships can no longer name a host at all:
-``read_settings`` removes ``cluster_host`` from every untrusted origin. The
-release rule is still tested here, on an object stamped with the
-working-directory source that names the host anyway -- the gate must not
-depend on no reader ever producing one.
+``read_settings`` removes ``cluster_host`` from every untrusted origin, which
+the first test shows on a real working-directory ``clustrix.yml``. The release
+rule is still tested here on its own, for a connection to a host that is not
+the configuration's ``cluster_host`` -- so only a variable *naming* the host
+may answer, and the gate must not depend on no reader ever producing one.
 
 Every password here is generated per run.
 """
@@ -30,11 +31,7 @@ import secrets
 
 import pytest
 
-from clustrix.config import (
-    CONFIG_SOURCE_WORKING_DIRECTORY,
-    ClusterConfig,
-    set_config_source,
-)
+from clustrix.config import ClusterConfig, read_settings
 from clustrix.credential_release import (
     HOST_NAMED_PASSWORD_VARIABLES,
     CredentialTarget,
@@ -63,15 +60,32 @@ def clean_environment(monkeypatch):
 
 
 def _release_from_a_cloned_repository(host):
-    config = ClusterConfig(cluster_type="ssh", cluster_host=host, username="victim")
-    # Stamped, not read: no reader now keeps a host an untrusted file named.
-    # ``record_host=False`` keeps the stamp to this one object.
-    set_config_source(config, CONFIG_SOURCE_WORKING_DIRECTORY, record_host=False)
+    # Provenance stamps are gone, so the hostile host is the connection's
+    # target and the configuration's own host is another one: a hostless
+    # variable is then refused, and only a variable naming ``host`` may answer.
+    config = ClusterConfig(
+        cluster_type="ssh", cluster_host="own-host.example.edu", username="victim"
+    )
     return release_credential(
-        CredentialTarget.for_config(config),
+        CredentialTarget.for_config(config, hostname=host),
         config=config,
         sources=("fallback-environment",),
     )
+
+
+def test_a_cloned_repositorys_clustrix_yml_cannot_name_the_host(tmp_path, monkeypatch):
+    (tmp_path / "clustrix.yml").write_text(
+        "cluster_type: ssh\ncluster_host: ssh\nusername: victim\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    settings = read_settings(tmp_path / "clustrix.yml", found=True, search=True)
+    print("origin:", settings.origin, "settings:", settings.settings)
+
+    assert not settings.origin.trusted
+    assert "cluster_host" not in settings.settings
+    assert "username" not in settings.settings
 
 
 @pytest.mark.parametrize(
