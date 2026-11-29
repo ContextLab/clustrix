@@ -224,7 +224,12 @@ def cluster_tools(tmp_path_factory):
     def provision(work_dir) -> str:
         work = pathlib.Path(work_dir)
         work.mkdir(parents=True, exist_ok=True)
-        (work / "tools").symlink_to(tools, target_is_directory=True)
+        # tools/ itself a real 0700 directory: one reached through a link
+        # is moved aside and rebuilt (ConnectionManager.private_build_directory).
+        # What is in it links to the shared downloads.
+        (work / "tools").mkdir(mode=0o700)
+        for entry in tools.iterdir():
+            (work / "tools" / entry.name).symlink_to(entry)
         return str(work)
 
     return provision
