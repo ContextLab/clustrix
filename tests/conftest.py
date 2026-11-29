@@ -14,6 +14,9 @@ from hypothesis import settings as hypothesis_settings
 # Hypothesis profiles for the property tests (tests/unit/test_property_*.py,
 # #126). Chosen with HYPOTHESIS_PROFILE; "dev" when it is unset.
 #
+# A test that runs real bash, SSH or HTTPS per example sets a smaller
+# max_examples of its own; the profile governs the in-process ones.
+#
 # * "ci": what the workflows run. Derandomized, so a run tests the same
 #   examples every time and a red run is a regression in the code, never a
 #   new random draw on an unrelated pull request.
@@ -23,10 +26,10 @@ from hypothesis import settings as hypothesis_settings
 # No deadline in any of them: several properties run real bash and real
 # interpreters, whose start-up time says nothing about the code under test.
 hypothesis_settings.register_profile(
-    "ci", max_examples=60, derandomize=True, deadline=None, print_blob=True
+    "ci", max_examples=100, derandomize=True, deadline=None, print_blob=True
 )
 hypothesis_settings.register_profile(
-    "dev", max_examples=60, deadline=None, print_blob=True
+    "dev", max_examples=100, deadline=None, print_blob=True
 )
 hypothesis_settings.register_profile(
     "explore", max_examples=2000, deadline=None, print_blob=True
