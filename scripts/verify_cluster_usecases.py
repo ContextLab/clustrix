@@ -78,6 +78,7 @@ from evidence_redaction import (  # noqa: E402
     learn_hf_account,
     neutral_hosts,
     write_if_clean,
+    DebugLog,
 )
 from mypkg.mathutils import SCALE, Widget, triple  # noqa: E402
 
@@ -1147,7 +1148,7 @@ def check_target(key: str) -> Dict[str, Any]:
                 "remote_work_dir, for the job to run in"
             )
     except Exception as e:  # noqa: BLE001
-        print(f"  FAIL  {_said(e)}")
+        print(f"  FAIL  {_failed(e, f'check of {key}')}")
         return {"target": key, "status": "failed", "passed": 0, "total": 1}
     print("  OK — reachable")
     return {"target": key, "status": "passed", "passed": 1, "total": 1}
@@ -1159,6 +1160,17 @@ def check_target(key: str) -> Dict[str, Any]:
 def _said(error: BaseException) -> str:
     """An exception as the evidence may show it: :func:`error_summary`."""
     return REDACT(error_summary(error))
+
+
+#: Where each failure is recorded in full, outside the evidence (main sets it).
+DEBUG: Optional[DebugLog] = None
+
+
+def _failed(error: BaseException, where: str) -> str:
+    """Report ``error`` in full outside the evidence; return its evidence line."""
+    if DEBUG is not None:
+        DEBUG.report(error, where, REDACT)
+    return _said(error)
 
 
 def _format_call(name: str, args, kwargs) -> str:
@@ -1173,7 +1185,7 @@ def _run_provenance(remote_callable, plain, args, kwargs) -> Dict[str, Any]:
     try:
         actual = remote_callable(*args, **kwargs)
     except Exception as e:  # noqa: BLE001
-        print(f"  FAIL  {_said(e)}")
+        print(f"  FAIL  {_failed(e, 'case provenance')}")
         return {"case": "provenance", "ok": False, "detail": type(e).__name__}
 
     # Where the worker ran is compared here and not printed.
@@ -1268,7 +1280,7 @@ def run_case(name: str, builder, decorate) -> Dict[str, Any]:
     try:
         actual = remote_callable(*args, **kwargs)
     except Exception as e:  # noqa: BLE001
-        print(f"  FAIL  {_said(e)}")
+        print(f"  FAIL  {_failed(e, f'case {name}')}")
         return {"case": name, "ok": False, "detail": type(e).__name__}
 
     if name in WITH_NEUTRAL_HOSTS:
@@ -1351,7 +1363,7 @@ def run_target(key: str, case_names: List[str]) -> Dict[str, Any]:
         except Exception as e:  # noqa: BLE001
             # The frames, and the error without any scheduler log it carries.
             print("".join(traceback.format_tb(e.__traceback__)), end="")
-            print(_said(e))
+            print(_failed(e, f"case {name} (harness)"))
             results.append({"case": name, "ok": False, "detail": "harness error"})
 
         # Remoteness underwrites every later claim on this target.
@@ -1404,11 +1416,26 @@ def main() -> int:
         "--output",
         help="also write the (redacted) output to this file, and check it",
     )
+    parser.add_argument(
+        "--debug-log",
+        help=(
+            "write every failure's full message and traceback here (created "
+            "0600; never committed). Default: ~/.clustrix/verify-logs/"
+        ),
+    )
     args = parser.parse_args()
     install(REDACT)
+    global DEBUG
+    DEBUG = DebugLog("verify_cluster_usecases", args.debug_log)
     try:
         return _run(parser, args)
     finally:
+        DEBUG.close()
+        if DEBUG.count:
+            sys.__stderr__.write(
+                f"\n{DEBUG.count} failure(s) recorded in full (not in the "
+                f"evidence): {REDACT(str(DEBUG.path))}\n"
+            )
         # On every exit: the output is written only if it names nothing.
         if write_if_clean(REDACT, args.output):
             sys.exit(3)

@@ -284,3 +284,88 @@ def test_a_leaking_output_is_never_written(redaction, tmp_path, monkeypatch):
     redact.target("SLURM cluster", host="leaky-host.example.edu")
     assert redaction.write_if_clean(redact, str(evidence)) == 3
     assert not evidence.exists()
+
+
+# -- the full error, kept outside the evidence --------------------------------
+
+
+def _raised(message):
+    """A real exception with a real traceback and a chained cause."""
+    try:
+        try:
+            raise OSError("the cause, on login.hpc.example.edu")
+        except OSError as cause:
+            raise RuntimeError(message) from cause
+    except RuntimeError as error:
+        return error
+
+
+def test_a_failure_is_recorded_in_full_privately_and_shown_redacted(
+    redaction, tmp_path, monkeypatch
+):
+    """The evidence keeps only the type; the terminal and the 0600 log get the
+    message, so a failed run can be debugged (it said only "RuntimeError")."""
+    redact = _slurm(redaction)
+    evidence = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", evidence)
+    monkeypatch.setattr(sys, "stderr", evidence)
+    redaction.install(redact)
+    terminal = io.StringIO()
+    log = redaction.DebugLog("probe", str(tmp_path / "logs" / "run.log"))
+    error = _raised(
+        "the work directory /shared-fs/scratch/u123abc/clustrix_usecases on "
+        "login.hpc.example.edu can be written to by other users"
+    )
+    print(f"  FAIL  {redaction.error_summary(error)}")
+    log.report(error, "case provenance", redact, terminal=terminal)
+    log.close()
+
+    shown, private = terminal.getvalue(), log.path.read_text()
+    written = "".join(redaction.WRITTEN)
+    print(
+        "terminal:",
+        shown,
+        "\nlog:",
+        private,
+        "\nevidence:",
+        written,
+        file=sys.__stdout__,
+    )
+
+    assert "RuntimeError" in written and "written to by other users" not in written
+    assert "can be written to by other users" in shown
+    assert "login.hpc.example.edu" not in shown and "u123abc" not in shown
+    assert "SLURM cluster" in shown and "<remote_work_dir>" in shown
+    assert "full traceback:" in shown and "(#1)" in shown
+    assert "login.hpc.example.edu can be written to by other users" in private
+    assert "the cause, on login.hpc.example.edu" in private
+    assert "Traceback (most recent call last)" in private
+    assert oct(log.path.stat().st_mode & 0o777) == "0o600"
+    assert oct(log.path.parent.stat().st_mode & 0o777) == "0o700"
+    assert log.count == 1
+
+
+def test_the_debug_log_never_reuses_a_file_already_there(redaction, tmp_path):
+    existing = tmp_path / "run.log"
+    existing.write_text("someone else's\n")
+    with pytest.raises(FileExistsError):
+        redaction.DebugLog("probe", str(existing))
+    assert existing.read_text() == "someone else's\n"
+
+
+def test_the_default_debug_log_is_outside_the_repository(
+    redaction, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "cfg"))
+    log = redaction.DebugLog("verify_cluster_usecases")
+    log.close()
+    assert log.path.parent == tmp_path / "cfg" / "verify-logs"
+    assert log.path.name.startswith("verify_cluster_usecases-")
+
+
+def test_every_failure_site_in_the_script_reports_in_full():
+    """A FAIL line printed with _said alone would again say only the type."""
+    text = (SCRIPT.parent / "verify_cluster_usecases.py").read_text(encoding="utf-8")
+    assert 'print(f"  FAIL  {_said(' not in text
+    assert "print(_said(e))" not in text
+    assert text.count("_failed(e,") == 4

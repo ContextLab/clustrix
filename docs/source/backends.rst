@@ -172,6 +172,16 @@ built, ``python 3.12.16 at <remote_work_dir>/envs/<key>/venv2_execution/bin/pyth
 for a caller running Python 3.12.14. What was and was not run with GPUs is
 listed under :ref:`parallel-loops-gpus`.
 
+A failed case appears in that output, which is committed, as its exception
+type alone (``FAIL  RuntimeError``). A message from a remote host can name
+nodes or paths that no redaction rule can list, so the message is kept out.
+The full message is still reported, through two channels the committed
+output never contains. The terminal shows it, with the hosts and accounts
+the run knows of replaced. A private log file
+(``~/.clustrix/verify-logs/``, or ``--debug-log PATH``, created 0600) holds
+it unredacted, with the whole traceback. The last line of the run names that
+file.
+
 .. _removed-backends:
 
 Backends that are not supported

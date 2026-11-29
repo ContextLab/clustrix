@@ -33,12 +33,15 @@ name learned and writes the evidence file only if none appears.
 import getpass
 import io
 import ipaddress
+import os
 import platform
 import re
 import socket
 import sys
+import time
+import traceback
 from pathlib import Path
-from typing import Dict, List, Optional, Pattern, Tuple
+from typing import Dict, List, Optional, Pattern, TextIO, Tuple
 
 #: A character that may continue a hostname on either side.
 _NAME_CHAR = r"A-Za-z0-9-"
@@ -91,6 +94,70 @@ def error_summary(error: BaseException) -> str:
         if re.fullmatch(r"[0-9A-Za-z_.-]+", job_id) and outcome.isalpha():
             summary += f": job {job_id} {outcome}"
     return summary
+
+
+class DebugLog:
+    """What a failure really said, kept out of the committed evidence.
+
+    :func:`error_summary` keeps a message out of the evidence because remote
+    error text can name anything. That left a failed run saying only
+    ``RuntimeError``, with nothing to debug from. So every failure is also
+    reported in full here, through two channels the evidence never sees:
+
+    * the terminal (``sys.__stderr__``, which :func:`install` does not
+      capture): the exception type and message, through the redactor, so
+      the names the run learned are still replaced on screen;
+    * a private file, created 0600 in a 0700 directory: the message and the
+      whole traceback, chained causes included, unredacted -- it is the
+      user's own record and is never committed.
+
+    The default location is ``$CLUSTRIX_CONFIG_DIR`` or ``~/.clustrix``, under
+    ``verify-logs/``, so it is outside the repository.
+    """
+
+    def __init__(self, script: str, path: Optional[str] = None) -> None:
+        if path is None:
+            base = Path(
+                os.environ.get("CLUSTRIX_CONFIG_DIR") or Path.home() / ".clustrix"
+            )
+            directory = base / "verify-logs"
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            path = str(directory / f"{script}-{stamp}-{os.getpid()}.log")
+        self.path = Path(path).expanduser()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # O_EXCL: never append to, or follow a link to, a file already there.
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self._file = os.fdopen(fd, "w", encoding="utf-8")
+        self.count = 0
+
+    def report(
+        self,
+        error: BaseException,
+        where: str,
+        redact: "Redactor",
+        terminal: Optional[TextIO] = None,
+    ) -> None:
+        """Record ``error``, raised in ``where``, in full; show it on screen."""
+        self.count += 1
+        full = "".join(traceback.format_exception(error))
+        self._file.write(f"===== {self.count}: {where}\n{full}\n")
+        self._file.flush()
+        out = terminal if terminal is not None else sys.__stderr__
+        if out is None:
+            return
+        # The FAIL line was printed to stdout just before; keep the order.
+        sys.stdout.flush()
+        message = f"{type(error).__name__}: {error}"
+        shown = redact(message)
+        out.write(
+            f"  detail (not in the evidence) for {where}:\n"
+            + "".join(f"    {line}\n" for line in shown.splitlines() or [""])
+            + f"    full traceback: {redact(str(self.path))} (#{self.count})\n"
+        )
+        out.flush()
+
+    def close(self) -> None:
+        self._file.close()
 
 
 class Redactor:
