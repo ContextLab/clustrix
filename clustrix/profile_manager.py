@@ -9,7 +9,7 @@ import time
 import urllib.parse
 import warnings
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Any, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Any, Tuple
 
 try:
     import fcntl
@@ -23,10 +23,11 @@ from dataclasses import asdict
 
 from .config import PROFILE_SOURCES_KEY as _CONFIG_PROFILE_SOURCES_KEY
 from .config import (
-    CONFIG_SOURCE_EXPLICIT_FILE,
-    SETTINGS_ONLY_A_TRUSTED_SOURCE,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
+    STORE_FORMAT,
+    STORE_FORMAT_KEY,
     ClusterConfig,
+    Settings,
     config_document,
     get_config_dir,
     read_settings,
@@ -202,69 +203,83 @@ def _clustrix_owned(directory: Path):
 PROFILE_SOURCES_KEY = _CONFIG_PROFILE_SOURCES_KEY
 
 
+#: The command that confirms withheld profiles. Named by every message about
+#: them, so it is written down once.
+ADOPT_COMMAND = "clustrix adopt-profiles"
+
+
+def _back_up_once(path: Path, suffix: str) -> Path:
+    """Keep the store as it is now beside it, once: ``<name><suffix>``.
+
+    A hard link to the current file, so no byte is read or copied and the
+    backup has the store's own (owner-only) mode; every write of the store
+    replaces the file rather than changing it, so the link keeps this
+    version. An existing backup is kept: it is the oldest, most original one.
+    """
+    backup = path.with_name(path.name + suffix)
+    if not backup.exists():
+        os.link(path, backup)
+        os.chmod(backup, 0o600)
+    return backup
+
+
 def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
-    """Say, once, that the profiles in a store are yours. Returns their names.
+    """Say, once, that the withheld profiles in a store are yours.
 
-    The way back from the ``unrecorded-provenance`` source. A store written
-    before clustrix recorded provenance says nothing about where its profiles
-    came from, and silence fails closed: such a profile loads as untrusted.
-    This is the user supplying the answer
-    that is missing, for a file they name, after looking at what is in it.
+    ``clustrix adopt-profiles`` runs this. A store an earlier development
+    version of clustrix wrote may hold profiles with no record of where they
+    came from -- an entry recorded ``unrecorded-provenance``, or any entry of
+    a store in your configuration directory that predates
+    :data:`clustrix.config.STORE_FORMAT_KEY`. Nothing says who put them
+    there, and a profile a repository supplied was copied into that store by
+    the very mutators users press, so they load without the settings only a
+    trusted source may set (host, account, key, commands, directories) until
+    you confirm them here. Check that you recognise every profile first.
 
-    It works on the **file**, not on a loaded ``ProfileManager``, and that is
-    the point rather than a convenience. Restoring a store marks its
-    hostnames untrusted process-wide, and that record deliberately has no way
-    back through any function call -- a widget's Apply button is a
-    ``configure()`` call, so a rule that let one clear it would reopen the
-    laundering route. Rewriting the file records the answer before anything
-    reads it, so the next process starts from a store that knows.
+    The store is rewritten in this clustrix's format with those entries as
+    written (``read_settings`` hands them over in ``Settings.held_back``;
+    nothing is built from them there) and no record, after the file as it
+    was is kept beside it (``profiles.yml.before-adoption.bak``). An entry a
+    record says came from an untrusted source is not withheld -- it lost
+    what it may not set when it was read -- and adopting cannot give it back.
 
-    It is not a way to grant trust, only to stop withholding it. An entry
-    that already records a source is left exactly as it is, so a profile a
-    repository shipped -- ``working-directory``, ``redirected-config-dir`` --
-    stays refused however often this is run, and a store adopted from a
-    redirected configuration directory still loads untrusted, because the
-    directory it sits in is what decides that. The most this can say is
-    ``explicit-file``, which is what naming a path to
-    ``ProfileManager.load_from_file`` already means.
-
-    Args:
-        store_path: the store to adopt. Defaults to the one
-            ``ProfileManager`` uses, under the clustrix configuration
-            directory.
-
-    Returns:
-        The profiles whose provenance this recorded, in file order. An empty
-        list means every profile already had an answer and nothing changed.
+    Returns the profiles confirmed, in file order; an empty list means the
+    store withheld nothing and was left as it is.
     """
     if store_path is None:
         path = get_config_dir() / "profiles" / ProfileManager.STORE_FILENAME
     else:
         path = Path(store_path).expanduser()
-
     if not path.exists():
         raise FileNotFoundError(f"No profile store at {path}")
 
-    data = read_settings(path, found=True).document
-
-    profiles = data.get("profiles") if isinstance(data, dict) else None
-    if not isinstance(profiles, dict):
+    settings = read_settings(path, found=True, report=False)
+    if settings.shape != "profiles":
         raise ValueError(f"{path} does not contain a profile bundle")
-
-    recorded = data.get(PROFILE_SOURCES_KEY)
-    if not isinstance(recorded, dict):
-        recorded = {}
-
-    adopted = []
-    for name in profiles:
-        existing = recorded.get(name)
-        if existing is None or existing == CONFIG_SOURCE_UNRECORDED_PROVENANCE:
-            recorded[name] = CONFIG_SOURCE_EXPLICIT_FILE
-            adopted.append(name)
-
-    data[PROFILE_SOURCES_KEY] = recorded
-    write_config_file_securely(path, data)
-    return adopted
+    held = dict(settings.held_back)
+    if not held:
+        return []
+    unusable = [
+        str(name)
+        for name, entry in settings.profiles
+        if str(name) not in held and not isinstance(entry, dict)
+    ]
+    if unusable:
+        raise ValueError(
+            f"{path} holds profiles that cannot be read ({', '.join(unusable)}); "
+            f"fix or remove them, then run {ADOPT_COMMAND} again"
+        )
+    profiles = {name: held.get(str(name), entry) for name, entry in settings.profiles}
+    _back_up_once(path, ".before-adoption.bak")
+    write_config_file_securely(
+        path,
+        {
+            **(settings.records or {}),
+            STORE_FORMAT_KEY: STORE_FORMAT,
+            "profiles": profiles,
+        },
+    )
+    return list(held)
 
 
 class ProfileManager:
@@ -298,6 +313,13 @@ class ProfileManager:
         #: True while the store on disk holds something ``_restore`` could
         #: not read. ``_persist`` sets the file aside before writing over it.
         self._store_holds_unread_data = False
+        #: Profiles whose restricted settings are withheld pending
+        #: ``clustrix adopt-profiles``: each name's entry exactly as the store
+        #: holds it, and the profile as it was built (without them). A save
+        #: writes the entry back, with its marker, while the profile is
+        #: unchanged; nothing is built from it.
+        self._held_back: Dict[str, Dict[str, Any]] = {}
+        self._held_back_as_built: Dict[str, Dict[str, Any]] = {}
         #: The store as it stood the last time this manager read or wrote it
         #: (raw, per profile), and this manager's own profiles at that same
         #: moment (in the form they are saved in). Together they are the
@@ -402,12 +424,12 @@ class ProfileManager:
             return
         problems: Dict[str, str] = {}
         try:
-            loaded, raw_profiles, active = self._read_bundle(
+            loaded, raw_profiles, active, settings = self._read_bundle(
                 str(self.store_path), found=True, problems=problems
             )
             self._adopt(loaded, active)
+            self._hold_back(settings.held_back, loaded)
             self._mark_synced(raw_profiles)
-            self._rewrite_without_records()
         except Exception as e:  # noqa: BLE001
             self._store_holds_unread_data = True
             warnings.warn(
@@ -428,55 +450,52 @@ class ProfileManager:
                 "been changed, and it will be moved aside to a .bak file "
                 "next to it before any profile is saved."
             )
+        if self._held_back:
+            warnings.warn(
+                f"{len(self._held_back)} profile(s) in {self.store_path} "
+                f"({', '.join(sorted(self._held_back))}) were saved by an "
+                f"earlier development version of clustrix with no record of "
+                f"where they came from, so their host, account, key, commands "
+                f"and directories are not used. If you recognise every one, "
+                f"run: {ADOPT_COMMAND}"
+            )
+        self._convert_store(settings)
 
-    def _rewrite_without_records(self) -> None:
+    def _hold_back(
+        self,
+        held: Iterable[Tuple[str, Dict[str, Any]]],
+        loaded: Dict[str, ClusterConfig],
+    ) -> None:
+        """Remember the withheld entries (``Settings.held_back``) that loaded."""
+        for name, entry in held:
+            if name in loaded:
+                self._held_back[name] = entry
+                self._held_back_as_built[name] = self._persisted_form(loaded[name])
+
+    def _convert_store(self, settings: Any) -> None:
         """Rewrite, once, a trusted store an earlier development version
-        left provenance records in.
+        wrote, in this clustrix's format.
 
-        Reading it already applied them (``config._apply_legacy_record``):
-        a profile recorded as from an untrusted source lost its host, or
-        every restricted setting. What is written back is what was read --
-        the filtered profiles and ``active_profile`` -- so the next read is
-        of a store like any this clustrix writes. Profiles the store held no
-        record for are kept whole, as the user's own save, and their
-        restricted settings are named once in a logged warning. A store in
-        an untrusted location is not rewritten: it lost all of those
-        settings anyway, and it is not clustrix's to change.
+        The store as it was is kept beside it first, in any case
+        (``profiles.yml.before-store-format-2.bak``); it is rewritten only
+        when every profile in it loaded and nothing in it is unread, since
+        anything else would be lost. What is written
+        is what was read: the filtered profiles -- a record that said an
+        untrusted source supplied one was applied at the read -- and each
+        withheld entry as written, still marked, so the rewrite confirms
+        nothing (:func:`adopt_profile_store` does). A store in an untrusted
+        location is not rewritten: it is not clustrix's to change.
         """
+        if settings.current_format or not settings.origin.trusted:
+            return
         try:
             with self._store_lock():
-                settings = read_settings(self.store_path, found=True, report=False)
-                if not settings.had_records or not settings.origin.trusted:
+                _back_up_once(self.store_path, ".before-store-format-2.bak")
+                if self._store_holds_unread_data:
                     return
-                held = {}
-                for name, entry in settings.profiles:
-                    if str(name) not in settings.unrecorded or not isinstance(
-                        entry, dict
-                    ):
-                        continue
-                    named = sorted(
-                        field
-                        for field in SETTINGS_ONLY_A_TRUSTED_SOURCE
-                        if field in without_defaults(entry)
-                    )
-                    if named:
-                        held[str(name)] = named
-                if held:
-                    logger.warning(
-                        "%s was written by a development version of clustrix "
-                        "that recorded where each profile came from, and "
-                        "holds no record for these, so they are kept as they "
-                        "are; they set settings only a configuration you "
-                        "chose may set: %s. Review them in the file or the "
-                        "widget.",
-                        self.store_path,
-                        "; ".join(
-                            f"{name}: {', '.join(fields)}"
-                            for name, fields in held.items()
-                        ),
-                    )
-                write_config_file_securely(self.store_path, settings.document)
-        except Exception as e:  # noqa: BLE001 -- read again, so any read failure
+                self.save_to_file(str(self.store_path))
+                self._mark_synced(self._raw_profiles(self.store_path))
+        except OSError as e:
             # The profiles are loaded and filtered; only the rewrite is
             # missing, so it is tried again next time.
             logger.warning("Could not rewrite %s: %s", self.store_path, e)
@@ -585,7 +604,7 @@ class ProfileManager:
         problems: Dict[str, str] = {}
         try:
             # Quiet: the restore already said what this store may not set.
-            on_disk, raw_profiles, _ = self._read_bundle(
+            on_disk, raw_profiles, _, settings = self._read_bundle(
                 str(self.store_path), found=True, problems=problems, report=False
             )
         except Exception as e:  # noqa: BLE001
@@ -611,6 +630,19 @@ class ProfileManager:
             chosen = ours if changed_here or not changed_on_disk else on_disk.get(name)
             if chosen is not None:
                 merged[name] = chosen
+            if chosen is not ours:
+                # Taken from disk, so what disk withholds (or no longer
+                # does, once adopted) is the answer for it now.
+                self._held_back.pop(name, None)
+                self._held_back_as_built.pop(name, None)
+        self._hold_back(
+            [
+                (name, entry)
+                for name, entry in settings.held_back
+                if name in merged and merged[name] is not self.profiles.get(name)
+            ],
+            merged,
+        )
         if merged:
             self._adopt(merged, self.active_profile)
 
@@ -840,16 +872,36 @@ class ProfileManager:
         """
         # No record of where a profile came from: none is needed, because
         # nothing a source clustrix does not trust set is ever in a profile
-        # -- it was removed when the file was read.
+        # -- it was removed when the file was read. The one exception is a
+        # withheld profile, unchanged since it was read: its entry goes back
+        # as it was, still marked, until ``clustrix adopt-profiles``.
+        profiles = {
+            name: strip_secret_fields(asdict(config))
+            for name, config in self.profiles.items()
+        }
+        self._announce_dropped_secrets(profiles)
+        withheld = [
+            name
+            for name in profiles
+            if name in self._held_back
+            and profiles[name] == self._held_back_as_built.get(name)
+        ]
         data: Dict[str, Any] = {
             "active_profile": self.active_profile,
+            STORE_FORMAT_KEY: STORE_FORMAT,
             "profiles": {
-                name: strip_secret_fields(asdict(config))
-                for name, config in self.profiles.items()
+                name: (
+                    strip_secret_fields(self._held_back[name])
+                    if name in withheld
+                    else entry
+                )
+                for name, entry in profiles.items()
             },
         }
-
-        self._announce_dropped_secrets(data["profiles"])
+        if withheld:
+            data[PROFILE_SOURCES_KEY] = {
+                name: CONFIG_SOURCE_UNRECORDED_PROVENANCE for name in withheld
+            }
 
         write_config_file_securely(Path(filepath), data)
 
@@ -878,7 +930,9 @@ class ProfileManager:
         profile written by a newer clustrix does not hide the others; a
         caller who does not pass it keeps the all-or-nothing behaviour.
         """
-        loaded, _, active = self._read_bundle(filepath, found=found, problems=problems)
+        loaded, _, active, _ = self._read_bundle(
+            filepath, found=found, problems=problems
+        )
         self._adopt(loaded, active)
 
     def _adopt(self, loaded: Dict[str, ClusterConfig], active: Any) -> None:
@@ -927,12 +981,13 @@ class ProfileManager:
         found: bool,
         problems: Optional[Dict[str, str]] = None,
         report: bool = True,
-    ) -> Tuple[Dict[str, ClusterConfig], Dict[str, Any], Any]:
+    ) -> Tuple[Dict[str, ClusterConfig], Dict[str, Any], Any, Settings]:
         """Build every profile in ``filepath`` without touching this manager.
 
-        Returns the profiles, the raw ``profiles`` mapping they were built
-        from, and the bundle's ``active_profile``. See :meth:`load_from_file`
-        for ``found`` and ``problems``.
+        Returns the profiles, the canonical ``profiles`` mapping they were
+        built from, the bundle's ``active_profile`` and what
+        ``read_settings`` read. See :meth:`load_from_file` for ``found`` and
+        ``problems``.
         """
         settings = read_settings(filepath, found=found, report=report)
         filepath = str(settings.origin.path or filepath)
@@ -965,7 +1020,7 @@ class ProfileManager:
         if not loaded:
             raise ValueError(f"{filepath} contains no profiles")
 
-        return loaded, dict(profiles_section), data.get("active_profile")
+        return loaded, dict(profiles_section), data.get("active_profile"), settings
 
     def export_profile(self, profile_name: str, filepath: str) -> None:
         """Export a single profile to a file, owner-readable only.

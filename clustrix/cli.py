@@ -273,6 +273,34 @@ def trust_config_dir_command(path, remove):
     click.echo(f"{verb} {resolved} (list: {trusted_config_dirs_path()})")
 
 
+@cli.command(name="adopt-profiles")
+@click.option(
+    "--store",
+    type=click.Path(),
+    help="The profile store to adopt (default: the one ProfileManager uses).",
+)
+def adopt_profiles_command(store):
+    """Confirm the withheld profiles in your profile store are yours.
+
+    A store an earlier development version of clustrix wrote may hold
+    profiles with no record of where they came from; their host, account,
+    key, commands and directories are not used until you run this. Check
+    that you recognise every profile first. The store as it was is kept
+    beside it as profiles.yml.before-adoption.bak.
+    """
+    from .profile_manager import adopt_profile_store
+
+    try:
+        adopted = adopt_profile_store(store)
+    except (OSError, ValueError) as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    if adopted:
+        click.echo(f"Adopted {len(adopted)} profile(s): {', '.join(adopted)}")
+    else:
+        click.echo("Nothing to adopt: no profile in the store is withheld.")
+
+
 @cli.command()
 def status():
     """Show where @cluster runs; exits non-zero when the cluster is unreachable.
