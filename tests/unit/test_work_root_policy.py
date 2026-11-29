@@ -12,9 +12,11 @@ Where a fact was not captured it is said so beside it: the work directory
 itself (made by clustrix, so 0700), ``/`` and Discovery's ``id -G``.
 """
 
+import subprocess
+
 import pytest
 
-from clustrix.work_root import WorkRootRefused, judge, parse_facts
+from clustrix.work_root import WorkRootRefused, facts_script, judge, parse_facts
 
 NONCE = "0123456789abcdef"
 
@@ -51,7 +53,7 @@ def _output(account, directories):
         lines.append(f"{NONCE} ls {d['ls']}")
         lines.append(f"{NONCE} statfs {d.get('statfs', '')}")
         lines.append(f"{NONCE} df {d.get('df', '')}")
-        for kind in ("posix", "nfs4"):
+        for kind in ("posix", "nfs4", "darwin"):
             if kind in d:
                 text, status = d[kind]
                 lines += [
@@ -311,10 +313,209 @@ def test_facts_missing_the_ancestors_are_refused():
         parse_facts(text, NONCE)
 
 
-def test_lines_without_the_nonce_are_not_facts():
+def test_a_banner_before_the_facts_is_skipped_and_a_line_after_them_refused():
     text = "Welcome!\n" + _output(
         {**TENSOR_ACCOUNT, "root": "/"},
         [{"path": "/", "ls": _ls("drwxr-xr-x", 1002, 1003, "/")}],
     )
-    forged = text + "deadbeef uid 0\n"
-    assert parse_facts(forged, NONCE).account.uid == 1002
+    assert parse_facts(text, NONCE).account.uid == 1002
+    with pytest.raises(WorkRootRefused, match="an unexpected line"):
+        parse_facts(text + "deadbeef uid 0\n", NONCE)
+
+
+# --- tightened after review ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "who",
+    [
+        "Authenticated Users@KIEWIT.DARTMOUTH.EDU",
+        "Domain Users@KIEWIT.DARTMOUTH.EDU",
+        "everyone@KIEWIT.DARTMOUTH.EDU",
+        "Users@X",
+        "Domain Computers@X",
+        "INTERACTIVE@X",
+        "Network@X",
+        "Anonymous Logon@X",
+        "@KIEWIT.DARTMOUTH.EDU",
+        "123456@KIEWIT.DARTMOUTH.EDU",
+        "S-1-5-11@KIEWIT.DARTMOUTH.EDU",
+    ],
+)
+def test_a_broad_or_unresolved_named_group_with_write_is_refused(who):
+    """``id -Gn`` does not list well-known groups, so not seeing one there
+    says nothing about membership."""
+    acl = DISCOVERY_HOME_NFS4 + f"\nA:g:{who}:rwaxtncy"
+    assert who in _refused(_discovery(home_nfs4=acl))
+
+
+def test_a_special_principal_flagged_as_a_group_is_refused():
+    acl = DISCOVERY_HOME_NFS4 + "\nA:g:EVERYONE@:rwaxtncy"
+    assert "A:g:EVERYONE@" in _refused(_discovery(home_nfs4=acl))
+
+
+def _plain(dirs, **acct):
+    return parse_facts(_output({**TENSOR_ACCOUNT, **acct}, dirs), NONCE)
+
+
+def test_group_write_on_a_root_owned_directory_of_group_0_is_refused():
+    """Root delegates through a group other than its own."""
+    facts = _plain(
+        [
+            {"path": "/srv/w", "ls": _ls("drwx------", 1002, 1003, "/srv/w")},
+            {"path": "/srv", "ls": _ls("drwxrwxr-x", 0, 0, "/srv")},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/srv/w",
+    )
+    assert "/srv, above the work directory" in _refused(facts)
+
+
+def test_group_write_on_a_root_owned_directory_delegated_to_another_group_passes():
+    facts = _plain(
+        [
+            {"path": "/srv/w", "ls": _ls("drwx------", 1002, 1003, "/srv/w")},
+            {"path": "/srv", "ls": _ls("drwxrwxr-x", 0, 555, "/srv")},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/srv/w",
+    )
+    assert judge(facts) == []
+
+
+def _darwin_facts(listing, mode="drwxr-xr-x@"):
+    return _plain(
+        [
+            {"path": "/d/w", "ls": _ls("drwx------", 1002, 1003, "/d/w")},
+            {
+                "path": "/d",
+                "ls": _ls(mode, 1002, 1003, "/d"),
+                "statfs": "-c",
+                "darwin": (f"{mode} 3 f002d6b staff 96 Nov 28 21:47 /d\n{listing}", 0),
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/d/w",
+    )
+
+
+@pytest.mark.parametrize("mode", ["drwxr-xr-x@", "drwxr-xr-x+"])
+@pytest.mark.parametrize(
+    "right",
+    [
+        "write",
+        "add_file",
+        "add_subdirectory",
+        "delete",
+        "delete_child",
+        "writesecurity",
+        "chown",
+    ],
+)
+def test_a_macos_acl_granting_write_to_another_principal_is_refused(mode, right):
+    facts = _darwin_facts(f" 0: user:alice allow list,{right},search", mode)
+    assert "user:alice" in _refused(facts)
+
+
+def test_a_macos_acl_naming_only_this_account_or_denying_is_accepted():
+    facts = _darwin_facts(
+        " 0: user:f002d6b allow list,add_file,delete_child\n"
+        " 1: group:everyone deny delete"
+    )
+    assert judge(facts) == []
+
+
+def test_an_unparseable_macos_acl_entry_is_refused():
+    assert "could not read" in _refused(_darwin_facts(" 0: user:alice permit all"))
+
+
+def test_on_nfs_getfacl_never_stands_in_for_the_nfs4_acl():
+    """The POSIX view there is synthesized from the NFSv4 ACL, so the barrier
+    it would show is not what the server enforces: unread, not a barrier."""
+    facts = _plain(
+        [
+            {"path": "/h/c/w", "ls": _ls("drwx------", 1002, 1003, "/h/c/w")},
+            {"path": "/h/c", "ls": _ls("drwxrwxr-x", 1002, 500, "/h/c")},
+            {
+                "path": "/h",
+                "ls": _ls("drwx------+", 1002, 1003, "/h"),
+                "statfs": "nfs",
+                "posix": ("user::rwx\ngroup::---\nmask::---\nother::---", 0),
+                "nfs4": UNSUPPORTED,
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/c/w",
+    )
+    assert "/h/c, above the work directory" in _refused(facts)
+
+
+def test_on_nfs_an_unreadable_nfs4_acl_is_warned_about():
+    facts = _plain(
+        [
+            {"path": "/h/w", "ls": _ls("drwx------", 1002, 1003, "/h/w")},
+            {
+                "path": "/h",
+                "ls": _ls("drwxr-xr-x+", 1002, 1003, "/h"),
+                "statfs": "nfs",
+                "posix": ("user::rwx\ngroup::r-x\nmask::r-x\nother::r-x", 0),
+                "nfs4": UNSUPPORTED,
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/w",
+    )
+    assert judge(facts) == ["/h"]
+
+
+def test_a_posix_acl_with_no_named_or_mask_entry_is_unread():
+    facts = _plain(
+        [
+            {"path": "/h/w", "ls": _ls("drwx------", 1002, 1003, "/h/w")},
+            {
+                "path": "/h",
+                "ls": _ls("drwxr-xr-x+", 1002, 1003, "/h"),
+                "posix": ("user::rwx\ngroup::r-x\nother::r-x", 0),
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/w",
+    )
+    assert judge(facts) == ["/h"]
+
+
+@pytest.mark.parametrize("bad", ["\n", "\r", "\x1b", "\x85", " ", " "])
+def test_a_work_dir_with_a_control_character_is_refused_before_sending(bad):
+    with pytest.raises(WorkRootRefused, match="control or line-separator"):
+        facts_script(f"/home/x/a{bad}b", NONCE)
+
+
+@pytest.mark.parametrize("bad", ["\r", "\x1c", " "])
+def test_a_fact_with_a_control_character_is_refused(bad):
+    text = _output(
+        {**TENSOR_ACCOUNT, "root": f"/a{bad}b"},
+        [
+            {"path": f"/a{bad}b", "ls": _ls("drwx------", 1002, 1003, f"/a{bad}b")},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+    )
+    with pytest.raises(WorkRootRefused, match="control character"):
+        parse_facts(text, NONCE)
+
+
+def test_the_host_refuses_a_work_dir_that_resolves_to_a_control_character(tmp_path):
+    """Real shell, real directories: a clean path that links to a bad one."""
+    bad = tmp_path / "a\x01b"
+    bad.mkdir()
+    link = tmp_path / "clean"
+    link.symlink_to(bad)
+
+    done = subprocess.run(
+        ["/bin/sh", "-c", facts_script(str(link), NONCE)],
+        capture_output=True,
+        text=True,
+    )
+    print(done.stdout, done.stderr)
+    assert done.returncode == 1
+    assert "control or line-separator character" in done.stderr
+    assert f"{NONCE} root" not in done.stdout

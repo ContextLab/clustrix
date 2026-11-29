@@ -81,8 +81,15 @@ def facts_script(work_dir: str, nonce: str) -> str:
 
     Every directory it creates is 0700 (``umask 077``; ``mkdir -m`` alone
     sets only the last one). Every line it prints starts with ``nonce``, so
-    a login banner or a crafted file name cannot pass as a fact.
+    a login banner or a crafted file name cannot pass as a fact. A path
+    with a control or line-separator character is refused here and, once
+    resolved, on the host: a fact is one line.
     """
+    if _has_control(work_dir):
+        raise WorkRootRefused(
+            f"clustrix: the work directory {work_dir!r} contains a control or "
+            f"line-separator character, so it cannot be checked. {_REMEDY}"
+        )
     t = '"$_cx_t"'
     lines = [
         "umask 077",
@@ -90,6 +97,11 @@ def facts_script(work_dir: str, nonce: str) -> str:
         f"_cx_dir={shlex.quote(work_dir)}",
         'mkdir -p -m 700 "$_cx_dir" || exit 1',
         '_cx_dir=$(cd -P "$_cx_dir" && pwd -P) || exit 1',
+        'case "$_cx_dir" in *[[:cntrl:]]*)',
+        '  echo "clustrix: the work directory resolves to a path with a '
+        "control or line-separator character, so it cannot be checked. "
+        f'{_REMEDY}" >&2; exit 1 ;;',
+        "esac",
         f"printf '%s root %s\\n' {t} \"$_cx_dir\"",
         f"printf '%s uid %s\\n' {t} \"$(id -u)\"",
         f"printf '%s gid %s\\n' {t} \"$(id -g)\"",
@@ -115,10 +127,11 @@ def facts_script(work_dir: str, nonce: str) -> str:
         ]
     lines += [
         # macOS shows "@" (extended attributes) in place of "+", so an ACL
-        # may hide behind it; `ls -e` lists one there, one entry a line.
+        # may hide behind it; `ls -e` lists one there, one entry a line,
+        # naming each principal (with -n they are UUIDs).
         '  if [ "$(uname)" = Darwin ]; then',
         f"    printf '%s begin darwin\\n' {t}",
-        '    ls -lden "$_cx_p" 2>/dev/null; _cx_s=$?',
+        '    ls -lde "$_cx_p" 2>/dev/null; _cx_s=$?',
         f"    printf '\\n%s end darwin %s\\n' {t} \"$_cx_s\"",
         "  fi",
         '  [ "$_cx_p" = / ] && break',
@@ -134,6 +147,11 @@ def _ancestors(root: str) -> List[str]:
         parent = paths[-1].rsplit("/", 1)[0]
         paths.append(parent or "/")
     return paths
+
+
+def _has_control(text: str) -> bool:
+    """Whether ``text`` holds a C0/C1 control or a Unicode line separator."""
+    return any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "  " for c in text)
 
 
 def _unparseable(what: str) -> WorkRootRefused:
@@ -161,7 +179,10 @@ def parse_facts(text: str, nonce: str) -> WorkRootFacts:
     block_kind: Optional[str] = None
     block_lines: List[str] = []
     prefix = nonce + " "
-    for line in text.splitlines():
+    started = False
+    # "\n" only: splitlines() also splits on \r, \x1c-\x1e, \x85 and
+    # U+2028/9, which a path could hold, so a fact could be cut short.
+    for line in text.split("\n"):
         if block_kind is not None:
             end = f"{prefix}end {block_kind} "
             if line.startswith(end):
@@ -178,8 +199,13 @@ def parse_facts(text: str, nonce: str) -> WorkRootFacts:
                 block_lines.append(line)
             continue
         if not line.startswith(prefix):
-            continue  # a login banner, or a tool's noise: not a fact
+            if started and line:
+                raise _unparseable(f"an unexpected line {line!r}")
+            continue  # a login banner before the facts: not a fact
+        started = True
         key, _, value = line[len(prefix) :].partition(" ")
+        if _has_control(value):
+            raise _unparseable(f"a control character in {line!r}")
         if key == "begin" and value in ("posix", "nfs4", "darwin"):
             block_kind, block_lines = value, []
         elif key == "dir":
@@ -334,23 +360,53 @@ def _own_group(gid: int, account: Account) -> bool:
 def _owning_group_trusted(directory: Directory, account: Account) -> bool:
     """Write held by ``directory``'s own group harms nobody.
 
-    True for the account's private group, and on a directory root owns for a
-    group the account is not in: root delegated that directory to it.
+    True for the account's private group; and on a directory root owns
+    (uid 0) for a group other than gid 0 that the account is not in: root
+    delegated that directory to it.
     """
     return _own_group(directory.gid, account) or (
-        directory.uid == 0 and directory.gid not in account.groups
+        directory.uid == 0
+        and directory.gid != 0
+        and directory.gid not in account.groups
     )
 
 
-def _named_member(who: str, account: Account) -> bool:
-    """Whether the NFSv4 group principal ``who`` may include this account.
+#: Principals that hold every account, or every machine, whether or not
+#: ``id -Gn`` lists them; write by one is never trusted.
+BROAD_PRINCIPALS = frozenset(
+    {
+        "authenticated users",
+        "domain users",
+        "everyone",
+        "users",
+        "domain computers",
+        "interactive",
+        "network",
+        "anonymous logon",
+    }
+)
+
+
+def _broad_or_unresolved(name: str) -> bool:
+    """A named group that cannot be judged by membership: refused.
+
+    ``name`` is the principal before ``@``, lowercased. Empty, a well-known
+    group, a bare number (unmapped id) or a SID (``s-1-...``).
+    """
+    return (
+        not name
+        or name in BROAD_PRINCIPALS
+        or name.isdigit()
+        or re.fullmatch(r"s-1(-\d+)+", name) is not None
+    )
+
+
+def _named_member(name: str, account: Account) -> bool:
+    """Whether the account may be in the group named ``name`` (lowercased).
 
     Matched on the whole ``id -Gn`` string, so a name with a space matches
     rather than being missed: when unsure, a member, which is refused.
     """
-    name = who.split("@", 1)[0].lower()
-    if name.isdigit():
-        return int(name) in account.groups
     return f" {name} " in f" {account.group_names} "
 
 
@@ -375,27 +431,94 @@ def _nfs4_writers(
         if ace.kind != "A" or "i" in ace.flags or not NFS4_WRITE & set(ace.perms):
             continue
         text = f"{ace.kind}:{ace.flags}:{ace.who}:{ace.perms}"
+        name = ace.who.split("@", 1)[0].lower()
         if ace.who == "OWNER@":
             continue
         if ace.who == "GROUP@":
             if not _owning_group_trusted(directory, account):
                 found.append(_Writer(f"ACE {text} (group {directory.gid})", True))
+        elif ace.who.endswith("@"):
+            # EVERYONE@ and every other special principal, whatever its flags.
+            found.append(_Writer(f"ACE {text}", False))
         elif "g" in ace.flags:
-            name = ace.who.split("@", 1)[0].lower()
             if name == account.name.lower() and account.private_group:
                 continue
-            if _named_member(ace.who, account):
+            if _broad_or_unresolved(name):
+                found.append(_Writer(f"ACE {text}, a group that holds anyone", False))
+            elif _named_member(name, account):
                 found.append(_Writer(f"ACE {text}, a group you are in", True))
-        elif ace.who.endswith("@") or ace.who.split("@", 1)[0].lower() not in me:
-            # EVERYONE@ and the other special principals, or another user.
+        elif name not in me:
             found.append(_Writer(f"ACE {text}", False))
     return found
+
+
+@dataclass(frozen=True)
+class _DarwinEntry:
+    who: str
+    allow: bool
+    perms: frozenset
+    text: str
+
+
+#: macOS ACL rights that let a principal add, remove or rename an entry, or
+#: give itself that right.
+DARWIN_WRITE = frozenset(
+    {
+        "write",
+        "append",
+        "add_file",
+        "add_subdirectory",
+        "delete",
+        "delete_child",
+        "writesecurity",
+        "chown",
+    }
+)
+
+_DARWIN_ENTRY = re.compile(r"^\s*\d+: (\S.*?) (allow|deny) ([a-z_]+(?:,[a-z_]+)*)$")
+
+
+def _darwin_entries(text: str) -> List[_DarwinEntry]:
+    """The entries of macOS ``ls -lde`` output (after its ``ls`` line)."""
+    entries = []
+    for line in text.split("\n"):
+        if not line.strip() or _MODE.match(line.split(" ", 1)[0]):
+            continue
+        match = _DARWIN_ENTRY.match(line)
+        if not match:
+            raise _unparseable(f"the ACL entry {line.strip()!r}")
+        who, kind, perms = match.groups()
+        entries.append(
+            _DarwinEntry(
+                who, kind == "allow", frozenset(perms.split(",")), line.strip()
+            )
+        )
+    return entries
+
+
+def _darwin_trusted(who: str, account: Account) -> bool:
+    return who in (f"user:{account.name}", "user:root")
+
+
+def _posix_acl_read(directory: Directory) -> Optional[List[_PosixEntry]]:
+    """The POSIX ACL of a ``+`` directory, or None when it is not readable.
+
+    Never on NFS: there ``getfacl`` shows a POSIX view synthesized from the
+    NFSv4 ACL, which is not what is enforced. Output with no named or mask
+    entry is no ACL at all (the ``+`` came from something else): unread.
+    """
+    if directory.nfs:
+        return None
+    entries = _posix_entries(directory.posix_acl)
+    if entries is None or not any(e.qualifier or e.tag == "mask" for e in entries):
+        return None
+    return entries
 
 
 def _mode_writers(
     directory: Directory, is_work_dir: bool, account: Account
 ) -> Tuple[List[_Writer], bool]:
-    """Writers by the mode bits and any POSIX ACL; and whether the ACL went unread."""
+    """Writers by the mode bits and any POSIX or macOS ACL; and whether the ACL went unread."""
     mode = directory.mode
     if not is_work_dir and mode[9] in "tT":
         # Sticky (/tmp): an entry can be removed only by its owner.
@@ -405,9 +528,24 @@ def _mode_writers(
         found.append(_Writer("other users", False, by_mode=True))
     if mode[5] == "w" and not _owning_group_trusted(directory, account):
         found.append(_Writer(f"group {directory.gid}", True, by_mode=True))
+    if directory.acl_marker in ("+", "@") and directory.darwin_acl is not None:
+        for darwin in _darwin_entries(directory.darwin_acl):
+            if (
+                darwin.allow
+                and darwin.perms & DARWIN_WRITE
+                and not _darwin_trusted(darwin.who, account)
+            ):
+                found.append(
+                    _Writer(
+                        f"ACL entry {darwin.text}",
+                        darwin.who.startswith("group:")
+                        and darwin.who[len("group:") :] != "everyone",
+                    )
+                )
+        return found, False
     if directory.acl_marker != "+":
         return found, False
-    entries = _posix_entries(directory.posix_acl)
+    entries = _posix_acl_read(directory)
     if entries is None:
         return found, True
     for entry in entries:
@@ -443,22 +581,22 @@ def _bars_traversal(
         return True
     if directory.mode[6] in "xs" or directory.mode[9] in "xt":
         return False
-    if directory.acl_marker in ("+", "@") and directory.darwin_acl is not None:
-        # macOS: " 0: user:alice allow list,search" -- any allow refuses.
+    if directory.acl_marker not in ("+", "@"):
+        return True
+    if directory.darwin_acl is not None:
         return not any(
-            re.match(r"^\s*\d+: ", line) and " allow " in line
-            for line in directory.darwin_acl.splitlines()
+            d.allow and not _darwin_trusted(d.who, account)
+            for d in _darwin_entries(directory.darwin_acl)
         )
-    if directory.acl_marker in ("+", "@"):
-        entries = _posix_entries(directory.posix_acl)
-        if entries is None:
-            return False  # an ACL that was not read may grant search
-        for entry in entries:
-            if entry.tag in ("mask", "other") or "x" not in entry.perms:
-                continue
-            if entry.tag == "user" and entry.qualifier in ("", str(directory.uid)):
-                continue
-            return False
+    entries = _posix_acl_read(directory)
+    if entries is None:
+        return False  # an ACL that was not read may grant search
+    for entry in entries:
+        if entry.tag in ("mask", "other") or "x" not in entry.perms:
+            continue
+        if entry.tag == "user" and entry.qualifier in ("", str(directory.uid)):
+            continue
+        return False
     return True
 
 
@@ -472,22 +610,29 @@ def judge(facts: WorkRootFacts) -> List[str]:
       account's or root's.
     * No one untrusted can write it. Group write is trusted when the group
       is the account's private group (its primary group, named as the
-      account, with no member listed by ``getent``), or, on a directory root
-      owns, when the account is not in the group (root delegated it). Other
-      write is trusted only on an ancestor with the sticky bit, which is
-      then not judged by its ACL.
-    * A POSIX ACL (``+``) is read with ``getfacl`` and judged the same way:
-      a named user other than this account or root refuses, a named group
-      unless it is the private group.
-    * On NFS, a readable NFSv4 ACL decides instead of the mode bits. An
-      Allow ACE (not inherit-only) granting any of :data:`NFS4_WRITE`
-      refuses unless it is OWNER@, GROUP@ judged as the owning group above,
-      a named group (``g``) the account is not in, or this account or root
-      named. EVERYONE@ always refuses.
+      account, with no member listed by ``getent``), or, on a directory
+      whose owner is uid 0, when the group is not gid 0 and the account is
+      not in it (root delegated it). Other write is trusted only on an
+      ancestor with the sticky bit, which is then not judged by its ACL.
+    * A POSIX ACL (``+``, not on NFS) is read with ``getfacl`` and judged
+      the same way: a named user other than this account or root refuses,
+      a named group unless it is the private group. Output with no named
+      or mask entry counts as unread.
+    * A macOS ACL (``+`` or ``@``, read with ``ls -le``): an allow entry
+      granting any of :data:`DARWIN_WRITE` refuses unless it names this
+      account or root.
+    * On NFS, the NFSv4 ACL decides instead of the mode bits; ``getfacl``
+      is never used there. An Allow ACE (not inherit-only) granting any of
+      :data:`NFS4_WRITE` refuses unless it is OWNER@, GROUP@ judged as the
+      owning group above, a named group (``g``) the account is not in and
+      that is not in :data:`BROAD_PRINCIPALS`, unmapped or a SID, or this
+      account or root named. EVERYONE@ and every other ``...@`` principal
+      always refuse.
     * Traversal barrier: below an ancestor that only its owner can search
-      (mode and ACL), group write on the ancestors in between harms no one
-      and is not refused. Other write still is, and the work directory is
-      judged whatever is above it: what is in it is run.
+      (mode and a read ACL), group write on the ancestors in between harms
+      no one and is not refused. Other write still is, and the work
+      directory is judged whatever is above it: what is in it is run. A
+      directory whose ACL went unread is never a barrier.
     """
     account = facts.account
     unread: List[str] = []
