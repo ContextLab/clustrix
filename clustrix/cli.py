@@ -236,6 +236,16 @@ def _when(stamp) -> str:
     return datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _one_line(text: str) -> str:
+    """``text`` escaped for one line of a terminal listing.
+
+    :func:`terminal_safe` keeps newlines and tabs, which multi-line output
+    needs; here a newline in a field would print a line of its own that
+    reads as another job's, so they are escaped too.
+    """
+    return terminal_safe(text).replace("\n", "\\n").replace("\t", "\\t")
+
+
 def _job_line(entry: dict) -> str:
     """One recorded job: key, backend, job id, recorded and live state."""
     target = entry.get("target") or {}
@@ -258,7 +268,7 @@ def _job_line(entry: dict) -> str:
     # Job ids, live states and notes come from records on disk and from the
     # backend (scheduler output, exception text); an escape sequence in one
     # would be acted on by the terminal.
-    return terminal_safe(line)
+    return _one_line(line)
 
 
 @cli.command()
@@ -371,7 +381,7 @@ def cancel(key):
         click.echo(str(error), err=True)
         raise SystemExit(1)
     for entry in done:
-        click.echo(f"{_job_line(entry)}  {terminal_safe(entry['outcome'])}")
+        click.echo(f"{_job_line(entry)}  {_one_line(entry['outcome'])}")
     if any(entry["outcome"] != "cancelled" for entry in done):
         raise SystemExit(1)
 

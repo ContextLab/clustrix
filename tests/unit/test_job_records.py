@@ -460,12 +460,16 @@ def test_a_job_line_escapes_what_the_backend_and_the_record_supplied():
             "job_id": "4242\x1b[2J",
             "state": "submitted",
             "live": "RUNNING\x1b[31m",
-            "note": "SSHException: \x1b[1Ahidden\rline",
+            "note": "SSHException: \x1b[1Ahidden\rline\nbbbbbbbbbbbb  slurm@x  job 1\tz",
         }
     )
 
     print(line)
     assert "\x1b" not in line and "\x07" not in line and "\r" not in line
+    assert (
+        "\n" not in line and "\t" not in line
+    ), "a field could print a line of its own"
+    assert "\\nbbbbbbbbbbbb" in line and "\\tz" in line
     assert "\\x1b[2J" in line and "\\x1b[1Ahidden" in line and "\\r" in line
 
 
