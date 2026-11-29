@@ -317,7 +317,8 @@ class ConnectionManager:
         # VPN, a login node that hung, a NAT that forgot the connection --
         # held the read forever: every job status poll goes through here, so
         # job_wait_timeout never fired and the call never returned.
-        stdin, stdout, stderr = self.ssh_client.exec_command(
+        # bandit B601: the remote-command entry point; callers shlex.quote values.
+        stdin, stdout, stderr = self.ssh_client.exec_command(  # nosec B601
             command, timeout=REMOTE_COMMAND_TIMEOUT
         )
         try:

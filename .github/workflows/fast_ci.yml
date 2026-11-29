@@ -71,6 +71,9 @@ jobs:
         run: mypy clustrix/ --ignore-missing-imports
       
       - name: Run quick unit tests
+        env:
+          # See tests.yml: the derandomized property-test profile.
+          HYPOTHESIS_PROFILE: ci
         run: |
           pytest tests/unit/ -v \
             -m "not real_world and not slow" \
@@ -208,6 +211,32 @@ jobs:
       
       - name: Check for secrets
         run: python scripts/check_for_secrets.py
+
+      # bandit and pip-audit (#126). Both fail this job on any finding, so a
+      # new one blocks the merge through `CI Status`. The exceptions are
+      # in the code, not here: each false positive carries `# nosec <id>`
+      # with its reason on the line above, and pyproject.toml's
+      # [tool.bandit] skips only the two import-level checks (see there).
+      - name: Set up Python for the scanners
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the package and its scanners
+        run: |
+          python -m pip install --upgrade pip setuptools
+          pip install -e ".[dev,test,widget]"
+
+      - name: bandit
+        run: bandit -c pyproject.toml -r clustrix
+
+      # Audits what `pip install -e ".[dev,test,widget]"` installed: every
+      # runtime and development dependency at the version a contributor
+      # gets today. --skip-editable leaves out clustrix itself, which is this
+      # checkout, not a published release. (Not --strict: it counts that
+      # deliberate skip as a failure.)
+      - name: pip-audit
+        run: pip-audit --skip-editable --progress-spinner off
 
   status-check:
     name: CI Status

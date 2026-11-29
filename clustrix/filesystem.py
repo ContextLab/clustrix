@@ -544,7 +544,8 @@ class ClusterFilesystem:
         the caller read as "there is nothing there".
         """
         ssh_client = self._get_ssh_client()
-        stdin, stdout, stderr = ssh_client.exec_command(cmd)
+        # bandit B601: callers shlex.quote every value (test_filesystem_injection).
+        stdin, stdout, stderr = ssh_client.exec_command(cmd)  # nosec B601
         output = stdout.read().decode()
         exit_status = stdout.channel.recv_exit_status()
         if exit_status != 0:

@@ -769,7 +769,8 @@ class HFJobsManager:
                 verified = raw
 
         if verified is not None:
-            return dill.loads(verified)
+            # bandit B301: bytes whose HMAC verified just above.
+            return dill.loads(verified)  # nosec B301
         if too_large is not None:
             raise too_large
 

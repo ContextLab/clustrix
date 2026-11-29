@@ -87,12 +87,12 @@ class TestDetectExistingSSHKey:
 
 
 class TestGenerateSSHKey:
-    def test_an_rsa_key_with_a_comment_and_a_passphrase(self, tmp_path):
+    def test_an_rsa_key_with_a_comment_and_no_passphrase(self, tmp_path):
         """The options ``generate_ssh_key_pair`` never passes."""
         key_path = str(tmp_path / "keys" / "id_rsa_test")
 
         private, public = generate_ssh_key(
-            key_path, key_type="rsa", passphrase="correct horse", comment="me@laptop"
+            key_path, key_type="rsa", comment="me@laptop"
         )
 
         assert (private, public) == (key_path, f"{key_path}.pub")
@@ -101,18 +101,27 @@ class TestGenerateSSHKey:
         assert stat.S_IMODE(os.stat(tmp_path / "keys").st_mode) == 0o700
         kind, _, comment = Path(public).read_text().split()
         assert (kind, comment) == ("ssh-rsa", "me@laptop")
-        # The passphrase is real: the wrong one cannot unlock the key, and
-        # the right one can.
-        wrong = subprocess.run(
-            ["ssh-keygen", "-y", "-P", "wrong", "-f", private], capture_output=True
-        )
-        right = subprocess.run(
-            ["ssh-keygen", "-y", "-P", "correct horse", "-f", private],
+        # No passphrase: an empty one unlocks the key and gives back its
+        # public half.
+        unlocked = subprocess.run(
+            ["ssh-keygen", "-y", "-P", "", "-f", private],
             capture_output=True,
             text=True,
         )
-        assert wrong.returncode != 0
-        assert right.stdout.split()[:2] == Path(public).read_text().split()[:2]
+        assert unlocked.returncode == 0, unlocked.stderr
+        assert unlocked.stdout.split()[:2] == Path(public).read_text().split()[:2]
+
+    def test_a_passphrase_cannot_be_given(self, tmp_path):
+        """F5 (docs/security/red_team_2026-11.md): a passphrase went to
+        ssh-keygen as ``-N <passphrase>``, readable by any local user in the
+        process list. No caller set one, so the parameter is gone: passing it
+        is an error, not silently ignored, and no key is written."""
+        key_path = tmp_path / "id_ed25519"
+
+        with pytest.raises(TypeError, match="passphrase"):
+            generate_ssh_key(str(key_path), passphrase="correct horse")
+
+        assert not key_path.exists()
 
     def test_without_ssh_keygen_on_the_path_it_says_what_to_install(
         self, tmp_path, monkeypatch

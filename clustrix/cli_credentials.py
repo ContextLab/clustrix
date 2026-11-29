@@ -213,7 +213,8 @@ def _validate_ssh_credentials_real(credentials: Dict[str, str]) -> bool:
             return False
 
         # Test with a simple command
-        stdin, stdout, stderr = ssh.exec_command('echo "connection_test"')
+        # bandit B601: a constant command.
+        stdin, stdout, stderr = ssh.exec_command('echo "connection_test"')  # nosec B601
         output = stdout.read().decode().strip()
 
         ssh.close()
@@ -485,7 +486,8 @@ def edit_credentials_command():
         if not command:
             continue
         try:
-            subprocess.run([*command, str(manager.env_file)])
+            # bandit B603: argv list, no shell; the user's own $EDITOR on their own .env.
+            subprocess.run([*command, str(manager.env_file)])  # nosec B603
             return
         except FileNotFoundError:
             continue

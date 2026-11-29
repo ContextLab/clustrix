@@ -4,6 +4,7 @@ This module handles status checking and error retrieval for SLURM jobs and
 for jobs run directly over SSH.
 """
 
+import re
 import shlex
 import signal
 import time
@@ -40,6 +41,18 @@ ERROR_LOG_TAIL_LINES = 8
 #: The longest quoted log line. A progress bar is one line of any length.
 ERROR_LOG_LINE_WIDTH = 300
 
+#: A path in bash's kill report longer than this is shortened.
+_LONG_PATH = 60
+
+_ABSOLUTE_PATH = re.compile(r"/[^\s:]+")
+
+
+def _shortened_path(match: "re.Match[str]") -> str:
+    path = match.group(0)
+    if len(path) <= _LONG_PATH:
+        return path
+    return ".../" + path.rstrip("/").rsplit("/", 1)[-1]
+
 
 def condense_error_log(text: str) -> List[str]:
     """The lines of a job's error log worth showing: its end, minus the echo.
@@ -51,10 +64,19 @@ def condense_error_log(text: str) -> List[str]:
     It says nothing the first line of it does not, so each one is folded
     into that line; what the job itself wrote is left alone.
 
-    Returns at most :data:`ERROR_LOG_TAIL_LINES` lines, the last ones.
+    Returns at most :data:`ERROR_LOG_TAIL_LINES` lines, the last ones. A line
+    longer than :data:`ERROR_LOG_LINE_WIDTH` is cut. A folded line is bash's
+    report, ``<job script>: line N: <pid> Killed: 9   <python> -c "``, and
+    its two paths are the job's own, which the message names anyway: each
+    one longer than :data:`_LONG_PATH` is shortened to ``.../<last part>``,
+    and only then is the line cut, before the note that the program was
+    folded, never through it. (A deep job directory used to cut away the
+    ``Killed`` and half the note, leaving ``-c "<the job program, 62 lin
+    ...``.)
     """
     lines = text.rstrip().splitlines()
-    kept: List[str] = []
+    # (log text, which may be cut; clustrix's note on it, which is not)
+    kept: List[tuple] = []
     index = 0
     while index < len(lines):
         line = lines[index]
@@ -64,21 +86,22 @@ def condense_error_log(text: str) -> List[str]:
             except ValueError:
                 end = -1
             if end > 0:
+                command = _ABSOLUTE_PATH.sub(
+                    _shortened_path, line.rstrip()[: -len('-c "')]
+                )
                 kept.append(
-                    f'{line.rstrip()}<the job program, {end - index - 1} lines>"'
+                    (command, f'-c "<the job program, {end - index - 1} lines>"')
                 )
                 index = end + 1
                 continue
-        kept.append(line)
+        kept.append((line, ""))
         index += 1
-    return [
-        (
-            line
-            if len(line) <= ERROR_LOG_LINE_WIDTH
-            else line[:ERROR_LOG_LINE_WIDTH] + " ..."
-        )
-        for line in kept[-ERROR_LOG_TAIL_LINES:]
-    ]
+    condensed = []
+    for line, note in kept[-ERROR_LOG_TAIL_LINES:]:
+        if len(line) > ERROR_LOG_LINE_WIDTH:
+            line = line[:ERROR_LOG_LINE_WIDTH] + " ..." + (" " if note else "")
+        condensed.append(line + note)
+    return condensed
 
 
 class JobFailedError(RuntimeError):
