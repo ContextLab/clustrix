@@ -152,6 +152,8 @@ from .config import (
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
     TRUSTED_CONFIG_SOURCES,
     ClusterConfig,
+    describe_config_source,
+    get_config_dir,
     get_config_source,
     normalize_hostname,
     source_that_named_hostname,
@@ -521,8 +523,10 @@ def stored_credential_is_for_config(
             f"clustrix configuration directory, so a profile a repository "
             f"shipped sits there looking exactly like one you made. Nothing "
             f"has been deleted and every other way of connecting still "
-            f"works. Two things clear it: set "
-            f"SSH_HOST={host!r} in the credential file, which "
+            f"works. Two things clear it: put "
+            f"SSH_HOST={host!r} beside the secret (SSH_PASSWORD or "
+            f"SSH_PRIVATE_KEY_PATH) in the credential file "
+            f"{get_config_dir() / '.env'}, which "
             f"is you naming the host that may receive the secret, or -- "
             f"after checking that every profile in the store is one you "
             f"recognise -- run clustrix.adopt_profile_store() once and start "
@@ -530,24 +534,33 @@ def stored_credential_is_for_config(
             f"not needed again"
         )
 
-    origin = (
-        f"came from {provenance}"
-        if provenance
-        else "arrived with no configuration recording who chose it"
-    )
     return (
-        f"the stored credential names no host, and cluster_host="
-        f"{host!r} {origin} -- "
-        f"a file chosen by where the process runs or by an inherited "
-        f"environment variable, not by you. That is settled for the life of "
-        f"this process: passing "
-        f"the same hostname to configure(cluster_host=...) or "
-        f"load_config(path) does not clear it, because a value handed back "
-        f"through a function call is not evidence that anyone chose it. "
-        f"Either set SSH_HOST={host!r} in the credential file, "
-        f"which is you naming the host that may receive the secret, or move "
-        f"the host into the clustrix configuration directory (config.yml), "
-        f"remove the file it came from, and start a new process"
+        f"the stored credential names no host, and cluster_host={host!r} came "
+        f"from {describe_config_source(provenance)}. Three things work: "
+        f"{_remedies_for_an_untrusted_host(str(host))}"
+    )
+
+
+def _remedies_for_an_untrusted_host(host: str, secret: str = "") -> str:
+    """The remedies that work for a refused host, each one measured.
+
+    ``secret`` is the credential-file line for the secret being refused,
+    e.g. ``SSH_PRIVATE_KEY_PATH='~/.ssh/id_ed25519'``. ``SSH_HOST`` vouches
+    only for a secret in the same file -- an exported ``SSH_PASSWORD`` or a
+    ``config.key_file`` is not covered by it -- so the remedy names both
+    lines rather than ``SSH_HOST`` alone, which did not work.
+    """
+    beside = secret or "the secret itself (SSH_PASSWORD or SSH_PRIVATE_KEY_PATH)"
+    return (
+        f"(1) put SSH_HOST={host!r} and {beside} together in the credential "
+        f"file {get_config_dir() / '.env'}, which is you naming the host "
+        f"that may receive the secret; (2) name the host in "
+        f"clustrix.configure(cluster_host=...) as the first clustrix call of "
+        f"a new process, before anything reads the configuration (naming it "
+        f"later, in configure() or load_config(path), does not clear it); or "
+        f"(3) move the settings into "
+        f"~/.clustrix/config.yml, remove the file the host came from (or "
+        f"unset $CLUSTRIX_CONFIG_DIR), and start a new process"
     )
 
 
@@ -969,11 +982,20 @@ def _release_config_field(
     refusal = stored_credential_is_for_config(config, {}, hostname=target.hostname)
     if refusal:
         field = "key_file" if config.key_file else "password"
+        provenance = derived_provenance(config, target.hostname)
+        secret = (
+            f"SSH_PRIVATE_KEY_PATH={config.key_file!r}"
+            if config.key_file
+            else "SSH_PASSWORD"
+        )
         return CredentialRelease(
             target=target,
             refusal=(
-                f"config.{field} was not offered: {refusal}. The field names "
-                f"no host, so it is only used for a cluster_host you chose."
+                f"config.{field} was not offered to {target.hostname!r}: "
+                f"that cluster_host came from "
+                f"{describe_config_source(provenance)}, and the field names "
+                f"no host. Three things work: "
+                f"{_remedies_for_an_untrusted_host(target.hostname, secret)}"
             ),
         )
 
@@ -1153,10 +1175,23 @@ def release_credential(
     # ``~/.ssh/id_rsa``; see ``CredentialRelease.local_identities``.
     local_identities = hostless_secret_refusal(target, config) is None
 
+    # A refusal from one branch does not end the search: each branch applies
+    # its own host and provenance check, so trying the next one can only
+    # offer what that branch's check allows. Stopping at the first refusal
+    # made the remedy the refusals name -- ``SSH_HOST`` beside the secret in
+    # the credential file -- unreachable whenever ``config.key_file`` was set
+    # and refused first. The first refusal is still the answer when nothing
+    # is released, so the message names the branch the caller asked first.
+    refused: Optional[CredentialRelease] = None
     for source in sources:
         released = branches[source]()
-        if released is not None:
+        if released is None:
+            continue
+        if released.refusal is None:
             return replace(released, local_identities=local_identities)
+        refused = refused or released
+    if refused is not None:
+        return replace(refused, local_identities=local_identities)
 
     return CredentialRelease(
         target=target,

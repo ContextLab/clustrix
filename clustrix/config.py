@@ -27,6 +27,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Set,
     Tuple,
     Union,
     get_args,
@@ -1687,6 +1688,49 @@ UNTRUSTED_CONFIG_SOURCES = frozenset(
 #: above, so it cannot become trusted by being forgotten.
 CONFIG_SOURCES = TRUSTED_CONFIG_SOURCES | UNTRUSTED_CONFIG_SOURCES
 
+#: How each untrusted source is named to the user, in the messages that say
+#: why something was refused. One wording per source, because one sentence
+#: for all of them ("chosen by where the process runs or by an inherited
+#: environment variable") was false for a URL the user typed.
+UNTRUSTED_SOURCE_DESCRIPTIONS = {
+    CONFIG_SOURCE_WORKING_DIRECTORY: (
+        "a clustrix.yml found in the current working directory, which is "
+        "there because of where the process runs, not because you named it"
+    ),
+    CONFIG_SOURCE_REDIRECTED_CONFIG_DIR: (
+        "a file in the directory $CLUSTRIX_CONFIG_DIR names, which an "
+        "inherited environment variable chose, not you"
+    ),
+    CONFIG_SOURCE_UNRECORDED_PROVENANCE: (
+        "a profile store that never recorded where its profiles came from"
+    ),
+    CONFIG_SOURCE_URL: (
+        "a configuration fetched from a URL, whose content the server can "
+        "change between one run and the next (pin it with sha256= to make it "
+        "yours)"
+    ),
+}
+
+
+def warn_about_configuration(message: str) -> None:
+    """A ``UserWarning`` about where configuration came from, without a source line.
+
+    ``warnings.warn`` prints the line of clustrix source that raised it --
+    ``_load_default_config()`` -- under the message, on every CLI call. That
+    line tells the reader nothing about their configuration, so these are
+    raised with ``warn_explicit`` and line 0, which prints the message alone.
+    Still a ``UserWarning``: filters and ``pytest.warns`` see it as before.
+    """
+    warnings.warn_explicit(message, UserWarning, filename="clustrix", lineno=0)
+
+
+def describe_config_source(source: Optional[str]) -> str:
+    """``source`` as a phrase for a message: what it is and why it is not trusted."""
+    if not source:
+        return "no configuration recording who chose it"
+    description = UNTRUSTED_SOURCE_DESCRIPTIONS.get(source)
+    return f"{source} ({description})" if description else source
+
 
 #: Top-level key in a saved configuration file recording the source the
 #: configuration carried when it was written -- per configuration name in
@@ -1885,6 +1929,44 @@ def normalize_hostname(hostname: object) -> str:
 #: permanently denying the documented workflow is how a security control gets
 #: ripped out; a suspended generator reproduces it with no threads at all.
 _HOSTS_NAMED_BY_UNTRUSTED_SOURCES: Dict[str, str] = {}
+
+#: Hostnames the user's own Python named in :func:`configure` *before* any
+#: untrusted source had named them in this process, and while no untrusted
+#: read was in flight. An untrusted file that names one of these later does
+#: not taint it.
+#:
+#: This is the one case the laundering argument above does not cover. A
+#: value can only be "handed back" through ``configure`` after something
+#: produced it; when no untrusted source has named the host yet, nothing in
+#: this process can have produced it but the caller's own code. Every
+#: laundering route -- the widget's Apply, ``configure(**asdict(cfg))``,
+#: ``replace`` -- reads the configuration first, and reading it is what runs
+#: the search that records the file's host, so all of them arrive here with
+#: the host already in :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES` and are
+#: refused as before. What this admits is the documented script shape under
+#: ``CLUSTRIX_CONFIG_DIR``: ``configure(cluster_host=..., key_file=...)`` as
+#: the first clustrix call, which was refused whenever the redirected
+#: ``config.yml`` happened to name the same host.
+#:
+#: Append-only for the same reason as the record it qualifies.
+_HOSTS_NAMED_IN_PYTHON_FIRST: Set[str] = set()
+
+
+def _record_a_host_named_in_python_first(hostname: object) -> None:
+    """Remember ``hostname`` as the caller's, if no untrusted source has named it.
+
+    Called by :func:`configure` before it runs the search of the standard
+    locations, under ``_DEFAULT_CONFIG_LOCK``. An untrusted read in flight
+    anywhere in the process fails closed: its host may not be recorded yet,
+    and the caller's value could have come from it.
+    """
+    host = normalize_hostname(hostname)
+    if not host or host in _HOSTS_NAMED_BY_UNTRUSTED_SOURCES:
+        return
+    with _UNTRUSTED_LOADS_LOCK:
+        if _UNTRUSTED_LOADS_IN_FLIGHT:
+            return
+        _HOSTS_NAMED_IN_PYTHON_FIRST.add(host)
 
 
 #: The source ``ClusterConfig.__post_init__`` stamps while a loader is
@@ -2211,14 +2293,14 @@ def _drop_settings_an_untrusted_source_named(
                 named.append(name)
                 setattr(config, name, unset)
         if named:
-            warnings.warn(
+            # Not ``get_config_dir()``: under ``$CLUSTRIX_CONFIG_DIR`` that is
+            # the very file whose settings were just ignored.
+            warn_about_configuration(
                 f"Ignoring {', '.join(named)} from the {source} configuration: "
                 f"{why}, and only a configuration you chose may set them. Set "
                 f"them with clustrix.configure(...), in "
-                f"{get_config_dir() / 'config.yml'}, or in a file you load "
-                f"with clustrix.load_config(path).",
-                UserWarning,
-                stacklevel=3,
+                f"{default_config_dir() / 'config.yml'}, or in a file you load "
+                f"with clustrix.load_config(path)."
             )
 
 
@@ -2246,7 +2328,7 @@ def record_discovered_hostname(hostname: object, source: str) -> None:
     if source not in UNTRUSTED_CONFIG_SOURCES:
         return
     host = normalize_hostname(hostname)
-    if host:
+    if host and host not in _HOSTS_NAMED_IN_PYTHON_FIRST:
         _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.setdefault(host, source)
 
 
@@ -2377,6 +2459,10 @@ def configure(**kwargs) -> None:
     global _config  # noqa: F824
 
     with _DEFAULT_CONFIG_LOCK:
+        # Before the search, so that a host this call names is recorded as
+        # the caller's only if nothing untrusted had named it yet. See
+        # _HOSTS_NAMED_IN_PYTHON_FIRST.
+        _record_a_host_named_in_python_first(kwargs.get("cluster_host"))
         # The file is the layer underneath these keywords (defaults -> file
         # -> runtime), so it has to be in place before they are applied on
         # top -- otherwise a later get_config() would run the search and
@@ -3259,6 +3345,31 @@ def _default_config_candidates() -> List[Tuple[Path, str]]:
     return candidates
 
 
+def _report_files_not_read(adopted: Path, later: List[Tuple[Path, str]]) -> None:
+    """Say which configuration files exist but were not read because ``adopted`` was.
+
+    The search adopts one file and stops; settings are not combined. A lab's
+    committed ``./clustrix.yml`` beside a personal ``~/.clustrix/config.yml``
+    was ignored without a word, which reads as the lab file's settings being
+    silently lost.
+    """
+    for path, _source in later:
+        try:
+            exists = path.exists()
+        except OSError:
+            continue
+        if exists:
+            logger.warning(
+                "Not reading %s: clustrix uses only the first configuration "
+                "file it finds, and %s came first. Copy the settings you need "
+                "into %s, or load the other file with "
+                "clustrix.load_config(path).",
+                path,
+                adopted,
+                adopted,
+            )
+
+
 def _read_config_bundle(path: Path) -> Optional[Tuple[int, List[str]]]:
     """The profile count and names if ``path`` is a widget profile bundle.
 
@@ -3335,7 +3446,8 @@ def _load_default_config() -> None:
     (:func:`config_source_is_trusted`) before handing a stored password to
     the ``cluster_host`` a file named.
     """
-    for path, source in _default_config_candidates():
+    candidates = _default_config_candidates()
+    for index, (path, source) in enumerate(candidates):
         try:
             found = path.exists()
         except OSError as exc:
@@ -3380,9 +3492,10 @@ def _load_default_config() -> None:
                 f"the file, move it aside, or load a different one with "
                 f"clustrix.config.load_config(path)."
             ) from exc
-        logger.debug("Loaded clustrix configuration from %s", path)
+        logger.info("Loaded clustrix configuration from %s (%s)", path, effective)
+        _report_files_not_read(path, candidates[index + 1 :])
         if effective != source:
-            warnings.warn(
+            warn_about_configuration(
                 f"clustrix is treating the configuration file {path} as "
                 f"{effective} rather than {source}, because the file "
                 f"records having been copied there from somewhere nobody "
@@ -3391,41 +3504,26 @@ def _load_default_config() -> None:
                 f"yours, remove the "
                 f"'{CONFIG_SOURCES_KEY}' line from {path} -- a file you "
                 f"wrote records nothing, and a file that records nothing "
-                f"is yours -- and start a new process.",
-                stacklevel=2,
+                f"is yours -- and start a new process."
             )
         elif source == CONFIG_SOURCE_WORKING_DIRECTORY:
-            warnings.warn(
-                f"clustrix adopted the configuration file {path} because "
-                f"it is in the current working directory, not because "
-                f"anyone asked for it. Stored credentials are NOT offered "
-                f"to a cluster_host chosen this way, and that is settled "
-                f"for the life of this process: naming the same host "
-                f"again later does not undo it, because a value handed "
-                f"back through a function call is not evidence that "
-                f"anyone chose it. If this file is yours, either set "
-                f"SSH_HOST in the credential file "
-                f"({get_config_dir() / '.env'}) to the host that may "
-                f"receive the secret, or move these settings into the "
-                f"clustrix configuration directory (config.yml), remove "
-                f"{path}, and start a new process.",
-                stacklevel=2,
+            warn_about_configuration(
+                f"Using {path} because it is in the current working "
+                f"directory, so no stored credential, key_file or password "
+                f"is offered to the cluster_host it names unless SSH_HOST "
+                f"names that host beside the secret in "
+                f"{get_config_dir() / '.env'} (configuration docs, 'Where "
+                f"settings come from')."
             )
         elif source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR:
-            warnings.warn(
-                f"clustrix adopted the configuration file {path} because "
-                f"${CONFIG_DIR_ENV_VAR} points at {get_config_dir()}, not "
-                f"because it is in your ~/.clustrix. An environment "
-                f"variable is inherited from whatever started this "
-                f"process, so stored credentials are NOT offered to a "
-                f"cluster_host chosen this way, and that is settled for "
-                f"the life of this process: naming the same host again "
-                f"later does not undo it. If this file is yours, either "
-                f"set SSH_HOST in the credential file to the host that "
-                f"may receive the secret, or move these settings into "
-                f"~/.clustrix/config.yml, unset ${CONFIG_DIR_ENV_VAR}, "
-                f"and start a new process.",
-                stacklevel=2,
+            warn_about_configuration(
+                f"Using {path} because ${CONFIG_DIR_ENV_VAR} points there, "
+                f"so no stored credential, key_file or password is offered "
+                f"to the cluster_host it names unless your script named that "
+                f"host first in clustrix.configure(cluster_host=...) or "
+                f"SSH_HOST names it beside the secret in "
+                f"{get_config_dir() / '.env'} (configuration docs, 'Where "
+                f"settings come from')."
             )
         return
 

@@ -155,6 +155,7 @@ def reset_config():
     # already undoes process state reaches in and clears it. There is no
     # production caller of this and there must not be one.
     config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES.clear()
+    config_module._HOSTS_NAMED_IN_PYTHON_FIRST.clear()
 
     # Lazily-created module singletons cache the config directory at the moment
     # they are first constructed. With a per-test config directory, one built
