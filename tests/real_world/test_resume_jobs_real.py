@@ -593,3 +593,88 @@ def test_a_changed_setting_is_a_different_call(kind, host_facts, tmp_path):
             assert "SEED" not in json.dumps(record), "a secret reached the record"
     finally:
         _remote(f"rm -rf ~/{work}")
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["waits", "ctrl-c"])
+@pytest.mark.parametrize("kind", ["slurm", "ssh"])
+def test_a_live_client_s_job_is_never_taken_over(kind, interrupt, host_facts, tmp_path):
+    """Two live clients making one call each run their own job.
+
+    Before, the second adopted the first's job: when the first delivered
+    it and removed its directory the second failed, and Ctrl-C in the
+    second cancelled the first's job. A job is adopted only from a client
+    that is gone (:func:`clustrix.job_records.owner_is_gone`).
+    """
+    if kind == "slurm" and not host_facts["slurm"]:
+        pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
+    work = f"clustrix-live-{uuid.uuid4().hex[:10]}"
+    script = tmp_path / "driver.py"
+    script.write_text(
+        textwrap.dedent(DRIVER).format(host=HOST, port=PORT, user=USER, key=KEY)
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        **os.environ,
+        "PYTHONPATH": PACKAGE_ROOT,
+        "HOME": str(home),
+        "CLUSTRIX_CONFIG_DIR": str(home / ".clustrix"),
+    }
+    call = [sys.executable, str(script), kind, f"~/{work}", "call"]
+
+    def start():
+        return subprocess.Popen(
+            call,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+
+    first = second = None
+    try:
+        first = start()
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline and first.poll() is None:
+            records = _records(home)
+            if records and records[0]["state"] == "submitted" and _runs(work):
+                break
+            time.sleep(1)
+        assert first.poll() is None, first.communicate()
+        second = start()
+        if interrupt:
+            # While the first's 15-second job still runs: by then the
+            # second has submitted its own, or (before the fix) adopted
+            # the first's and is waiting on it.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and second.poll() is None:
+                if len(_job_dirs(work)) >= 2:
+                    break
+                time.sleep(1)
+            second.send_signal(signal.SIGINT)
+        out2, err2 = second.communicate(timeout=300)
+        out1, err1 = first.communicate(timeout=300)
+        print("FIRST", out1, err1[-2000:])
+        print("SECOND", out2, err2[-2000:])
+        assert first.returncode == 0, err1
+        assert "RESULT 49" in out1, "the first client's job was cancelled"
+        assert "Resuming job" not in err2
+        if not interrupt:
+            assert second.returncode == 0, err2
+            assert "RESULT 49" in out2
+            assert _runs(work) == 2
+    finally:
+        for proc in (first, second):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        if kind == "slurm":
+            listed = _remote("squeue -h -u $(id -un) -o '%i %Z'").stdout
+            mine = [
+                line.split()[0]
+                for line in listed.splitlines()
+                if f"/{work}/" in line + "/"
+            ]
+            if mine:
+                _remote("scancel " + " ".join(mine))
+        _remote(f"rm -rf ~/{work}")

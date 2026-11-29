@@ -24,7 +24,9 @@ from .job_records import (
     FAILED,
     SUBMITTED,
     JobRecord,
+    current_owner,
     is_generated_job_dir,
+    owner_name,
     recorded_ids_problem,
 )
 from .utils import (
@@ -329,6 +331,13 @@ class ClusterExecutor:
         if data["job_id"] in self.active_jobs:
             # Already this call's: one job is never two pieces' result.
             return None
+        if record.state == SUBMITTED and not record.claim():
+            logger.info(
+                "Another client took over the job recorded for this call (%s) "
+                "first; submitting this call's own job.",
+                data["job_id"],
+            )
+            return None
         if self.config.cluster_type == "huggingface":
             return self._adopt_hf(record)
         problem = recorded_ids_problem(data)
@@ -592,6 +601,32 @@ class ClusterExecutor:
 
         verify_signed_payload(payload, tag, key, f"Job {job_id}")
 
+    def _refuse_if_delivered_elsewhere(self, job_id: str) -> None:
+        """Say so plainly when another client collected this job.
+
+        Its directory is removed once its result is delivered, which this
+        wait would otherwise report as a failed job or a missing file.
+        """
+        record = self.records.get(job_id)
+        if record is None:
+            return
+        now = JobRecord.load(record.key, self.config)
+        if (
+            now is None
+            or now.state != DELIVERED
+            or now.data.get("owner") == current_owner()
+        ):
+            return
+        self.records.pop(job_id, None)
+        self.scheduler_manager.active_jobs.pop(job_id, None)
+        raise RuntimeError(
+            f"Job {job_id} was collected by another client ({owner_name(now.data)}), "
+            "which delivered its result and removed its directory, so it "
+            "cannot be collected here as well. Call the function again to "
+            "run it, or with @cluster(reuse_results=True) on both calls the "
+            "directory is kept and either call reads the stored result."
+        )
+
     def _wait_for_scheduler_result(self, job_id: str) -> Any:
         """Wait for scheduler job result (SLURM/SSH)."""
         job_info = self.scheduler_manager.active_jobs.get(job_id)
@@ -625,6 +660,9 @@ class ClusterExecutor:
                         self.config.max_result_bytes,
                         what,
                     )
+                except FileNotFoundError:
+                    self._refuse_if_delivered_elsewhere(job_id)
+                    raise
                 except ResultTooLargeError as too_large:
                     # Left as it is -- not delivered, the directory kept --
                     # so its record can collect it under a larger limit.
@@ -649,6 +687,7 @@ class ClusterExecutor:
                 return result
 
             elif status == "failed":
+                self._refuse_if_delivered_elsewhere(job_id)
                 record = self.records.pop(job_id, None)
                 if record is not None:
                     # Not over a cancellation: a job cancelled by another
@@ -702,6 +741,10 @@ class ClusterExecutor:
                 else:
                     diagnosis = ""
                 record = self.records.get(job_id)
+                if record is not None:
+                    # Given up on here, so an identical call or
+                    # clustrix.resume in this process may collect it.
+                    record.release()
                 later = (
                     f" `clustrix status {record.key}` shows it; once it has "
                     f"finished, clustrix.resume({record.key!r}) or an "

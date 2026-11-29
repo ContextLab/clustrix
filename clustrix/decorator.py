@@ -721,12 +721,29 @@ def _submit_or_adopt(
         if key is not None:
             record = job_records.JobRecord.load(key, executor.config)
             reuse = bool(job_config.get("reuse_results"))
-            if record is not None:
-                job_id = executor.adopt(record, reuse=reuse)
-            if job_id is None:
-                record = job_records.JobRecord.new(
-                    key, executor.config, piece=piece, group=group
+            if record is not None and _belongs_to_a_live_client(record):
+                # Never taken over: the client that owns it delivers it and
+                # removes its directory, and a Ctrl-C here would cancel it.
+                # This call runs its own job, and keeps no record -- the
+                # record is the other client's.
+                logger.info(
+                    "The job recorded for this call (%s) belongs to %s, which "
+                    "is still waiting for it; submitting this call's own job, "
+                    "without a record.",
+                    record.data.get("job_id"),
+                    job_records.owner_name(record.data),
                 )
+                record = key = None
+            elif record is not None:
+                job_id = executor.adopt(record, reuse=reuse)
+            if job_id is None and key is not None:
+                now = job_records.JobRecord.load(key, executor.config)
+                if now is not None and _belongs_to_a_live_client(now):
+                    record = None  # another client took it over first
+                else:
+                    record = job_records.JobRecord.new(
+                        key, executor.config, piece=piece, group=group
+                    )
 
     # Submit job
     if job_id is None:
@@ -735,6 +752,14 @@ def _submit_or_adopt(
         # The result has to be there for the next call to reuse.
         executor.keep_files(job_id)
     return job_id, record
+
+
+def _belongs_to_a_live_client(record: job_records.JobRecord) -> bool:
+    """Whether a recorded job is still another client's (or this one's)."""
+    return (
+        record.state in job_records.IN_FLIGHT
+        and job_records.owner_state(record.data) != "gone"
+    )
 
 
 def resume(key: str) -> Any:
@@ -779,6 +804,16 @@ def resume(key: str) -> Any:
             f"Job record {key} is {record.state!r}; only a submitted job "
             "whose result was never delivered can be resumed."
         )
+    owner = job_records.owner_state(record.data)
+    if owner in ("live", "this process"):
+        # A record from another machine is taken: copying it here was the
+        # request. One whose client is alive here is not.
+        raise RuntimeError(
+            f"The job recorded under {key} belongs to "
+            f"{'this process' if owner == 'this process' else job_records.owner_name(record.data)}, "
+            "which is still waiting for it; it delivers the result. Resume "
+            "it once that process has ended."
+        )
     with ClusterExecutor(config) as executor, _sigterm_stops_the_call():
         job_id = executor.adopt(record)
         if job_id is None:
@@ -815,6 +850,11 @@ def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> List
             )
             status = "unknown"
         if status in ("completed", "failed"):
+            record = executor.records.get(job_id)
+            if record is not None:
+                # Nobody here waits for it any more: the next identical
+                # call in this process takes the finished job back.
+                record.release()
             continue
         # Taken before the job is stopped, so a wait for it on another
         # thread, which sees it fail, does not record it as failed.

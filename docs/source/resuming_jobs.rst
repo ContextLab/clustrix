@@ -32,7 +32,11 @@ written before the job is submitted and updated as the job goes:
    * - ``cancelled``
      - The job was cancelled.
 
-The **key** is a SHA-256 of the call. It covers exactly:
+The **key** is an HMAC-SHA256 of the call under a random secret kept in
+``~/.clustrix/jobs/.secret`` (mode 0600), so keys are per machine: the
+same call made on another machine has another key, and nothing that went
+into a key -- a command line, a module global, an environment variable --
+can be recovered or tested for from it. It covers exactly:
 
 * the function: its code, defaults and closure, the globals and functions
   it reaches, and every project module it reaches -- as shipped, by value:
@@ -52,10 +56,7 @@ The **key** is a SHA-256 of the call. It covers exactly:
   ``cluster_packages`` and ``venv_post_install_commands``;
 * the job's settings: ``plain_environment_variables``,
   ``environment_variables``, ``module_loads``, ``pre_execution_commands``
-  and ``hf_image``. ``environment_variables`` may hold secrets, so it
-  enters as an HMAC under a random secret kept in
-  ``~/.clustrix/jobs/.secret`` (mode 0600), never as its values; no
-  record holds them;
+  and ``hf_image``. No record holds their values;
 * the target: backend, host, port, user and ``remote_work_dir``, or for
   Hugging Face Jobs the namespace and user.
 
@@ -92,6 +93,19 @@ record ``submitted``. Either of these collects the result:
 
    (entry,) = [e for e in clustrix.jobs() if e["state"] == "submitted"]
    print(clustrix.resume(entry["key"]))
+
+Only a job whose client is gone is taken back. The record names the
+process that submitted the job (or last took it over) and its host. While
+that process is alive on this machine, an identical call submits its own
+job and keeps no record -- the record stays the other client's -- so
+neither removes the other's directory and a Ctrl-C in one never cancels
+the other's job; ``clustrix.resume(key)`` refuses and says so. A record
+whose owner is on another machine is taken only by ``clustrix.resume``.
+Within one process, a call waiting for a job holds it; a job left
+behind by a timed-out wait or an interrupted call may be taken back by the
+next identical call. If another client collected a job anyway (two taking
+over the same job at the same moment), the wait says it was delivered
+elsewhere instead of failing obscurely.
 
 Either way the result is HMAC-verified with the record's key before it is
 deserialized, exactly as for the call that submitted it, and the record
@@ -202,7 +216,9 @@ What is not covered
   ``LookupError`` saying so, rather than read a result it cannot
   authenticate. To collect it there, copy the record file privately to that
   machine's ``~/.clustrix/jobs/`` with mode ``0600``, with the same target
-  configured.
+  configured, and call ``clustrix.resume(key)`` there. The identical call
+  does not find it: keys are per machine (above). Neither does a client
+  take over a job whose recorded owner is on another machine.
 * **A changed call.** Any change to what the key covers (above) is a
   different key, so a new job.
 * **A client killed before the scheduler gave the job an id.** The record

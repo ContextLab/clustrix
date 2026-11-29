@@ -14,8 +14,8 @@ lived only in memory, so a client that died -- a killed process, a suspended
 laptop, a failed download -- left a finished result nobody could find or
 verify, and the next identical call computed everything again.
 
-**The call key** (:func:`call_key`) is a SHA-256 over a canonical digest
-of: the function (its code, defaults, closure, the globals and functions
+**The call key** (:func:`call_key`) is an HMAC-SHA256, under a secret kept
+on this machine, over a canonical digest of: the function (its code, defaults, closure, the globals and functions
 it reaches, and each project module it reaches, whole), the arguments,
 the content digests of the input files ``auto_stage`` staged and of every
 path named in ``@cluster(inputs=[...])``, the target (backend, host, port,
@@ -77,6 +77,7 @@ import logging
 import math
 import os
 import re
+import socket
 import stat
 import sys
 import sysconfig
@@ -96,7 +97,7 @@ logger = logging.getLogger(__name__)
 
 #: Bumped when anything that goes into a key changes meaning, so a record
 #: written by an older clustrix is never mistaken for this call.
-KEY_VERSION = 2
+KEY_VERSION = 3
 
 #: States a record moves through. Only ``submitted`` is resumed.
 STAGED, SUBMITTED, DELIVERED, FAILED, CANCELLED = (
@@ -106,6 +107,59 @@ STAGED, SUBMITTED, DELIVERED, FAILED, CANCELLED = (
     "failed",
     "cancelled",
 )
+
+#: States in which a job is still some client's to wait for.
+IN_FLIGHT = (STAGED, SUBMITTED)
+
+#: Keys of the jobs this process submitted or took over and still waits
+#: for, or may: released when a record reaches a final state, when a wait
+#: times out, and when an interrupted call leaves a finished job for the
+#: next call to collect.
+_CLAIMED: set = set()
+
+
+def current_owner() -> Dict[str, Any]:
+    """This process, as a record names the client a job belongs to."""
+    return {"host": socket.gethostname(), "pid": os.getpid()}
+
+
+def owner_state(data: Dict[str, Any]) -> str:
+    """Whether the client a recorded job belongs to may still collect it.
+
+    * ``"gone"``: its process is not alive on this host -- or the record
+      is from before owners were recorded, or names none that can be
+      read. Only such a job is taken back by an identical call.
+    * ``"this process"``: this process submitted or took it over and has
+      not let it go.
+    * ``"live"``: another process on this host, still running. (A pid
+      that was reused reads as live too; the cost is a second job, never
+      someone else's result or a cancelled job.)
+    * ``"elsewhere"``: another host, where clustrix cannot look; only
+      ``clustrix.resume(key)`` -- an explicit request -- takes such a job.
+    """
+    owner = data.get("owner")
+    if not isinstance(owner, dict):
+        return "gone"
+    if owner.get("host") != socket.gethostname():
+        return "elsewhere"
+    pid = owner.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return "gone"
+    if pid == os.getpid():
+        return "this process" if data.get("key") in _CLAIMED else "gone"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "gone"
+    except PermissionError:
+        return "live"
+    return "live"
+
+
+def owner_name(data: Dict[str, Any]) -> str:
+    owner = data.get("owner") or {}
+    return f"process {owner.get('pid')} on {owner.get('host')}"
+
 
 #: The ``job_config`` entries that can change what a job computes: the
 #: CPUs it is given (a thread pool's size, a reduction's order), the
@@ -122,9 +176,9 @@ RESOURCE_FIELDS = (
 )
 
 #: The configuration settings in the key: each changes what the job runs
-#: or the environment it runs in. ``environment_variables`` (which may
-#: hold secrets) goes in as a keyed digest (:func:`_secret_digest`), never
-#: as its values. ``tests/unit/test_job_records.py`` fails on a
+#: or the environment it runs in. The key is an HMAC (:func:`_keyed`), so
+#: none of them -- ``environment_variables`` may hold secrets -- can be
+#: recovered or guessed from it. ``tests/unit/test_job_records.py`` fails on a
 #: ``ClusterConfig`` field that is in neither tuple.
 KEY_SETTINGS = (
     "plain_environment_variables",
@@ -472,55 +526,91 @@ def path_digest(path: Any) -> str:
         frame(h, file_digest(root))
         return h.hexdigest()
     frame(h, b"tree")
-    for name, kind, item in _tree_entries(root):
-        frame(h, name.encode("utf-8", "surrogateescape"))
-        frame(h, kind)
-        if kind == b"f":
-            frame(h, file_digest(item))
-        elif kind == b"c":
-            frame(h, str(item).encode("utf-8", "surrogateescape"))
+    frame(h, _TreeDigester(frame, file_digest, path).digest(root))
     return h.hexdigest()
 
 
-def _tree_entries(root: Path) -> List[Tuple[str, bytes, Any]]:
-    """Every entry under ``root`` as ``(relative name, kind, what)``, sorted.
+#: Entries a directory named in ``inputs=[...]`` may hold, counting each
+#: time a symlinked directory is walked again.
+MAX_TREE_ENTRIES = 200_000
 
-    A symlinked directory is followed, as the job would read through it
-    (``Path.rglob`` did not, so editing a file under one left the key
-    unchanged). Only a directory that is one of its own ancestors -- a
-    link back up the tree -- is not walked again: it is a cycle (kind
-    ``c``), and ``what`` is the relative name of the ancestor it leads
-    to, so retargeting the link changes the digest. Two links to one
-    directory side by side are each walked whole. Other kinds: ``f`` file
-    (``what`` its path), ``d`` directory, ``o`` anything else (a dangling
-    link, a socket).
+
+class _TreeDigester:
+    """A directory's digest, following symlinked directories (#183).
+
+    The job reads through a symlinked directory, so it is followed
+    (``Path.rglob`` did not, and an edit under one left the key unchanged).
+    Only a directory that is one of its own ancestors -- a link back up the
+    tree -- is not walked again: it is a cycle, framed with the relative
+    name of the ancestor it leads to, so retargeting the link changes the
+    digest. Two links to one directory side by side are each counted whole;
+    a subtree with no cycle in it is digested once and reused by its
+    ``(st_dev, st_ino)``, so a tree of links does not cost exponential time.
+    Past :data:`MAX_TREE_ENTRIES` entries walked, :class:`Unkeyable`.
     """
-    entries: List[Tuple[str, bytes, Any]] = []
-    ancestors: Dict[Tuple[int, int], str] = {}
 
-    def walk(directory: Path, prefix: str) -> None:
+    def __init__(self, frame: Any, file_digest: Any, named: Any) -> None:
+        self.frame = frame
+        self.file_digest = file_digest
+        self.named = named
+        self.ancestors: Dict[Tuple[int, int], str] = {}
+        self.subtrees: Dict[Tuple[int, int], bytes] = {}
+        self.files: Dict[Tuple[int, int], bytes] = {}
+        self.walked = 0
+
+    def digest(self, root: Path) -> bytes:
+        return self._directory(root, "")[0]
+
+    def _directory(self, directory: Path, prefix: str) -> Tuple[bytes, bool]:
+        """The directory's digest, and whether a cycle is under it."""
         info = directory.stat()
         identity = (info.st_dev, info.st_ino)
-        if identity in ancestors:
-            entries.append((prefix, b"c", ancestors[identity]))
-            return
-        ancestors[identity] = prefix
+        if identity in self.ancestors:
+            h = hashlib.sha256()
+            self.frame(h, b"cycle")
+            self.frame(h, self.ancestors[identity].encode("utf-8", "surrogateescape"))
+            return h.digest(), True
+        if identity in self.subtrees:
+            return self.subtrees[identity], False
+        self.ancestors[identity] = prefix
+        h = hashlib.sha256()
+        cyclic = False
         try:
-            if prefix:
-                entries.append((prefix, b"d", directory))
             for child in sorted(directory.iterdir(), key=lambda c: c.name):
+                self.walked += 1
+                if self.walked > MAX_TREE_ENTRIES:
+                    raise Unkeyable(
+                        f"@cluster(inputs=[...]) names {str(self.named)!r}, which "
+                        f"holds more than {MAX_TREE_ENTRIES} entries (counting "
+                        "each way symlinked directories reach one): too large "
+                        "or too linked to fingerprint. Name the files the "
+                        "function reads instead."
+                    )
                 name = f"{prefix}/{child.name}" if prefix else child.name
+                self.frame(h, child.name.encode("utf-8", "surrogateescape"))
                 if child.is_dir():
-                    walk(child, name)
+                    digest, below = self._directory(child, name)
+                    cyclic = cyclic or below
+                    self.frame(h, b"d")
+                    self.frame(h, digest)
                 elif child.is_file():
-                    entries.append((name, b"f", child))
-                else:
-                    entries.append((name, b"o", child))
+                    self.frame(h, b"f")
+                    self.frame(h, self._file(child))
+                else:  # a dangling link, a socket
+                    self.frame(h, b"o")
         finally:
-            del ancestors[identity]
+            del self.ancestors[identity]
+        digest = h.digest()
+        if not cyclic:
+            self.subtrees[identity] = digest
+        return digest, cyclic
 
-    walk(root, "")
-    return sorted(entries, key=lambda entry: entry[0])
+    def _file(self, item: Path) -> bytes:
+        info = item.stat()
+        identity = (info.st_dev, info.st_ino)
+        if identity not in self.files:
+            self.files[identity] = self.file_digest(item)
+        return self.files[identity]
 
 
 #: A SLURM job id (an array task's is ``<job>_<task>``).
@@ -588,7 +678,16 @@ def call_key(
     inputs: Iterable[Any] = (),
     piece: Optional[Tuple[int, int]] = None,
 ) -> str:
-    """The SHA-256 naming this call on this target with these resources.
+    """The HMAC-SHA256 naming this call on this target with these resources.
+
+    Keyed with this machine's records secret (:func:`_records_secret`), so
+    a key names a call only on the machine that made it: anyone who can
+    read a key or a record cannot test guesses at what went into it -- a
+    command line, a module global, an environment variable.
+
+    Raises:
+        Unkeyable: as :func:`canonical_digest`, and when the records
+            secret cannot be read or made.
 
     ``piece`` is ``(position, count)`` for one piece of a divided loop:
     two pieces whose chunks hold the same items are still two jobs.
@@ -617,8 +716,19 @@ def call_key(
         "environment_recipe": _environment_recipe_version(),
         "settings": _key_settings(config),
     }
+    return _keyed(document)
+
+
+def _keyed(document: Any) -> str:
+    """The HMAC-SHA256 of ``document`` under this machine's records secret."""
+    import hmac
+
     encoded = json.dumps(document, sort_keys=True, default=str).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    try:
+        secret = _records_secret()
+    except OSError as error:
+        raise Unkeyable(f"the records secret cannot be used: {error}") from error
+    return hmac.new(secret, encoded, hashlib.sha256).hexdigest()
 
 
 def _environment_recipe_version() -> str:
@@ -628,12 +738,12 @@ def _environment_recipe_version() -> str:
 
 
 def _key_settings(config) -> Dict[str, Any]:
-    """The :data:`KEY_SETTINGS` of ``config``, secrets as a keyed digest."""
+    """The :data:`KEY_SETTINGS` of ``config``, comparably spelled."""
     settings: Dict[str, Any] = {}
     for name in KEY_SETTINGS:
         value = getattr(config, name, None)
         if name == "environment_variables":
-            value = _secret_digest(sorted((value or {}).items())) if value else None
+            value = sorted((value or {}).items())
         elif name == "excluded_packages":
             value = sorted(str(v).lower() for v in value or ())
         elif name == "cluster_packages":
@@ -647,38 +757,26 @@ def _key_settings(config) -> Dict[str, Any]:
     return settings
 
 
-def _secret_digest(value: Any) -> str:
-    """An HMAC-SHA256 of ``value`` under this machine's records secret.
-
-    The call key is a plain SHA-256 and is shown (``clustrix.jobs()``,
-    the CLI); hashing a secret into it directly would let anyone holding a
-    key test guesses at the secret. Keyed with a secret that never leaves
-    ``<config dir>/jobs/``, the digest says only whether two calls'
-    secrets are equal.
-    """
-    import hmac
-
-    encoded = json.dumps(value, sort_keys=True, default=str).encode()
-    try:
-        secret = _records_secret()
-    except OSError as error:
-        raise Unkeyable(f"the records secret cannot be used: {error}") from error
-    return hmac.new(secret, encoded, hashlib.sha256).hexdigest()
-
-
 def _records_secret() -> bytes:
     """This machine's 32-byte records secret, made once at mode 0600."""
     from .profile_manager import _mkdir_private
 
     _mkdir_private(records_dir())
     path = records_dir() / ".secret"
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(os.urandom(32).hex())
+    if not path.exists():
+        # Written whole under another name, then linked into place: a
+        # process racing this one reads either no file or a whole secret,
+        # and both end up with whichever was linked first.
+        draft = records_dir() / f".secret.{os.getpid()}.{os.urandom(4).hex()}"
+        fd = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(os.urandom(32).hex())
+            os.link(draft, path)
+        except FileExistsError:
+            pass
+        finally:
+            draft.unlink()
     secret = _read_private_text(path).strip()
     if not re.fullmatch(r"[0-9a-f]{64}", secret):
         raise PermissionError(f"{path} is not a records secret")
@@ -694,8 +792,10 @@ def group_key(config, body: Any, env: Any, chunks: Any) -> Optional[str]:
     the pieces then keep their own records but are not grouped.
     """
     try:
-        return canonical_digest(
-            (KEY_VERSION, "group", target_of(config), body, env, chunks)
+        return _keyed(
+            canonical_digest(
+                (KEY_VERSION, "group", target_of(config), body, env, chunks)
+            )
         )
     except Unkeyable:
         return None
@@ -799,6 +899,7 @@ class JobRecord:
                 "submitted_at": None,
                 "piece": list(piece) if piece is not None else None,
                 "group": group,
+                "owner": None,
             },
         )
 
@@ -847,6 +948,8 @@ class JobRecord:
 
     def save(self, **changes: Any) -> None:
         self.data.update(changes, updated=time.time())
+        if self.state not in IN_FLIGHT:
+            _CLAIMED.discard(self.key)
         from .profile_manager import _mkdir_private
 
         _mkdir_private(records_dir())
@@ -856,7 +959,39 @@ class JobRecord:
         """The job's key exists, and its directory (ssh/slurm; none on
         HuggingFace Jobs, whose ``extra`` names a staged payload); nothing
         is submitted yet."""
-        self.save(remote_dir=remote_dir, result_key=result_key, state=STAGED, **extra)
+        _CLAIMED.add(self.key)
+        self.save(
+            remote_dir=remote_dir,
+            result_key=result_key,
+            state=STAGED,
+            owner=current_owner(),
+            **extra,
+        )
+
+    def claim(self) -> bool:
+        """Make this process the job's owner; whether it still is after.
+
+        Read back after writing, so of two processes taking over one job
+        from a client that is gone, the one whose write was overwritten
+        sees so and submits its own job instead. (Two writes and two reads
+        interleaved within the same moment can still both succeed; a job
+        whose directory the other then removes is reported as delivered
+        elsewhere, not as a failure.)
+        """
+        _CLAIMED.add(self.key)
+        self.save(owner=current_owner())
+        try:
+            now = _read_private_json(record_path(self.key))
+        except (OSError, ValueError):
+            now = None
+        if not isinstance(now, dict) or now.get("owner") != current_owner():
+            _CLAIMED.discard(self.key)
+            return False
+        return True
+
+    def release(self) -> None:
+        """This process no longer waits for the job; another call may."""
+        _CLAIMED.discard(self.key)
 
     def submitted(self, job_id: str, pid: Optional[int] = None) -> None:
         self.save(job_id=job_id, pid=pid, state=SUBMITTED, submitted_at=time.time())

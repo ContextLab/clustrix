@@ -219,11 +219,13 @@ Remote jobs:
   SHA-256 over the function, arguments, staged inputs, files named in the
   new `@cluster(inputs=[...])`, the project modules it reaches, target,
   the resources that can change a result, the environment and the job's
-  settings; `docs/source/resuming_jobs.rst` lists exactly what) and a
+  settings; `docs/source/resuming_jobs.rst` lists exactly what; an
+  HMAC under a per-machine secret, so keys are per machine) and a
   0600 job record in `~/.clustrix/jobs/<key>.json`, written before
   submission. A later identical call takes the job back -- a finished one's
   result is downloaded and HMAC-verified with the recorded key, a running
-  one is waited for -- instead of submitting it again; `clustrix.jobs()`
+  one is waited for -- instead of submitting it again, but only once the
+  client that owns it (named in the record) has ended; `clustrix.jobs()`
   lists the records and `clustrix.resume(key)` collects one. Run against
   the local SLURM and sshd test host with the client killed by SIGKILL
   (`tests/real_world/test_resume_jobs_real.py`). Each piece of a divided

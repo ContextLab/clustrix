@@ -896,3 +896,100 @@ def test_input_tree_digest_walks_every_alias_and_names_where_a_cycle_leads(tmp_p
     loop.symlink_to(tree / "x", target_is_directory=True)
     to_x = job_records.path_digest(tree)
     assert to_root != to_x, "a cycle retargeted between ancestors went unseen"
+
+
+def _linked_levels(root, depth, back_to=None):
+    """``depth`` levels, each holding two links ``a`` and ``b`` to the next:
+    ``2 ** depth`` ways to the last level, whose file is ``leaf.csv``."""
+    levels = [root / f"level{i}" for i in range(depth + 1)]
+    for level in levels:
+        level.mkdir(parents=True)
+    for here, below in zip(levels, levels[1:]):
+        (here / "a").symlink_to(below, target_is_directory=True)
+        (here / "b").symlink_to(below, target_is_directory=True)
+    (levels[-1] / "leaf.csv").write_text("1\n")
+    if back_to is not None:
+        (levels[-1] / "up").symlink_to(back_to, target_is_directory=True)
+    return levels
+
+
+@pytest.mark.timeout(60)
+def test_a_tree_of_links_is_digested_once_per_directory(tmp_path):
+    """2**24 ways to one file: each directory is digested once and reused.
+
+    Walking every alias whole, as the ancestor-chain walk alone did, would
+    take hours here.
+    """
+    levels = _linked_levels(tmp_path / "data", 24)
+    started = time.monotonic()
+    first = job_records.path_digest(levels[0])
+    took = time.monotonic() - started
+    print(f"digested in {took:.2f}s")
+    assert took < 10
+    assert job_records.path_digest(levels[0]) == first
+    (levels[-1] / "leaf.csv").write_text("2\n")
+    assert job_records.path_digest(levels[0]) != first
+
+
+@pytest.mark.timeout(180)
+def test_a_tree_too_linked_to_fingerprint_is_unkeyable(tmp_path):
+    """With a cycle under every level nothing can be reused, and 2**24
+    ways would be walked: past MAX_TREE_ENTRIES it stops and says why."""
+    data = tmp_path / "data"
+    levels = _linked_levels(data, 24, back_to=data / "level0")
+    with pytest.raises(job_records.Unkeyable, match="too large or too linked") as e:
+        job_records.path_digest(levels[0])
+    print(e.value)
+
+
+def test_the_call_key_is_keyed_with_this_machine_s_secret():
+    """A key is an HMAC under ``.secret``: with another secret (another
+    machine) the same call has another key, so whoever reads a key cannot
+    test guesses at a command line or a global that went into it -- and a
+    record written under the earlier, unkeyed scheme names no call now."""
+    config = ClusterConfig(**SLURM, pre_execution_commands=["export K=guess"])
+    here = _key(_plain, config)
+    secret = job_records.records_dir() / ".secret"
+    assert len(bytes.fromhex(secret.read_text())) == 32
+    assert _key(_plain, config) == here
+    secret.write_text(os.urandom(32).hex())
+    assert _key(_plain, config) != here
+    group = job_records.group_key(config, _plain, {}, [[1]])
+    secret.write_text(os.urandom(32).hex())
+    assert job_records.group_key(config, _plain, {}, [[1]]) != group
+
+
+def test_a_job_is_taken_over_only_from_a_client_that_is_gone():
+    """Real processes: one alive, one ended, this one; and another host."""
+    import socket
+
+    key = _key(_plain)
+    here = socket.gethostname()
+
+    def state(owner):
+        return job_records.owner_state({"key": key, "owner": owner})
+
+    alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    ended = subprocess.Popen([sys.executable, "-c", "pass"])
+    ended.wait()
+    try:
+        assert state({"host": here, "pid": alive.pid}) == "live"
+        assert state({"host": here, "pid": ended.pid}) == "gone"
+        assert state({"host": "another-machine", "pid": alive.pid}) == "elsewhere"
+        assert state(None) == "gone"  # a record from before owners
+        assert state({"host": here, "pid": "-1"}) == "gone"
+    finally:
+        alive.kill()
+        alive.wait()
+
+    config = ClusterConfig(**SLURM)
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/w/job_1_0123abcd", "k" * 64)
+    assert record.data["owner"] == job_records.current_owner()
+    assert job_records.owner_state(record.data) == "this process"
+    record.release()
+    assert job_records.owner_state(record.data) == "gone"
+    assert record.claim()
+    assert job_records.owner_state(record.data) == "this process"
+    record.save(state=job_records.DELIVERED)
+    assert job_records.owner_state(record.data) == "gone"
