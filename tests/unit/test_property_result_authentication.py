@@ -26,8 +26,10 @@ import hashlib
 import hmac
 import os
 import shutil
+import stat
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import dill
@@ -39,7 +41,11 @@ from clustrix.config import ClusterConfig
 from clustrix.executor_core import ClusterExecutor
 from clustrix.executor_scheduler_status import SchedulerStatusManager
 from clustrix.hf_jobs import RESULT_BEGIN, RESULT_END, HFJobsManager
-from clustrix.utils import PayloadAuthenticationError, verify_signed_payload
+from clustrix.utils import (
+    JOB_RESULT_KEY_NAME,
+    PayloadAuthenticationError,
+    verify_signed_payload,
+)
 
 from tests.ssh_server import LocalSSHServer
 
@@ -325,3 +331,71 @@ def test_the_genuine_huggingface_block_round_trips(payload, key):
     )
 
     assert got == payload
+
+
+# -- replay, concurrency and umask: the job directory and its key (#126 §5) --
+
+
+def _prepared_job(executor, root):
+    """A job directory and key made exactly as a submission makes them."""
+    directory, key = executor.scheduler_manager._prepare_job_dir(str(root))
+    return Path(directory), key
+
+
+def test_an_earlier_jobs_signed_result_is_refused_in_a_later_job(ssh):
+    """Replay: copy a genuinely signed ``result.pkl`` (and its tag) from one
+    job into the directory of the next. Each job is given a fresh key at
+    submission, so the copy is refused -- and the same bytes still verify in
+    the job that made them, so the refusal is the key's doing."""
+    config, executor, root = ssh
+    earlier, earlier_key = _prepared_job(executor, root)
+    later, later_key = _prepared_job(executor, root)
+    payload = dill.dumps({"result": "from the earlier job"})
+    tag = _sign(payload, earlier_key) + "\n"
+    for directory in (earlier, later):
+        (directory / "result.pkl").write_bytes(payload)
+        (directory / "result.pkl.hmac").write_text(tag)
+    executor.scheduler_manager.active_jobs.update(
+        {
+            "earlier": {"remote_dir": str(earlier), "result_key": earlier_key},
+            "later": {"remote_dir": str(later), "result_key": later_key},
+        }
+    )
+
+    try:
+        assert earlier_key != later_key
+        executor._verify_result_signature("earlier", str(earlier), payload)
+        with pytest.raises(PayloadAuthenticationError):
+            executor._verify_result_signature("later", str(later), payload)
+    finally:
+        executor.scheduler_manager.active_jobs.clear()
+        shutil.rmtree(earlier)
+        shutil.rmtree(later)
+
+
+def test_concurrent_submissions_get_their_own_private_directory_and_key(ssh):
+    """Sixteen submissions at once over one connection, under umask 000 in
+    the process that serves SFTP and runs ``mkdir``: every one gets its own
+    directory at 0700 and its own 64-hex-digit key, in a file at 0600 that
+    holds exactly that key."""
+    config, executor, root = ssh
+    previous = os.umask(0)
+    try:
+        with ThreadPoolExecutor(16) as pool:
+            jobs = list(pool.map(lambda _: _prepared_job(executor, root), range(16)))
+    finally:
+        os.umask(previous)
+
+    try:
+        assert len({directory for directory, _ in jobs}) == 16
+        assert len({key for _, key in jobs}) == 16
+        for directory, key in jobs:
+            key_file = directory / JOB_RESULT_KEY_NAME
+            print(directory.name, oct(stat.S_IMODE(directory.stat().st_mode)))
+            assert len(key) == 64 and set(key) <= set(HEX)
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+            assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+            assert key_file.read_text() == key
+    finally:
+        for directory, _ in jobs:
+            shutil.rmtree(directory)
