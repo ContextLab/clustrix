@@ -39,6 +39,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import sys
 import time
@@ -339,6 +340,14 @@ def _job_payload(func_data: Dict[str, Any]) -> bytes:
         },
         protocol=4,
     )
+
+
+#: A HuggingFace job id: 24 lowercase hex digits, as every real job
+#: submitted from clustrix has had (e.g. ``6b0ba8256c5d61fff18ea793``).
+HF_JOB_ID = re.compile(r"[0-9a-f]{24}")
+
+#: Where :meth:`HFJobsManager._stage_payload` puts a payload in its repo.
+STAGED_PAYLOAD_PATH = re.compile(r"payloads/[0-9a-f]{32}\.b64")
 
 
 def stage_status(stage: str) -> str:
@@ -711,6 +720,32 @@ class HFJobsManager:
             record.submitted(job.id)
         logger.info("HuggingFace Job %s submitted", job.id)
         return job.id
+
+    def recorded_job_problem(
+        self, job_id: Any, staged: Optional[Dict[str, Any]]
+    ) -> Optional[str]:
+        """Why a job record's id or staged payload cannot be trusted, if so.
+
+        A record is a file on disk, and what it names is acted on: the job
+        id is asked about and cancelled, and the staged payload is deleted
+        from a repo the token can write. So the id must be one HuggingFace
+        gives (:data:`HF_JOB_ID`), and the payload one :meth:`_stage_payload`
+        writes: in this configuration's payload repo, under
+        :data:`STAGED_PAYLOAD_PATH`.
+        """
+        if not isinstance(job_id, str) or not HF_JOB_ID.fullmatch(job_id):
+            return f"{job_id!r} is not a HuggingFace job id"
+        if staged is None:
+            return None
+        if not isinstance(staged, dict) or set(staged) != {"repo_id", "path_in_repo"}:
+            return f"its staged payload {staged!r} is not one clustrix writes"
+        path = staged["path_in_repo"]
+        if not isinstance(path, str) or not STAGED_PAYLOAD_PATH.fullmatch(path):
+            return f"{path!r} is not a payload path clustrix writes"
+        repo = self._payload_repo()
+        if staged["repo_id"] != repo:
+            return f"{staged['repo_id']!r} is not the payload repo ({repo!r})"
+        return None
 
     def track(
         self, job_id: str, hmac_key: str, staged: Optional[Dict[str, str]] = None

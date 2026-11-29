@@ -262,7 +262,9 @@ Remote jobs:
   the loop's other queued or running pieces are cancelled, as for any
   other failure; they were all left running. Only `job_wait_timeout`
   (now `JobWaitTimeout`, a `TimeoutError`) leaves them, as it leaves a
-  single job. The
+  single job. A HuggingFace record whose job id, payload repo or payload
+  path is not one clustrix writes is refused, so a tampered record cannot
+  have cleanup delete another file in a repo the token can write. The
   key cannot see what the function reads that no argument or `inputs`
   entry names.
 - **Loading a configuration from an `https://` URL**:

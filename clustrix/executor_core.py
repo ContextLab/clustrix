@@ -237,9 +237,20 @@ class ClusterExecutor:
         return job_id
 
     def _recorded_hf_id(self, record: JobRecord) -> str:
+        """A recorded HuggingFace job's id, once the record can be trusted.
+
+        As :meth:`_recorded_dir_is_ours` for ssh/slurm: the record names
+        what is asked about, cancelled and deleted
+        (``HFJobsManager.recorded_job_problem``).
+        """
         job_id = record.data.get("job_id")
         if not job_id:
             raise ValueError("the record was never given a job id")
+        problem = self.hf_jobs_manager.recorded_job_problem(
+            job_id, record.data.get("hf_staged")
+        )
+        if problem is not None:
+            raise ValueError(f"the job record {record.key[:12]} is refused: {problem}")
         return str(job_id)
 
     def _track_hf(self, record: JobRecord, staged: Optional[Dict[str, str]]) -> str:
@@ -255,7 +266,11 @@ class ClusterExecutor:
         The job's logs, where its signed result is, outlast the job, so a
         delivered result can be reused as long as HuggingFace keeps them.
         """
-        job_id = self._recorded_hf_id(record)
+        try:
+            job_id = self._recorded_hf_id(record)
+        except ValueError as refused:
+            logger.warning("Ignoring a job record: %s.", refused)
+            return None
         status = self.hf_jobs_manager.get_job_status(job_id)
         if status == "failed":
             logger.info(

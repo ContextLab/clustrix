@@ -586,3 +586,75 @@ def test_a_huggingface_record_names_its_namespace_and_is_kept_to_it():
     listed = CliRunner().invoke(cli, ["jobs"])
     print(listed.output)
     assert "huggingface@lab-a" in listed.output and "k" * 64 not in listed.output
+
+
+def _hf_staged_record(key, config, job_id, staged):
+    record = job_records.JobRecord.new(key, config)
+    record.staged(None, "k" * 64, hf_staged=staged)
+    record.submitted(job_id)
+    return record
+
+
+GOOD_HF_ID = "6b0ba8256c5d61fff18ea793"  # a real cpu-basic job's id
+GOOD_STAGED = {
+    "repo_id": "lab-a/clustrix-payloads",
+    "path_in_repo": "payloads/" + "0123456789abcdef" * 2 + ".b64",
+}
+
+
+@pytest.mark.parametrize(
+    "field, job_id, staged",
+    [
+        ("job id", "../../api/repos/delete", GOOD_STAGED),
+        ("job id", GOOD_HF_ID.upper(), None),
+        ("repo_id", GOOD_HF_ID, {**GOOD_STAGED, "repo_id": "lab-a/precious-model"}),
+        ("path_in_repo", GOOD_HF_ID, {**GOOD_STAGED, "path_in_repo": "README.md"}),
+        (
+            "path_in_repo",
+            GOOD_HF_ID,
+            {**GOOD_STAGED, "path_in_repo": GOOD_STAGED["path_in_repo"] + "/../x"},
+        ),
+    ],
+)
+def test_a_tampered_huggingface_record_is_refused(field, job_id, staged, caplog):
+    """A record's job id and staged payload are acted on -- asked about,
+    cancelled, deleted from a repo the token can write -- so a record that
+    names anything clustrix would not have written is refused, before any
+    call to HuggingFace, on every path that reads one."""
+    import logging
+
+    import clustrix
+    from clustrix.config import configure
+    from clustrix.executor_core import ClusterExecutor
+    from clustrix.hf_jobs import PAYLOAD_REPO_NAME
+
+    assert GOOD_STAGED["repo_id"] == f"lab-a/{PAYLOAD_REPO_NAME}"
+    configure(**HF)
+    config = ClusterConfig(**HF)
+    key = _key(_plain, config=config, job_config={"hf_flavor": "cpu-basic"})
+    record = _hf_staged_record(key, config, job_id, staged)
+
+    with ClusterExecutor(config) as executor:
+        # The genuine shape is accepted: the check is not refusing everything.
+        assert (
+            executor.hf_jobs_manager.recorded_job_problem(GOOD_HF_ID, GOOD_STAGED)
+            is None
+        )
+        problem = executor.hf_jobs_manager.recorded_job_problem(job_id, staged)
+        print(field, "->", problem)
+        assert problem is not None
+        with caplog.at_level(logging.WARNING, logger="clustrix.executor_core"):
+            assert executor.adopt(record) is None
+        assert any("Ignoring a job record" in r.getMessage() for r in caplog.records)
+        with pytest.raises(ValueError, match="is refused"):
+            executor.track_recorded(record)
+        assert executor.hf_jobs_manager._jobs == {}
+
+    found = clustrix.status(key)
+    print(found["live"], found["note"])
+    assert found["live"] == "unknown" and "is refused" in found["note"]
+    (outcome,) = clustrix.cancel(key)
+    assert (
+        outcome["outcome"].startswith("not cancelled")
+        and "is refused" in outcome["outcome"]
+    )

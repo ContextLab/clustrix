@@ -147,6 +147,13 @@ A record holds the key that authenticates the job's result, so:
   or other permissions, not a symlink, in a directory owned by you that
   nobody else can write to, and names the configured target. Anything else
   is reported and ignored -- the call then runs as if there were no record;
+* what a record names is acted on, so it must be what clustrix writes: on
+  ssh/slurm a job directory clustrix made in ``remote_work_dir``; on
+  Hugging Face Jobs a job id of HuggingFace's form and, for a staged
+  payload, a ``payloads/<32 hex>.b64`` file in the configured payload
+  repo. A record naming anything else is refused (an identical call then
+  submits again; ``status`` says ``unknown`` and why; ``cancel`` does
+  nothing);
 * no record is kept or read for a configuration from an untrusted source
   (the line credentials are held to), or when ``CLUSTRIX_CONFIG_DIR``
   redirects the configuration directory;
