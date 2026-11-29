@@ -618,9 +618,9 @@ account's or root's; and none writable by others, where:
 * **Group write** is harmless when the group is this account's private
   group (its primary group, named as the account, with no member listed by
   ``getent group``), or, on a directory whose owner is uid 0, when the
-  group is not gid 0 and this account is not in it: root delegated that
-  directory to it. Group write by any other group this account is in is
-  refused.
+  group is not gid 0, this account is not in it and this account is not
+  root: root delegated that directory to it. Group write by any other
+  group this account is in is refused.
 * **Other write** is refused, except on an ancestor with the sticky bit
   (``/tmp``), which is then not judged by its ACL.
 * **A POSIX ACL** (``ls`` shows ``+``) is read with ``getfacl``, the rights
@@ -712,9 +712,36 @@ its mode is changed, ``auto_stage`` checks that this account owns it
 (``[ -O ... ]``); one that belongs to another account is refused with
 ``clustrix: the input store <path> belongs to another account, remove it``.
 
-The ``tools/`` and ``envs/`` directories under ``remote_work_dir`` are held
-by the environment build to a simpler rule of their own: this account's,
-and writable by neither group nor others.
+The ``tools/`` and ``envs/`` directories under ``remote_work_dir`` are
+judged by this same check, each as a work directory of its own, before the
+environment build runs, and more strictly, because what is in them is run
+as it stands:
+
+* Group write on the directory itself is accepted only for this account's
+  private group, proven three ways: its primary group, named as the
+  account; ``getent group`` lists no member; and ``getent passwd`` lists
+  this account and no other with it as primary group. Where ``getent
+  passwd`` does not enumerate accounts (common with LDAP), or there is no
+  ``getent`` (macOS), the third cannot be shown and a group-writable
+  directory is refused. Other write is always refused.
+* An ACL on the directory itself that cannot be read refuses rather than
+  warns.
+* The directory must not be a link: the build uses the path it was given,
+  so one that resolves elsewhere is refused.
+
+So an ``envs/`` that is 0775, its group the account's own with no
+member and no other account's primary group, in a 0700 home, is
+accepted; a 0775 ``envs/`` whose group has another member, or is another
+account's primary group, is refused. A refused directory is neither
+chmodded nor used, and nothing is built; remove it and submit again.
+Accepted, each is made 0700. The build script then checks again that each
+is this account's and writable by neither group nor others; after the chmod
+that holds, so it refuses only a directory changed between the two.
+
+Root delegation (a root-owned ancestor whose group is not gid 0 and not one
+of this account's) is never trusted when the account is root, for the work
+root or these directories; and it never applies to a work directory itself,
+which must be this account's.
 
 
 The job script

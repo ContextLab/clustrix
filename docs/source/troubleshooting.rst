@@ -210,7 +210,9 @@ directory another account owns, and an ancestor of it that another account
 owns or that someone untrusted can write to; each message names the
 directory and ends ``Set remote_work_dir to a directory of your own.``
 Your own private group, a root-owned directory's group you are not in, and
-group write below a directory only you can search are not refused. A
+group write below a directory only you can search are not refused
+(``tools/`` and ``envs/`` are held to a stricter rule: see
+:ref:`work-root-check`). A
 group-shared project directory is refused this way. Set
 ``remote_work_dir`` to a directory only you can write to (for example
 ``configure(remote_work_dir="/scratch/<you>/clustrix")``) or leave the

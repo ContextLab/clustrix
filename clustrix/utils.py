@@ -1867,6 +1867,11 @@ def _private_directory_lines(directory: str) -> List[str]:
     A link is judged by where it leads rather than refused: only someone who
     can write the parent can retarget it, and they could as well rename a
     real directory away, so refusing links would protect nothing more.
+
+    This is not where whose write is trusted is decided: before the build,
+    ``SchedulerManager`` judges each of :func:`build_directories` with the
+    work-root decision and makes the accepted ones 0700, so this check
+    refuses only a directory changed between the two.
     """
     return [
         f"_cx_dir={shlex.quote(directory)}",
