@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 
 import pytest
 
@@ -1582,3 +1583,117 @@ def test_a_change_to_an_argument_the_pickle_does_not_carry_is_not_lost(func):
 
     assert cluster(cores=4)(func)(Stepper(), 8) == expected
     assert not explain(func).count("SPLIT"), explain(func)
+
+
+class CountingIterator:
+    """An iterator of its own: each item it produces is logged."""
+
+    def __init__(self, log):
+        self.log = log
+        self.i = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.i == 4:
+            raise StopIteration
+        self.i += 1
+        self.log.append(self.i)
+        return self.i
+
+
+def _sources(log):
+    """The iterators a second review hid a generator behind."""
+    import itertools
+
+    return {
+        "zip": zip(batches(log), range(8)),
+        "zip_longest": itertools.zip_longest(batches(log), range(2)),
+        "enumerate(zip)": enumerate(zip(batches(log), "abcd")),
+        "zip(*[gen, range])": zip(*[batches(log), range(8)]),
+        "chain(zip)": itertools.chain(zip(batches(log), range(8))),
+        "zip(custom iterator)": zip(CountingIterator(log), range(8)),
+    }
+
+
+def walks_a_held_source(which):
+    log = []
+    out = []
+    for item in _sources(log)[which]:
+        out.append((repr(item), len(log)))
+    return out
+
+
+@needs_two_cpus
+@pytest.mark.parametrize("which", sorted(_sources([])), ids=str)
+def test_a_generator_held_by_a_zip_is_not_listed_early(which):
+    """zip's sources are held in a tuple, which was taken for a plain
+    container: the generator inside was run to its end before the first
+    iteration, so every iteration saw the whole log."""
+    expected = walks_a_held_source(which)
+    assert expected[0][1] == 1, expected
+
+    assert cluster(cores=4)(walks_a_held_source)(which) == expected
+
+
+class Holder:
+    pass
+
+
+HELD = Holder()
+HELD.r = random.Random(2)
+HELD_REF = weakref.ref(HELD)
+HELD_PROXY = weakref.proxy(HELD)
+HELD_BY_VALUE = weakref.WeakValueDictionary({"held": HELD})
+
+
+def through_a_ref():
+    return HELD_REF().r.random()
+
+
+def through_a_proxy():
+    return HELD_PROXY.r.random()
+
+
+def through_a_weak_dict():
+    return HELD_BY_VALUE["held"].r.random()
+
+
+def draws_through_a_ref(k):
+    out = []
+    for _ in range(k):
+        out.append(through_a_ref())
+    return out
+
+
+def draws_through_a_proxy(k):
+    out = []
+    for _ in range(k):
+        out.append(through_a_proxy())
+    return out
+
+
+def draws_through_a_weak_dict(k):
+    out = []
+    for _ in range(k):
+        out.append(through_a_weak_dict())
+    return out
+
+
+@needs_two_cpus
+@pytest.mark.parametrize(
+    "func",
+    [draws_through_a_ref, draws_through_a_proxy, draws_through_a_weak_dict],
+    ids=lambda f: f.__name__,
+)
+def test_a_generator_behind_a_weak_reference_gives_the_sequential_draws(func):
+    HELD.r.seed(2)
+    expected = func(8)
+    assert len(set(expected)) == 8
+    HELD.r.seed(2)
+
+    result = cluster(cores=4)(func)(8)
+
+    HELD.r.seed(2)
+    assert result == expected

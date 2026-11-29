@@ -2091,10 +2091,25 @@ def {_P}lazy({_P}items, {_P}env, {_P}read):
             continue  # iterating it runs nothing; its elements are items
         elif kind in walkers:
             sources = kind is itertools.chain
-            pending.extend(
-                (r, sources) for r in gc.get_referents(obj)
-                if not isinstance(r, type)
-            )
+            for r in gc.get_referents(obj):
+                if isinstance(r, type):
+                    continue
+                if (
+                    type(r) in (tuple, list)
+                    and not sources
+                    and kind not in container_iterators
+                ):
+                    # What ``zip``, ``zip_longest``, ``product`` ... hold
+                    # their sources in (``zip(gen(), range(8))`` holds both
+                    # iterators in a tuple): an iterator there is a source,
+                    # so it must itself be one that only walks containers.
+                    # Anything else there is an item, or a pool of them.
+                    pending.extend(
+                        (e, False) for e in r
+                        if hasattr(type(e), "__next__") and not isinstance(e, type)
+                    )
+                else:
+                    pending.append((r, sources))
         else:
             return reason % kind.__name__
     # Listable -- unless the body can reach the iterator and advance it.
@@ -2411,6 +2426,8 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes):
     import sys
     import sysconfig
     import types
+    import weakref
+    proxies = (weakref.ProxyType, weakref.CallableProxyType)
     numpy = sys.modules.get("numpy")
     torch = sys.modules.get("torch")
     kinds = [random.Random]
@@ -2529,6 +2546,17 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes):
         elif isinstance(obj, ndarray):
             if obj.dtype.hasobject:
                 stack.extend((label, e, None) for e in obj.flat)
+        elif isinstance(obj, weakref.ref):
+            # A weak reference (a WeakValueDictionary's values among them)
+            # does not report what it refers to as a referent.
+            stack.append((label, obj(), None))
+        elif type(obj) in proxies:
+            # A proxy forwards attribute access, so its target's own
+            # attributes are reachable through it.
+            try:
+                stack.extend((label, e, None) for e in vars(obj).values())
+            except (TypeError, ReferenceError):
+                pass
         else:
             # An instance (its __dict__, slots and class), a partial, ...
             stack.extend((label, e, None) for e in gc.get_referents(obj))
