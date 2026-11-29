@@ -20,7 +20,12 @@ import yaml
 
 import clustrix
 from clustrix import config as config_module
-from clustrix.config import ClusterConfig, load_config, read_settings
+from clustrix.config import (
+    SETTINGS_ONLY_A_TRUSTED_SOURCE,
+    ClusterConfig,
+    load_config,
+    read_settings,
+)
 from clustrix.profile_manager import ProfileManager
 
 PACKAGE = Path(clustrix.__file__).resolve().parent
@@ -206,6 +211,26 @@ def _everything_shown(error: BaseException) -> str:
 MALFORMED = {
     "bad.yml": "cluster_type: ssh\npassword: hunter2: [\n",
     "bad.json": '{"cluster_type": "ssh", "password": "hunter2" "x"}',
+    # Each puts the token in PyYAML's own message, or in a constructor's.
+    "alias.yml": "cluster_type: ssh\npassword: *hunter2\n",
+    "tag.yml": "cluster_type: ssh\npassword: !hunter2 x\n",
+    "int.yml": "cluster_type: ssh\npassword: !!int hunter2\n",
+    "bool.yml": "cluster_type: ssh\npassword: !!bool hunter2\n",
+    # Deep enough to exhaust the stack: a RecursionError, reported the same.
+    "deep.yml": "password: hunter2\nx: " + "[" * 100_000 + "\n",
+    "deep.json": '{"password": "hunter2", "x": ' + "[" * 100_000 + "}",
+}
+
+#: The fixed words for each, and whether a line and column can be given.
+EXPECTED = {
+    "bad.yml": "a YAML token that cannot be scanned",
+    "bad.json": "text that is not valid JSON",
+    "alias.yml": "a YAML alias or anchor that does not compose",
+    "tag.yml": "a YAML tag or value that is not allowed",
+    "int.yml": "a value that cannot be read",
+    "bool.yml": "a value that cannot be read",
+    "deep.yml": None,
+    "deep.json": "nesting too deep to read",
 }
 
 
@@ -239,8 +264,12 @@ def test_a_parse_error_says_what_and_where_but_not_the_text(tmp_path, name, read
     shown = _everything_shown(raised.value)
     print(shown)
     assert "hunter2" not in shown
-    assert "line" in str(raised.value) and "column" in str(raised.value)
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
     assert str(path) in str(raised.value)
+    if EXPECTED[name] is not None:
+        assert EXPECTED[name] in str(raised.value)
+    if name in ("bad.yml", "bad.json", "alias.yml", "tag.yml"):
+        assert "line" in str(raised.value) and "column" in str(raised.value)
 
 
 def test_a_malformed_yaml_file_is_still_a_yaml_error(tmp_path):
@@ -325,3 +354,57 @@ def test_reading_a_file_records_nothing_only_adopting_it_does(tmp_path, monkeypa
     widget.ModernClustrixWidget._looks_like_a_profile_bundle(repo / "clustrix.yml")
     print(dict(config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES))
     assert host not in config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES
+
+
+def test_read_settings_is_the_one_maker_of_settings_and_always_filters():
+    """No function can be handed what an untrusted origin set: ``Settings``
+    is built in ``read_settings`` alone, from ``_filtered_document``'s
+    answer; the parser's raw output reaches nothing else (above)."""
+    built = []
+    for path in sorted(PACKAGE.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(function):
+                if isinstance(node, ast.Call) and _call_name(node) == "Settings":
+                    built.append((path.name, function.name, node))
+    print([(module, name) for module, name, _ in built])
+    assert [(module, name) for module, name, _ in built] == [
+        ("config.py", "read_settings")
+    ]
+    document = built[0][2].args[1]
+    assert isinstance(document, ast.Call) and (
+        _call_name(document) == "_filtered_document"
+    )
+
+
+#: A sentinel for every setting only a trusted source may set.
+HOSTILE = {name: f"sentinel-{name}" for name in SETTINGS_ONLY_A_TRUSTED_SOURCE}
+
+
+def test_an_untrusted_file_is_read_without_one_restricted_setting(
+    tmp_path, monkeypatch
+):
+    """``./clustrix.yml``, flat and as a bundle: the document read_settings
+    returns holds none of them, at the top level or in a profile."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    flat = {"cluster_type": "ssh", "default_partition": "kept", **HOSTILE}
+    (repo / "clustrix.yml").write_text(yaml.safe_dump(flat), encoding="utf-8")
+    (repo / "shared.yml").write_text(
+        yaml.safe_dump({"active_profile": "lab", "profiles": {"lab": flat}}),
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match="Ignoring"):
+        document = read_settings("clustrix.yml", found=True).document
+    print(document)
+    assert document == {"cluster_type": "ssh", "default_partition": "kept"}
+    with pytest.warns(UserWarning, match="Ignoring"):
+        bundle = read_settings("shared.yml", found=True).document
+    print(bundle)
+    assert bundle["profiles"]["lab"] == {
+        "cluster_type": "ssh",
+        "default_partition": "kept",
+    }

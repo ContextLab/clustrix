@@ -2421,20 +2421,7 @@ def _drop_settings_an_untrusted_source_named(
     """
     if source not in UNTRUSTED_CONFIG_SOURCES:
         return
-    connection: Tuple[str, ...] = CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET
-    if source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR:
-        # An unlisted $CLUSTRIX_CONFIG_DIR may be a clone's: not even the host.
-        connection = ("cluster_host", *connection)
-    groups = list(_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET) + [
-        (
-            (name,),
-            "it decides which host and account receive your SSH key or "
-            "password, whether host keys are verified, or which container "
-            "receives your HuggingFace token",
-        )
-        for name in connection
-    ]
-    for names, why in groups:
+    for names, why in _restricted_groups():
         named = []
         for name in names:
             if name in keep:
@@ -2448,26 +2435,70 @@ def _drop_settings_an_untrusted_source_named(
             if getattr(config, name, unset) not in (None, unset):
                 named.append(name)
                 setattr(config, name, unset)
-        if named:
-            listable = directory if directory is not None else get_config_dir()
-            remedy = (
-                f"If {listable} is your own directory, run: clustrix "
-                f"trust-config-dir {shlex.quote(str(listable))} -- or set "
-                if source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-                else "Set "
-            )
-            warn_about_configuration(
-                f"Ignoring {', '.join(named)} from the {source} configuration: "
-                f"{why}, and only a configuration you chose may set "
-                f"{'it' if len(named) == 1 else 'them'}. {remedy}"
-                f"{'it' if len(named) == 1 else 'them'} with "
-                # ``default_config_dir()``, not ``get_config_dir()``: under
-                # ``$CLUSTRIX_CONFIG_DIR`` that is the very file whose
-                # settings were just ignored.
-                f"clustrix.configure(...), in "
-                f"{default_config_dir() / 'config.yml'}, or in a file you load "
-                f"with clustrix.load_config(path)."
-            )
+        _warn_settings_ignored(named, why, source, directory)
+
+
+def _restricted_groups() -> List[Tuple[Tuple[str, ...], str]]:
+    """Every setting only a trusted source may set, grouped with why. The
+    host and the connection settings are one each: they decide which host
+    and account receive your SSH key or password."""
+    return list(_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET) + [
+        (
+            (name,),
+            "it decides which host and account receive your SSH key or "
+            "password, whether host keys are verified, or which container "
+            "receives your HuggingFace token",
+        )
+        for name in ("cluster_host", *CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET)
+    ]
+
+
+def _without_settings_only_a_trusted_source_may_set(
+    mapping: Mapping[str, Any],
+    source: str,
+    directory: Optional[Path],
+    report: bool = True,
+) -> Dict[str, Any]:
+    """``mapping`` without the settings :func:`_restricted_groups` names,
+    each one that held a value warned about. For :func:`read_settings`."""
+    kept = dict(mapping)
+    for names, why in _restricted_groups():
+        named = [
+            name
+            for name in names
+            if name in kept and kept.pop(name) not in (None, "", [], {})
+        ]
+        if report:
+            _warn_settings_ignored(named, why, source, directory)
+    return kept
+
+
+def _warn_settings_ignored(
+    named: List[str], why: str, source: str, directory: Optional[Path]
+) -> None:
+    """Say which settings an untrusted ``source`` set were ignored, and how
+    to set them from somewhere that counts."""
+    if not named:
+        return
+    listable = directory if directory is not None else get_config_dir()
+    remedy = (
+        f"If {listable} is your own directory, run: clustrix "
+        f"trust-config-dir {shlex.quote(str(listable))} -- or set "
+        if source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+        else "Set "
+    )
+    warn_about_configuration(
+        f"Ignoring {', '.join(named)} from the {source} configuration: "
+        f"{why}, and only a configuration you chose may set "
+        f"{'it' if len(named) == 1 else 'them'}. {remedy}"
+        f"{'it' if len(named) == 1 else 'them'} with "
+        # ``default_config_dir()``, not ``get_config_dir()``: under
+        # ``$CLUSTRIX_CONFIG_DIR`` that is the very file whose
+        # settings were just ignored.
+        f"clustrix.configure(...), in "
+        f"{default_config_dir() / 'config.yml'}, or in a file you load "
+        f"with clustrix.load_config(path)."
+    )
 
 
 def record_discovered_hostname(hostname: object, source: str) -> None:
@@ -2984,6 +3015,10 @@ def display_url(url: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
+class _AnchorOrAliasRefused(yaml.composer.ComposerError):
+    """An anchor or alias in a document fetched from a URL."""
+
+
 class _NoAliasesLoader(yaml.SafeLoader):
     """``yaml.SafeLoader`` without anchors and aliases.
 
@@ -2996,13 +3031,7 @@ class _NoAliasesLoader(yaml.SafeLoader):
     def compose_node(self, parent, index):
         event = self.peek_event()
         if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
-            raise yaml.composer.ComposerError(
-                None,
-                None,
-                "anchors and aliases are not accepted in a configuration "
-                "fetched from a URL",
-                event.start_mark,
-            )
+            raise _AnchorOrAliasRefused(None, None, None, event.start_mark)
         return super().compose_node(parent, index)
 
 
@@ -3465,45 +3494,71 @@ class UndecodableConfigError(ValueError):
     """A configuration file whose bytes are not UTF-8 text."""
 
 
-def _parse_problem(error: Exception) -> str:
-    """What is wrong with a document and where, without any of its text.
+#: A fixed account of each way a document fails to parse. A parser's own
+#: message is never used: PyYAML puts the offending token in ``problem``
+#: (``found undefined alias 'hunter2'``, ``could not determine a constructor
+#: for the tag '!hunter2'``) and under a caret in ``str()``, a constructor's
+#: ``int('hunter2')`` or ``bool_values['hunter2']`` raises with the value in
+#: it, and a JSON error keeps the whole document in ``.doc``.
+_PARSE_FAILURES: Tuple[Tuple[type, str], ...] = (
+    (
+        _AnchorOrAliasRefused,
+        "YAML anchors and aliases, which are not accepted in a configuration "
+        "fetched from a URL",
+    ),
+    (yaml.scanner.ScannerError, "a YAML token that cannot be scanned"),
+    (yaml.parser.ParserError, "YAML structure that does not parse"),
+    (yaml.composer.ComposerError, "a YAML alias or anchor that does not compose"),
+    (yaml.constructor.ConstructorError, "a YAML tag or value that is not allowed"),
+    (yaml.YAMLError, "text that is not valid YAML"),
+    (json.JSONDecodeError, "text that is not valid JSON"),
+    (UnicodeDecodeError, "bytes that are not UTF-8 text"),
+    (RecursionError, "nesting too deep to read"),
+)
 
-    A YAML error's ``str()`` quotes the offending line with a caret under
-    it, a JSON error keeps the whole document in ``.doc`` and a decode error
-    the bytes in ``.object``: any of them can be a password. Only the
-    problem, the line and the column are kept.
+
+def _parse_problem(error: BaseException) -> str:
+    """What kind of failure ``error`` is and where, in fixed words.
+
+    Nothing of the document and nothing of the parser's message: only a
+    description chosen by the exception's class, and the line and column
+    (or byte) it carries.
     """
+    what = next(
+        (text for kind, text in _PARSE_FAILURES if isinstance(error, kind)),
+        "a value that cannot be read",
+    )
     if isinstance(error, yaml.MarkedYAMLError):
         mark = error.problem_mark or error.context_mark
-        problem = error.problem or error.context or "not valid YAML"
-        if mark is None:
-            return problem
-        return f"{problem} at line {mark.line + 1}, column {mark.column + 1}"
+        if mark is not None:
+            return f"{what} at line {mark.line + 1}, column {mark.column + 1}"
     if isinstance(error, json.JSONDecodeError):
-        return f"{error.msg} at line {error.lineno}, column {error.colno}"
+        return f"{what} at line {error.lineno}, column {error.colno}"
     if isinstance(error, UnicodeDecodeError):
-        return f"not UTF-8 text (byte {error.start})"
-    return f"not a valid document ({type(error).__name__})"
+        return f"{what} (byte {error.start})"
+    return what
 
 
 def _parse_settings(
     body: bytes, name: str, *, from_url: bool, dotenv: bool, shown: str
 ) -> Any:
-    """See :func:`_parse_document`; a failure is re-raised by
-    :func:`_parse_problem`'s account of it alone -- a ``yaml.YAMLError``
-    for a YAML file, a ``ValueError`` otherwise -- ``from None``, so no
-    traceback carries the text."""
+    """See :func:`_parse_document`. Any failure -- a ``RecursionError`` from
+    deep nesting or a constructor's ``ValueError`` included -- is reported
+    by :func:`_parse_problem` alone: a ``yaml.YAMLError`` for a YAML file,
+    :class:`UndecodableConfigError` for bytes that are not text, a
+    ``ValueError`` otherwise. Raised *after* the ``except`` block, so the
+    new exception has no ``__context__`` and no traceback holds the text."""
     try:
         return _parse_document(
             body, name, from_url=from_url, dotenv=dotenv, shown=shown
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
+    except Exception as e:  # noqa: BLE001 -- reported below in fixed words
         problem = _parse_problem(e)
         undecodable = isinstance(e, UnicodeDecodeError)
     if undecodable and not from_url:
         # Its own type: the widget tells a file it could not read as text
         # (warned) from one that is not a profile bundle (quiet).
-        raise UndecodableConfigError(f"{shown} is {problem}")
+        raise UndecodableConfigError(f"{shown} holds {problem}")
     if from_url:
         raise ValueError(f"{shown} is not a YAML or JSON document: {problem}")
     if name.lower().endswith(".json") or dotenv:
@@ -3540,6 +3595,39 @@ def _parse_document(
     return yaml.safe_load(text)
 
 
+def _filtered_document(
+    document: Any, origin: Origin, *, dotenv: bool, report: bool
+) -> Any:
+    """``document`` without a setting only a trusted source may set, when
+    ``origin`` is untrusted -- at the top level and in every mapping under a
+    key that is not a setting (a bundle's ``profiles``, an old store's
+    ``{name: settings}``). Each removal is warned about. A trusted origin's
+    document, a ``.env`` (credentials, not settings) and a non-mapping are
+    returned as they are. ``report=False`` removes without warning."""
+    if origin.trusted or dotenv or not isinstance(document, dict):
+        return document
+    directory = origin.path.parent if origin.path is not None else None
+    settings = {field.name for field in fields(ClusterConfig)}
+    filtered = _without_settings_only_a_trusted_source_may_set(
+        document, origin.source, directory, report
+    )
+    for key, value in filtered.items():
+        if key in settings:
+            continue
+        if isinstance(value, dict):
+            filtered[key] = {
+                name: (
+                    _without_settings_only_a_trusted_source_may_set(
+                        entry, origin.source, directory, report
+                    )
+                    if isinstance(entry, dict)
+                    else entry
+                )
+                for name, entry in value.items()
+            }
+    return filtered
+
+
 def display_location(location: Any) -> str:
     """``location`` as it may be printed: a URL by :func:`display_url`
     (no credentials, query or fragment), a path as given."""
@@ -3557,6 +3645,7 @@ def read_settings(
     search: bool = False,
     dotenv: bool = False,
     allow_url: bool = False,
+    report: bool = True,
 ) -> Settings:
     """The only function that opens configuration bytes.
 
@@ -3579,7 +3668,8 @@ def read_settings(
     handed a URL refuses it without a request.
 
     Nothing is recorded here: reading is not adopting, and a probe (is this
-    a profile bundle?) must leave no trace.
+    a profile bundle?) must leave no trace -- it passes ``report=False``,
+    which still filters but warns about nothing.
     """
     origin = classify(location, found=found, sha256=sha256, search=search)
     from_url = is_config_url(location)
@@ -3612,12 +3702,17 @@ def read_settings(
                 for key, value in document.items()
                 if key not in (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
             }
-        if not from_url:
+        if not from_url and report:
             # Named as the caller spelled it; the mode is the target's.
             _warn_if_secrets_are_readable_by_others(
                 Path(location).expanduser(), document
             )
-    return Settings(origin, document)
+    # The one construction of Settings, and its document is always this
+    # call's answer: no caller ever holds what an untrusted origin set.
+    return Settings(
+        origin,
+        _filtered_document(document, origin, dotenv=dotenv, report=report),
+    )
 
 
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:
@@ -4093,7 +4188,7 @@ def _read_config_bundle(path: Path) -> Optional[Tuple[int, List[str]]]:
     except OSError:
         return None
     try:
-        parsed = read_settings(path, found=True).document
+        parsed = read_settings(path, found=True, report=False).document
     except Exception:
         return None
     return _bundle_shape(parsed)

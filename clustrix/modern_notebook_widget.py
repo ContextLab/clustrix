@@ -1457,7 +1457,7 @@ class ModernClustrixWidget:
             # ceiling let a 1.7MB YAML cost eight seconds of startup.
             if not path.is_file() or path.stat().st_size > 256_000:
                 return False
-            data = read_settings(path, found=True).document
+            data = read_settings(path, found=True, report=False).document
         except (OSError, UndecodableConfigError) as exc:
             # Not the same answer as the one below, and the difference is the
             # whole point. This file was never read, so "it is not a profile
