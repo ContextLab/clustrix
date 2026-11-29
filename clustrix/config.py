@@ -286,7 +286,12 @@ class ClusterConfig:
     # is minutes, which turns an unreachable host into a hang rather than an
     # error.
     ssh_connect_timeout: int = 30
-    venv_setup_timeout: int = 300  # Timeout for venv setup in seconds (5 minutes)
+    # Seconds for building a job's environment on the cluster. A first full
+    # mirror of a 181-package environment with torch took 317 s on an idle
+    # test cluster with a fast link (6.1 GB downloaded) and timed out at the
+    # old 300 for every simulated user on a shared one. A build is done once
+    # per package set and reused, so the first one is allowed half an hour.
+    venv_setup_timeout: int = 1800
 
     # Enhanced Authentication Options
     use_env_password: bool = False  # Enable environment variable password

@@ -211,6 +211,35 @@ the job directory, and the environments are under
 ``<remote_work_dir>/envs/<key>/``; see :ref:`two-venv`. A pin that could not
 be installed is listed in ``<key>/.clustrix_skipped``.
 
+**"Building the job's Python ... environment: N packages, ... took longer than venv_setup_timeout"**
+
+The first build of an environment downloads a Python and every package; the
+message says how many packages and whether they are the whole local
+environment (``replicate_local_environment=True``, the default) or only what
+the job imports. Submit again: nothing of the stopped build is used, but every
+package that finished downloading is kept in ``tools/uv-cache`` (a package
+that was still downloading starts over). Or raise ``venv_setup_timeout``
+(default 1800 s), or install less
+(``replicate_local_environment=False``, ``excluded_packages``). With
+``INFO`` logging each step of the build is reported as it starts.
+
+The usual reason for a long build is ``torch``: on Linux, PyPI's wheel pulls
+in several GB of CUDA libraries. On an ``ssh`` host with no NVIDIA GPU
+clustrix installs the CPU-only wheel by itself. On a SLURM cluster whose
+compute nodes have no GPU, ask for it:
+
+.. code-block:: python
+
+   configure(
+       excluded_packages=["torch"],
+       cluster_packages=[{
+           "package": "torch==2.15.0",   # your local version
+           "pip_args": "--extra-index-url https://download.pytorch.org/whl/cpu",
+       }],
+   )
+
+Exclude ``torchvision`` and ``torchaudio`` the same way, if you have them.
+
 **Exit 127, no other output**
 
 The job died before it could write a diagnostic, almost always because

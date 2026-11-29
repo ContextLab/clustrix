@@ -553,11 +553,16 @@ environment, and no setting that runs a job outside the two clustrix builds.
 
 A build that did not finish is never used: an environment counts as built
 only once its ``.clustrix_ready`` marker is written, at the very end, and the
-next attempt recreates an unmarked one. What took the time -- downloading --
-is not repeated: uv's cache under ``<remote_work_dir>/tools/uv-cache`` keeps
-every package that finished downloading, and the recreated environment is
-linked from it. The build is not resumed in place, because a package that
-was being unpacked when the build was stopped may be incomplete. Installing
+next attempt recreates an unmarked one. uv's cache under
+``<remote_work_dir>/tools/uv-cache`` keeps every package that finished
+downloading, and the recreated environment is linked from it; a package that
+was still downloading starts over (uv cannot resume one), and the partial copy
+it left in the cache is removed by the next build (``uv cache prune``, which
+waits for any other build using the cache). On a test cluster a full mirror
+built cold in 317 s; cut off at 120 s, the retry took 439 s, most of it the
+large CUDA wheels that had not finished. The build is not resumed in place,
+because a package that was being unpacked when the build was stopped may be
+incomplete. Installing
 the detected packages first and the rest of the mirror later, while jobs
 run, is not done either: a job would see the environment change under it,
 and the environment's key would no longer name its contents.

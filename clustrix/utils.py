@@ -2097,7 +2097,21 @@ def environment_build_script(
         "  exit 0",
         "fi",
         # Never marked ready, so possibly half built: recreated, not resumed.
-        # uv's cache keeps what was downloaded, so this costs only linking.
+        # uv's cache keeps every package that finished downloading, so this
+        # costs only linking. A package still downloading when a build was
+        # stopped is left in the cache as a `.tmp*` directory nothing ever
+        # reads again (1 GB after one 120 s attempt at a full mirror); `uv
+        # cache prune` removes those. It waits while another uv (another
+        # job's build) is using the cache, so it never removes a download in
+        # progress; the wait is bounded where `timeout` exists, and a prune
+        # that did not happen is no failure.
+        f"if [ -d {venv2} ]; then",
+        "  " + step("removing what an unfinished earlier build left behind"),
+        "  if command -v timeout >/dev/null 2>&1; then "
+        '_cx_bound="timeout 60"; else _cx_bound=; fi',
+        '  $_cx_bound "$_cx_uv" cache prune --quiet </dev/null >/dev/null 2>&1 '
+        "|| true",
+        "fi",
         f"rm -rf {venv1} {venv2} {skipped}",
         step("creating the two environments and installing dill and cloudpickle"),
         f'"$_cx_uv" venv --quiet --python {version} {venv1}',
@@ -2326,7 +2340,12 @@ def _run_environment_build(
                         exc,
                     )
             channel.close()
-            last = "\n".join(build_output().splitlines()[-5:]) or "(nothing yet)"
+            last = (
+                "\n".join(build_output().splitlines()[-5:]).replace(
+                    _ENV_PHASE_SENTINEL + " ", "clustrix: "
+                )
+                or "(nothing yet)"
+            )
             raise EnvironmentBuildTimeout(
                 f"Building {building} on the cluster took longer than "
                 f"venv_setup_timeout ({timeout}s), so the build was stopped "
@@ -2334,8 +2353,9 @@ def _run_environment_build(
                 "the unfinished build will be used: it was never marked "
                 "ready, and the next attempt recreates it. Packages that "
                 "finished downloading are kept in uv's cache under tools/ "
-                "in remote_work_dir, so the next attempt does not download "
-                f"them again. {advice}"
+                "in remote_work_dir and are not downloaded again; one that "
+                "was still downloading starts over, and the next build "
+                f"removes its partial copy. {advice}"
                 f"The build's last output:\n{last}"
             )
         if not data:
