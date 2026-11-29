@@ -940,6 +940,15 @@ The test suite and CI:
   its identity with the one listed, and opens the file beneath that
   descriptor with `O_NOFOLLOW`; where `os.open` takes no `dir_fd` it checks
   both identities again after the read and refuses on a change.
+- **A file in a configuration directory is trusted through its anchor or
+  not at all.** With `$CLUSTRIX_CONFIG_DIR` set to a listed directory and
+  the file named in a call, the same rename race let 1 to 4 reads in 3000
+  through trusted, unanchored, with the replacement's host. Trust there now
+  needs the directory identity checked at read time; a file directly in a
+  listed directory, `~/.clustrix`, the configuration directory or a
+  `profiles/` of one is otherwise `redirected-config-dir`. Whether a file
+  is in a configuration directory is now judged from every listed entry,
+  by path and identity, before and after the judgment.
 - **A backup of an old profile store is withheld like the store.** Whether
   a profile store needs records or `clustrix adopt-profiles` was decided by
   the source's label, so naming `profiles.yml.before-store-format-2.bak` to

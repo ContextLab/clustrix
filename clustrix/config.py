@@ -2743,6 +2743,15 @@ def classify(
     # twice, a rename in between could give a file an anchor and yet say it
     # is in no configuration directory, skipping the records an old store
     # there needs.
+    #
+    # Granting and restricting are judged asymmetrically. Trust in a
+    # configuration directory is granted only by an anchor, which
+    # read_settings checks again on the descriptor it reads through. The
+    # restricting answers -- in a configuration directory, redirected -- are
+    # taken broadly: from every directory listed, matched or not, by path and
+    # by identity, read before and again after the judgment. A race can then
+    # only add restriction, which is always safe.
+    restricting = _restricting_directories()
     try:
         roots = _trusted_roots()
     except (OSError, ValueError):
@@ -2759,8 +2768,22 @@ def classify(
         )
         if answer is not None
     ]
+    restricting += _restricting_directories()
+    spellings = (spelled, path)
+    # A file directly in a configuration directory (or its profiles/) is
+    # trusted through its anchor or not at all: never trusted, unanchored.
+    if anchor is None and any(
+        _directly_in(spelling, directory)
+        for spelling in spellings
+        for directory in restricting
+    ):
+        answers.append(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
     # A file in a trusted directory is in a configuration directory.
-    in_config_dir = anchor is not None or _in_a_config_dir(path, roots)
+    in_config_dir = anchor is not None or any(
+        _beneath(spelling, directory)
+        for spelling in spellings
+        for directory in restricting
+    )
     if answers:
         strictest = answers[0]
         for answer in answers[1:]:
@@ -2775,19 +2798,78 @@ def classify(
     )
 
 
-def _in_a_config_dir(path: Path, roots: _Roots) -> bool:
-    """Whether ``path`` is inside one of ``roots`` (``~/.clustrix`` and the
-    listed directories) or :func:`get_config_dir`, by identity; yes when
-    that cannot be told."""
+#: A directory a file in which is restricted (:func:`_restricting_directories`):
+#: its path, and the identity it was listed with, when one was.
+_Restricting = Tuple[Path, Optional[Tuple[int, int]]]
+
+
+def _restricting_directories() -> List[_Restricting]:
+    """Every directory whose files the restricting answers count, read now:
+    ``~/.clustrix`` (with its identity now), every entry the trusted list
+    holds -- with the identity listed, *whether or not* the path still has
+    it -- and :func:`get_config_dir`."""
+    directories: List[_Restricting] = []
     try:
-        directories = [Path(root) for root, _, _ in roots]
+        default = default_config_dir()
         try:
-            directories.append(get_config_dir())
-        except RuntimeError:
-            pass
-        return any(_inside(path, directory) for directory in directories)
+            st = os.stat(default)
+            directories.append((default, (st.st_dev, st.st_ino)))
+        except OSError:
+            directories.append((default, None))
+    except (OSError, RuntimeError, KeyError):
+        pass
+    for entry in _listed_entries():
+        listed = _entry_path(entry)
+        if listed is None:
+            continue
+        dev = entry.get("dev") if isinstance(entry, dict) else None
+        ino = entry.get("ino") if isinstance(entry, dict) else None
+        identity = (dev, ino) if isinstance(dev, int) and isinstance(ino, int) else None
+        directories.append((Path(listed), identity))
+    try:
+        directories.append((get_config_dir(), None))
+    except RuntimeError:
+        pass
+    return directories
+
+
+def _spellings(path: Path) -> List[Path]:
+    """``path`` as given (absolute) and resolved."""
+    return [Path(os.path.abspath(path)), Path(os.path.realpath(path))]
+
+
+def _is_directory(path: Path, directory: _Restricting) -> bool:
+    """Whether the directory ``path`` is ``directory``: by either spelling of
+    either path, by identity with what is there now, or by the identity it
+    was listed with. Yes when that cannot be told."""
+    root, identity = directory
+    try:
+        if any(a == b for a in _spellings(path) for b in _spellings(root)):
+            return True
+        if not path.exists():
+            return False
+        st = os.stat(path)
+        if identity is not None and _same_identity(st, *identity):
+            return True
+        return root.exists() and os.path.samefile(path, root)
     except (OSError, ValueError):
         return True
+
+
+def _directly_in(path: Path, directory: _Restricting) -> bool:
+    """Whether the file ``path`` is directly in ``directory`` or in its
+    ``profiles/`` (:func:`_is_directory`, so yes when that cannot be told)."""
+    parent = path.parent
+    if _is_directory(parent, directory):
+        return True
+    return parent.name == "profiles" and _is_directory(parent.parent, directory)
+
+
+def _beneath(path: Path, directory: _Restricting) -> bool:
+    """Whether ``path`` is ``directory`` or anywhere beneath it
+    (:func:`_is_directory` for each ancestor, so yes when that cannot be
+    told)."""
+    return any(_is_directory(ancestor, directory) for ancestor in (path, *path.parents))
 
 
 #: The keys a profile bundle or store holds besides ``profiles``. The

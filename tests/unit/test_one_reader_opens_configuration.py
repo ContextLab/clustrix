@@ -73,6 +73,25 @@ INVENTORY = {
     ("executor_connections.py", "ConnectionManager.create_remote_file"): "SFTP write",
     ("executor_connections.py", "ConnectionManager.read_remote_file"): "SFTP read",
     ("hf_jobs.py", "_token_from_hf_cli_cache"): "the HuggingFace CLI's token file",
+    # Job records (job_records.py): JobRecord.load reads a record only from
+    # the user's own configuration directory, a private file opened without
+    # following a symlink; the rest hash code and data or keep the secret.
+    ("decorator.py", "_submit_or_adopt"): "a job record (JobRecord.load)",
+    ("decorator.py", "resume"): "a job record (JobRecord.load)",
+    ("executor_core.py", "ClusterExecutor._record_hf_failure"): "a job record",
+    ("executor_core.py", "ClusterExecutor._refuse_if_delivered_elsewhere"): (
+        "a job record"
+    ),
+    ("executor_core.py", "ClusterExecutor._wait_for_scheduler_result"): (
+        "a job record"
+    ),
+    ("job_status.py", "_Checker._live"): "a job record (JobRecord.load)",
+    ("job_status.py", "_Checker._record_and_executor"): "a job record",
+    ("job_records.py", "_Digester._module_parts"): "a module's source, hashed",
+    ("job_records.py", "path_digest.file_digest"): "an input file, hashed",
+    ("job_records.py", "_records_secret"): "writes the records secret (0600)",
+    ("job_records.py", "_read_private_json"): "a private job-records JSON file",
+    ("job_records.py", "_read_if_unchanged"): "a job-records file, unless swapped",
     ("hf_jobs.py", "HFJobsManager._decode_between"): "an HMAC-verified result",
     ("loop_workers.py", "_survives_pickling"): "a pickle round trip in memory",
     ("loop_workers.py", "_Worker.run"): "a chunk result from a worker",

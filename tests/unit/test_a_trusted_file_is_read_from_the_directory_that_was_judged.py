@@ -129,6 +129,47 @@ def test_an_origin_is_judged_by_one_reading_of_the_trusted_roots(tmp_path):
     assert outcomes["anchored"] > 0 and outcomes["not anchored"] > 0, outcomes
 
 
+def test_a_named_file_in_the_swapped_config_dir_is_never_trusted(tmp_path, monkeypatch):
+    """The same swap, with the file named by the caller (``found=False``)
+    and ``$CLUSTRIX_CONFIG_DIR`` set to the listed directory. A named file
+    is trusted without an anchor anywhere else, so here trust must come
+    only from an anchor checked on the descriptor read through: a file
+    directly in a listed directory whose anchor fails is
+    ``redirected-config-dir``. Before that rule, a swap that made the listed
+    entry and the config-directory check disagree let a read through
+    trusted, unanchored, with the replacement's host."""
+    listed = _listed(tmp_path)
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(listed))
+    evil = tmp_path / "clone" / "evil"
+    evil.mkdir()
+    (evil / "config.yml").write_text(EVIL)
+    aside = tmp_path / "clone" / "aside"
+
+    def swap():
+        os.rename(listed, aside)
+        os.rename(evil, listed)
+        os.rename(listed, evil)
+        os.rename(aside, listed)
+
+    def read():
+        settings = config_module.read_settings(
+            listed / "config.yml", found=False, report=False
+        )
+        origin = settings.origin
+        if origin.anchor is not None and not origin.in_config_dir:
+            return "anchored outside a configuration directory"
+        if origin.trusted and origin.anchor is None:
+            return f"trusted, unanchored, {settings.settings.get('cluster_host')}"
+        trusted = "trusted" if origin.trusted else "untrusted"
+        return f"{trusted} {settings.settings.get('cluster_host')}"
+
+    outcomes = _race(swap, read)
+    assert not [o for o in outcomes if o.startswith("trusted, unanchored")], outcomes
+    assert outcomes["trusted evil.example.com"] == 0, outcomes
+    assert outcomes["anchored outside a configuration directory"] == 0, outcomes
+    assert read() == "trusted lab.example.edu"
+
+
 def test_a_trusted_file_swapped_for_a_symlink_mid_read_is_never_trusted(tmp_path):
     listed = _listed(tmp_path)
     evil = tmp_path / "clone" / "evil.yml"
