@@ -60,6 +60,27 @@ Backends and configuration:
   `CLUSTRIX_PASSWORD_<HOST>` or `CLUSTER_PASSWORD_<HOST>`.
 - **A configuration from an untrusted source loses the settings that choose
   an account or run commands**; see "Security".
+- **A `$CLUSTRIX_CONFIG_DIR` is trusted only when `~/.clustrix` lists it.**
+  `clustrix trust-config-dir PATH` adds it to
+  `~/.clustrix/trusted_config_dirs.json` (`--remove` takes it off); the list
+  covers that directory and its `profiles/` subdirectory, and the command
+  refuses `/`, `$HOME` and any directory containing `$HOME`. An unlisted one
+  still loads, without `cluster_host`, `username`, `cluster_port`,
+  `key_file`, `password`, `use_env_password`, `password_env_var`,
+  `ssh_host_key_policy` and `hf_image`, one `UserWarning` each naming the
+  command. A profile bundle the notebook widget finds outside `~/.clustrix`
+  is read the same way. *Migration:* run `clustrix trust-config-dir` on the
+  directory you point `CLUSTRIX_CONFIG_DIR` at.
+- **Every other untrusted source (a working-directory `clustrix.yml`, a URL,
+  a profile whose store does not record its source) no longer sets
+  `username`, `cluster_port`, `key_file`, the password settings,
+  `ssh_host_key_policy` or `hf_image`**; they are removed when the file is
+  read, one `UserWarning` each, instead of being kept and refused or ignored
+  at use. Its `cluster_host` is still applied and still refused a stored
+  credential. *Migration:* set them in `clustrix.configure(...)` or
+  `~/.clustrix/config.yml`. A file in `~/.clustrix` or a listed directory
+  keeps every field, including one whose `config_sources` record says it
+  came from an untrusted source.
 - **`ssh` and `slurm` jobs always run in an environment clustrix builds
   itself, from a Python of the submitting interpreter's minor version that
   it downloads; the settings that chose another are removed.** No Python,

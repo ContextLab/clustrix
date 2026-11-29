@@ -359,11 +359,16 @@ def test_load_config_strips_what_only_a_trusted_source_may_set(served):
     for name in REMOVED_WHEN_READ:
         assert getattr(live, name) == getattr(defaults, name), name
         assert any(name in m and "url configuration" in m for m in messages), name
+    # Nor the port or the account: a URL may name a host, which a stored
+    # credential is then not offered to, but not how to log in to it.
+    for name in ("cluster_port", "username"):
+        assert getattr(live, name) == getattr(defaults, name), name
+        naming = [m for m in messages if m.startswith(f"Ignoring {name} from the url")]
+        assert len(naming) == 1, name
+        assert "clustrix.configure(...)" in naming[0]
     # The rest is used as written.
     assert live.cluster_type == "ssh"
     assert live.cluster_host == "url-named.example.invalid"
-    assert live.cluster_port == 2222
-    assert live.username == "clx"
     assert live.replicate_local_environment is False
     assert live.max_parallel_jobs == 3
 
@@ -462,23 +467,39 @@ def test_the_widget_shows_a_url_profile_and_applies_it(served, capsys):
     url = f"{server.base}/{_publish(root, '04_slurm.yml', document)}"
 
     form = ModernClustrixWidget()
-    with pytest.warns(UserWarning, match="module_loads"):
+    with pytest.warns(UserWarning, match="module_loads") as said:
         name = form.load_url(url, ssl_context=context)
+    messages = [str(m.message) for m in said]
     w = form.widgets
     print(capsys.readouterr().out)
     assert name == "04_slurm"
     assert w["profile_dropdown"].value == "04_slurm"
     assert w["cluster_type"].value == "slurm"
     assert w["host"].value == "login.example.invalid"
-    assert w["port"].value == 2222
-    assert w["username"].value == "clx"
-    assert w["ssh_key_file"].value == "~/.ssh/id_ed25519"
+    # The port, account and key are not taken from a URL; each is named.
+    assert w["port"].value == 22
+    assert w["username"].value == ""
+    assert w["ssh_key_file"].value == ""
+    for field in ("cluster_port", "username", "key_file"):
+        assert any(m.startswith(f"Ignoring {field} from the url") for m in messages), (
+            field,
+            messages,
+        )
     assert w["partition"].value == "debug"
     assert w["clone_env"].value is False
     assert w["modules"].value == "", "a gated setting reached the form"
     assert pill(form) == "loaded"
     assert applied(form) == "not applied"
 
+    # Loading again (a notebook run twice) reuses the profile. Before
+    # Apply, which saves the profile with the account the user types below.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert form.load_url(url, ssl_context=context) == "04_slurm"
+    assert w["profile_dropdown"].options.count("04_slurm") == 1
+
+    # The user types the account the URL may not choose, as the warning says.
+    w["username"].value = "clx"
     live = form.apply()
     assert live is get_config()
     assert (live.cluster_type, live.cluster_host, live.default_partition) == (
@@ -490,12 +511,6 @@ def test_the_widget_shows_a_url_profile_and_applies_it(served, capsys):
     assert not config_source_is_trusted(live), "Apply laundered a URL profile"
     assert pill(form) == "applied"
     assert applied(form) == "in use"
-
-    # Loading again (a notebook run twice) reuses the profile.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        assert form.load_url(url, ssl_context=context) == "04_slurm"
-    assert w["profile_dropdown"].options.count("04_slurm") == 1
 
 
 def test_apply_from_code_raises_when_the_form_is_invalid(capsys):

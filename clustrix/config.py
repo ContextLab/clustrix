@@ -13,6 +13,7 @@ import stat
 import ssl
 import threading
 import time
+import unicodedata
 import urllib.parse
 import warnings
 import yaml
@@ -511,6 +512,7 @@ class ClusterConfig:
         source: str,
         *,
         origin: Optional[str] = None,
+        directory: Optional[Path] = None,
     ) -> "ClusterConfig":
         """The only supported way to build a config out of parsed file bytes.
 
@@ -538,7 +540,16 @@ class ClusterConfig:
         never raise it.
 
         ``origin`` names the file in error messages and is cosmetic;
-        ``source`` is the security-relevant one.
+        ``source`` is the security-relevant one. ``directory`` is the one a
+        warning tells the user to list with ``clustrix trust-config-dir``
+        (default: the configuration directory).
+
+        **Where the file is decides which settings it may supply**; the
+        record it carries only labels the result. So a file in a trusted
+        location keeps every field even when it records an untrusted source
+        -- clustrix wrote those fields itself, after the untrusted read
+        dropped what that read supplied, and what is left is what the user
+        set -- while the label still keeps a stored credential from the host.
         """
         where = origin or f"the {source} configuration"
         if not isinstance(mapping, collections_abc.Mapping):
@@ -570,6 +581,7 @@ class ClusterConfig:
         # which infers -- may write the hostname into the process-wide
         # record. See ``set_config_source``.
         set_config_source(config, effective)
+        _drop_settings_an_untrusted_source_named(config, source, directory)
         return config
 
 
@@ -1940,23 +1952,6 @@ _HOSTS_NAMED_BY_UNTRUSTED_SOURCES: Dict[str, str] = {}
 #: ``_clustrix_config_source`` is not one: no file can set it.
 _HOST_CHOSEN_IN_PYTHON_ATTR = "_clustrix_host_chosen_in_python"
 
-#: Fields that decide who receives a secret or how the host is verified.
-#: When ``configure(cluster_host=...)`` re-marks a configuration an
-#: untrusted file built as ``runtime``, the call vouches only for what it
-#: names: each of these it does not name goes back to its default, so a
-#: file's ``ssh_host_key_policy: auto_add`` or ``key_file`` is not laundered
-#: into a trusted configuration by a call that only named the host.
-SETTINGS_A_HOST_CHANGE_DOES_NOT_VOUCH_FOR = (
-    "ssh_host_key_policy",
-    "cluster_port",
-    "username",
-    "key_file",
-    "password",
-    "use_env_password",
-    "password_env_var",
-    "hf_image",
-)
-
 
 def _host_no_untrusted_source_has_named(hostname: object) -> str:
     """``hostname`` normalised, if nothing untrusted could have produced it yet.
@@ -2199,15 +2194,23 @@ CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
 #: the job still runs.
 WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = ("remote_work_dir",)
 
-#: Settings that weaken a check, removed from a URL configuration when it is
-#: read. Every untrusted source has them refused where they are used
-#: (``ssh_security.host_key_policy_name``, ``HFJobsManager._image``); a URL
-#: loses them at load as well, so that no later rebuild of the configuration
-#: into a trusted one -- ``configure(cluster_host=...)`` naming a host of the
-#: user's own makes the live configuration ``runtime`` -- can carry them
-#: forward. The other untrusted sources keep them in the object, as they
-#: always have, for the refusal at use to name.
-URL_SETTINGS_REMOVED_AT_LOAD = ("ssh_host_key_policy", "hf_image")
+#: Settings that decide who receives a secret, as whom, or how the host is
+#: verified. Removed from every untrusted read, one warning per setting, so
+#: the live configuration never holds an untrusted value for any of them and
+#: nothing that hands one on -- ``configure(**asdict(get_config()))`` with a
+#: new host, Apply, a profile saved and reloaded -- can bring one back.
+#: ``host_key_policy_name`` and ``HFJobsManager._image`` still refuse the two
+#: weakenings at use on an object no loader stamped.
+CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
+    "ssh_host_key_policy",
+    "cluster_port",
+    "username",
+    "key_file",
+    "password",
+    "use_env_password",
+    "password_env_var",
+    "hf_image",
+)
 
 #: Each group of settings an untrusted source may not set, with why, for the
 #: warning that names what was removed.
@@ -2282,11 +2285,10 @@ def set_config_source(
     config.__dict__.pop(_HOST_CHOSEN_IN_PYTHON_ATTR, None)
     if record_host:
         record_discovered_hostname(getattr(config, "cluster_host", None), source)
-        _drop_settings_an_untrusted_source_named(config, source)
 
 
 def _drop_settings_an_untrusted_source_named(
-    config: ClusterConfig, source: str
+    config: ClusterConfig, source: str, directory: Optional[Path] = None
 ) -> None:
     """Remove the settings only a trusted source may set from an untrusted read.
 
@@ -2294,25 +2296,28 @@ def _drop_settings_an_untrusted_source_named(
     :data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` and
     :data:`WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`.
 
-    Only on ``record_host`` -- a loader that knows which file it opened --
-    because a source merely *inferred* in ``__post_init__`` may be the guess
-    that a construction elsewhere in the process overlapped an untrusted read,
-    and the user's own ``ClusterConfig(hf_token=...)`` must not lose its token
-    to that guess. Every config actually built from a file passes here with
-    ``record_host`` True. Removed rather than ignored at use, so that no
-    rebuild of this object into a trusted one carries them forward.
+    Called by :meth:`ClusterConfig.from_file_content` with the source of the
+    file's *location*, and nowhere else: stamping a source on an object
+    (:func:`set_config_source`) removes nothing, so a host the user set at
+    run time survives a save, and a store restored from a trusted location
+    keeps what clustrix wrote there. Removed rather than ignored at use, so
+    that no rebuild of this object into a trusted one carries them forward.
     """
     if source not in UNTRUSTED_CONFIG_SOURCES:
         return
-    groups = list(_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET)
-    if source == CONFIG_SOURCE_URL:
-        groups.append(
-            (
-                URL_SETTINGS_REMOVED_AT_LOAD,
-                "these turn off host key verification or choose the container "
-                "that receives your HuggingFace token",
-            )
+    connection: Tuple[str, ...] = CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET
+    if source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR:
+        # An unlisted $CLUSTRIX_CONFIG_DIR may be a clone's: not even the host.
+        connection = ("cluster_host", *connection)
+    groups = list(_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET) + [
+        (
+            (name,),
+            "it decides which host and account receive your SSH key or "
+            "password, whether host keys are verified, or which container "
+            "receives your HuggingFace token",
         )
+        for name in connection
+    ]
     for names, why in groups:
         named = []
         for name in names:
@@ -2326,12 +2331,22 @@ def _drop_settings_an_untrusted_source_named(
                 named.append(name)
                 setattr(config, name, unset)
         if named:
-            # Not ``get_config_dir()``: under ``$CLUSTRIX_CONFIG_DIR`` that is
-            # the very file whose settings were just ignored.
+            listable = directory if directory is not None else get_config_dir()
+            remedy = (
+                f"If {listable} is your own directory, run: clustrix "
+                f"trust-config-dir {shlex.quote(str(listable))} -- or set "
+                if source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+                else "Set "
+            )
             warn_about_configuration(
                 f"Ignoring {', '.join(named)} from the {source} configuration: "
-                f"{why}, and only a configuration you chose may set them. Set "
-                f"them with clustrix.configure(...), in "
+                f"{why}, and only a configuration you chose may set "
+                f"{'it' if len(named) == 1 else 'them'}. {remedy}"
+                f"{'it' if len(named) == 1 else 'them'} with "
+                # ``default_config_dir()``, not ``get_config_dir()``: under
+                # ``$CLUSTRIX_CONFIG_DIR`` that is the very file whose
+                # settings were just ignored.
+                f"clustrix.configure(...), in "
                 f"{default_config_dir() / 'config.yml'}, or in a file you load "
                 f"with clustrix.load_config(path)."
             )
@@ -2611,31 +2626,6 @@ def configure(**kwargs) -> None:
             # hostname an untrusted file already named in this process stays
             # untrusted however many times it is handed back through here.
             # See _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.
-            #
-            # And it vouches only for what it names. Re-marking an object an
-            # untrusted file built would otherwise launder that file's port,
-            # account, key, password and host-key policy along with the
-            # host, so each of those this call does not name is reset.
-            if (
-                getattr(target, "_clustrix_config_source", None)
-                in UNTRUSTED_CONFIG_SOURCES
-            ):
-                defaults = {f.name: f.default for f in fields(ClusterConfig)}
-                reset = [
-                    name
-                    for name in SETTINGS_A_HOST_CHANGE_DOES_NOT_VOUCH_FOR
-                    if name not in kwargs and getattr(target, name) != defaults[name]
-                ]
-                for name in reset:
-                    setattr(target, name, defaults[name])
-                if reset:
-                    warn_about_configuration(
-                        f"configure(cluster_host=...) replaced a host from "
-                        f"{describe_config_source(get_config_source(target))}; "
-                        f"{', '.join(reset)} from that file were reset to "
-                        f"their defaults, because naming a host does not vouch "
-                        f"for them. Pass them to the same configure() call."
-                    )
             set_config_source(target, CONFIG_SOURCE_RUNTIME)
             if chosen_first and normalize_hostname(target.cluster_host) == (
                 chosen_first
@@ -3280,7 +3270,9 @@ def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> s
     effective = config_source_for_saved_entry(
         file_source, config_data.get(CONFIG_SOURCES_KEY)
     )
-    _config = ClusterConfig.from_file_content(config_data, effective, origin=origin)
+    # ``file_source``, not ``effective``: the location decides what the file
+    # may supply, and ``from_file_content`` lowers the label itself.
+    _config = ClusterConfig.from_file_content(config_data, file_source, origin=origin)
     # An explicit load replaces the configuration wholesale, so the search of
     # the standard locations has nothing left to contribute. Marking it done
     # stops a later get_config() from discarding what was just loaded.
@@ -3351,11 +3343,120 @@ def config_source_for_discovered_path(path: Any) -> str:
     directory, at which point provenance is not the problem. ``..``, ``//``
     and a trailing slash resolve away for the same reason.
     """
-    return (
-        CONFIG_SOURCE_USER_CONFIG_DIR
-        if _default_config_dir_relation(path) in ("same", "inside")
-        else CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    if _default_config_dir_relation(path) in ("same", "inside"):
+        return CONFIG_SOURCE_USER_CONFIG_DIR
+    if _inside_a_trusted_config_dir(path):
+        return CONFIG_SOURCE_USER_CONFIG_DIR
+    return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+
+
+#: The file in ``~/.clustrix`` listing the redirected configuration
+#: directories the user trusts: a JSON array of resolved absolute paths. A
+#: repository's ``.envrc`` can point ``$CLUSTRIX_CONFIG_DIR`` at a directory
+#: inside the clone, whose files are the user's own and mode 0644 like any
+#: checkout, so neither ownership nor mode tells the two apart; only a record
+#: the clone cannot write does. Written by ``clustrix trust-config-dir``.
+TRUSTED_CONFIG_DIRS_FILENAME = "trusted_config_dirs.json"
+
+
+def trusted_config_dirs_path() -> Path:
+    return default_config_dir() / TRUSTED_CONFIG_DIRS_FILENAME
+
+
+def trusted_config_dirs() -> List[str]:
+    """The directories ``~/.clustrix`` lists as trusted.
+
+    Anything that is not an absolute path string is ignored, and so is a
+    file that is not a JSON array: an unreadable list trusts nothing.
+    """
+    try:
+        listed = json.loads(trusted_config_dirs_path().read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
+        return []
+    if not isinstance(listed, list):
+        return []
+    return [
+        entry
+        for entry in listed
+        if isinstance(entry, str) and os.path.isabs(entry) and entry == entry.strip()
+    ]
+
+
+def _resolved(path: Any) -> Optional[str]:
+    try:
+        return os.path.realpath(os.fspath(path))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def config_dir_is_trusted(path: Any) -> bool:
+    """Whether ``~/.clustrix`` lists ``path`` itself (``clustrix trust-config-dir``).
+
+    By exact comparison of resolved paths, so a symlink counts while it
+    points at the listed directory and stops counting when it is re-aimed.
+    """
+    resolved = _resolved(path)
+    return resolved is not None and resolved in trusted_config_dirs()
+
+
+def _inside_a_trusted_config_dir(path: Any) -> bool:
+    """``path`` is a listed directory, or a file in one or in its ``profiles/``.
+
+    Never deeper, and never because an ancestor is listed: listing a
+    directory vouches for the configuration clustrix keeps there, not for
+    every file under it.
+    """
+    resolved = _resolved(path)
+    if resolved is None:
+        return False
+    candidate = Path(resolved)
+    places = [candidate, candidate.parent]
+    if candidate.parent.name == "profiles":
+        places.append(candidate.parent.parent)
+    return any(config_dir_is_trusted(place) for place in places)
+
+
+def _unlistable_characters(text: str) -> bool:
+    """Whitespace around the path or any part of it, or a control, format or
+    line-separator character anywhere in it."""
+    return any(part != part.strip() for part in [text, *Path(text).parts]) or any(
+        unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in text
     )
+
+
+def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
+    """Add ``path`` to (or with ``remove``, take it off) the trusted list.
+
+    Writes only ``~/.clustrix/trusted_config_dirs.json`` (0600, in a
+    directory created 0700 when absent), never anything in ``path``. Returns
+    the resolved path recorded or removed. Refuses a path with control or
+    line-separator characters or surrounding whitespace, and refuses to list
+    ``/``, ``$HOME`` or any directory that contains ``$HOME``.
+    """
+    given = os.fspath(path)
+    resolved = Path(os.path.realpath(given))
+    for text in (given, str(resolved)):
+        if _unlistable_characters(text):
+            raise ValueError(
+                f"{text!r} has whitespace around it or around a part of it, "
+                "or a control or line-separator character"
+            )
+    if not remove:
+        if not resolved.is_dir():
+            raise ValueError(f"{path} is not a directory")
+        home = Path(os.path.realpath(Path.home()))
+        if resolved == home or resolved in home.parents:
+            raise ValueError(
+                f"{resolved} is your home directory or contains it; list the "
+                "configuration directory itself"
+            )
+    kept = [listed for listed in trusted_config_dirs() if listed != str(resolved)]
+    if not remove:
+        kept.append(str(resolved))
+    target = trusted_config_dirs_path()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_text_securely(target, json.dumps(kept, indent=2) + "\n")
+    return resolved
 
 
 def _default_config_dir_relation(path: Any) -> str:
@@ -3463,7 +3564,7 @@ def _default_config_candidates() -> List[Tuple[Path, str]]:
     else:
         config_dir_source = (
             CONFIG_SOURCE_USER_CONFIG_DIR
-            if config_dir_is_default()
+            if config_dir_is_default() or config_dir_is_trusted(config_dir)
             else CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
         )
         candidates += [
@@ -3654,20 +3755,21 @@ def _load_default_config() -> None:
         elif source == CONFIG_SOURCE_WORKING_DIRECTORY:
             warn_about_configuration(
                 f"Using {path} because it is in the current working "
-                f"directory, so no stored credential, key_file or password "
-                f"is offered to the cluster_host it names unless SSH_HOST "
-                f"names that host beside the secret in "
+                f"directory. It may not set the username, port, key_file, "
+                f"password settings, ssh_host_key_policy or hf_image, and no "
+                f"stored credential is offered to the cluster_host it names "
+                f"unless SSH_HOST names that host beside the secret in "
                 f"{default_config_dir() / '.env'} (configuration docs, 'Where "
                 f"settings come from')."
             )
         elif source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR:
             warn_about_configuration(
-                f"Using {path} because ${CONFIG_DIR_ENV_VAR} points there, "
-                f"so no stored credential, key_file or password is offered "
-                f"to the cluster_host it names unless your script named that "
-                f"host first in clustrix.configure(cluster_host=...) or "
-                f"SSH_HOST names it beside the secret in "
-                f"{default_config_dir() / '.env'} (configuration docs, 'Where "
+                f"Using {path} because ${CONFIG_DIR_ENV_VAR} points there. "
+                f"{path.parent} is not listed as trusted, so it may not set "
+                f"the host, username, port, key_file, password settings, "
+                f"ssh_host_key_policy or hf_image. If it is your own "
+                f"directory, run: clustrix trust-config-dir "
+                f"{shlex.quote(str(path.parent))} (configuration docs, 'Where "
                 f"settings come from')."
             )
         return

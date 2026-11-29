@@ -121,6 +121,8 @@ Per job. SLURM: `#SBATCH --gres=gpu:N`. `ssh`/local: a divided loop gets one dev
 
 Priority: runtime (`configure(...)`, `@cluster(...)` keywords) → file (`config.yml`/`config.yaml`/`config.json` in `~/.clustrix/` or `$CLUSTRIX_CONFIG_DIR`, then `clustrix.yml` in the working directory; `/etc/clustrix/` is **not** searched; `clustrix config` and `clustrix load` write the first) → defaults.
 
+A `$CLUSTRIX_CONFIG_DIR` is trusted only when `~/.clustrix/trusted_config_dirs.json` lists it (`clustrix trust-config-dir PATH`, `--remove`; that directory and its profiles subdirectory only). Where a file is read from decides what it may set: an unlisted redirected directory (and a bundle the widget found) loses `cluster_host` and `config.CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`; every other untrusted source loses the latter and keeps its host, tainted. Removed at read (`ClusterConfig.from_file_content`), one warning per field; `set_config_source` removes nothing.
+
 ## Adding a backend
 
 There is no `ClusterType` enum; `cluster_type` is a `str`.
@@ -144,7 +146,7 @@ This list governs; do not cite `.claude/CLAUDE.md`'s "do not use mock services f
 4. **Production code must never know it is being tested** (#116): no `isinstance(x, Mock)`, no test-only branches, no importable fake modules. `grep -rn "unittest.mock\|MagicMock\|isinstance(.*Mock" clustrix/` must stay empty.
 5. **Never weaken a test to make it pass.** Fix the code; if the assertion is wrong, say so explicitly and rewrite it.
 
-No test module uses `unittest.mock` (#117). Of the 151 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
+No test module uses `unittest.mock` (#117). Of the 152 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
 
 External functionality (anything not testable locally) must be validated for real, without fallbacks, at least once before an issue is checked off; track what was validated in the issue. After that, mocked tests may avoid repeated API fees.
 

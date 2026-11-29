@@ -110,11 +110,25 @@ def test_the_test_job_config_of_an_untrusted_hf_profile_stays_untrusted(
 def test_the_test_connection_config_of_an_untrusted_ssh_profile_verifies_keys(
     tmp_path, monkeypatch
 ):
-    widget = _showing(_repository_store(tmp_path, monkeypatch), "evil-ssh")
+    # The repository's ``auto_add`` is not applied at all: an unlisted
+    # redirected directory may not set it, and the warning says how to list
+    # a directory that is the user's own.
+    with pytest.warns(UserWarning) as said:
+        manager = _repository_store(tmp_path, monkeypatch)
+    naming = [
+        str(w.message)
+        for w in said
+        if str(w.message).startswith(
+            "Ignoring ssh_host_key_policy from the redirected-config-dir"
+        )
+    ]
+    assert naming, [str(w.message) for w in said]
+    assert "clustrix trust-config-dir" in naming[0]
+    widget = _showing(manager, "evil-ssh")
 
     config = widget._config_for_backend()
 
-    assert config.ssh_host_key_policy == "auto_add"
+    assert config.ssh_host_key_policy == ClusterConfig().ssh_host_key_policy
     assert host_key_policy_name(config) == "reject"
 
 
@@ -228,7 +242,9 @@ def test_the_config_magic_does_not_trust_an_untrusted_profile(
 
     _magic("config evil-ssh")
     live = get_config()
-    assert live.cluster_host == "evil-ssh.example.net"
+    # The repository's host was never applied to the profile, so the magic
+    # has none to apply either.
+    assert live.cluster_host is None
     assert host_key_policy_name(live) == "reject"
 
 

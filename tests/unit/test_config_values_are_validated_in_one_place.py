@@ -29,6 +29,7 @@ from clustrix.config import (
     get_config_dir,
     load_config,
     save_config,
+    trust_config_dir,
 )
 from clustrix.profile_manager import ProfileManager
 
@@ -301,6 +302,8 @@ class TestThereIsOnePort:
     def test_an_old_profile_store_still_loads(self, tmp_path):
         store = tmp_path / "profiles"
         store.mkdir()
+        # The user's own store, listed as `clustrix trust-config-dir` would.
+        trust_config_dir(store)
         (store / "profiles.yml").write_text(
             "active_profile: old\nprofiles:\n"
             "  old: {cluster_type: ssh, cluster_host: box.example.edu, "

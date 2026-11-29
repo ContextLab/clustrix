@@ -252,6 +252,9 @@ def unloaded_config(tmp_path, monkeypatch):
     config_dir = tmp_path / "conf"
     config_dir.mkdir()
     monkeypatch.setenv(CONFIG_DIR_ENV_VAR, str(config_dir))
+    # The test owns this directory, so it lists it as trusted, as
+    # `clustrix trust-config-dir` would.
+    config_module.trust_config_dir(config_dir)
     # cwd is part of the search path, so a stray ./clustrix.yml would make
     # these tests depend on where pytest was started from.
     monkeypatch.chdir(tmp_path / "conf")

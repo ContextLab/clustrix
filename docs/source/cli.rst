@@ -19,11 +19,12 @@ is shown as ``/home/researcher``.
      --help  Show this message and exit.
 
    Commands:
-     config       Show Clustrix settings, or change them and save the change.
-     credentials  Manage Clustrix credentials.
-     load         Load configuration from a file and make it the default.
-     ssh-setup    Set up SSH keys for cluster authentication.
-     status       Show where @cluster runs; exits non-zero when the cluster is...
+     config            Show Clustrix settings, or change them and save the...
+     credentials       Manage Clustrix credentials.
+     load              Load configuration from a file and make it the default.
+     ssh-setup         Set up SSH keys for cluster authentication.
+     status            Show where @cluster runs; exits non-zero when the...
+     trust-config-dir  List PATH as a $CLUSTRIX_CONFIG_DIR you trust, in...
 
 ``clustrix config``
 -------------------
@@ -207,6 +208,46 @@ configuration; it is not merged into it.
    $ echo $?
    1
 
+``clustrix trust-config-dir``
+-----------------------------
+
+Lists a directory you point ``CLUSTRIX_CONFIG_DIR`` at as yours, so that the
+configuration found there sets everything, as ``~/.clustrix`` does. An
+unlisted one loads without ``cluster_host`` and the connection settings
+(``username``, ``cluster_port``, ``key_file``, the password settings,
+``ssh_host_key_policy``, ``hf_image``), each named in a warning that gives
+this command. The list is ``~/.clustrix/trusted_config_dirs.json``; nothing
+is written into the directory listed.
+
+.. code-block:: console
+
+   $ clustrix trust-config-dir --help
+   Usage: clustrix trust-config-dir [OPTIONS] PATH
+
+     List PATH as a $CLUSTRIX_CONFIG_DIR you trust, in ~/.clustrix.
+
+     An unlisted redirected directory still loads, without the settings that
+     decide who receives a secret. Writes only
+     ~/.clustrix/trusted_config_dirs.json, never anything in PATH.
+
+   Options:
+     --remove  Take PATH off the list instead.
+     --help    Show this message and exit.
+   $ clustrix trust-config-dir /home/researcher/lab-config
+   Trusted /home/researcher/lab-config (list: /home/researcher/.clustrix/trusted_config_dirs.json)
+   $ clustrix trust-config-dir /home/researcher
+   Error: /home/researcher is your home directory or contains it; list the configuration directory itself
+   $ echo $?
+   1
+   $ clustrix trust-config-dir --remove /home/researcher/lab-config
+   Removed /home/researcher/lab-config (list: /home/researcher/.clustrix/trusted_config_dirs.json)
+
+It refuses ``/``, ``$HOME`` and any directory containing ``$HOME``, and a
+path with whitespace around it or any part of it or a control or
+line-separator character. A listed directory vouches for itself and its
+``profiles/`` subdirectory, and for nothing under them. See
+:doc:`configuration`.
+
 ``clustrix status``
 -------------------
 
@@ -322,8 +363,8 @@ password once, and optionally writes a ``~/.ssh/config`` entry. See
 It first looks for a key that already works and stops if it finds one: the
 ``--key-file`` given, used as given; or else the configured ``key_file`` when
 the configuration's ``cluster_host`` is this ``--host`` and the credential
-gate releases the key to it -- a ``key_file`` from a working-directory
-``clustrix.yml`` or a redirected ``CLUSTRIX_CONFIG_DIR`` is not tried (see
+gate releases the key to it -- a working-directory ``clustrix.yml`` or an
+unlisted ``CLUSTRIX_CONFIG_DIR`` cannot set ``key_file`` at all (see
 :doc:`configuration`); then the keys in ``~/.ssh``. It
 then prompts for the password; the password is not accepted as an option. In
 this documentation build the command was run up to the password prompt and
@@ -382,9 +423,10 @@ such as ``pa$$word`` or ``${HOME}`` is used exactly as written; there is no
 
 A stored SSH credential is offered only to the host it names (``SSH_HOST``),
 or to a host that came from a configuration source you chose. A host named
-by a configuration file that was merely found in the working directory, or
-in a directory selected by ``CLUSTRIX_CONFIG_DIR``, does not receive stored
-credentials; see :doc:`configuration`.
+by a configuration file that was merely found in the working directory does
+not receive stored credentials, and a directory selected by
+``CLUSTRIX_CONFIG_DIR`` that ``clustrix trust-config-dir`` has not listed
+does not set the host at all; see :doc:`configuration`.
 
 ``credentials setup``, ``edit`` and ``reset`` are interactive and were not
 run for this page.

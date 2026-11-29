@@ -252,6 +252,27 @@ def load(config_file):
     click.echo(f"Configuration saved to {destination}")
 
 
+@cli.command(name="trust-config-dir")
+@click.argument("path", type=click.Path())
+@click.option("--remove", is_flag=True, help="Take PATH off the list instead.")
+def trust_config_dir_command(path, remove):
+    """List PATH as a $CLUSTRIX_CONFIG_DIR you trust, in ~/.clustrix.
+
+    An unlisted redirected directory still loads, without the settings that
+    decide who receives a secret. Writes only ~/.clustrix/trusted_config_dirs.json,
+    never anything in PATH.
+    """
+    from .config import trust_config_dir, trusted_config_dirs_path
+
+    try:
+        resolved = trust_config_dir(path, remove=remove)
+    except ValueError as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    verb = "Removed" if remove else "Trusted"
+    click.echo(f"{verb} {resolved} (list: {trusted_config_dirs_path()})")
+
+
 @cli.command()
 def status():
     """Show where @cluster runs; exits non-zero when the cluster is unreachable.

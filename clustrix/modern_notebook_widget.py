@@ -1326,11 +1326,17 @@ class ModernClustrixWidget:
                 )
                 if held
             ]
-            config = replace(
-                self._get_config_from_widgets(),
-                password=None,
-                hf_token=None,
-                environment_variables={},
+            # ``replace`` rebuilds the object, which drops its provenance, so
+            # it is carried again: a copy of a found profile is still the
+            # file's, whether or not it names a host.
+            config = carry_profile_provenance(
+                replace(
+                    self._get_config_from_widgets(),
+                    password=None,
+                    hf_token=None,
+                    environment_variables={},
+                ),
+                self.profile_manager.load_profile(current),
             )
             new_name = self.profile_manager.clone_profile(current)
             self._save_profile(new_name, config)

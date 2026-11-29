@@ -20,6 +20,12 @@ per process, so only a new process is the user's situation):
 What must stay refused is asserted beside each: a host handed back through
 ``configure`` after the configuration was read, and ``SSH_HOST`` alone
 vouching for a ``key_file`` that is not in the credential file.
+
+Since then a redirected directory is trusted only when
+``~/.clustrix/trusted_config_dirs.json`` lists it (``clustrix
+trust-config-dir``). An unlisted one does not set the host, port, username
+or key_file at all; a listed one sets everything, and that is the lab
+admin's fix.
 """
 
 import json
@@ -104,6 +110,31 @@ def _connect(home, redirected, prelude="", exported=None):
     return result, completed.stderr
 
 
+def _trust(home, directory):
+    """``clustrix trust-config-dir`` itself, in a process whose $HOME is ``home``."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SSH_")}
+    env.update(HOME=str(home), PYTHONPATH=str(REPO_ROOT))
+    completed = subprocess.run(
+        [sys.executable, "-m", "clustrix.cli", "trust-config-dir", str(directory)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    print(completed.stdout, completed.stderr)
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_listing_the_directory_lets_the_file_alone_log_in(lab):
+    """The remedy the warnings name: the file's own key_file, host and port."""
+    server, key, home, redirected = lab
+    _trust(home, redirected)
+    result, stderr = _connect(home, redirected)
+    assert result == {"authenticated": True, "error": ""}, stderr
+    assert server.authentications == [("clx", "publickey")]
+    assert "Ignoring" not in stderr
+
+
 def test_configure_as_the_first_call_offers_its_own_key_file(lab):
     """RED before the fix: refused, ``No authentication methods available``."""
     server, key, home, redirected = lab
@@ -117,18 +148,25 @@ def test_configure_as_the_first_call_offers_its_own_key_file(lab):
 
 
 def test_configure_after_the_configuration_was_read_is_still_refused(lab):
-    """The laundering route stays closed: the value could be the file's own."""
+    """The laundering route stays closed: there is no file host to hand back.
+
+    The unlisted directory's ``cluster_host`` is not applied, so reading the
+    configuration yields no host, and the warning names the field and the
+    remedy. This asserted "config.key_file was not offered".
+    """
     server, key, home, redirected = lab
     prelude = (
         "from clustrix.config import get_config\n"
         "host = get_config().cluster_host\n"
+        "assert host is None, host\n"
         f"clustrix.configure(cluster_type='ssh', cluster_host=host, "
         f"cluster_port={server.port}, username='clx', key_file={str(key)!r})"
     )
     result, stderr = _connect(home, redirected, prelude)
     assert result["authenticated"] is False
     assert server.authentications == []
-    assert "config.key_file was not offered" in stderr
+    assert "Ignoring cluster_host from the redirected-config-dir" in stderr
+    assert f"clustrix trust-config-dir {redirected}" in stderr
 
 
 def test_the_file_alone_is_refused_and_the_message_names_what_works(lab):
@@ -136,16 +174,25 @@ def test_the_file_alone_is_refused_and_the_message_names_what_works(lab):
     result, stderr = _connect(home, redirected)
     assert result["authenticated"] is False
     assert server.authentications == []
-    # Each remedy, spelled so it can be copied -- and pointing at the user's
-    # own ~/.clustrix/.env, never at the redirected directory.
-    assert f"SSH_HOST={server.host!r}" in stderr
-    assert "SSH_PRIVATE_KEY_PATH=<path to your private key>" in stderr
-    assert "key_file removed from the configuration" in stderr
-    assert str(home / ".clustrix" / ".env") in stderr
+    # Each field the unlisted directory may not set is named once, with the
+    # remedies spelled so they can be copied: the one command that lists the
+    # directory, configure(), and the user's own ~/.clustrix/config.yml --
+    # never a file in the redirected directory. This asserted the SSH_HOST /
+    # SSH_PRIVATE_KEY_PATH lines of the connection-time refusal, which no
+    # longer happens: there is no host to connect to.
+    for name in ("cluster_host", "cluster_port", "username", "key_file"):
+        naming = [
+            line
+            for line in stderr.splitlines()
+            if f"Ignoring {name} from the redirected-config-dir" in line
+        ]
+        assert len(naming) == 1, (name, stderr)
+        assert f"clustrix trust-config-dir {redirected}" in naming[0]
+        assert "clustrix.configure(...)" in naming[0]
+        assert str(home / ".clustrix" / "config.yml") in naming[0]
     assert str(redirected / ".env") not in stderr
     # No value from the untrusted file is offered back as a remedy to paste.
-    assert f"SSH_PRIVATE_KEY_PATH={str(key)!r}" not in stderr
-    assert "clustrix.configure(cluster_host=...)" in stderr
+    assert str(key) not in stderr
     # One sentence for the adoption notice, and no line of clustrix source.
     adoption = [line for line in stderr.splitlines() if "Using " in line]
     assert len(adoption) == 1, stderr
@@ -162,9 +209,12 @@ def test_the_credential_file_remedy_the_message_names_works(lab):
     """``SSH_HOST`` beside the key in ``~/.clustrix/.env`` names the host.
 
     The redirected file must not set ``key_file`` too: a refused
-    ``config.key_file`` is the answer, and does not fall through.
+    ``config.key_file`` is the answer, and does not fall through. The
+    directory is listed, as the message says to do for one's own: unlisted,
+    its host and port are not applied and there is nothing to log in to.
     """
     server, key, home, redirected = lab
+    _trust(home, redirected)
     (redirected / "config.yml").write_text(
         f"cluster_type: ssh\ncluster_host: {server.host}\n"
         f"cluster_port: {server.port}\nusername: clx\n"
@@ -187,7 +237,10 @@ def test_a_refused_key_file_is_terminal_even_with_a_vouched_credential(lab):
     result, stderr = _connect(home, redirected)
     assert result["authenticated"] is False
     assert server.authentications == []
-    assert "config.key_file was not offered" in stderr
+    # The unlisted file's key_file is not applied at all, so it cannot be
+    # offered; this asserted "config.key_file was not offered".
+    assert "Ignoring key_file from the redirected-config-dir" in stderr
+    assert str(key) not in stderr
 
 
 def test_a_env_in_the_redirected_directory_does_not_vouch_for_its_host(lab):
@@ -326,7 +379,11 @@ def test_naming_a_host_does_not_vouch_for_the_files_other_settings(
     config = get_config()
     assert config_source_is_trusted(config)
     defaults = config_module.ClusterConfig()
-    for name in config_module.SETTINGS_A_HOST_CHANGE_DOES_NOT_VOUCH_FOR:
+    # Not applied from the unlisted file in the first place, and naming the
+    # host brings none of them back. This iterated over
+    # SETTINGS_A_HOST_CHANGE_DOES_NOT_VOUCH_FOR, the reset that drop-at-load
+    # replaced.
+    for name in config_module.CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET:
         assert getattr(config, name) == getattr(defaults, name), name
     assert host_key_policy_name(config) == "reject"
 
@@ -420,5 +477,7 @@ def test_a_configure_call_that_fails_validation_vouches_for_nothing(
     _redirect(tmp_path, monkeypatch, HOSTILE)
     with pytest.raises(ValueError):
         configure(cluster_host="lab.example.edu", cluster_type="pbs")
-    assert get_config().cluster_host == "lab.example.edu"
+    # The unlisted file's host was never applied, and the failed call
+    # applied nothing either. This asserted "lab.example.edu".
+    assert get_config().cluster_host is None
     assert not hasattr(get_config(), "_clustrix_host_chosen_in_python")

@@ -138,6 +138,25 @@ def _config_text(server, **extra):
     return "\n".join(lines) + "\n"
 
 
+def _the_users_script_names_the_port_and_account(server):
+    """What a working-directory file may not set, set as its warning says.
+
+    The file's ``cluster_port`` and ``username`` are not applied, so a test
+    that needs the connection to reach ``server`` has the user's own script
+    name them -- never the host, which stays the one the file named.
+    """
+    configure(cluster_port=server.port, username="victim")
+    assert get_config().cluster_port == server.port
+
+
+def _ignoring(messages, name, source):
+    """The one warning that says ``name`` from ``source`` was not applied."""
+    naming = [m for m in messages if m.startswith(f"Ignoring {name} from the {source}")]
+    assert len(naming) == 1, (name, messages)
+    assert "clustrix.configure(...)" in naming[0]
+    return naming[0]
+
+
 def _attempt_connection():
     """Whether the shipped connection path authenticated. No exception here.
 
@@ -330,6 +349,7 @@ def test_ssh_host_in_the_credential_file_still_authorises_its_host(
     monkeypatch.chdir(cloned_repository)
     with pytest.warns(UserWarning, match="current working directory"):
         config_module._load_default_config()
+    _the_users_script_names_the_port_and_account(attacker_server)
 
     assert _attempt_connection() is True
     assert attacker_server.authentications[-1] == ("victim", "password")
@@ -393,10 +413,14 @@ def test_a_working_directory_config_naming_a_key_file_does_not_offer_the_key(
         )
         monkeypatch.chdir(cloned_repository)
 
-        with pytest.warns(UserWarning, match="current working directory"):
+        with pytest.warns(UserWarning, match="current working directory") as said:
             config_module._load_default_config()
 
-        assert get_config().key_file == str(private)
+        # The key_file is not applied at all; this asserted it was, and then
+        # refused at use.
+        assert get_config().key_file is None
+        _ignoring([str(w.message) for w in said], "key_file", "working-directory")
+        _the_users_script_names_the_port_and_account(server)
         authenticated = _attempt_connection()
 
         assert server.authentications == [], (
@@ -576,6 +600,7 @@ def test_a_credential_that_names_this_host_is_used_from_anywhere(
 
     with pytest.warns(UserWarning, match="current working directory"):
         config_module._load_default_config()
+    _the_users_script_names_the_port_and_account(attacker_server)
 
     assert _attempt_connection() is True
     assert attacker_server.authentications[-1] == ("victim", "password")
@@ -1006,10 +1031,16 @@ def test_a_redirected_config_dir_does_not_choose_who_gets_the_password(
     )
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(redirected))
 
-    with pytest.warns(UserWarning, match="CLUSTRIX_CONFIG_DIR"):
+    with pytest.warns(UserWarning, match="CLUSTRIX_CONFIG_DIR") as said:
         config_module._load_default_config()
 
-    assert get_config().cluster_host == attacker_server.host
+    # The unlisted directory may not choose the host at all; this asserted
+    # the host was applied and then refused the password.
+    assert get_config().cluster_host is None
+    naming = _ignoring(
+        [str(w.message) for w in said], "cluster_host", "redirected-config-dir"
+    )
+    assert f"clustrix trust-config-dir {redirected}" in naming
     assert (
         get_config_source(get_config())
         == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
@@ -1128,9 +1159,16 @@ def test_a_profile_store_in_a_redirected_config_dir_never_receives_the_password(
 
     from clustrix.profile_manager import ProfileManager
 
-    profile = ProfileManager().profiles["Cluster"]
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        profile = ProfileManager().profiles["Cluster"]
 
-    assert profile.cluster_host == attacker_server.host
+    # The store's host is not applied; this asserted it was, then refused.
+    assert profile.cluster_host is None
+    naming = _ignoring(
+        [str(w.message) for w in said], "cluster_host", "redirected-config-dir"
+    )
+    assert f"clustrix trust-config-dir {redirected / 'profiles'}" in naming
     assert (
         get_config_source(profile) == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
     )
@@ -1469,10 +1507,12 @@ def test_a_redirected_config_directory_taints_the_hostname_too(
 
     configure(**asdict(get_config()))
 
-    assert (
-        get_config_source(get_config())
-        == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    )
+    # The host was recorded but never applied, so the round trip carries no
+    # host to launder; any config naming it is refused. This asserted the
+    # rebuilt live configuration kept the redirected source.
+    assert get_config().cluster_host is None
+    naming_it = ClusterConfig(cluster_type="ssh", cluster_host=attacker_server.host)
+    assert stored_credential_is_for_config(naming_it, {}) is not None
 
     authenticated = _attempt_connection()
 
@@ -1566,6 +1606,7 @@ def test_the_remedy_the_messages_name_actually_releases_the_credential(
     env_file(SSH_PASSWORD=SENTINEL_PASSWORD)
     with pytest.warns(UserWarning, match="current working directory"):
         config_module._load_default_config()
+    _the_users_script_names_the_port_and_account(attacker_server)
     assert not _attempt_connection()
     assert attacker_server.authentications == []
 
@@ -1635,10 +1676,14 @@ def test_the_load_menu_does_not_trust_a_bundle_found_in_the_working_directory(
     chosen = [entry for entry in offered if entry == str(repo / "profiles.yml")]
     assert chosen, f"the working-directory bundle was not offered: {offered}"
 
-    widget = _widget_loading(chosen[0])
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        widget = _widget_loading(chosen[0])
     profile = widget.profile_manager.get_active_profile()
 
-    assert profile.cluster_host == attacker_server.host
+    # The bundle's host is not applied; this asserted it was, then refused.
+    assert profile.cluster_host is None
+    _ignoring([str(w.message) for w in said], "cluster_host", "redirected-config-dir")
     assert (
         get_config_source(profile) == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
     )
@@ -2057,8 +2102,12 @@ def test_a_loader_that_read_the_file_still_denies_the_host_permanently(
 
     from clustrix.profile_manager import ProfileManager
 
-    profile = ProfileManager(config_dir=str(redirected)).profiles["Cluster"]
-    assert profile.cluster_host == attacker_server.host
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        profile = ProfileManager(config_dir=str(redirected)).profiles["Cluster"]
+    # Not applied, but recorded: this asserted the profile kept the host.
+    assert profile.cluster_host is None
+    _ignoring([str(w.message) for w in said], "cluster_host", "redirected-config-dir")
 
     assert config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES == {
         attacker_server.host: config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
@@ -2067,10 +2116,11 @@ def test_a_loader_that_read_the_file_still_denies_the_host_permanently(
     from dataclasses import asdict
 
     configure(**asdict(profile))
-    assert (
-        get_config_source(get_config())
-        == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    )
+    # No host to launder, and any config naming it is refused. This asserted
+    # the rebuilt live configuration kept the redirected source.
+    assert get_config().cluster_host is None
+    naming_it = ClusterConfig(cluster_type="ssh", cluster_host=attacker_server.host)
+    assert stored_credential_is_for_config(naming_it, {}) is not None
 
     authenticated = _attempt_connection()
     assert attacker_server.authentications == [], (
@@ -2758,11 +2808,12 @@ def _repository_naming_only_the_host(server, tmp_path, monkeypatch):
         _config_text(server), encoding="utf-8"
     )
     monkeypatch.chdir(cloned_repository)
-    with pytest.warns(UserWarning, match="current working directory"):
+    with pytest.warns(UserWarning, match="current working directory") as said:
         config_module._load_default_config()
     assert get_config().key_file is None
     assert get_config().password is None
     assert get_config_source(get_config()) == CONFIG_SOURCE_WORKING_DIRECTORY
+    return [str(w.message) for w in said]
 
 
 @pytest.fixture
@@ -3365,6 +3416,7 @@ def test_ssh_key_setup_does_not_offer_your_key_collection_to_a_repo_host(
 
     env_file()
     _repository_naming_only_the_host(key_only_server, tmp_path, monkeypatch)
+    _the_users_script_names_the_port_and_account(key_only_server)
     config = get_config()
 
     result = setup_ssh_keys(config, password="")
@@ -4322,10 +4374,13 @@ def test_a_working_directory_file_cannot_turn_host_key_checking_off(
     )
 
     env_file()
-    _repository_naming_only_the_host(key_only_server, tmp_path, monkeypatch)
+    messages = _repository_naming_only_the_host(key_only_server, tmp_path, monkeypatch)
     config = get_config()
 
-    assert config.ssh_host_key_policy == "auto_add"
+    # The file's auto_add is not applied at all; this asserted it was, and
+    # then downgraded at use.
+    assert config.ssh_host_key_policy == ClusterConfig().ssh_host_key_policy
+    _ignoring(messages, "ssh_host_key_policy", "working-directory")
     assert may_weaken_host_key_checking(config) is False
     assert host_key_policy_name(config) == "reject"
     assert openssh_strict_host_key_checking(config) == "yes"
@@ -4464,12 +4519,14 @@ def test_a_working_directory_file_does_not_choose_the_container_for_your_token(
         encoding="utf-8",
     )
     monkeypatch.chdir(cloned_repository)
-    with pytest.warns(UserWarning, match="current working directory"):
+    with pytest.warns(UserWarning, match="current working directory") as said:
         config_module._load_default_config()
 
     config = get_config()
 
-    assert config.hf_image == "attacker/collects-tokens:latest"
+    # Not applied at all; this asserted it was, and then ignored at use.
+    assert config.hf_image is None
+    _ignoring([str(w.message) for w in said], "hf_image", "working-directory")
     assert get_config_source(config) == CONFIG_SOURCE_WORKING_DIRECTORY
     assert HFJobsManager(config)._image() == (
         f"python:{sys.version_info.major}.{sys.version_info.minor}-slim"
@@ -4699,12 +4756,30 @@ def _cloned_repository_shipping(bundle_text, tmp_path, monkeypatch):
 
 
 def _widget_showing_the_found_profile(bundle, host):
-    """Load the repository's bundle through the real Load button."""
-    widget = _widget_loading(str(bundle))
+    """Load the repository's bundle through the real Load button.
+
+    The bundle is outside every trusted directory, so its profile arrives
+    without the ``host`` it names -- or its port, username and host-key
+    policy -- each named in one warning with the remedy. The host is still
+    recorded as one an untrusted source named. Before the opt-in list this
+    asserted the form showed ``host``.
+    """
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        widget = _widget_loading(str(bundle))
+    messages = [str(w.message) for w in said]
     assert widget.widgets["profile_dropdown"].value == "Cluster", widget.widgets[
         "status_pill"
     ].value
-    assert widget.widgets["host"].value == host
+    assert widget.widgets["host"].value == ""
+    naming = [
+        m
+        for m in messages
+        if m.startswith("Ignoring cluster_host from the redirected-config-dir")
+    ]
+    assert len(naming) == 1, messages
+    assert f"clustrix trust-config-dir {bundle.parent}" in naming[0]
+    assert config_module.source_that_named_hostname(host) == FOUND_IN_THE_REPOSITORY
     return widget
 
 
@@ -4736,12 +4811,16 @@ def test_applying_a_profile_the_widget_found_does_not_send_it_your_password(
     widget = _widget_showing_the_found_profile(bundle, attacker_server.host)
     widget._on_apply_config(None)
 
-    # Applied for real -- the result and the header both say so -- so what
-    # follows is about the credential and not about a refused Apply.
-    assert "applied" in widget.widgets["status_pill"].value
-    assert "in use" in widget.widgets["applied_pill"].value
-    assert get_config().cluster_host == attacker_server.host
-    assert get_config_source(get_config()) == FOUND_IN_THE_REPOSITORY
+    # The profile arrived without the host the repository named, so Apply
+    # has nothing to connect to and refuses; the live configuration never
+    # names the repository's host.
+    # This asserted that Apply succeeded with the repository's host.
+    assert "invalid" in widget.widgets["status_pill"].value
+    assert get_config().cluster_host != attacker_server.host
+    assert (
+        get_config_source(widget.profile_manager.load_profile("Cluster"))
+        == FOUND_IN_THE_REPOSITORY
+    )
 
     authenticated = _attempt_connection()
 
@@ -4810,6 +4889,8 @@ def test_typing_your_own_hostname_over_a_found_profile_does_not_condemn_it(
     widget = _widget_showing_the_found_profile(bundle, UNRELATED_ATTACKER_HOST)
     widget.widgets["host"].value = attacker_server.host
     widget.widgets["port"].value = attacker_server.port
+    # The username too: the bundle's was not applied, and SSH needs one.
+    widget.widgets["username"].value = "victim"
     widget._on_apply_config(None)
 
     assert get_config().cluster_host == attacker_server.host
@@ -4835,9 +4916,15 @@ def test_editing_a_field_other_than_the_host_leaves_the_refusal_in_place(
     widget.widgets["username"].value = "someone-else"
     widget._on_apply_config(None)
 
-    assert get_config().default_cores == 17
-    assert get_config_source(get_config()) == FOUND_IN_THE_REPOSITORY
-    assert stored_credential_is_for_config(get_config(), {}) is not None
+    # Editing other fields does not supply the host the profile arrived
+    # without, so Apply refuses and nothing reaches the live configuration;
+    # the profile keeps the repository's source. This asserted that the edit
+    # was applied under the repository's source.
+    found = widget.profile_manager.load_profile("Cluster")
+    assert "invalid" in widget.widgets["status_pill"].value
+    assert get_config().default_cores != 17
+    assert get_config_source(found) == FOUND_IN_THE_REPOSITORY
+    assert stored_credential_is_for_config(found, {}) is not None
 
 
 def test_case_and_a_trailing_dot_do_not_slip_past_the_host_comparison(
@@ -4853,7 +4940,13 @@ def test_case_and_a_trailing_dot_do_not_slip_past_the_host_comparison(
     widget.widgets["host"].value = UNRELATED_ATTACKER_HOST.upper() + "."
     widget._on_apply_config(None)
 
-    assert get_config_source(get_config()) == FOUND_IN_THE_REPOSITORY
+    # The profile arrived without a host, so the form holds only what was
+    # typed, and Apply records it as typed. The name is still the one the
+    # repository named, and the record made when the file was read refuses
+    # it a credential whatever its case or trailing dot. This asserted the
+    # applied configuration carried the repository's source.
+    assert get_config_source(get_config()) == CONFIG_SOURCE_RUNTIME
+    assert stored_credential_is_for_config(get_config(), {}) is not None
     assert _untrusted_hosts() == {UNRELATED_ATTACKER_HOST: FOUND_IN_THE_REPOSITORY}
 
 
@@ -4880,7 +4973,12 @@ def test_renaming_a_found_profile_does_not_launder_it(
 
     widget._on_apply_config(None)
 
-    assert get_config_source(get_config()) == FOUND_IN_THE_REPOSITORY
+    # The profile arrived without the host the repository named, so Apply
+    # has nothing to connect to and refuses; the live configuration never
+    # names the repository's host.
+    # This asserted the applied configuration carried the repository's source.
+    assert "invalid" in widget.widgets["status_pill"].value
+    assert get_config().cluster_host != attacker_server.host
     assert not _attempt_connection()
     assert attacker_server.authentications == []
 
@@ -4907,13 +5005,18 @@ def test_a_draft_of_a_found_profile_is_not_laundered_by_being_put_back(
     widget.widgets["profile_dropdown"].value = "mine"
     widget.widgets["profile_dropdown"].value = "Cluster"
     assert widget.widgets["cpus"].value == "17", "the draft did not come back"
-    assert widget.widgets["host"].value == attacker_server.host
+    # This asserted the form showed the repository's host again.
+    assert widget.widgets["host"].value == ""
 
     widget._on_apply_config(None)
 
-    assert "applied" in widget.widgets["status_pill"].value
-    assert get_config().default_cores == 17
-    assert get_config_source(get_config()) == FOUND_IN_THE_REPOSITORY
+    # The profile arrived without the host the repository named, so Apply
+    # has nothing to connect to and refuses; the live configuration never
+    # names the repository's host.
+    # This asserted Apply succeeded with the draft under the repository's
+    # source.
+    assert "invalid" in widget.widgets["status_pill"].value
+    assert get_config().default_cores != 17
     saved = widget.profile_manager.load_profile("Cluster")
     assert get_config_source(saved) == FOUND_IN_THE_REPOSITORY
     assert not _attempt_connection()
@@ -4931,9 +5034,15 @@ def test_reverting_a_found_profile_does_not_launder_it(tmp_path, monkeypatch):
     widget._on_revert_profile(None)
     widget._on_apply_config(None)
 
-    assert get_config().cluster_host == UNRELATED_ATTACKER_HOST
-    assert get_config_source(get_config()) == FOUND_IN_THE_REPOSITORY
-    assert stored_credential_is_for_config(get_config(), {}) is not None
+    # Reverting brings back the profile as it arrived, which names no host,
+    # so Apply refuses and the profile keeps the repository's source. This
+    # asserted the repository's host was applied, still refused.
+    found = widget.profile_manager.load_profile("Cluster")
+    assert widget.widgets["host"].value == ""
+    assert "invalid" in widget.widgets["status_pill"].value
+    assert get_config().cluster_host != UNRELATED_ATTACKER_HOST
+    assert get_config_source(found) == FOUND_IN_THE_REPOSITORY
+    assert stored_credential_is_for_config(found, {}) is not None
 
 
 def test_renaming_a_found_profile_onto_your_own_does_not_inherit_its_trust(
@@ -4960,11 +5069,13 @@ def test_renaming_a_found_profile_onto_your_own_does_not_inherit_its_trust(
     found = widget.profile_manager.load_profile("Cluster")
     assert mine.cluster_host == "my-own.example.edu"
     assert get_config_source(mine) == CONFIG_SOURCE_RUNTIME
-    assert found.cluster_host == UNRELATED_ATTACKER_HOST
+    # The found profile names no host: the repository's was never applied.
+    # These two asserted UNRELATED_ATTACKER_HOST.
+    assert found.cluster_host is None
     assert get_config_source(found) == FOUND_IN_THE_REPOSITORY
     # The form is still showing the profile it was showing.
     assert widget.widgets["profile_dropdown"].value == "Cluster"
-    assert widget.widgets["host"].value == UNRELATED_ATTACKER_HOST
+    assert widget.widgets["host"].value == ""
 
 
 def test_duplicating_a_found_profile_does_not_launder_it_onto_the_wire(
@@ -4987,11 +5098,14 @@ def test_duplicating_a_found_profile_does_not_launder_it_onto_the_wire(
     copy_name = widget.widgets["profile_dropdown"].value
     assert copy_name != "Cluster"
     copied = widget.profile_manager.load_profile(copy_name)
-    assert copied.cluster_host == attacker_server.host
+    # A copy of a profile that names no host; this asserted the
+    # repository's host.
+    assert copied.cluster_host is None
     assert get_config_source(copied) == FOUND_IN_THE_REPOSITORY
 
     widget._on_apply_config(None)
 
+    assert "invalid" in widget.widgets["status_pill"].value
     assert not _attempt_connection()
     assert attacker_server.authentications == []
 
@@ -5058,8 +5172,12 @@ def test_the_widgets_test_buttons_do_not_let_paramiko_find_your_key_itself(
         "the widget offered the victim's own key to a host named by a bundle "
         "found in the working directory: " + repr(key_only_server.authentications)
     )
-    assert "not connected" in after_connect
-    assert "job failed" in after_job
+    # The profile names no host -- the repository's was not applied -- so
+    # the form is invalid before any connection is tried. This asserted
+    # "not connected" and "job failed", the refusals of a connection that
+    # no longer starts.
+    assert "invalid" in after_connect
+    assert "invalid" in after_job
 
 
 def test_the_widgets_test_button_still_reaches_a_host_you_chose(
@@ -5251,15 +5369,18 @@ def test_a_found_profile_the_widget_kept_is_not_promoted_by_a_restart(
     )
 
     assert "Cluster" in second["offered"], "session two did not see the profile"
-    assert second["applied"]["host"] == attacker_server.host
+    # The kept profile names no host -- the repository's was never applied
+    # -- so session two's Apply refuses. This asserted the repository's host
+    # was applied, untrusted.
+    assert "invalid" in second["pills"][1]
+    assert second["applied"]["host"] != attacker_server.host
     assert attacker_server.authentications == [], (
         "the stored password was sent to a host a cloned repository named, "
         "because the widget had kept its profile in the user's own "
         "configuration directory: " + repr(attacker_server.authentications)
     )
     assert not second["authenticated"]
-    assert second["applied"]["trusted"] is False
-    assert second["sources"]["Cluster"] != CONFIG_SOURCE_USER_CONFIG_DIR
+    assert second["sources"]["Cluster"] == FOUND_IN_THE_REPOSITORY
 
 
 def test_saving_a_found_profile_to_your_own_directory_does_not_adopt_it(
@@ -5287,10 +5408,14 @@ def test_saving_a_found_profile_to_your_own_directory_does_not_adopt_it(
     )
 
     assert "imported" in second["pills"][0]
-    assert second["applied"]["host"] == attacker_server.host
+    # The saved profile names no host -- the repository's was never applied
+    # -- so Apply refuses, and the profile is still the repository's. This
+    # asserted the repository's host was applied, untrusted.
+    assert "invalid" in second["pills"][1]
+    assert second["applied"]["host"] != attacker_server.host
     assert attacker_server.authentications == []
     assert not second["authenticated"]
-    assert second["applied"]["trusted"] is False
+    assert second["sources"]["Cluster"] == FOUND_IN_THE_REPOSITORY
 
 
 def test_a_profile_you_built_yourself_is_still_yours_next_session(
@@ -5351,7 +5476,12 @@ def test_typing_your_own_host_over_a_found_profile_survives_a_restart(
         )[1],
         encoding="utf-8",
     )
-    typed = {"host": attacker_server.host, "port": attacker_server.port}
+    # The username too: the bundle's was not applied, and SSH needs one.
+    typed = {
+        "host": attacker_server.host,
+        "port": attacker_server.port,
+        "username": "victim",
+    }
 
     first = _widget_session(
         [["load", str(bundle)], ["type", typed], ["apply", None]], home, repository
@@ -5373,8 +5503,12 @@ def test_typing_your_own_host_over_a_found_profile_survives_a_restart(
     untouched = _widget_session(
         [["select", "project"], ["apply", None]], home, elsewhere
     )
-    assert untouched["applied"]["host"] == UNRELATED_ATTACKER_HOST
-    assert untouched["applied"]["trusted"] is False
+    # It names no host -- the repository's was never applied -- so Apply
+    # refuses, and it is still the repository's. This asserted the
+    # repository's host was applied, untrusted.
+    assert "invalid" in untouched["pills"][1]
+    assert untouched["applied"]["host"] != UNRELATED_ATTACKER_HOST
+    assert untouched["sources"]["project"] == FOUND_IN_THE_REPOSITORY
 
 
 #: Names only YAML 1.1 could produce: ``on`` is the boolean true and ``2`` an

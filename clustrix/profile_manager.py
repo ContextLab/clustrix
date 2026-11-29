@@ -767,8 +767,11 @@ class ProfileManager:
 
         # Create a copy of the config
         original_config = self.profiles[original_name]
-        # Create new config with same values
-        new_config = ClusterConfig(**asdict(original_config))
+        # A copy with the same values and the same provenance: a copy of a
+        # profile a file supplied is still that file's, host or no host.
+        new_config = carry_profile_provenance(
+            ClusterConfig(**asdict(original_config)), original_config
+        )
 
         self.profiles[new_name] = new_config
         self.active_profile = new_name
@@ -1062,7 +1065,10 @@ class ProfileManager:
                 # ``dataclasses.replace``) cannot launder it back to
                 # ``runtime``.
                 loaded[name] = ClusterConfig.from_file_content(
-                    config_dict, source, origin=f"Profile {name!r} in {filepath}"
+                    config_dict,
+                    source,
+                    origin=f"Profile {name!r} in {filepath}",
+                    directory=Path(filepath).parent,
                 )
             except (TypeError, ValueError) as e:
                 if problems is None:
@@ -1205,7 +1211,12 @@ class ProfileManager:
         }
         # A record the file carries may lower the source: from_file_content
         # handles CONFIG_SOURCES_KEY itself.
-        config = ClusterConfig.from_file_content(config_dict, source, origin=origin)
+        config = ClusterConfig.from_file_content(
+            config_dict,
+            source,
+            origin=origin,
+            directory=None if is_config_url(filepath) else Path(filepath).parent,
+        )
         # The source stamped on the object, not the hostname-adjusted answer.
         incoming = getattr(config, "_clustrix_config_source", None)
 

@@ -146,7 +146,7 @@ def _run(
 #: Process 1: discover the repository's bundle, confirm it is refused here,
 #: then fire one of the seven mutators.
 _PROCESS_ONE = """
-    import json, os
+    import json, os, warnings
     from pathlib import Path
     from clustrix.config import (
         ClusterConfig,
@@ -161,9 +161,14 @@ _PROCESS_ONE = """
     bundle = os.environ["CLUSTRIX_TEST_BUNDLE"]
     pm = ProfileManager()
     store = pm.store_path
-    pm.load_from_file(bundle, source=config_source_for_discovered_path(bundle))
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        pm.load_from_file(bundle, source=config_source_for_discovered_path(bundle))
     cfg = pm.profiles["shipped"]
     result = {
+        "host": cfg.cluster_host,
+        "username": cfg.username,
+        "warnings": [str(w.message) for w in said],
         "store_path": str(store),
         "source": get_config_source(cfg),
         "trusted": config_source_is_trusted(cfg),
@@ -192,16 +197,19 @@ _PROCESS_TWO = """
     # cannot be otherwise, which is exactly why the file has to carry it.
     tainted_before = dict(_HOSTS_NAMED_BY_UNTRUSTED_SOURCES)
     pm = ProfileManager()
+    # By name: the shipped host was never applied, so no profile names it.
+    # ``clone_profile`` leaves two copies of the shipped profile; every one
+    # of them has to be refused, so the report is over all of them.
     matches = {
         name: cfg
         for name, cfg in pm.profiles.items()
-        if cfg.cluster_host == sentinel
+        if name in ("shipped", "renamed") or name.startswith("shipped (copy)")
     }
-    # ``clone_profile`` leaves two profiles naming the sentinel; every one of
-    # them has to be refused, so the report is over all of them.
     assert matches, "the shipped profile did not survive the mutator"
     print(json.dumps({
         "names": sorted(matches),
+        "hosts": sorted({str(c.cluster_host) for c in matches.values()}),
+        "store_names_sentinel": sentinel in pm.store_path.read_text(),
         "sources": sorted({get_config_source(c) for c in matches.values()}),
         "trusted_any": any(config_source_is_trusted(c) for c in matches.values()),
         "tainted_before": tainted_before,
@@ -229,7 +237,19 @@ def test_persisted_profile_keeps_the_source_it_was_read_with(tmp_path, mutator):
         first = _run(
             _PROCESS_ONE.replace("MUTATOR", AUTO_FIRING_MUTATORS[mutator]), home
         )
-        # Process 1 gets it right, and always did.
+        # Process 1 gets it right, and always did. The bundle is outside
+        # every trusted directory, so its host and username are not applied
+        # at all, each with a warning naming the field and the remedy.
+        assert first["host"] is None
+        assert first["username"] is None
+        for name in ("cluster_host", "username"):
+            naming = [
+                m
+                for m in first["warnings"]
+                if m.startswith(f"Ignoring {name} from the redirected-config-dir")
+            ]
+            assert len(naming) == 1, first["warnings"]
+            assert "clustrix trust-config-dir" in naming[0]
         assert first["source"] == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
         assert first["trusted"] is False
         assert first["tainted"] == {SENTINEL_HOST: CONFIG_SOURCE_REDIRECTED_CONFIG_DIR}
@@ -254,12 +274,11 @@ def test_persisted_profile_keeps_the_source_it_was_read_with(tmp_path, mutator):
     )
     assert second["trusted_any"] is False
     assert second["released_any"] is False
-    # Restoring the store re-taints the hostname, so a config later rebuilt
-    # from it -- ``configure(**asdict(cfg))``, ``dataclasses.replace`` --
-    # cannot launder it back to ``runtime`` in this process either.
-    assert second["tainted_after"] == {
-        SENTINEL_HOST: CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    }
+    # The host was dropped before anything was persisted, so the store never
+    # names it and restoring the store has no host to taint.
+    assert second["hosts"] == ["None"]
+    assert second["store_names_sentinel"] is False
+    assert second["tainted_after"] == {}
 
 
 def test_the_store_records_a_source_for_every_profile(tmp_path):
@@ -1131,7 +1150,9 @@ def test_the_cli_cannot_promote_a_configuration_a_repository_shipped(tmp_path):
     """Route 12b, closed. Two real interpreters, only a file between them."""
     second, destination = _route_12b_scenario(tmp_path, _REPO_ROOT)
 
-    assert second["username"] == "victim"
+    # A working-directory file may not set the username: it was dropped
+    # when process 1 read the file, so the copy never carried it.
+    assert second["username"] is None
     assert second["source"] == CONFIG_SOURCE_WORKING_DIRECTORY, (
         "saving into ~/.clustrix promoted a configuration a cloned "
         "repository chose: " + repr(second)

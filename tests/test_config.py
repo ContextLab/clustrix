@@ -162,12 +162,24 @@ class TestConfigFileOperations:
 
         # Reset config and load defaults
         configure(cluster_type="ssh")  # Set to different value
-        _load_default_config()
+        with pytest.warns(UserWarning) as said:
+            _load_default_config()
 
         config = get_config()
         assert config.cluster_type == "huggingface"
         assert config.cluster_host == "default.test.com"
-        assert config.username == "defaultuser"
+        # A working-directory file may not choose the account: the username
+        # is not applied, and the warning names it and where to set it.
+        assert config.username is None
+        naming = [
+            str(w.message)
+            for w in said
+            if str(w.message).startswith(
+                "Ignoring username from the working-directory configuration"
+            )
+        ]
+        assert len(naming) == 1, [str(w.message) for w in said]
+        assert "clustrix.configure(...)" in naming[0]
 
 
 class TestConfigContent:
