@@ -30,7 +30,6 @@ from .loop_workers import (
     in_worker,
     is_worker_count,
     shared_pool,
-    timed_call,
 )
 from .utils import (
     gpu_device_groups,
@@ -1455,9 +1454,9 @@ def _run_split_locally(
                 output.replay()
 
         try:
-            timed = pool.map(
-                timed_call,
-                [(body, env, chunk) for chunk in chunks],
+            results = pool.map(
+                body,
+                [(env, chunk) for chunk in chunks],
                 emit=printed.append,
                 limit=workers,
             )
@@ -1472,12 +1471,13 @@ def _run_split_locally(
             # run the loop again in order here, which prints it all itself.
             failed.append((error, show))
             raise
-        # Timed where the work ran, so starting workers and shipping the
-        # arguments are not mistaken for work.
+        # The loop's own time, as each piece measured it around its ``for``:
+        # not starting workers, shipping the arguments, or the checks each
+        # piece makes before and after its iterations (a fingerprint of a
+        # large value can take longer than the iterations themselves).
         _SECONDS_PER_ITERATION[func.__code__] = sum(
-            seconds for seconds, _ in timed
+            result[3] for result in results
         ) / sum(len(chunk) for chunk in chunks)
-        results = [result for _, result in timed]
         if not parallelize.will_be_abandoned(results):
             show()
         return results

@@ -256,7 +256,8 @@ Local behaviour in more detail
   They are not started with ``multiprocessing``, so a script without an
   ``if __name__ == "__main__":`` guard is not re-run inside each worker.
 * The first call of a function divides its loop and measures, in the workers,
-  what an iteration costs. A later call is divided only if that measurement
+  what an iteration costs: the time of the ``for`` statement alone, not the
+  checks each piece makes before and after its iterations. A later call is divided only if that measurement
   says the whole loop would take at least 0.2 seconds; otherwise it runs in
   the calling process, and is timed again. With logging at ``INFO`` the
   message is, for example, ``tiny: its loop is too short to be worth dividing

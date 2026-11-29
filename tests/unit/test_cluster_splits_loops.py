@@ -294,6 +294,41 @@ def test_a_tiny_loop_is_divided_once_to_measure_it_and_then_runs_here(caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+def labelled_reading_a_big_value(values):
+    """Iterations that do nothing, reaching a value slow to digest."""
+    import _slow_to_fingerprint_model as model
+
+    out = []
+    for value in values:
+        time.sleep(0)
+        out.append((value * value + model.first(), os.getpid()))
+    return out
+
+
+@needs_two_cpus
+def test_what_a_piece_s_checks_cost_is_not_counted_as_its_iterations(caplog):
+    """The time stored for the next call's decision was the whole piece's:
+    the state digests before and after the iterations as well as the
+    iterations. Here the digests of a 64 MB array take far longer than
+    forty iterations that do nothing, so the loop was measured as worth
+    dividing and divided again. Only the ``for`` statement is timed now."""
+    pytest.importorskip("numpy")
+    decorated = cluster(cores=4)(labelled_reading_a_big_value)
+    here = {os.getpid()}
+
+    code = labelled_reading_a_big_value.__code__
+    with caplog.at_level(logging.INFO, logger="clustrix.decorator"):
+        first = decorated(list(range(40)))
+        measured = decorator_module._SECONDS_PER_ITERATION[code] * 40
+        second = decorated(list(range(40)))
+    print(caplog.text, f"the divided call measured {measured:.4f}s for 40 iterations")
+
+    assert values_of(first) == values_of(second) == [v * v for v in range(40)]
+    assert os.getpid() not in pids_of(first), "never measured: it is divided"
+    assert measured < MIN_SECONDS_WORTH_DIVIDING / 4
+    assert pids_of(second) == here, "measured as tiny: it runs in this process"
+
+
 @needs_two_cpus
 def test_the_decision_follows_the_cost_as_it_changes_between_calls():
     """Each call is judged by the measurement the call before it left, and

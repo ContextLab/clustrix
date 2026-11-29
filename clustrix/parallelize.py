@@ -1922,6 +1922,11 @@ def {_P}hashed({_P}key):
     return {_P}key
 
 
+def {_P}clock():
+    import time
+    return time.perf_counter()
+
+
 def {_P}kinds({_P}env, {_P}required):
     # Why a write the split would postpone could raise, or None. Each of
     # ``required`` is (collector, kind); the write cannot raise only on an
@@ -2068,7 +2073,11 @@ def _generate(
             {_P}rng_before = ({_P}rng_state(), {_P}torch_rng({loads_torch!r}))
             {_P}log = []
             {_P}marks = []
+            {_P}started = {_P}clock()
             """))
+    # The loop alone is timed: what the iterations cost, without the checks
+    # around them or the job that carried them. It decides whether the next
+    # call is worth dividing.
     body_statements.append(
         ast.For(
             target=copy.deepcopy(loop.target),
@@ -2078,6 +2087,7 @@ def _generate(
         )
     )
     body_statements.extend(_parse_statements(f"""
+            {_P}seconds = {_P}clock() - {_P}started
             {_P}after = {_P}fingerprint({_P}watched, {_P}names)
             {_P}changed = sorted(n for n in {_P}before if {_P}before[n] != {_P}after[n])
             {_P}changed.extend(
@@ -2093,7 +2103,7 @@ def _generate(
             )
             if {_P}problem is not None:
                 {_P}changed.append({_P}problem)
-            return ({_P}blob, {_P}changed, {_P}used)
+            return ({_P}blob, {_P}changed, {_P}used, {_P}seconds)
             """))
     body = _function(f"{_P}body", [f"{_P}env", f"{_P}items"], body_statements)
 
@@ -2734,7 +2744,7 @@ def will_be_abandoned(chunk_results: Sequence[tuple]) -> bool:
     For a backend that holds something back until the outcome is known --
     what the chunks printed, say, which the unsplit loop will print again.
     """
-    return any(changed for _log, changed, _used in chunk_results)
+    return any(changed for _log, changed, _used, _seconds in chunk_results)
 
 
 #: ``invoke(function, *arguments)``: run one of the split's functions
@@ -2921,7 +2931,7 @@ def run(
     modified: Set[str] = set()
     named: Set[str] = set()
     start = 0
-    for piece, (blob, changed, used) in zip(chunks, results):
+    for piece, (blob, changed, used, _seconds) in zip(chunks, results):
         blobs.append((blob, start))
         start += len(piece)
         modified.update(changed)
