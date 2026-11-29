@@ -571,14 +571,138 @@ def test_on_nfs4_a_getfacl_entry_granting_write_still_refuses():
     assert "user:2001:rwx" in _refused(facts)
 
 
-def test_nfs3_is_judged_like_a_local_posix_acl():
-    """df says nfs, not nfs4: getfacl is what the server enforces, so the
-    0700 home with an ACL naming only this account is a barrier."""
+def test_on_nfs3_getfacl_is_no_barrier():
+    """df says nfs, not nfs4. What getfacl shows there is the client's
+    reading of the server's answer: it may refuse, never trust, so the 0700
+    home with an ACL naming only this account is not a barrier. (The second
+    review round accepted this; the third made it a refusal.)"""
     facts = _nfs_home(
         "srv:/h nfs 1 1 1 1% /h",
         "user::rwx\nuser:1002:rwx\ngroup::---\nmask::rwx\nother::---",
     )
-    assert judge(facts) == []
+    assert "/h/c, above the work directory" in _refused(facts)
+
+
+def test_on_nfs3_a_getfacl_entry_granting_write_still_refuses():
+    facts = _nfs_home(
+        "srv:/h nfs 1 1 1 1% /h",
+        "user::rwx\nuser:2001:rwx\ngroup::---\nmask::rwx\nother::---",
+    )
+    assert "user:2001:rwx" in _refused(facts)
+
+
+@pytest.mark.parametrize(
+    "statfs, df, expected",
+    [
+        ("nfs", "srv:/export nfs4 10 1 9 10% /h", "nfs4"),
+        ("nfs", "srv:/export nfs 10 1 9 10% /h", "nfs3"),
+        # A device name with spaces: the type is read from the right.
+        ("nfs", "my server:/a b nfs4 10 1 9 10% /h", "nfs4"),
+        ("xfs", "/dev/sda1 xfs 10 1 9 10% /", "xfs"),
+        # stat and df disagree about NFS, or df cannot be read.
+        ("xfs", "srv:/export nfs4 10 1 9 10% /h", "nfs?"),
+        ("nfs", "/dev/sda1 xfs 10 1 9 10% /", "nfs?"),
+        ("xfs", "a line df wrapped", "nfs?"),
+        ("nfs", "", "nfs?"),
+    ],
+)
+def test_the_filesystem_type(statfs, df, expected):
+    facts = _plain(
+        [{"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/"), "statfs": statfs, "df": df}],
+        root="/",
+    )
+    assert facts.directories[0].fs == expected
+
+
+def test_a_df_type_hidden_by_a_spaced_device_name_is_still_nfs4():
+    """``split()[1]`` read ``server:/a`` here as the type: not NFS, so the
+    synthesized getfacl view was trusted as a barrier."""
+    facts = _nfs_home(
+        "my server:/a b nfs4 10 1 9 10% /h",
+        "user::rwx\nuser:1002:rwx\ngroup::---\nmask::rwx\nother::---",
+    )
+    assert facts.directories[2].fs == "nfs4"
+    assert "/h/c, above the work directory" in _refused(facts)
+
+
+@pytest.mark.parametrize(
+    "who", ["f002d6b@OTHER.EDU", "OTHER\\f002d6b", "root@OTHER.EDU", "1002@X"]
+)
+def test_a_named_user_with_a_domain_is_not_this_account(who):
+    """A domain the check cannot verify: maybe another account of that name."""
+    acl = DISCOVERY_HOME_NFS4 + f"\nA::{who}:rwaxtncy"
+    assert who in _refused(_discovery(home_nfs4=acl))
+
+
+def test_a_private_group_named_with_a_domain_is_not_trusted():
+    acl = TENSOR_NFS4 + "\nA:g:f002d6b@OTHER.EDU:rwaxtncy"
+    assert "f002d6b@OTHER.EDU" in _refused(_tensor_nfs4(acl))
+
+
+def test_a_private_group_named_bare_is_trusted():
+    assert judge(_tensor_nfs4(TENSOR_NFS4 + "\nA:g:f002d6b:rwaxtncy")) == []
+
+
+def test_a_domain_qualified_owner_does_not_make_a_barrier():
+    """Only OWNER@ or this account, unqualified, may search a barrier."""
+    home = {
+        "ls": _ls("drwx------+", 1002, 1003, "/h"),
+        "statfs": "nfs",
+        "df": "srv:/h nfs4 10 1 9 10% /h",
+        "nfs4": ("A::OWNER@:rwaDxtcy\nA::f002d6b@OTHER.EDU:x", 0),
+    }
+    assert "/h/c, above the work directory" in _refused(_below(home))
+
+
+def test_on_nfs4_an_unread_acl_is_warned_about_whatever_ls_shows():
+    """No ``+``, sticky or not: the NFSv4 ACL is what is enforced there."""
+    for mode in ("drwxr-xr-x", "drwxrwxrwt"):
+        facts = _plain(
+            [
+                {"path": "/h/w", "ls": _ls("drwx------", 1002, 1003, "/h/w")},
+                {
+                    "path": "/h",
+                    "ls": _ls(mode, 0, 0, "/h"),
+                    "statfs": "nfs",
+                    "df": "srv:/h nfs4 10 1 9 10% /h",
+                    "nfs4": UNSUPPORTED,
+                },
+                {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+            ],
+            root="/h/w",
+        )
+        assert judge(facts) == ["/h"], mode
+
+
+def test_on_nfs4_an_unread_acl_is_never_a_barrier():
+    home = {
+        "ls": _ls("drwx------", 1002, 1003, "/h"),
+        "statfs": "nfs",
+        "df": "srv:/h nfs4 10 1 9 10% /h",
+        "nfs4": UNSUPPORTED,
+    }
+    assert "/h/c, above the work directory" in _refused(_below(home))
+
+
+#: An NFSv4 home for the tensor account, for the private-group cases.
+TENSOR_NFS4 = "A::OWNER@:rwaDxtTcCy\nA::GROUP@:tcy\nA::EVERYONE@:tcy"
+
+
+def _tensor_nfs4(acl):
+    return _plain(
+        [
+            {"path": "/h/w", "ls": _ls("drwx------", 1002, 1003, "/h/w")},
+            {
+                "path": "/h",
+                "ls": _ls("drwx------+", 1002, 1003, "/h"),
+                "statfs": "nfs",
+                "df": "srv:/h nfs4 10 1 9 10% /h",
+                "nfs4": (acl, 0),
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/w",
+    )
 
 
 def test_nfs_of_unknown_version_is_never_a_barrier_by_getfacl():

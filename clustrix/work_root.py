@@ -249,14 +249,32 @@ def _without_domains(names: str) -> str:
     return " ".join(names.split())
 
 
+#: ``df -PT``'s type column, found from the right: the device name before it
+#: may hold spaces.
+_DF_TYPE = re.compile(r"\s(\S+)\s+\d+\s+\d+\s+\d+\s+\d+%\s+/")
+
+
 def _filesystem(statfs: str, df: str) -> str:
-    fields = df.split()
-    if len(fields) >= 2:
-        if fields[1] == "nfs4":
-            return "nfs4"
-        return "nfs3" if fields[1].startswith("nfs") else fields[1]
+    """``nfs4``, ``nfs3``, ``nfs?`` (NFS, version not known) or the type.
+
+    NFS if either ``stat -f`` or ``df`` says so; ``nfs?`` when they
+    disagree about it or ``df`` printed something that cannot be read.
+    """
     statfs = statfs.strip()
-    return "nfs?" if statfs.startswith("nfs") else statfs
+    match = _DF_TYPE.search(" " + df)
+    if df.strip() and not match:
+        return "nfs?"
+    df_type = match.group(1) if match else ""
+    stat_nfs = statfs.startswith("nfs")
+    if df_type and statfs and stat_nfs != df_type.startswith("nfs"):
+        return "nfs?"
+    if df_type == "nfs4":
+        return "nfs4"
+    if df_type.startswith("nfs"):
+        return "nfs3"
+    if stat_nfs:
+        return "nfs?"
+    return df_type or statfs
 
 
 def parse_facts(text: str, nonce: str) -> WorkRootFacts:
@@ -508,6 +526,18 @@ def _principal_name(who: str) -> str:
     return name.rsplit("\\", 1)[-1].strip().lower()
 
 
+def _bare_principal(who: str) -> Optional[str]:
+    """``who`` lowercased when it carries no domain at all, else None.
+
+    For trusting checks only: ``alice@OTHER`` or ``OTHER\\alice`` may be a
+    different account from the local ``alice``, and the domain cannot be
+    checked here, so such a principal is never this account.
+    """
+    if "@" in who or "\\" in who:
+        return None
+    return who.strip().lower()
+
+
 def _broad_or_unresolved(name: str) -> bool:
     """A named group that cannot be judged by membership: refused.
 
@@ -553,7 +583,10 @@ def _nfs4_writers(
         if ace.kind != "A" or "i" in ace.flags or not NFS4_WRITE & set(ace.perms):
             continue
         text = f"{ace.kind}:{ace.flags}:{ace.who}:{ace.perms}"
+        # The name without its domain, for the checks that refuse; the bare
+        # principal, for the ones that trust.
         name = _principal_name(ace.who)
+        bare = _bare_principal(ace.who)
         if ace.who == "OWNER@":
             continue
         if ace.who == "GROUP@":
@@ -563,7 +596,7 @@ def _nfs4_writers(
             # EVERYONE@ and every other special principal, whatever its flags.
             found.append(_Writer(f"ACE {text}", False))
         elif "g" in ace.flags:
-            if name == account.name.lower() and account.private_group:
+            if bare == account.name.lower() and account.private_group:
                 continue
             if _broad_or_unresolved(name):
                 found.append(_Writer(f"ACE {text}, a group that holds anyone", False))
@@ -573,7 +606,7 @@ def _nfs4_writers(
                 )
             elif _named_member(name, account):
                 found.append(_Writer(f"ACE {text}, a group you are in", True))
-        elif name not in me:
+        elif bare not in me:
             found.append(_Writer(f"ACE {text}", False))
     return found
 
@@ -581,12 +614,13 @@ def _nfs4_writers(
 def _posix_acl_trusted(directory: Directory) -> Optional[List[_PosixEntry]]:
     """The POSIX ACL of a ``+`` directory, when it may establish trust.
 
-    Not on NFSv4 (or NFS of unknown version): ``getfacl`` there shows a view
-    synthesized from the NFSv4 ACL, which is not what is enforced. Not when
-    it has no named or mask entry: no ACL at all, so the ``+`` came from
-    something else. Either way the ACL counts as unread.
+    Never on NFS, any version: on NFSv4 ``getfacl`` shows a view synthesized
+    from the NFSv4 ACL, which is not what is enforced, and on NFSv3 what it
+    shows is the client's reading of the server's answer. Not when it has no
+    named or mask entry: no ACL at all, so the ``+`` came from something
+    else. Either way the ACL counts as unread, and its entries only refuse.
     """
-    if directory.fs in ("nfs4", "nfs?"):
+    if directory.nfs:
         return None
     entries = _posix_entries(directory.posix_acl)
     if entries is None or not any(e.qualifier or e.tag == "mask" for e in entries):
@@ -601,12 +635,14 @@ def _mode_writers(
     mode = directory.mode
     sticky = not is_work_dir and mode[9] in "tT"
     found = []
-    unread = False
+    # On NFSv4, or NFS of unknown version, the ACL that is enforced is the
+    # NFSv4 one; reaching here, it was not read, whatever ls shows.
+    unread = directory.fs in ("nfs4", "nfs?")
     listing = directory.darwin_acl if directory.acl_marker in ("+", "@") else None
     darwin = listing is not None
     if listing is not None:
         entries = _darwin_entries(listing)
-        unread = directory.acl_marker == "+" and not entries
+        unread = unread or (directory.acl_marker == "+" and not entries)
         rights = DARWIN_STICKY_WRITE if sticky else DARWIN_WRITE
         for entry in entries:
             if (
@@ -658,6 +694,8 @@ def _bars_traversal(
 
     Only asked of a directory whose ACL was read.
     """
+    if aces is None and directory.fs in ("nfs4", "nfs?"):
+        return False  # the ACL that is enforced was not read
     if aces is not None:
         for ace in aces:
             if ace.kind != "A" or "i" in ace.flags or "x" not in ace.perms:
@@ -665,7 +703,7 @@ def _bars_traversal(
             if ace.who == "OWNER@":
                 continue
             if "g" not in ace.flags and not ace.who.endswith("@"):
-                if _principal_name(ace.who) in (account.name.lower(), str(account.uid)):
+                if _bare_principal(ace.who) in (account.name.lower(), str(account.uid)):
                     continue
             return False
         return True
@@ -706,9 +744,13 @@ def judge(facts: WorkRootFacts) -> List[str]:
       ancestor with the sticky bit.
     * A POSIX ACL (``+``) is read with ``getfacl``: a named user other than
       this account or root refuses, a named group unless it is the private
-      group. On NFSv4 (or NFS of unknown version), or with no named or mask
-      entry, the ACL counts as unread: its entries can still refuse, never
-      trust.
+      group. On any NFS, or with no named or mask entry, the ACL counts as
+      unread: its entries can still refuse, never trust. On NFSv4 or NFS of
+      unknown version, a directory whose NFSv4 ACL was not read is unread
+      whatever ``ls`` shows.
+    * A principal carrying a domain (``DOMAIN\\x``, ``x@DOMAIN``) is never
+      this account, root or the private group; the stripped name is used
+      only to refuse (broad principals, membership).
     * A macOS ACL (``+`` or ``@``, ``ls -le``): an allow entry granting any
       of :data:`DARWIN_WRITE` (on a sticky ancestor, of
       :data:`DARWIN_STICKY_WRITE`) refuses unless it names this account or

@@ -626,12 +626,14 @@ account's or root's; and none writable by others, where:
 * **A POSIX ACL** (``ls`` shows ``+``) is read with ``getfacl``, the rights
   left after the mask: write for a named user other than this account or
   root is refused; for a named group, unless it is the private group; for
-  the owning group, by the group rule above. NFSv3 (``df -T`` says ``nfs``)
-  is judged the same way. On NFSv4, or NFS whose version only ``stat -f``
-  reported, ``getfacl`` shows a view synthesized from the NFSv4 ACL, and
-  output with no named or mask entry is no ACL at all: either way the ACL
-  counts as unread, and what ``getfacl`` shows can still refuse but never
-  trust.
+  the owning group, by the group rule above. On any NFS mount, and where
+  the output has no named or mask entry (no ACL at all), the ACL counts as
+  unread: what ``getfacl`` shows can still refuse but never trust, nor make
+  a barrier. A directory is on NFS when ``stat -f`` or ``df -T`` says so;
+  ``df``'s type is read from the right, past the numeric columns, and when
+  the two disagree, or ``df`` printed something unreadable, the version is
+  taken as unknown. On NFSv4 or NFS of unknown version a directory whose
+  NFSv4 ACL was not read counts as unread whatever ``ls`` shows.
 * **A macOS ACL** (``+`` or ``@``) is read with ``ls -le`` (an
   ``inherited`` entry is read as such): an allow entry granting ``write``,
   ``append``, ``add_file``, ``add_subdirectory``, ``delete``,
@@ -652,9 +654,11 @@ account's or root's; and none writable by others, where:
   ``Everyone``, ``Users``, ``Domain Computers``, ``Interactive``,
   ``Network``, ``Anonymous Logon``, ``nobody``, ``nogroup``, ``Batch``,
   ``Dialup``, ``This Organization`` and similar, compared without spaces,
-  ``_`` or ``-``), an empty name, an unmapped number and a SID. Names are
-  compared with any ``DOMAIN\`` prefix and ``@DOMAIN`` suffix removed, on
-  both sides. Where ``getent group`` resolves any group the ACLs name, a
+  ``_`` or ``-``), an empty name, an unmapped number and a SID. For these
+  and for membership, names are compared with any ``DOMAIN\`` prefix and
+  ``@DOMAIN`` suffix removed, on both sides, which can only refuse more; a
+  principal carrying a domain is never taken for this account, root or its
+  private group, because the domain cannot be verified. Where ``getent group`` resolves any group the ACLs name, a
   named group it does not resolve is refused; where it resolves none (as
   for directory-service groups on some hosts), the membership rule alone
   decides. Deny ACEs are ignored, which can only refuse more.
