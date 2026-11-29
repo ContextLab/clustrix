@@ -1806,7 +1806,24 @@ def _virtualenv_cache_root(work_dir: str, env_key: str) -> str:
     whole environment into them before any user code ran, and
     ``cleanup_on_success`` then deleted them.
     """
-    return f"{_work_root(work_dir)}/envs/{env_key}"
+    return f"{_envs_root(work_dir)}/{env_key}"
+
+
+def _envs_root(job_dir: str) -> str:
+    """The directory every environment pair is built in."""
+    return f"{_work_root(job_dir)}/envs"
+
+
+def build_directories(job_dir: str) -> Tuple[str, str]:
+    """``tools/`` and ``envs/``: what the environment build runs from.
+
+    ``SchedulerManager`` proves each private with the work-root decision
+    (``ConnectionManager.verified_work_root``) before the build runs, which
+    leaves them 0700; the build script's own check
+    (:func:`_private_directory_lines`) then holds them to "this account's,
+    writable by no one else", which is stricter.
+    """
+    return _tools_root(job_dir), _envs_root(job_dir)
 
 
 def _uv_archive_path(job_dir: str, archive: str) -> str:

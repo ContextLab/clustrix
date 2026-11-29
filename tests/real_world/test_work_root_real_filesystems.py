@@ -105,3 +105,58 @@ def test_a_0775_work_directory_whose_group_has_another_member_is_refused(base):
         f"users (mode drwxrwxr-x: group {gid})."
     )
     assert _sh(f"stat -c %a {work}") == "775", "the refused directory was changed"
+
+
+def _run_a_job_in(work):
+    """A real ``@cluster`` call on the ssh backend with ``remote_work_dir=work``."""
+    from clustrix import cluster, configure
+
+    configure(
+        cluster_type="ssh",
+        cluster_host=HOST,
+        cluster_port=PORT,
+        username=USER,
+        key_file=KEY,
+        ssh_host_key_policy="auto_add",
+        remote_work_dir=work,
+        replicate_local_environment=False,
+        job_poll_interval=1,
+        job_wait_timeout=600,
+    )
+
+    @cluster(cores=1)
+    def answer():
+        return 6 * 7
+
+    return answer()
+
+
+def test_a_0775_private_group_envs_under_a_0700_home_lets_a_job_run(base):
+    """tensor01: ``envs/`` 0775, group the account's private group, in a
+    0700 home. The environment build's own check refused it."""
+    work = f"{base}/work"
+    _sh(f"mkdir -m 700 {base} {work} && mkdir {work}/envs && chmod 775 {work}/envs")
+    print(_sh(f"ls -ldn {work}/envs; getent group $(stat -c %g {work}/envs)"))
+
+    assert _run_a_job_in(work) == 42
+    assert _sh(f"stat -c %a {work}/envs") == "700"
+
+
+def test_a_0775_envs_whose_group_has_another_member_is_refused(base):
+    work = f"{base}/work"
+    _sh(
+        f"mkdir -m 700 {base} {work} && mkdir {work}/envs "
+        f"&& chgrp clxshared {work}/envs && chmod 775 {work}/envs"
+    )
+    gid = _sh(f"stat -c %g {work}/envs")
+
+    with pytest.raises(WorkRootRefused) as refused:
+        _run_a_job_in(work)
+
+    message = str(refused.value)
+    print(message)
+    assert message.startswith(
+        f"clustrix: the work directory {work}/envs can be written to by other "
+        f"users (mode drwxrwxr-x: group {gid})."
+    )
+    assert _sh(f"ls -A {work}/envs") == "", "the build ran anyway"

@@ -233,3 +233,31 @@ def test_a_failing_remote_command_leads_with_what_it_printed(scheduler):
     assert message.startswith(
         "Remote command failed (exit 3): first\nthe real reason\nThe command: "
     )
+
+
+@pytest.mark.parametrize("which", ["tools", "envs"])
+def test_a_build_directory_a_shared_group_can_write_is_refused_before_the_build(
+    scheduler, tmp_path, which
+):
+    """``tools/`` and ``envs/`` are judged by the work-root decision before
+    the environment build runs, so the refusal names the directory and
+    nothing is built."""
+    gid = _group_with_another_member()
+    work = tmp_path / "served" / "work"
+    job_dir, _ = scheduler._prepare_job_dir(str(work))
+    shared = work / which
+    shared.mkdir()
+    os.chown(shared, -1, gid)
+    shared.chmod(0o775)
+
+    with pytest.raises(WorkRootRefused) as refused:
+        scheduler._setup_job_environment(job_dir, {"requirements": {}})
+
+    message = str(refused.value)
+    print(message)
+    assert message.startswith(
+        f"clustrix: the work directory {shared.resolve()} can be written to by "
+        f"other users (mode drwxrwxr-x: group {gid})."
+    )
+    assert not os.path.exists(os.path.join(job_dir, "clustrix_env_setup.sh"))
+    assert _mode(shared) == 0o775
