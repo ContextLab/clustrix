@@ -1,8 +1,8 @@
 #!/bin/bash
 cd /remote/job
+
 _clustrix_secret_env=/remote/job/.clustrix_environment
 trap 'rm -f "$_clustrix_secret_env"' EXIT
-
 _clustrix_key=; if [ -e /remote/job/.clustrix_result_key ]; then IFS= read -r _clustrix_key < /remote/job/.clustrix_result_key; rm -f /remote/job/.clustrix_result_key || exit 1; fi
 cd /remote/job
 # Two-venv approach for cross-version compatibility

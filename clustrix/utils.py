@@ -3410,8 +3410,6 @@ def _create_ssh_script(
     script_lines = [
         "#!/bin/bash",
         f"cd {shlex.quote(remote_job_dir)}",
-        secret_environment_trap_line(remote_job_dir),
-        """trap 'rm -f "$_clustrix_secret_env"' EXIT""",
         "",
     ]
 
@@ -3423,6 +3421,11 @@ def _create_ssh_script(
         )
         script_lines.append(f"export CUDA_VISIBLE_DEVICES={devices}")
         script_lines.append("")
+
+    # Before anything that can fail: the EXIT trap deletes the environment
+    # file however the script ends (secret_environment_load_line).
+    script_lines.append(secret_environment_trap_line(remote_job_dir))
+    script_lines.append("""trap 'rm -f "$_clustrix_secret_env"' EXIT""")
 
     script_lines.extend(
         job_execution_lines(
