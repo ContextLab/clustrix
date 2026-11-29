@@ -3194,16 +3194,27 @@ def _warn_if_secrets_are_readable_by_others(path: Path, content: dict) -> None:
 
 
 def _untrusted_standard_location(path: Path) -> Optional[str]:
-    """The untrusted source whose standard location ``path`` is, if any."""
-    try:
-        resolved = Path(os.path.realpath(path))
-        for candidate, source in _default_config_candidates():
-            if source in UNTRUSTED_CONFIG_SOURCES and (
-                Path(os.path.realpath(candidate)) == resolved
-            ):
-                return source
-    except (OSError, RuntimeError, ValueError):
-        return None
+    """The untrusted source whose standard location ``path`` is, if any.
+
+    Compared by file identity (``os.path.samefile``) when both exist, so a
+    case-insensitive filesystem's ``./CLUSTRIX.yml`` -- the same file as
+    ``./clustrix.yml`` -- is recognised; by resolved path otherwise. A
+    comparison that cannot be made answers untrusted, never "not a standard
+    location": the caller would otherwise treat the file as one the user
+    chose.
+    """
+    for candidate, source in _default_config_candidates():
+        if source not in UNTRUSTED_CONFIG_SOURCES:
+            continue
+        try:
+            if os.path.exists(candidate) and os.path.exists(path):
+                same = os.path.samefile(candidate, path)
+            else:
+                same = os.path.realpath(candidate) == os.path.realpath(path)
+        except (OSError, ValueError):
+            return source
+        if same:
+            return source
     return None
 
 
