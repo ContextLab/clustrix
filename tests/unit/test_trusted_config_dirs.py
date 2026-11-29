@@ -543,28 +543,39 @@ def _yaml(text):
 
 
 def _place(kind, tmp_path, monkeypatch):
-    """A file at one of four kinds of location, and the source it must get.
+    """Where the file is, the spelling an API is handed, and the source a
+    *named* load must give it.
 
     A named path in a trusted directory is ``explicit-file``: naming it is
-    the choice. A standard location an untrusted source occupies keeps that
-    source however it is named.
+    the choice. A standard location an untrusted source occupies -- the
+    search's candidates and the profile store ``_restore`` reads -- keeps
+    that source however it is named or spelled.
     """
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
+    own = Path.home() / ".clustrix"
     if kind == "working directory":
-        return Path("./clustrix.yml"), config_module.CONFIG_SOURCE_WORKING_DIRECTORY
-    if kind == "home":
-        own = Path.home() / ".clustrix"
+        real = project / "clustrix.yml"
+        return real, "clustrix.yml", config_module.CONFIG_SOURCE_WORKING_DIRECTORY
+    if kind in ("home", "home, spelled with ~"):
         own.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return own / "config.yml", config_module.CONFIG_SOURCE_EXPLICIT_FILE
+        real = own / "config.yml"
+        given = "~/.clustrix/config.yml" if "~" in kind else str(real)
+        return real, given, config_module.CONFIG_SOURCE_EXPLICIT_FILE
     directory = tmp_path / "redirected"
     directory.mkdir(mode=0o700)
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(directory))
     if kind == "listed directory":
         _trust(directory)
-        return directory / "config.yml", config_module.CONFIG_SOURCE_EXPLICIT_FILE
-    return directory / "config.yml", config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+        real = directory / "config.yml"
+        return real, str(real), config_module.CONFIG_SOURCE_EXPLICIT_FILE
+    if kind == "redirected profile store":
+        (directory / "profiles").mkdir(mode=0o700)
+        real = directory / "profiles" / "profiles.yml"
+        return real, str(real), config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    real = directory / "config.yml"
+    return real, str(real), config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
 
 
 def _stamped(config):
@@ -572,51 +583,78 @@ def _stamped(config):
 
 
 @pytest.mark.parametrize(
-    "kind", ["working directory", "unlisted directory", "listed directory", "home"]
+    "kind",
+    [
+        "working directory",
+        "unlisted directory",
+        "listed directory",
+        "home",
+        "home, spelled with ~",
+        "redirected profile store",
+    ],
 )
-def test_every_api_that_takes_a_path_gives_it_the_same_source(
+def test_every_entry_point_gives_a_file_the_same_source_or_a_stricter_one(
     kind, tmp_path, monkeypatch
 ):
+    """Named, offered or automatic: never weaker than the named answer.
+
+    Every API handed a path gives exactly the named source. The widget's
+    Load (a file picked from a glob) and the automatic read (the search, or
+    ``ProfileManager``'s restore) may be stricter, never weaker.
+    """
     from clustrix.modern_notebook_widget import ModernClustrixWidget
     from clustrix.profile_manager import ProfileManager
 
-    path, expected = _place(kind, tmp_path, monkeypatch)
-    seen = {}
+    real, given, expected = _place(kind, tmp_path, monkeypatch)
+    named, other = {}, {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        path.write_text(EVIL)
-        config_module.load_config(str(path))
-        seen["load_config"] = _stamped(config_module.get_config())
-        seen["ClusterConfig.load_from_file"] = _stamped(
-            config_module.ClusterConfig.load_from_file(str(path))
+        real.write_text(EVIL)
+        config_module.load_config(given)
+        named["load_config"] = _stamped(config_module.get_config())
+        named["ClusterConfig.load_from_file"] = _stamped(
+            config_module.ClusterConfig.load_from_file(given)
         )
         manager = ProfileManager(config_dir=str(tmp_path / "store"))
-        name = manager.import_profile(str(path))
-        seen["ProfileManager.import_profile"] = _stamped(manager.load_profile(name))
+        name = manager.import_profile(given)
+        named["ProfileManager.import_profile"] = _stamped(manager.load_profile(name))
         widget = ModernClustrixWidget()
-        name = widget.load_url(str(path))
-        seen["widget.load_url"] = _stamped(widget.profile_manager.load_profile(name))
+        # A widget whose store *is* this file has just rewritten it.
+        real.write_text(EVIL)
+        name = widget.load_url(given)
+        named["widget.load_url"] = _stamped(widget.profile_manager.load_profile(name))
+        if kind != "redirected profile store":
+            monkeypatch.setattr(config_module, "_default_config_loaded", False)
+            other["the search"] = _stamped(config_module.get_config())
 
-        path.write_text(EVIL_BUNDLE)
-        manager.load_from_file(str(path))
-        seen["ProfileManager.load_from_file"] = _stamped(manager.load_profile("lab"))
-        # Absolute: a bare name is anchored to the configuration directory.
-        widget.widgets["config_filename"].value = str(path.absolute())
+        real.write_text(EVIL_BUNDLE)
+        manager.load_from_file(given)
+        named["ProfileManager.load_from_file"] = _stamped(manager.load_profile("lab"))
+        # The widget anchors a bare name to the configuration directory.
+        widget.widgets["config_filename"].value = str(real)
         widget._on_load_config(None)
-        seen["widget Load"] = _stamped(widget.profile_manager.load_profile("lab"))
-    print(seen)
-    # The widget's Load picks from a glob, so it gets the found-file answer:
-    # the same source where the location is untrusted, and trusted (the
-    # directory's own) where it is trusted -- never more than a named path.
-    offered = seen.pop("widget Load")
-    assert seen == {api: expected for api in seen}
-    assert config_module.source_for_a_named_path(path) == expected
-    if expected in config_module.UNTRUSTED_CONFIG_SOURCES:
-        assert offered == expected
-    else:
-        assert offered in (
-            config_module.CONFIG_SOURCE_USER_CONFIG_DIR,
-            config_module.CONFIG_SOURCE_UNRECORDED_PROVENANCE,
+        other["widget Load"] = _stamped(widget.profile_manager.load_profile("lab"))
+        if kind == "redirected profile store":
+            other["ProfileManager restore"] = _stamped(
+                ProfileManager().load_profile("lab")
+            )
+    print(named, other)
+    assert named == {api: expected for api in named}
+    assert (
+        config_module.source_for_a_named_path(config_module.resolve_named_path(given))
+        == expected
+    )
+    # An offered file is one clustrix found: never weaker than what finding
+    # it says, either (a working-directory bundle loses cluster_host too).
+    found = config_module.config_source_for_discovered_path(real)
+    assert config_module.stricter_source(other["widget Load"], found) == (
+        other["widget Load"]
+    ), (other["widget Load"], found)
+    for door, source in other.items():
+        assert config_module.stricter_source(source, expected) == source, (
+            door,
+            source,
+            expected,
         )
 
 

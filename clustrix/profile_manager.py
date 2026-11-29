@@ -29,6 +29,7 @@ from .config import (
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_USER_CONFIG_DIR,
     SETTINGS_ONLY_A_TRUSTED_SOURCE,
+    resolve_named_path,
     source_for_a_named_path,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_UNRECORDED_PROVENANCE,
@@ -1065,9 +1066,10 @@ class ProfileManager:
         profile written by a newer clustrix does not hide the others; a
         caller who does not pass it keeps the all-or-nothing behaviour.
         """
+        path = resolve_named_path(filepath)
         if source is None:
-            source = source_for_a_named_path(filepath)
-        loaded, _, active = self._read_bundle(filepath, source, problems)
+            source = source_for_a_named_path(path)
+        loaded, _, active = self._read_bundle(str(path), source, problems)
         self._adopt(loaded, active)
 
     def _adopt(self, loaded: Dict[str, ClusterConfig], active: Any) -> None:
@@ -1276,7 +1278,9 @@ class ProfileManager:
             stem = Path(urllib.parse.urlsplit(filepath).path).stem
             origin = display_url(filepath)
         else:
-            filepath_obj = Path(filepath)
+            # Resolved once; the same Path is checked, read, hashed and
+            # classified.
+            filepath_obj = resolve_named_path(filepath)
             if not filepath_obj.exists():
                 raise FileNotFoundError(f"Configuration file '{filepath}' not found")
             if sha256 is not None:
@@ -1306,7 +1310,7 @@ class ProfileManager:
             config_dict,
             source,
             origin=origin,
-            directory=None if is_config_url(filepath) else Path(filepath).parent,
+            directory=None if is_config_url(filepath) else filepath_obj.parent,
         )
         # The source stamped on the object, not the hostname-adjusted answer.
         incoming = getattr(config, "_clustrix_config_source", None)

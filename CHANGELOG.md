@@ -89,7 +89,13 @@ Backends and configuration:
   (`load_config`, `ClusterConfig.load_from_file`,
   `ProfileManager.import_profile`/`load_from_file`, the widget's `load_url`
   and Load) classifies it one way, so `import_profile("clustrix.yml")` is
-  untrusted as the search's read is. `local_cache_dir` and `local_work_dir`
+  untrusted as the search's read is. The path is expanded and resolved once
+  and that one path is checked, read, hashed and classified, so
+  `~/.clustrix/config.yml` and its absolute spelling agree. Naming the
+  profile store that `ProfileManager` restores by itself gives it the
+  restore's source, and a file the widget's Load offers gets the stricter
+  of its standard location's source and the found-file answer. For one
+  file, no entry point gives a weaker source than another. `local_cache_dir` and `local_work_dir`
   are restricted too. The `settings_checked_at_read` mark is per entry and
   written only where the drop ran. A profile store in `~/.clustrix` written
   before provenance records is kept, with one logged warning naming the

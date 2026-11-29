@@ -265,7 +265,14 @@ another is tracked in
    file and the line to delete if the settings are in fact yours. Every one
    of those calls classifies the path the same way
    (``config.source_for_a_named_path``), so ``import_profile("clustrix.yml")``
-   is the working-directory file exactly as the search reads it.
+   is the working-directory file exactly as the search reads it. The path
+   is expanded (``~``) and resolved once, and that one path is checked,
+   read, hashed and classified. The profile store clustrix restores by
+   itself (``<config dir>/profiles/profiles.yml``) gets the same source
+   when you name it, and a file the widget's Load offers from its list gets
+   whichever is stricter: its location's source, or the source of a file
+   clustrix found there. For one file, no way of reading it is more trusted
+   than another.
 
    **To adopt a project's configuration on purpose**, do what
    ``clustrix`` already tells you to do for a working-directory file: put

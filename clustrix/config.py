@@ -493,7 +493,7 @@ class ClusterConfig:
         to ``__post_init__``'s default, because the default is ``runtime``
         and this content came off a disk.
         """
-        config_path_obj = Path(config_path).expanduser()
+        config_path_obj = resolve_named_path(config_path)
         if not config_path_obj.exists():
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
@@ -3342,8 +3342,19 @@ def _untrusted_standard_location(path: Path) -> Optional[str]:
     comparison that cannot be made answers untrusted, never "not a standard
     location": the caller would otherwise treat the file as one the user
     chose.
+
+    Besides the search's candidates, the profile store ``ProfileManager``
+    restores by itself (``<config dir>/profiles/profiles.yml``), with the
+    source that restore gives it: a named load of it may not be weaker.
     """
-    for candidate, source in _default_config_candidates():
+    candidates = list(_default_config_candidates())
+    try:
+        store = get_config_dir() / "profiles" / "profiles.yml"
+    except RuntimeError:
+        pass
+    else:
+        candidates.append((store, config_source_for_discovered_path(store)))
+    for candidate, source in candidates:
         if source not in UNTRUSTED_CONFIG_SOURCES:
             continue
         try:
@@ -3373,7 +3384,7 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     :meth:`ClusterConfig.from_file_content` (and by ``__post_init__`` under
     it), naming this file either way.
     """
-    config_path_obj = Path(config_path).expanduser()
+    config_path_obj = resolve_named_path(config_path)
     if not config_path_obj.exists():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
@@ -3384,7 +3395,34 @@ def _load_config_file(config_path: str, file_source: str) -> str:
     )
 
 
-def source_for_a_named_path(path: Any, *, offered: bool = False) -> str:
+def resolve_named_path(path: Any) -> Path:
+    """A path a caller handed over, expanded and resolved -- once.
+
+    Every path-taking API calls this first and then uses the result for
+    everything: the existence check, the read, the ``sha256`` check and
+    :func:`source_for_a_named_path`. Expanding in one place and classifying
+    in another is how two spellings of one file could get two answers.
+    """
+    return Path(os.fspath(path)).expanduser().resolve()
+
+
+def stricter_source(first: str, second: str) -> str:
+    """The stricter of two sources for the same file.
+
+    An untrusted source is stricter than a trusted one; of two untrusted
+    sources, ``redirected-config-dir`` -- which also loses ``cluster_host``
+    -- is stricter than any other. Otherwise ``first``.
+    """
+    if first not in UNTRUSTED_CONFIG_SOURCES:
+        return second if second in UNTRUSTED_CONFIG_SOURCES else first
+    if second not in UNTRUSTED_CONFIG_SOURCES:
+        return first
+    if CONFIG_SOURCE_REDIRECTED_CONFIG_DIR in (first, second):
+        return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    return first
+
+
+def source_for_a_named_path(path: Path, *, offered: bool = False) -> str:
     """The source of a file handed to an API by path. The one classifier.
 
     Every public entry point that takes a path calls this --
@@ -3401,18 +3439,20 @@ def source_for_a_named_path(path: Any, *, offered: bool = False) -> str:
     or spelled, because the automatic search reads the same bytes and the
     notebook beside them can make the call.
 
+    ``path`` is what :func:`resolve_named_path` returned; this never expands
+    or resolves it again.
+
     ``offered``: the path was not written by the caller but picked from a
     list clustrix globbed (the widget's Load), so it is a file clustrix
-    found and gets :func:`config_source_for_discovered_path`'s answer --
-    ``user-config-dir`` in a trusted directory, ``redirected-config-dir``
-    anywhere else. Never more trusted than the same path named.
+    found: the stricter (:func:`stricter_source`) of the standard location's
+    source and :func:`config_source_for_discovered_path`'s answer. Never
+    weaker than the same path named, or than the automatic read of it.
     """
-    standard = _untrusted_standard_location(Path(os.fspath(path)).expanduser())
-    if standard:
-        return standard
+    standard = _untrusted_standard_location(path)
     if offered:
-        return config_source_for_discovered_path(path)
-    return CONFIG_SOURCE_EXPLICIT_FILE
+        found = config_source_for_discovered_path(path)
+        return stricter_source(standard, found) if standard else found
+    return standard or CONFIG_SOURCE_EXPLICIT_FILE
 
 
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:
