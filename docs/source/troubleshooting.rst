@@ -190,7 +190,7 @@ shell command that appends exactly that key (creating ``~/.ssh`` if needed);
 the notebook widget offers a "Trust this host" button instead. See
 :ref:`host-key-verification`.
 
-**"The host key for '<host>' has changed ..."**
+**"The SSH host key of <host> has CHANGED since it was recorded in your known_hosts ..."**
 
 The host offered a different key from the one recorded. clustrix refuses
 under every ``ssh_host_key_policy``. The message gives both fingerprints:

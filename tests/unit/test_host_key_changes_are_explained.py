@@ -187,3 +187,22 @@ def test_the_job_connection_path_reports_the_change_too(tmp_path):
         )
         with pytest.raises(HostKeyChangedError, match="CHANGED"):
             manager.setup_ssh_connection()
+
+
+def test_the_docs_quote_the_changed_key_message_as_it_is_printed():
+    """RED before the fix: troubleshooting.rst quoted "The host key for
+    '<host>' has changed", which no clustrix message says, so searching the
+    docs for the error found nothing."""
+    offered = paramiko.RSAKey.generate(1024)
+    recorded = paramiko.RSAKey.generate(1024)
+    host = "login.hpc.example.edu"
+    text = str(HostKeyChangedError(host, offered, recorded, port=22))
+    quoted = text.splitlines()[0].replace(host, "<host>").split(", so clustrix")[0]
+    print(quoted)
+    docs = Path(__file__).resolve().parents[2] / "docs" / "source"
+    for page in ("troubleshooting.rst", "ssh_setup.rst"):
+        flattened = " ".join((docs / page).read_text().split())
+        assert quoted in flattened, page
+    for label in ("Expected (known_hosts):", "Offered now:"):
+        assert label in text
+        assert label in (docs / "ssh_setup.rst").read_text()

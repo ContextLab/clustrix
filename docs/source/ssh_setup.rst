@@ -114,11 +114,13 @@ refused without consulting the policy at all.
 
 **A changed key** raises ``clustrix.ssh_security.HostKeyChangedError`` (a
 ``paramiko.BadHostKeyException``, so existing handlers still catch it), under
-every policy. Its message gives both fingerprints -- the one recorded and the
-one offered -- says to confirm the change with the host's administrators, and
-prints the two commands that replace the entry with exactly the offered key:
-``ssh-keyscan -R`` is not among them; ``ssh-keygen -R '<name>' -f <file>``
-removes the old line and the same append as above adds the new one. Under
+every policy. Its message begins ``The SSH host key of <host> has CHANGED
+since it was recorded in your known_hosts, so clustrix refused the
+connection.``, gives both fingerprints (``Expected (known_hosts):`` and
+``Offered now:``), says to wait until the host's administrators confirm the
+new one, and prints the two commands that replace the entry with exactly the
+offered key: ``ssh-keygen -R <name> -f <known_hosts>`` removes the old line,
+and the same append as above adds the new one. Neither scans the host. Under
 ``auto_add`` it adds a warning: do not just remove the old entry and
 reconnect, because ``auto_add`` would then accept whatever key answers next;
 set ``ssh_host_key_policy="reject"`` first or use the pinned command.
