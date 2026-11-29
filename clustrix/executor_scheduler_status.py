@@ -451,8 +451,11 @@ class SchedulerStatusManager:
         is asked why; with no answer there either the status is "unknown".
         """
         quoted_dir = shlex.quote(job_info["remote_dir"])
+        # A directory that is not there is said at once rather than retried:
+        # it was removed (cleanup_on_success after the result was delivered,
+        # or by hand), and no wait brings it back. Retrying it took 15 s.
         probe = (
-            f"cd {quoted_dir} || exit 1; "
+            f"cd {quoted_dir} 2>/dev/null || {{ echo gone; exit 0; }}; "
             'if [ -f job.exit ]; then echo "exit $(cat job.exit)"; '
             "else echo pending; fi"
         )
@@ -479,6 +482,14 @@ class SchedulerStatusManager:
                 )
                 continue
             answer = stdout.strip()
+            if answer == "gone":
+                logger.warning(
+                    "Job %s: its status is unknown, because its directory %s "
+                    "is gone",
+                    job_id,
+                    job_info["remote_dir"],
+                )
+                return "unknown"
             if answer.startswith("exit "):
                 try:
                     return self._status_from_exit_record(answer, job_info)

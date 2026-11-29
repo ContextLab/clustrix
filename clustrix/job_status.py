@@ -93,9 +93,17 @@ class _Checker:
                 )
                 return "unknown", self.unreachable
         try:
-            return self.executor.recorded_job_status(record), None
+            live = self.executor.recorded_job_status(record)
         except Exception as error:  # noqa: BLE001 - a status is never fatal
             return "unknown", f"{type(error).__name__}: {error}"
+        if live in ("unknown", "failed"):
+            # Delivered while it was being asked about: the call that waited
+            # for it collected the result and may have removed its files,
+            # which reads as unknown (slurm) or failed (ssh).
+            now = JobRecord.load(entry["key"], self.config)
+            if now is not None and now.state in _ENDED:
+                return _ENDED[now.state], f"recorded as {now.state}"
+        return live, None
 
 
 def jobs(live: bool = False) -> List[Dict[str, Any]]:

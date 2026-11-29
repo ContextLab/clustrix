@@ -176,7 +176,8 @@ class ClusterExecutor:
         job_id = record.data.get("job_id")
         if not job_id:
             raise ValueError("the record was never given a job id")
-        if not self._recorded_dir_is_ours(record.data.get("remote_dir")):
+        remote_dir = record.data.get("remote_dir")
+        if not self._recorded_dir_is_ours(remote_dir):
             raise ValueError("the record names a directory clustrix did not make")
         self.scheduler_manager.active_jobs[job_id] = record.job_info()
         try:
