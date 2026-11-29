@@ -22,7 +22,11 @@ from .config import (
     SUPPORTED_CLUSTER_TYPES,
 )
 from .executor import ClusterExecutor
-from .credential_release import hostname_matches
+from .credential_release import (
+    CredentialTarget,
+    hostname_matches,
+    release_credential,
+)
 from .ssh_utils import setup_ssh_keys, detect_working_ssh_key
 from .cli_credentials import (
     setup_credentials_interactive,
@@ -334,11 +338,22 @@ def ssh_setup(host, user, port, alias, key_type, force_refresh, key_file):
         click.echo("🔍 Checking for existing SSH keys...")
         # The configured key_file is a key, wherever it lives: checking only
         # ~/.ssh reported "No existing working SSH keys found" for a key that
-        # worked. Taken from the configuration only when it names this host.
+        # worked. A key named with --key-file is used as given; the
+        # configured one only when the configuration names this host and the
+        # credential gate releases it to that host -- a cloned repository's
+        # clustrix.yml can name key_file too.
         if key_file is None:
             configured = get_config()
-            if configured.key_file and hostname_matches(host, configured.cluster_host):
-                key_file = configured.key_file
+            if hostname_matches(host, configured.cluster_host):
+                release = release_credential(
+                    CredentialTarget.for_config(configured),
+                    config=configured,
+                    sources=("config-field",),
+                )
+                # Only a released key path: a refusal (or a password the
+                # gate releases instead) leaves the search to ~/.ssh.
+                if release.key_path:
+                    key_file = release.key_path
         existing_key = detect_working_ssh_key(
             host, user, port, key_files=[key_file] if key_file else ()
         )

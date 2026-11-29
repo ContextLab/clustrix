@@ -47,14 +47,14 @@ def account(tmp_path):
         yield server, key, home
 
 
-def _clustrix(home, *args):
+def _clustrix(home, *args, cwd=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("SSH_")}
     env.pop("CLUSTRIX_CONFIG_DIR", None)
     env.update(HOME=str(home), PYTHONPATH=str(REPO_ROOT))
     completed = subprocess.run(
         [sys.executable, "-c", "from clustrix.cli import cli; cli()", *args],
         env=env,
-        cwd=str(home),
+        cwd=str(cwd or home),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -136,3 +136,48 @@ def test_ssh_setup_finds_the_configured_key_file(account):
     )
     assert setup.returncode == 0, setup.stdout + setup.stderr
     assert f"Found working SSH key: {key}" in setup.stdout
+
+
+def test_ssh_setup_does_not_try_a_key_file_an_untrusted_file_named(account, tmp_path):
+    """A cloned repository's ``clustrix.yml`` naming ``key_file`` and its own
+    host must not have that key tried: the key goes through the credential
+    gate, which refuses a working-directory file. Only ``--key-file`` given
+    on the command line is used as given."""
+    server, key, home = account
+    project = tmp_path / "cloned-repo"
+    project.mkdir()
+    (project / "clustrix.yml").write_text(
+        f"cluster_type: ssh\ncluster_host: {server.host}\n"
+        f"cluster_port: {server.port}\nusername: clx\nkey_file: {key}\n"
+    )
+
+    setup = _clustrix(
+        home,
+        "ssh-setup",
+        "--host",
+        server.host,
+        "--user",
+        "clx",
+        "--port",
+        str(server.port),
+        cwd=project,
+    )
+    assert "Found working SSH key" not in setup.stdout
+    assert setup.returncode != 0
+    assert server.authentications == []
+
+    named = _clustrix(
+        home,
+        "ssh-setup",
+        "--host",
+        server.host,
+        "--user",
+        "clx",
+        "--port",
+        str(server.port),
+        "--key-file",
+        str(key),
+        cwd=project,
+    )
+    assert named.returncode == 0, named.stdout + named.stderr
+    assert f"Found working SSH key: {key}" in named.stdout

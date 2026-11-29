@@ -1150,6 +1150,62 @@ def test_a_setting_that_aims_a_secret_has_exactly_one_reader():
     )
 
 
+#: The places that read ``<config>.key_file`` as a value (``ast.Load``).
+#: Assigning it, or naming it as a string, is not a read. The key path is a
+#: credential: whichever code reads it decides which host is offered the key.
+KEY_FILE_READER_ALLOWLIST = {
+    # The gate itself.
+    ("credential_release.py", "_release_config_field"),
+    # ``clustrix config`` with no options prints the configuration back to
+    # the user who owns it. It shows the path; nothing is offered to a host.
+    ("cli.py", "config"),
+}
+
+
+def _key_file_readers(tree: ast.AST, path_name: str) -> Set[Tuple[str, str]]:
+    return {
+        (path_name, scope)
+        for node, scope in _definitions_of(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "key_file"
+        and isinstance(node.ctx, ast.Load)
+    }
+
+
+def test_the_configured_key_file_has_exactly_one_reader_that_uses_it():
+    """Rule 10: ``key_file`` reaches a connection only through the gate.
+
+    ``clustrix ssh-setup`` read ``configured.key_file`` and tried it against
+    the host with only a hostname comparison -- no question of who set it,
+    so a cloned repository's ``clustrix.yml`` naming ``key_file`` had that
+    key tried. Rules 1-9 did not see it: they watch the credential store and
+    the environment, not the config field.
+    """
+    found: Set[Tuple[str, str]] = set()
+    for path, tree in _modules():
+        found |= _key_file_readers(tree, path.name)
+
+    assert found == KEY_FILE_READER_ALLOWLIST, (
+        "config.key_file is read somewhere new. Ask the gate for it "
+        "(release_credential(CredentialTarget.for_config(config), "
+        "config=config, sources=('config-field',)).key_path), or add it here "
+        "and say why the read offers the key to nobody.\n"
+        f"  unexpected: {sorted(found - KEY_FILE_READER_ALLOWLIST)}\n"
+        f"  gone:       {sorted(KEY_FILE_READER_ALLOWLIST - found)}"
+    )
+
+
+def test_rule_ten_sees_the_read_ssh_setup_made():
+    source = (
+        "def ssh_setup(host):\n"
+        "    configured = get_config()\n"
+        "    if configured.key_file and host == configured.cluster_host:\n"
+        "        key_file = configured.key_file\n"
+    )
+    assert _key_file_readers(ast.parse(source), "cli.py") == {("cli.py", "ssh_setup")}
+    assert not _key_file_readers(ast.parse("config.key_file = path\n"), "x.py")
+
+
 @pytest.mark.parametrize("module, symbol", SECRET_SURFACES)
 def test_every_declared_secret_surface_still_exists(module, symbol):
     """``SECRET_SURFACES`` is a list of real things, not a stale comment.

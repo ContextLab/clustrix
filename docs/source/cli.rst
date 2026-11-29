@@ -320,9 +320,11 @@ password once, and optionally writes a ``~/.ssh/config`` entry. See
      --help                    Show this message and exit.
 
 It first looks for a key that already works and stops if it finds one: the
-``--key-file`` given, or else the configured ``key_file`` when the
-configuration's ``cluster_host`` is this ``--host``, then the keys in
-``~/.ssh``. It
+``--key-file`` given, used as given; or else the configured ``key_file`` when
+the configuration's ``cluster_host`` is this ``--host`` and the credential
+gate releases the key to it -- a ``key_file`` from a working-directory
+``clustrix.yml`` or a redirected ``CLUSTRIX_CONFIG_DIR`` is not tried (see
+:doc:`configuration`); then the keys in ``~/.ssh``. It
 then prompts for the password; the password is not accepted as an option. In
 this documentation build the command was run up to the password prompt and
 not beyond it.
