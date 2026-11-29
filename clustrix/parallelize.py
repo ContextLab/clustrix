@@ -1865,6 +1865,199 @@ def {_P}torch_rng({_P}load):
         return bytes(state.tolist())
 
 
+def {_P}generators({_P}names, {_P}env, {_P}attributes):
+    # Every random generator object the loop can reach without naming it:
+    # {{id: (where it was found, digest of its state)}}, or None when there
+    # was too much to search. The process-wide generators are rng_state's
+    # and torch_rng's; this finds the others -- ``rng =
+    # np.random.default_rng(0)`` at module level, read by a helper the loop
+    # calls, in a helper's default argument, in an object a helper's module
+    # holds (``NET.run(a)``), or written ``model.RNG.normal()`` in the body.
+    # Each piece would start from the same state and draw the same numbers.
+    #
+    # The search starts from what the body names (``names``: globals,
+    # enclosing variables; ``env``: the function's own variables) and
+    # follows containers, attributes, closures, defaults, bound methods and
+    # classes, and of a function the globals its code names. A module is
+    # entered only through the attributes the code that reached it names
+    # (``attributes`` for the body). Functions and classes of the standard
+    # library and of installed packages are not entered: their internal
+    # state is listed among what no check sees. Only the bit generator's
+    # state is read, never the object pickled.
+    import gc
+    import hashlib
+    import os
+    import random
+    import site
+    import sys
+    import sysconfig
+    import types
+    numpy = sys.modules.get("numpy")
+    torch = sys.modules.get("torch")
+    kinds = [random.Random]
+    ndarray = ()
+    if numpy is not None:
+        ndarray = numpy.ndarray
+        kinds.extend((numpy.random.Generator, numpy.random.RandomState,
+                      numpy.random.BitGenerator, numpy.random.SeedSequence))
+    if torch is not None:
+        # Only when the loop's code has loaded torch already: importing it
+        # here would cost every worker of a loop that never uses it.
+        kinds.append(torch.Generator)
+    kinds = tuple(kinds)
+    atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
+    sequences = (list, tuple, set, frozenset)
+    paths = sysconfig.get_paths()
+    roots = {{paths.get(k) for k in ("stdlib", "platstdlib", "purelib", "platlib")}}
+    try:
+        roots.update(site.getsitepackages())
+        roots.add(site.getusersitepackages())
+    except Exception:
+        pass
+    roots = tuple(os.path.realpath(p) + os.sep for p in roots if p)
+    verdicts = {{}}
+
+    def library(filename):
+        if filename not in verdicts:
+            verdicts[filename] = filename.startswith("<frozen") or (
+                os.path.realpath(filename).startswith(roots)
+            )
+        return verdicts[filename]
+
+    def library_class(cls):
+        if cls.__module__ in ("__main__", "builtins"):
+            return cls.__module__ == "builtins"
+        module = sys.modules.get(cls.__module__)
+        filename = getattr(module, "__file__", None)
+        return bool(filename) and library(filename)
+
+    def used(code):
+        names = set(code.co_names)
+        for const in code.co_consts:
+            if isinstance(const, types.CodeType):
+                names |= used(const)
+        return names
+
+    stack = []
+    scope = globals()
+    for name in {_P}names:
+        if name in scope and name not in {_P}env:
+            stack.append((name, scope[name], {_P}attributes))
+    for name in sorted({_P}env):
+        stack.append((name, {_P}env[name], {_P}attributes))
+    found = {{}}
+    seen = set()
+    while stack:
+        label, obj, names = stack.pop()
+        kind = type(obj)
+        if kind in atomic or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if len(seen) > {_WALK_LIMIT}:
+            return None
+        if isinstance(obj, kinds):
+            found[id(obj)] = (label, obj)
+        elif kind in sequences:
+            if not atomic.issuperset(map(type, obj)):
+                stack.extend((label, e, None) for e in obj)
+        elif kind is dict:
+            if not atomic.issuperset(map(type, obj.values())):
+                stack.extend((label, e, None) for e in obj.values())
+        elif isinstance(obj, types.ModuleType):
+            if names:
+                space = vars(obj)
+                stack.extend((label, space[n], names) for n in names if n in space)
+        elif isinstance(obj, types.FunctionType):
+            if not library(obj.__code__.co_filename):
+                names = used(obj.__code__)
+                space = obj.__globals__
+                stack.extend((label, space[n], names) for n in names if n in space)
+                for cell in obj.__closure__ or ():
+                    try:
+                        stack.append((label, cell.cell_contents, names))
+                    except ValueError:
+                        pass
+                stack.extend((label, e, names) for e in obj.__defaults__ or ())
+                stack.extend(
+                    (label, e, names) for e in (obj.__kwdefaults__ or {{}}).values()
+                )
+        elif isinstance(obj, types.MethodType):
+            stack.append((label, obj.__func__, names))
+            stack.append((label, obj.__self__, None))
+        elif isinstance(obj, (types.BuiltinFunctionType, types.MethodWrapperType)):
+            # ``rng.normal`` holds ``rng``; ``random.random`` the module's own.
+            stack.append((label, obj.__self__, None))
+        elif isinstance(obj, type):
+            if obj.__flags__ & 512 and not library_class(obj):
+                stack.extend((label, e, None) for e in vars(obj).values())
+                stack.extend((label, e, None) for e in obj.__bases__)
+        elif isinstance(obj, ndarray):
+            if obj.dtype.hasobject:
+                stack.extend((label, e, None) for e in obj.flat)
+        else:
+            # An instance (its __dict__, slots and class), a partial, ...
+            stack.extend((label, e, None) for e in gc.get_referents(obj))
+
+    def add(digest, value):
+        if isinstance(value, dict):
+            for key in sorted(value, key=repr):
+                digest.update(repr(key).encode())
+                add(digest, value[key])
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                add(digest, item)
+        elif ndarray and isinstance(value, ndarray):
+            digest.update(value.tobytes())
+        else:
+            digest.update(repr(value).encode())
+
+    states = {{}}
+    for key, (label, obj) in found.items():
+        digest = hashlib.sha1()
+        try:
+            if isinstance(obj, random.Random):
+                add(digest, obj.getstate())
+            elif numpy is not None and isinstance(obj, numpy.random.SeedSequence):
+                add(digest, obj.n_children_spawned)
+            elif numpy is not None and isinstance(
+                obj, (numpy.random.Generator, numpy.random.BitGenerator)
+            ):
+                bits = getattr(obj, "bit_generator", obj)
+                add(digest, bits.state)
+                # ``rng.spawn(n)`` moves the seed sequence, not the state.
+                add(digest, getattr(bits.seed_seq, "n_children_spawned", None))
+            elif numpy is not None and isinstance(obj, numpy.random.RandomState):
+                add(digest, obj.get_state())
+            else:
+                digest.update(bytes(obj.get_state().tolist()))
+        except Exception:
+            # SystemRandom keeps no state. Anything else unreadable gets a
+            # digest that never matches, so it counts as moved rather than
+            # being taken as unchanged.
+            if not isinstance(obj, random.SystemRandom):
+                digest.update(os.urandom(16))
+        states[key] = (label, digest.hexdigest())
+    return states
+
+
+def {_P}moved({_P}before, {_P}after, {_P}reported):
+    # What a piece's draws or seeding moved, by where it was found; not a
+    # name already ``reported`` as changed (its pickle saw the state).
+    if {_P}before is None or {_P}after is None:
+        return [
+            "the random generators the code it calls can reach, which could "
+            "not all be found (more than {_WALK_LIMIT} objects to search)"
+        ]
+    labels = set()
+    for key in set({_P}before) | set({_P}after):
+        if {_P}before.get(key, (None, None))[1] != {_P}after.get(key, (None, None))[1]:
+            labels.add(({_P}before.get(key) or {_P}after.get(key))[0])
+    return [
+        "a random number generator reachable from %s" % label
+        for label in sorted(labels - set({_P}reported))
+    ]
+
+
 def {_P}seal({_P}record, {_P}known):
     # A digest of a log record as it is now, each object the chunk was handed
     # standing for itself. The log keeps the record's values, not copies, so
@@ -2051,6 +2244,18 @@ def _generate(
         for stmt in loop.body
         for node in ast.walk(stmt)
     )
+    # The attributes the body names: ``model.RNG.normal()`` reaches the
+    # module ``model`` through them (``generators``).
+    attributes = tuple(
+        sorted(
+            {
+                node.attr
+                for stmt in loop.body
+                for node in ast.walk(stmt)
+                if isinstance(node, ast.Attribute)
+            }
+        )
+    )
     body_statements: List[ast.stmt] = _bind_from_env(body_names)
     body_statements.extend(_parse_statements(f"""
             {_P}outer = {_P}outside({outer_names!r}, {_P}env)
@@ -2062,6 +2267,7 @@ def _generate(
             {_P}known = {{}}
             {_P}before = {_P}fingerprint({_P}watched, {_P}names, {_P}known)
             {_P}rng_before = ({_P}rng_state(), {_P}torch_rng({loads_torch!r}))
+            {_P}generators_before = {_P}generators({outer_names!r}, {_P}env, {attributes!r})
             {_P}log = []
             {_P}marks = []
             """))
@@ -2082,6 +2288,11 @@ def _generate(
             )
             if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
                 {_P}changed.append({_RNG!r})
+            {_P}changed.extend({_P}moved(
+                {_P}generators_before,
+                {_P}generators({outer_names!r}, {_P}env, {attributes!r}),
+                {_P}changed,
+            ))
             if {_P}stale({_P}log, {_P}marks, {_P}known):
                 {_P}changed.append({_STALE!r})
             {_P}blob, {_P}used, {_P}problem = {_P}dump(

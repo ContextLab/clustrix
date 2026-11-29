@@ -19,6 +19,7 @@ from concurrent.futures import ProcessPoolExecutor
 import cloudpickle
 import pytest
 
+import _hidden_rng_model as model
 from clustrix import parallelize
 
 LEDGER = []
@@ -471,6 +472,198 @@ def test_a_helper_that_uses_the_global_generator_is_caught_at_run_time():
 
     assert result == expected
     assert "random number generator" in reasons[0]
+
+
+# -- generators the body never names ----------------------------------------
+#
+# A simulated user found every one of these divided, each piece drawing the
+# same numbers ("distinct replicates: 1 of 12"): the generator lived where
+# neither the pickle of what the body names nor the global-state check
+# looks. They run in spawned processes, which import this module afresh --
+# as a worker does -- so each piece really does start from the seed.
+
+HELPER_RNG = model.np.random.default_rng(42)
+
+
+class Network:
+    def __init__(self, seed):
+        self.rng = model.np.random.default_rng(seed)
+
+    def run(self, a):
+        return a + self.rng.normal()
+
+
+NET = Network(1)
+
+
+def draws_from_a_module_generator(a):
+    return a + HELPER_RNG.normal()
+
+
+def draws_from_its_default(a, rng=HELPER_RNG):
+    return a + rng.normal()
+
+
+def uses_the_module_level_network(a):
+    return NET.run(a)
+
+
+def reset_hidden_generators():
+    global HELPER_RNG, NET
+    HELPER_RNG = model.np.random.default_rng(42)
+    draws_from_its_default.__defaults__ = (HELPER_RNG,)
+    NET = Network(1)
+    model.reset()
+
+
+def through_a_helpers_global(alphas):
+    out = []
+    for a in alphas:
+        out.append(draws_from_a_module_generator(a))
+    return out
+
+
+def through_a_helpers_default(alphas):
+    out = []
+    for a in alphas:
+        out.append(draws_from_its_default(a))
+    return out
+
+
+def through_a_module_level_object(alphas):
+    out = []
+    for a in alphas:
+        out.append(uses_the_module_level_network(a))
+    return out
+
+
+def through_a_module_attribute_in_the_body(alphas):
+    out = []
+    for a in alphas:
+        out.append(a + model.RNG.normal())
+    return out
+
+
+def through_a_project_module(alphas):
+    out = []
+    for a in alphas:
+        out.append(model.noisy(a))
+    return out
+
+
+def through_a_module_imported_in_the_function(alphas):
+    import _hidden_rng_model as lab
+
+    out = []
+    for a in alphas:
+        out.append(lab.noisy(a))
+    return out
+
+
+def through_a_plain_random_instance(alphas):
+    out = []
+    for a in alphas:
+        out.append(model.plain_noise(a))
+    return out
+
+
+def through_a_generator_made_on_first_use(alphas):
+    out = []
+    for a in alphas:
+        out.append(model.lazily_seeded(a))
+    return out
+
+
+def through_spawn(alphas):
+    out = []
+    for a in alphas:
+        out.append(model.spawned(a))
+    return out
+
+
+@pytest.mark.parametrize(
+    "func, where",
+    [
+        (through_a_helpers_global, "draws_from_a_module_generator"),
+        (through_a_helpers_default, "draws_from_its_default"),
+        (through_a_module_level_object, "uses_the_module_level_network"),
+        (through_a_module_attribute_in_the_body, "model"),
+        (through_a_project_module, "model"),
+        (through_a_module_imported_in_the_function, "lab"),
+        (through_a_plain_random_instance, "model"),
+        (through_a_generator_made_on_first_use, "model"),
+        (through_spawn, "model"),
+    ],
+    ids=lambda value: getattr(value, "__name__", value),
+)
+def test_a_generator_the_body_does_not_name_is_caught_at_run_time(func, where):
+    alphas = [0.0] * 6
+    reset_hidden_generators()
+    expected = func(alphas)
+    assert len(set(expected)) == len(alphas), "the test proves nothing"
+
+    reset_hidden_generators()
+    result, reasons = run_with_fallback(
+        func, alphas, jobs=3, backend=in_worker_processes
+    )
+    print(reasons)
+
+    assert result == expected
+    assert len(reasons) == 1
+    assert f"a random number generator reachable from {where}" in reasons[0]
+
+
+def only_looks_at_a_generator(alphas):
+    out = []
+    for a in alphas:
+        out.append(model.only_looks(a) + float(model.np.mean([a, 1.0])))
+    return out
+
+
+def test_a_generator_that_is_reachable_but_not_drawn_from_leaves_the_split():
+    reset_hidden_generators()
+    how, result = outcome_of(only_looks_at_a_generator, [0.0, 1.0, 2.0, 3.0])
+
+    assert (how, result) == ("split", [9.5, 11.0, 12.5, 14.0])
+
+
+_TORCH_GENERATOR_MODULE = """
+import torch
+
+GENERATOR = torch.Generator().manual_seed(3)
+
+
+def noisy(a):
+    return a + float(torch.rand(1, generator=GENERATOR))
+
+
+def through_a_module_level_torch_generator(alphas):
+    out = []
+    for a in alphas:
+        out.append(noisy(a))
+    return out
+"""
+
+
+def test_a_module_level_torch_generator_is_caught_at_run_time(tmp_path, monkeypatch):
+    """``generator=`` passes the static check; the generator is still one
+    object every piece would start from."""
+    pytest.importorskip("torch")
+    (tmp_path / "torch_generator_model.py").write_text(_TORCH_GENERATOR_MODULE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import torch_generator_model
+
+    func = torch_generator_model.through_a_module_level_torch_generator
+    alphas = [0.0] * 6
+    torch_generator_model.GENERATOR.manual_seed(3)
+    expected = func(alphas)
+    torch_generator_model.GENERATOR.manual_seed(3)
+    result, reasons = run_with_fallback(
+        func, alphas, jobs=3, backend=in_worker_processes
+    )
+
+    assert result == expected
+    assert "a random number generator reachable from noisy" in reasons[0]
 
 
 _FIRST_IMPORT_MODULE = """
