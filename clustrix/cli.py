@@ -1,6 +1,7 @@
 import click
 import getpass
 import sys
+from datetime import datetime
 from dataclasses import asdict
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from .credential_release import (
     hostname_matches,
     release_credential,
 )
+from .executor_core import terminal_safe
 from .ssh_utils import setup_ssh_keys, detect_working_ssh_key
 from .cli_credentials import (
     setup_credentials_interactive,
@@ -306,16 +308,105 @@ def adopt_profiles_command(store):
         click.echo("Nothing to adopt: no profile in the store is withheld.")
 
 
-@cli.command()
-def status():
-    """Show where @cluster runs; exits non-zero when the cluster is unreachable.
+def _when(stamp) -> str:
+    if not stamp:
+        return "-"
+    return datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M:%S")
 
-    With an ssh or slurm host configured, the host is connected to and the
-    exit status says whether that worked. With none there is nothing to
-    connect to, which is not a failure: functions run on this machine (or
-    in HuggingFace Jobs), the summary says so in the words ``%clustrix
-    status`` uses, and the exit status is 0.
+
+def _one_line(text: str) -> str:
+    """``text`` escaped for one line of a terminal listing.
+
+    :func:`terminal_safe` keeps newlines and tabs, which multi-line output
+    needs; here a newline in a field would print a line of its own that
+    reads as another job's, so they are escaped too.
     """
+    return terminal_safe(text).replace("\n", "\\n").replace("\t", "\\t")
+
+
+def _job_line(entry: dict) -> str:
+    """One recorded job: key, backend, job id, recorded and live state."""
+    target = entry.get("target") or {}
+    piece = entry.get("piece")
+    parts = [
+        entry["key"][:12],
+        # A HuggingFace job has no host; its namespace is where it ran.
+        f"{entry.get('backend')}@"
+        f"{target.get('cluster_host') or target.get('hf_namespace') or '-'}",
+        f"job {entry.get('job_id') or '-'}",
+        f"recorded {entry.get('state')}",
+    ]
+    if piece:
+        parts.append(f"piece {piece[0] + 1}/{piece[1]}")
+    if "live" in entry:
+        parts.append(f"live {entry['live'] or 'not checked'}")
+    line = "  ".join(parts)
+    if entry.get("note"):
+        line += f"  ({entry['note']})"
+    # Job ids, live states and notes come from records on disk and from the
+    # backend (scheduler output, exception text); an escape sequence in one
+    # would be acted on by the terminal.
+    return _one_line(line)
+
+
+@cli.command()
+@click.option("--live", is_flag=True, help="Ask the backend what each job is doing.")
+def jobs(live):
+    """List the job records on this machine (never their result keys).
+
+    With --live, each job whose record is for the configured target is
+    asked about through the scheduler, without waiting for it; a record for
+    another target is listed as not checked.
+    """
+    from .job_status import jobs as list_jobs
+
+    listed = list_jobs(live=live)
+    if not listed:
+        click.echo("No job records.")
+        return
+    for entry in listed:
+        click.echo(_job_line(entry))
+
+
+def _job_status(key: str) -> None:
+    """``clustrix status KEY``: one job, or every piece of one loop."""
+    from .job_status import status as job_status
+
+    try:
+        found = job_status(key)
+    except LookupError as error:
+        click.echo(str(error), err=True)
+        raise SystemExit(1)
+    if "pieces" in found:
+        click.echo(f"loop {key[:12]}: {found['summary']}, live {found['live']}")
+        for entry in found["pieces"]:
+            click.echo("  " + _job_line(entry))
+        return
+    click.echo(_job_line(found))
+    click.echo(
+        f"  submitted {_when(found.get('submitted_at'))}, "
+        f"updated {_when(found.get('updated'))}"
+    )
+
+
+@cli.command()
+@click.argument("key", required=False)
+def status(key):
+    """Show where @cluster runs, or what the job recorded under KEY is doing.
+
+    With KEY (a call key or a divided loop's group key, from ``clustrix
+    jobs``, or its first twelve characters): the job's recorded and live state, asked of the backend
+    without waiting; exits non-zero for an unknown key.
+
+    Without: with an ssh or slurm host configured, the host is connected
+    to and the exit status says whether that worked. With none there is
+    nothing to connect to, which is not a failure: functions run on this
+    machine (or in HuggingFace Jobs), the summary says so in the words
+    ``%clustrix status`` uses, and the exit status is 0.
+    """
+    if key:
+        _job_status(key)
+        return
     current_config = get_config()
 
     if not (
@@ -348,6 +439,30 @@ def status():
     finally:
         if executor is not None:
             executor.disconnect()
+
+
+@cli.command()
+@click.argument("key")
+def cancel(key):
+    """Cancel the job recorded under KEY, or every piece of a loop.
+
+    KEY is a call key or a divided loop's group key from ``clustrix jobs``
+    (or its first twelve characters). The job is stopped (scancel, or a
+    kill of its process on an ssh host) and recorded as cancelled. A job
+    that has already finished is left alone. Exits non-zero for an unknown
+    key, a record for another target, or a job that was not cancelled.
+    """
+    from .job_status import cancel as cancel_job
+
+    try:
+        done = cancel_job(key)
+    except (LookupError, ValueError) as error:
+        click.echo(str(error), err=True)
+        raise SystemExit(1)
+    for entry in done:
+        click.echo(f"{_job_line(entry)}  {_one_line(entry['outcome'])}")
+    if any(entry["outcome"] != "cancelled" for entry in done):
+        raise SystemExit(1)
 
 
 @cli.command(name="ssh-setup")

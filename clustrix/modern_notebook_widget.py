@@ -118,16 +118,20 @@ WIDGET_MANAGED_FIELDS = frozenset(
 
 #: Where a Hugging Face job runs when no namespace is set: HfApi.run_job
 #: takes ``namespace=None`` as ``whoami()["name"]``.
-HF_TOKEN_ACCOUNT = "the token's own account"
+# bandit B105: a UI label, not a password.
+HF_TOKEN_ACCOUNT = "the token's own account"  # nosec B105
 
 
 #: What an empty secret field says, and what it says once something has been
 #: entered and moved out of it.
 SECRET_PLACEHOLDERS = {
-    "password": "this session only, never saved",
-    "hf_token": "blank: HF_TOKEN or `hf auth login`",
+    # bandit B105: a UI placeholder, not a password.
+    "password": "this session only, never saved",  # nosec B105
+    # bandit B105: a UI placeholder, not a token.
+    "hf_token": "blank: HF_TOKEN or `hf auth login`",  # nosec B105
 }
-SECRET_HELD = "entered; kept in memory only"
+# bandit B105: a UI label, not a password.
+SECRET_HELD = "entered; kept in memory only"  # nosec B105
 
 
 #: A shell-safe environment variable name.
@@ -266,7 +270,8 @@ def _is_walltime(text: str) -> bool:
 #: The two environment-variable fields, by the names on their labels. Every
 #: message about either says which one it means in these words.
 PLAIN_ENVIRONMENT_LABEL = "Environment variables"
-SECRET_ENVIRONMENT_LABEL = "Secret environment variables"
+# bandit B105: a UI label, not a password.
+SECRET_ENVIRONMENT_LABEL = "Secret environment variables"  # nosec B105
 
 #: The line under each of the two fields: where its contents go.
 PLAIN_ENVIRONMENT_HINT = (
@@ -274,7 +279,8 @@ PLAIN_ENVIRONMENT_HINT = (
     "nothing secret in it."
 )
 SECRET_ENVIRONMENT_HINT = (
-    "<b>Never saved.</b> Held in memory for this session and masked once you "
+    # bandit B105: a UI hint, not a password.
+    "<b>Never saved.</b> Held in memory for this session and masked once you "  # nosec B105
     "leave the field. Delete a line to forget it."
 )
 

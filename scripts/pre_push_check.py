@@ -9,7 +9,9 @@ Pre-push verification: the checks GitHub Actions runs, run here first.
    run fails at the end: CI checks the commit, and the commit is not what
    black just wrote.
 2. flake8, mypy, ``scripts/check_claude_md.py`` (CLAUDE.md's checkable
-   claims still hold) and pytest -- each run once. Re-running them could only turn
+   claims still hold), ``scripts/check_docs_examples.py`` (every example in
+   the docs and tutorials runs, or is checked when it needs a cluster) and
+   pytest -- each run once. Re-running them could only turn
    a failure into a pass by luck: a test that passes on a retry is a flaky
    test, and the retry is what hid it.
 
@@ -115,6 +117,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         run(
             [sys.executable, "scripts/check_claude_md.py"],
             "CLAUDE.md claims check",
+        ),
+        # CI runs it in the test job; a docs example missing an import
+        # failed there after every check here had passed.
+        run(
+            [sys.executable, "scripts/check_docs_examples.py"],
+            "Documentation examples check",
         ),
         run(_tool("pytest", *pytest_args), "Tests"),
     ]

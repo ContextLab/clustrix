@@ -744,7 +744,10 @@ def _site_for(stmt: ast.stmt) -> _Site:
         )
     elif isinstance(stmt, ast.AugAssign):
         root, target = chain(stmt.target, ast.Store())
-        assert isinstance(target, (ast.Name, ast.Attribute, ast.Subscript))
+        # bandit B101: invariant of chain(); not a check on input.
+        assert isinstance(
+            target, (ast.Name, ast.Attribute, ast.Subscript)
+        )  # nosec B101
         replay = ast.AugAssign(target=target, op=stmt.op, value=slot(stmt.value))
     elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
         target_node = stmt.targets[0]
@@ -895,7 +898,8 @@ def _free_reads(scope: ast.AST) -> Set[str]:
         # A class body's own names do not hide anything from its methods.
         roots = list(scope.body)
     else:
-        assert isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+        # bandit B101: invariant: the scope is a function here; not a check on input.
+        assert isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))  # nosec B101
         own.update(_parameter_names(scope.args))
         own.update(_stored(scope.body))
         roots = list(scope.body)
@@ -2115,7 +2119,8 @@ def _generate(
                 body=[site.replay],
                 orelse=[branches] if branches is not None else [],
             )
-        assert branches is not None
+        # bandit B101: invariant: set by the loop above; not a check on input.
+        assert branches is not None  # nosec B101
         post_statements.append(
             ast.For(
                 target=ast.Name(id=f"{_P}op", ctx=ast.Store()),
@@ -2154,7 +2159,8 @@ def _function(
     name: str, parameters: List[str], body: List[ast.stmt]
 ) -> ast.FunctionDef:
     function = _parse_statements(f"def {name}({', '.join(parameters)}):\n    pass")[0]
-    assert isinstance(function, ast.FunctionDef)
+    # bandit B101: invariant: parsed from a def; not a check on input.
+    assert isinstance(function, ast.FunctionDef)  # nosec B101
     function.body = body or [ast.Pass()]
     return function
 
@@ -2689,7 +2695,8 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     # Not an importable module name, so serializers ship these by value.
     namespace["__name__"] = "__clustrix_split__"
     namespace.setdefault("__builtins__", builtins)
-    exec(parallel_plan.code, namespace)
+    # bandit B102: the rewrite plan() compiled from the user's own function.
+    exec(parallel_plan.code, namespace)  # nosec B102
     return SplitFunctions(
         pre=namespace[f"{_P}pre"],
         body=namespace[f"{_P}body"],

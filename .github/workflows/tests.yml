@@ -82,6 +82,10 @@ jobs:
         # macOS jobs appeared to stop at the same test because they stopped at
         # the same byte boundary.
         PYTHONUNBUFFERED: "1"
+        # Derandomized property tests (tests/conftest.py registers the
+        # profile): the same examples on every run, so a red run is a
+        # regression rather than a new draw.
+        HYPOTHESIS_PROFILE: ci
         # The coverage floor (pyproject.toml, fail_under) is enforced where
         # the whole suite runs. On Windows 196 POSIX-only tests skip (fork,
         # signals, the in-process sshd's shell), so its coverage is lower

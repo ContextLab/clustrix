@@ -320,6 +320,66 @@ Remote jobs:
 
 ### Added
 
+- **Resuming an ssh, slurm or HuggingFace job whose result was never
+  delivered** (#183). Each single-job call has a call key (`clustrix.job_records`:
+  SHA-256 over the function, arguments, staged inputs, files named in the
+  new `@cluster(inputs=[...])`, the project modules it reaches, target,
+  the resources that can change a result, the environment and the job's
+  settings; `docs/source/resuming_jobs.rst` lists exactly what; an
+  HMAC under a per-machine secret, so keys are per machine) and a
+  0600 job record in `~/.clustrix/jobs/<key>.json`, written before
+  submission. A later identical call takes the job back -- a finished one's
+  result is downloaded and HMAC-verified with the recorded key, a running
+  one is waited for -- instead of submitting it again, but only once the
+  client that owns it (named in the record) has ended; `clustrix.jobs()`
+  lists the records and `clustrix.resume(key)` collects one. Run against
+  the local SLURM and sshd test host with the client killed by SIGKILL
+  (`tests/real_world/test_resume_jobs_real.py`). Each piece of a divided
+  loop has its own key, so after an interruption a re-run submits only the
+  missing pieces. `@cluster(reuse_results=True)` (opt-in) reuses an
+  already delivered result until the call or an `inputs=[...]` file
+  changes. `clustrix.status(key)`, `clustrix.jobs(live=True)`,
+  `AsyncJobResult.status()` and `clustrix jobs [--live]` /
+  `clustrix status KEY` show what a recorded job is doing now
+  (queued/running/completed/failed/cancelled/unknown; "3 of 8 done" for a
+  divided loop). They ask the scheduler without waiting, and never download a
+  result or show its key. `clustrix.cancel(key)` / `clustrix cancel KEY`
+  stop a recorded job or every piece of a loop. Keys may be given by their
+  first 8+ characters. Not on Windows: no record is written or read there
+  (clustrix cannot verify a file is the user's alone), so calls run and
+  return but cannot be resumed, reused or looked up by key; clustrix says
+  so once where a record is asked for.
+  `AsyncJobResult.cancel()` now stops the remote job (it returned False and
+  the SLURM job ran on). Ctrl-C in `get_result()`, or while Python waits for
+  outstanding async jobs at exit, cancels them, and the wait at exit is
+  announced. `AsyncJobResult.scheduler_job_id` and `.key` are exposed.
+  **Changed:** `get_result()` raises the job's own exception type, as a
+  waiting call does, instead of a RuntimeError wrapping it.
+  A result over `max_result_bytes` names its kept directory and the key that
+  `clustrix.resume` collects it with; a job directory keeps the result once
+  (`result_raw.pkl` is moved, not copied). Files a job wrote are named in a
+  warning before `cleanup_on_success` removes them, and a failed job's
+  exception carries the last lines it printed. HuggingFace Jobs keep the
+  same records, status, cancel and resume (run on real `cpu-basic` jobs,
+  `tests/real_world/test_hf_job_records_real.py`). Resuming on another
+  machine needs a private copy of the record, which alone holds the
+  result key; without one `resume` raises `LookupError` saying so. The
+  user guide is `docs/source/resuming_jobs.rst`, with tutorial 8.
+  `get_environment_info()` reads `importlib.metadata`, so a pip-less venv
+  lists its packages. A HuggingFace job waiting for hardware (stage
+  `SCHEDULING`) reports `queued`; it reported `unknown`. SIGTERM while
+  Python waits at exit for async jobs cancels them, as Ctrl-C does (one
+  HF job was left billing that way). When one piece of a divided ssh or
+  slurm loop fails with any `TimeoutError` -- the environment build's
+  `venv_setup_timeout`, a socket timeout, or one the function raised --
+  the loop's other queued or running pieces are cancelled, as for any
+  other failure; they were all left running. Only `job_wait_timeout`
+  (now `JobWaitTimeout`, a `TimeoutError`) leaves them, as it leaves a
+  single job. A HuggingFace record whose job id, payload repo or payload
+  path is not one clustrix writes is refused, so a tampered record cannot
+  have cleanup delete another file in a repo the token can write. The
+  key cannot see what the function reads that no argument or `inputs`
+  entry names.
 - **Loading a configuration from an `https://` URL**:
   `clustrix.config.load_config(url)`, `ProfileManager.import_profile(url)`
   and `ModernClustrixWidget.load_url(url)`, with

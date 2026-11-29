@@ -425,7 +425,8 @@ def hostless_host_refusal(
     )
 
 
-def _remedies_for_a_hostless_secret(host: str, secret: str = "") -> str:
+# bandit B107: ``secret`` is a credential-file line for a message, not a password.
+def _remedies_for_a_hostless_secret(host: str, secret: str = "") -> str:  # nosec B107
     """The remedies that work for a secret naming no host, refused for ``host``.
 
     ``secret`` is the credential-file line for the secret being refused.

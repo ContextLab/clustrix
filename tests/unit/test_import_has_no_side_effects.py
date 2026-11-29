@@ -892,11 +892,12 @@ def test_a_configure_is_not_torn_in_half_by_a_concurrent_load(
         return None
 
     def apply_keywords():
+        tracer = sys.gettrace()
         sys.settrace(watch_calls)
         try:
             configure(**_CONFIGURE_KEYWORDS)
         finally:
-            sys.settrace(None)
+            sys.settrace(tracer)
 
     def load_the_file():
         released.wait(timeout=30)
@@ -1016,11 +1017,16 @@ def test_configure_is_not_torn_in_half_by_a_reload_on_its_own_thread(
 
     previous_handler = signal.signal(signal.SIGUSR1, reload_on_signal)
     try:
+        # Put back whatever tracer was there. Setting None here removed
+        # coverage's tracer from the main thread, so in a serial run
+        # nothing after this test was measured (#101: 77.9% serial
+        # against 85.1% under xdist, where only one worker lost it).
+        tracer = sys.gettrace()
         sys.settrace(watch_calls)
         try:
             configure(**_CONFIGURE_KEYWORDS)
         finally:
-            sys.settrace(None)
+            sys.settrace(tracer)
     finally:
         signal.signal(signal.SIGUSR1, previous_handler)
 
@@ -1106,13 +1112,14 @@ def test_a_load_config_queues_behind_a_search_instead_of_racing_it(
         return None
 
     def searcher():
+        tracer = sys.gettrace()
         sys.settrace(watch_calls)
         try:
             get_config()
         except BaseException as exc:  # pragma: no cover - reported below
             errors.append(exc)
         finally:
-            sys.settrace(None)
+            sys.settrace(tracer)
 
     def loader():
         try:

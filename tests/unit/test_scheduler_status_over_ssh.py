@@ -190,3 +190,26 @@ class TestSlurmJobExit:
         jobs = {"123": {"remote_dir": str(root / "never-made")}}
 
         assert manager.check_job_status("123", jobs) == "unknown"
+
+
+def test_a_job_directory_that_is_gone_is_said_at_once(served, caplog):
+    """Not retried five times over 15 s: no wait brings a directory back.
+
+    ``cleanup_on_success`` removes a job's directory once its result is
+    delivered, and ``clustrix.status`` asking at that moment took 15 s
+    (measured on the local SLURM container) before this.
+    """
+    import time
+
+    server, root = served
+    manager, connection = _status_manager(server, "slurm")
+    try:
+        jobs = {"123": {"remote_dir": str(root / "removed")}}
+        started = time.monotonic()
+        assert manager.check_job_status("123", jobs) == "unknown"
+        took = time.monotonic() - started
+    finally:
+        connection.disconnect()
+    print(f"answered in {took:.2f}s")
+    assert took < 3
+    assert any("is gone" in r.getMessage() for r in caplog.records)

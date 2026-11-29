@@ -4,6 +4,7 @@ This module handles status checking and error retrieval for SLURM jobs and
 for jobs run directly over SSH.
 """
 
+import re
 import shlex
 import signal
 import time
@@ -40,23 +41,17 @@ ERROR_LOG_TAIL_LINES = 8
 #: The longest quoted log line. A progress bar is one line of any length.
 ERROR_LOG_LINE_WIDTH = 300
 
+#: A path in bash's kill report longer than this is shortened.
+_LONG_PATH = 60
 
-def _folded_echo(command_line: str, program_lines: int) -> str:
-    """``command_line`` (ending ``-c "``) with the program it echoed folded
-    into a marker, at most :data:`ERROR_LOG_LINE_WIDTH` long.
+_ABSOLUTE_PATH = re.compile(r"/[^\s:]+")
 
-    A long script or interpreter path can make the line longer than that;
-    the cut is then taken from the middle of the echoed command, so both the
-    start (bash's report: the script, line and ``Killed``) and the marker
-    survive. Cutting the end, as for any other line, removed the marker --
-    which happened whenever the job directory's path was long.
-    """
-    marker = f'-c "<the job program, {program_lines} lines>"'
-    head = command_line[: -len('-c "')]
-    if len(head) + len(marker) <= ERROR_LOG_LINE_WIDTH:
-        return head + marker
-    elided = " ... "
-    return head[: ERROR_LOG_LINE_WIDTH - len(marker) - len(elided)] + elided + marker
+
+def _shortened_path(match: "re.Match[str]") -> str:
+    path = match.group(0)
+    if len(path) <= _LONG_PATH:
+        return path
+    return ".../" + path.rstrip("/").rsplit("/", 1)[-1]
 
 
 def condense_error_log(text: str) -> List[str]:
@@ -69,10 +64,19 @@ def condense_error_log(text: str) -> List[str]:
     It says nothing the first line of it does not, so each one is folded
     into that line; what the job itself wrote is left alone.
 
-    Returns at most :data:`ERROR_LOG_TAIL_LINES` lines, the last ones.
+    Returns at most :data:`ERROR_LOG_TAIL_LINES` lines, the last ones. A line
+    longer than :data:`ERROR_LOG_LINE_WIDTH` is cut. A folded line is bash's
+    report, ``<job script>: line N: <pid> Killed: 9   <python> -c "``, and
+    its two paths are the job's own, which the message names anyway: each
+    one longer than :data:`_LONG_PATH` is shortened to ``.../<last part>``,
+    and only then is the line cut, before the note that the program was
+    folded, never through it. (A deep job directory used to cut away the
+    ``Killed`` and half the note, leaving ``-c "<the job program, 62 lin
+    ...``.)
     """
     lines = text.rstrip().splitlines()
-    kept: List[str] = []
+    # (log text, which may be cut; clustrix's note on it, which is not)
+    kept: List[tuple] = []
     index = 0
     while index < len(lines):
         line = lines[index]
@@ -82,19 +86,22 @@ def condense_error_log(text: str) -> List[str]:
             except ValueError:
                 end = -1
             if end > 0:
-                kept.append(_folded_echo(line.rstrip(), end - index - 1))
+                command = _ABSOLUTE_PATH.sub(
+                    _shortened_path, line.rstrip()[: -len('-c "')]
+                )
+                kept.append(
+                    (command, f'-c "<the job program, {end - index - 1} lines>"')
+                )
                 index = end + 1
                 continue
-        kept.append(line)
+        kept.append((line, ""))
         index += 1
-    return [
-        (
-            line
-            if len(line) <= ERROR_LOG_LINE_WIDTH
-            else line[:ERROR_LOG_LINE_WIDTH] + " ..."
-        )
-        for line in kept[-ERROR_LOG_TAIL_LINES:]
-    ]
+    condensed = []
+    for line, note in kept[-ERROR_LOG_TAIL_LINES:]:
+        if len(line) > ERROR_LOG_LINE_WIDTH:
+            line = line[:ERROR_LOG_LINE_WIDTH] + " ..." + (" " if note else "")
+        condensed.append(line + note)
+    return condensed
 
 
 class JobFailedError(RuntimeError):
@@ -493,8 +500,11 @@ class SchedulerStatusManager:
         is asked why; with no answer there either the status is "unknown".
         """
         quoted_dir = shlex.quote(job_info["remote_dir"])
+        # A directory that is not there is said at once rather than retried:
+        # it was removed (cleanup_on_success after the result was delivered,
+        # or by hand), and no wait brings it back. Retrying it took 15 s.
         probe = (
-            f"cd {quoted_dir} || exit 1; "
+            f"cd {quoted_dir} 2>/dev/null || {{ echo gone; exit 0; }}; "
             'if [ -f job.exit ]; then echo "exit $(cat job.exit)"; '
             "else echo pending; fi"
         )
@@ -521,6 +531,14 @@ class SchedulerStatusManager:
                 )
                 continue
             answer = stdout.strip()
+            if answer == "gone":
+                logger.warning(
+                    "Job %s: its status is unknown, because its directory %s "
+                    "is gone",
+                    job_id,
+                    job_info["remote_dir"],
+                )
+                return "unknown"
             if answer.startswith("exit "):
                 try:
                     return self._status_from_exit_record(answer, job_info)

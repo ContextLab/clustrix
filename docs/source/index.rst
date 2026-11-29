@@ -131,6 +131,7 @@ Table of Contents
    data_packages
    configuration
    cli
+   resuming_jobs
    execution_model
    limitations
    troubleshooting

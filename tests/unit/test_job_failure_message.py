@@ -22,9 +22,9 @@ from clustrix.executor_scheduler_status import (
 PROGRAM_LINES = 60
 
 
-@pytest.fixture(scope="module")
-def killed_job_log(tmp_path_factory):
-    """stderr of a bash script whose multi-line ``python -c`` child is killed."""
+def _killed_job_log(directory):
+    """stderr of a bash script in ``directory`` whose multi-line
+    ``python -c`` child is killed."""
     if shutil.which("bash") is None:
         pytest.skip("needs bash, which is what a job script is run by")
     if sys.platform == "win32":
@@ -32,7 +32,8 @@ def killed_job_log(tmp_path_factory):
         # launcher, which exits 1 where no distribution is installed.
         pytest.skip("a job script runs under bash on a POSIX host, not WSL")
     filler = "\n".join(f"filler_{n} = {n}" for n in range(PROGRAM_LINES))
-    script = tmp_path_factory.mktemp("job") / "job.sh"
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / "job.sh"
     script.write_text(
         "#!/bin/bash\n"
         "echo 'starting the long part' >&2\n"
@@ -48,6 +49,21 @@ def killed_job_log(tmp_path_factory):
     )
     assert completed.returncode == 137
     return completed.stderr
+
+
+@pytest.fixture(scope="module")
+def killed_job_log(tmp_path_factory):
+    return _killed_job_log(tmp_path_factory.mktemp("job"))
+
+
+@pytest.fixture(scope="module")
+def killed_job_log_from_a_deep_directory(tmp_path_factory):
+    """The same, from a job directory as deep as a cluster's can be: bash's
+    report line is then longer than ERROR_LOG_LINE_WIDTH on any machine."""
+    deep = tmp_path_factory.mktemp("job")
+    for n in range(4):
+        deep = deep / (f"level_{n}_" + "d" * 70)
+    return _killed_job_log(deep)
 
 
 def test_bash_really_does_echo_the_whole_program(killed_job_log):
@@ -87,10 +103,36 @@ def test_a_fold_keeps_its_marker_however_long_the_paths_are():
 
     assert len(condensed) == 1
     assert len(condensed[0]) <= ERROR_LOG_LINE_WIDTH
-    assert condensed[0].startswith(f"{script[:40]}")
+    assert condensed[0].startswith(".../job.sh: line 6: 4242 Killed: 9 ")
     assert condensed[0].endswith('-c "<the job program, 5 lines>"')
-    assert " ... " in condensed[0]
     assert "filler_" not in condensed[0]
+
+
+def test_a_long_kill_report_is_cut_before_the_fold_not_through_it(
+    killed_job_log_from_a_deep_directory,
+):
+    """The path in bash's report decides the line's length, and this one is
+    over the width on every machine. The job's long paths are shortened to
+    their last part; the report that the process was killed and the note
+    that the program was folded stay whole. Under pytest-xdist the extra
+    ``popen-gwN`` directory once pushed the ordinary fixture past the width
+    and the cut took the note in half."""
+    log = killed_job_log_from_a_deep_directory
+    assert len([line for line in log.splitlines() if "Killed" in line][0]) > (
+        ERROR_LOG_LINE_WIDTH
+    ), "the premise: bash's report line is longer than the width"
+
+    condensed = condense_error_log(log)
+    print("\n".join(condensed))
+
+    assert condensed[0] == "starting the long part"
+    assert len(condensed) == 2
+    assert condensed[1].startswith(".../job.sh: line ")
+    assert "Killed" in condensed[1]
+    assert condensed[1].endswith(f'-c "<the job program, {PROGRAM_LINES + 2} lines>"')
+    assert "level_0_" not in condensed[1]
+    assert len(condensed[1]) <= ERROR_LOG_LINE_WIDTH
+    assert "filler_" not in "\n".join(condensed)
 
 
 def test_the_message_is_short_and_the_whole_log_stays_on_the_exception(

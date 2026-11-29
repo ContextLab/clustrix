@@ -78,17 +78,40 @@ class ResultTooLargeError(RuntimeError):
     and while they are read everywhere.
     """
 
-    def __init__(self, what: str, size: Optional[int], limit: int):
+    def __init__(
+        self,
+        what: str,
+        size: Optional[int],
+        limit: int,
+        remote_dir: Optional[str] = None,
+        key: Optional[str] = None,
+    ):
         self.size = size
         self.limit = limit
+        self.remote_dir = remote_dir
+        self.key = key
         amount = "more than" if size is None else f"{size:,} bytes, more than"
-        super().__init__(
+        message = (
             f"{what} is {amount} max_result_bytes={limit:,} allows, so it was "
             "not read: a result is held whole in memory to be verified and "
             "unpickled. Return less (write large output to a file on the "
             "cluster and return its path), or raise the limit with "
             "configure(max_result_bytes=...)."
         )
+        if remote_dir:
+            message += f" The result is kept on the cluster in {remote_dir}."
+        if key:
+            message += (
+                " To collect it without running the job again, raise the "
+                f"limit and call clustrix.resume({key!r})."
+            )
+        super().__init__(message)
+
+    def for_job(
+        self, what: str, remote_dir: Optional[str], key: Optional[str]
+    ) -> "ResultTooLargeError":
+        """The same refusal, naming the job's directory and record key."""
+        return ResultTooLargeError(what, self.size, self.limit, remote_dir, key)
 
 
 def _resolve_local_class(dill_create_type: Callable) -> Callable:
@@ -181,7 +204,10 @@ def verify_signed_payload(
         )
 
     expected = hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(tag, expected):
+    # Compared as bytes: the tag is whatever the remote file held, and
+    # ``compare_digest`` raises TypeError on a str with a non-ASCII
+    # character, so a forged tag escaped as the wrong exception (#126).
+    if not hmac.compare_digest(tag.encode("utf-8", "replace"), expected.encode()):
         raise PayloadAuthenticationError(
             f"{what} payload failed its integrity check. Refusing to " "deserialize it."
         )
@@ -297,7 +323,8 @@ def make_portable_function(source: str, name: str) -> Callable:
         The compiled function, safe to serialize for a bare worker.
     """
     namespace: Dict[str, Any] = {}
-    exec(source, namespace)
+    # bandit B102: source is clustrix's own constant (_TEST_JOB_SOURCE).
+    exec(source, namespace)  # nosec B102
     return namespace[name]
 
 
@@ -1058,7 +1085,8 @@ JOB_FUNCTION_DATA_NAME = "function_data.pkl"
 JOB_RESULT_KEY_NAME = ".clustrix_result_key"
 #: The 0600 file that carries ``environment_variables`` -- which may hold
 #: secrets -- into a job. See :func:`secret_environment_load_line`.
-JOB_SECRET_ENVIRONMENT_NAME = ".clustrix_environment"
+# bandit B105: a file name, not a password.
+JOB_SECRET_ENVIRONMENT_NAME = ".clustrix_environment"  # nosec B105
 JOB_STDOUT_NAME = "job.out"
 JOB_STDERR_NAME = "job.err"
 JOB_EXIT_NAME = "job.exit"
@@ -1256,7 +1284,8 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
     """
     if isinstance(func_data, bytes):
         # Simple pickle format
-        return pickle.loads(func_data)
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        return pickle.loads(func_data)  # nosec B301
     elif isinstance(func_data, dict):
         # Dictionary format from serialize_function
         # dill first, cloudpickle as the fallback. The fallback is expected to
@@ -1275,7 +1304,8 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
         # keeps cloudpickle's traceback as ``__cause__`` and dill's as that
         # exception's ``__context__``, so all three print.
         try:
-            func = dill.loads(func_data["function"])
+            # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+            func = dill.loads(func_data["function"])  # nosec B301
         except Exception as dill_error:
             try:
                 func = cloudpickle.loads(func_data["function"])
@@ -1290,8 +1320,10 @@ def deserialize_function(func_data: Union[bytes, Dict[str, Any]]) -> tuple:
 
         # dill, to match _dumps_by_value -- args may carry classes defined in
         # the caller's __main__, which stdlib pickle can only store by name.
-        args = dill.loads(func_data["args"])
-        kwargs = dill.loads(func_data["kwargs"])
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        args = dill.loads(func_data["args"])  # nosec B301
+        # bandit B301: the caller's own payload; remote bytes use loads_remote_payload.
+        kwargs = dill.loads(func_data["kwargs"])  # nosec B301
 
         return func, args, kwargs
     else:
@@ -1662,35 +1694,19 @@ def unreproducible_module_owners() -> Dict[str, str]:
 
 
 def get_environment_info() -> str:
-    """Get current Python environment information as string (for compatibility)."""
-    try:
-        # pip list --format=freeze, which also lists what conda installed
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "list", "--format=freeze"],
-            capture_output=True,
-            text=True,
-        )
+    """The installed distributions, one ``name==version`` line each, sorted.
 
-        if result.returncode == 0:
-            return result.stdout.strip()
-        logger.warning(
-            "`pip list` exited %s while capturing the environment; reporting "
-            "no packages. stderr: %s",
-            result.returncode,
-            result.stderr.strip(),
+    Read from ``importlib.metadata`` (:func:`_distribution_records`), the
+    same walk the requirements sent to a worker come from. It used to run
+    ``python -m pip list``, which in a virtualenv made without pip -- ``uv
+    venv`` makes them so -- failed and reported no packages at all.
+    """
+    return "\n".join(
+        sorted(
+            f"{record['name']}=={record['version']}"
+            for record in _distribution_records().values()
         )
-    except Exception as exc:
-        # An empty string here reads downstream as "this environment has no
-        # packages", which is never true and is indistinguishable from the
-        # real answer. It stays empty -- the callers treat it as advisory --
-        # but the reason no longer disappears with it.
-        logger.warning(
-            "Could not capture the local environment with `pip list` (%s); "
-            "reporting no packages.",
-            exc,
-        )
-
-    return ""
+    )
 
 
 # Bump when the recipe below changes what actually lands in an environment.
@@ -1866,7 +1882,60 @@ def _virtualenv_cache_root(work_dir: str, env_key: str) -> str:
     whole environment into them before any user code ran, and
     ``cleanup_on_success`` then deleted them.
     """
-    return f"{_work_root(work_dir)}/envs/{env_key}"
+    return f"{_envs_root(work_dir)}/{env_key}"
+
+
+def _envs_root(job_dir: str) -> str:
+    """The directory every environment pair is built in."""
+    return f"{_work_root(job_dir)}/envs"
+
+
+def _environment_root(
+    job_dir: str,
+    requirements: Dict[str, str],
+    config: ClusterConfig,
+    cpu_torch: bool = False,
+) -> str:
+    """The environment pair this interpreter and ``requirements`` build."""
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return _virtualenv_cache_root(
+        job_dir, _environment_key(python_version, requirements, config, cpu_torch)
+    )
+
+
+def job_wants_cpu_torch(
+    ssh_client, requirements: Dict[str, str], config: ClusterConfig
+) -> bool:
+    """Whether this host's environment for ``requirements`` takes CPU torch.
+
+    Part of the environment's key, so it is decided once per environment and
+    handed to both :func:`build_directories` and
+    :func:`setup_two_venv_environment`.
+    """
+    return _wants_cpu_torch(
+        ssh_client, _mirrored_requirements(requirements, config), config
+    )
+
+
+def build_directories(
+    job_dir: str,
+    requirements: Dict[str, str],
+    config: ClusterConfig,
+    cpu_torch: bool = False,
+) -> Tuple[str, str, str]:
+    """``tools/``, ``envs/`` and the environment: what the build runs from.
+
+    Outermost first. ``SchedulerManager`` has each proven private, or
+    renamed away and made anew
+    (``ConnectionManager.private_build_directory``), before the build runs,
+    which leaves them 0700; the build script's own check
+    (:func:`_private_directory_lines`) is then a backstop.
+    """
+    return (
+        _tools_root(job_dir),
+        _envs_root(job_dir),
+        _environment_root(job_dir, requirements, config, cpu_torch),
+    )
 
 
 def _uv_archive_path(job_dir: str, archive: str) -> str:
@@ -1910,6 +1979,11 @@ def _private_directory_lines(directory: str) -> List[str]:
     A link is judged by where it leads rather than refused: only someone who
     can write the parent can retarget it, and they could as well rename a
     real directory away, so refusing links would protect nothing more.
+
+    This is not where whose write is trusted is decided: before the build,
+    ``SchedulerManager`` has each of :func:`build_directories` proven
+    private or renamed away and made anew, 0700, so this check refuses
+    only a directory changed between the two.
     """
     return [
         f"_cx_dir={shlex.quote(directory)}",
@@ -2230,7 +2304,8 @@ def fetch_uv_archive(archive: str) -> bytes:
         )
     url = f"{_UV_RELEASE_URL}/{archive}"
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
+        # bandit B310: https from a constant prefix; archive in UV_ARCHIVES; digest checked.
+        with urllib.request.urlopen(url, timeout=60) as response:  # nosec B310
             data = response.read()
     except (urllib.error.URLError, OSError) as exc:
         raise RuntimeError(
@@ -2255,10 +2330,39 @@ def process_tree_kill_command(pid: int) -> str:
     leaves first is no better -- the shell would move on to its next command
     before its own turn came.
     """
+    return f"{_process_tree_signal(pid)} 2>/dev/null; true"
+
+
+def process_tree_cancel_command(pid: int) -> str:
+    """:func:`process_tree_kill_command` that reports whether it worked.
+
+    Prints ``killed`` only when ``kill`` signalled the tree or ``pid`` is
+    no longer alive afterwards, and ``unsignalled`` otherwise.
+    """
+    return (
+        f"if {_process_tree_signal(pid)} 2>/dev/null || "
+        f"! kill -0 {int(pid)} 2>/dev/null; then echo killed; "
+        "else echo unsignalled; fi"
+    )
+
+
+def _process_tree_signal(pid: int) -> str:
+    """``kill -TERM`` of ``pid``'s tree, in any POSIX shell.
+
+    No ``--`` before the pids: dash's ``kill`` refuses it ("Illegal number:
+    -") and signals nothing, and dash is ``/bin/sh`` -- the login shell
+    ``useradd`` gives an account -- on Debian and Ubuntu. What ``--`` guarded
+    against is a pid read as an option: every pid here is a positive
+    integer (``pgrep`` prints nothing else), and a non-positive one, which
+    ``kill`` takes as a process group, is refused.
+    """
+    pid = int(pid)
+    if pid <= 0:
+        raise ValueError(f"not a process id: {pid}")
     return (
         '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
         '_clustrix_tree "$_c"; done; }; '
-        f"kill -TERM $(_clustrix_tree {int(pid)}) 2>/dev/null; true"
+        f"kill -TERM $(_clustrix_tree {pid})"
     )
 
 
@@ -2307,7 +2411,8 @@ def _run_environment_build(
     try:
         # The shell prints its pid and then becomes the build, so the pid is
         # the build's and the build can be stopped by it.
-        stdin, stdout, stderr = ssh_client.exec_command(
+        # bandit B601: the script path is shlex-quoted.
+        stdin, stdout, stderr = ssh_client.exec_command(  # nosec B601
             f"echo $$; exec bash {shlex.quote(script_path)} 2>&1"
         )
     except (paramiko.SSHException, EOFError, OSError) as exc:
@@ -2356,7 +2461,8 @@ def _run_environment_build(
             pid = received.partition(b"\n")[0].strip()
             if pid.isdigit():
                 try:
-                    stopping = ssh_client.exec_command(
+                    # bandit B601: process_tree_kill_command takes an int pid.
+                    stopping = ssh_client.exec_command(  # nosec B601
                         process_tree_kill_command(int(pid)), timeout=30
                     )[1]
                     stopping.channel.recv_exit_status()
@@ -2424,7 +2530,8 @@ def _wants_cpu_torch(
         return False
     if not any(name.lower() in _TORCH_FAMILY for name in mirrored):
         return False
-    _, stdout, _ = ssh_client.exec_command(GPU_PROBE_COMMAND)
+    # bandit B601: GPU_PROBE_COMMAND is a constant; nothing in it comes from input.
+    _, stdout, _ = ssh_client.exec_command(GPU_PROBE_COMMAND)  # nosec B601
     output = stdout.read().decode(errors="replace")
     stdout.channel.recv_exit_status()
     listing, _ = read_gpu_probe(output)
@@ -2472,6 +2579,7 @@ def setup_two_venv_environment(
     work_dir: str,
     requirements: Dict[str, str],
     config: Optional[ClusterConfig] = None,
+    cpu_torch: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Build the two environments a job runs through, on the remote host.
 
@@ -2503,10 +2611,9 @@ def setup_two_venv_environment(
 
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
     mirrored = _mirrored_requirements(requirements, config)
-    cpu_torch = _wants_cpu_torch(ssh_client, mirrored, config)
-    env_root = _virtualenv_cache_root(
-        work_dir, _environment_key(python_version, requirements, config, cpu_torch)
-    )
+    if cpu_torch is None:
+        cpu_torch = _wants_cpu_torch(ssh_client, mirrored, config)
+    env_root = _environment_root(work_dir, requirements, config, cpu_torch)
     script_path = f"{work_dir}/clustrix_env_setup.sh"
     _write_remote_file(
         ssh_client,
@@ -2546,7 +2653,8 @@ def setup_two_venv_environment(
             _write_remote_file(
                 ssh_client, target + ".upload", fetch_uv_archive(archive)
             )
-            stdin, stdout, stderr = ssh_client.exec_command(
+            # bandit B601: both paths are shlex-quoted.
+            stdin, stdout, stderr = ssh_client.exec_command(  # nosec B601
                 f"mv -f {shlex.quote(target + '.upload')} {shlex.quote(target)}"
             )
             stdout.channel.recv_exit_status()
@@ -3105,8 +3213,8 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "    # is not rebuilt in this environment.",
             "    with open('result_raw.pkl', 'rb') as f:",
             "        _payload_bytes = f.read()",
-            "    with open('result.pkl', 'wb') as f:",
-            "        f.write(_payload_bytes)",
+            "    # Moved, not copied: a copy kept the result on the cluster twice.",
+            "    os.replace('result_raw.pkl', 'result.pkl')",
             "    ",
             "    # Tag the result so the caller can tell it apart from anything",
             "    # else that may have been written into this directory. Loading a",
@@ -3536,7 +3644,8 @@ def local_gpu_devices() -> List[str]:
     """
     if not _GPU_LISTING:
         try:
-            listing = subprocess.run(
+            # bandit B603 B607: argv list, no shell; nvidia-smi with constant arguments.
+            listing = subprocess.run(  # nosec B603 B607
                 ["nvidia-smi", *GPU_LISTING_ARGUMENTS],
                 capture_output=True,
                 text=True,

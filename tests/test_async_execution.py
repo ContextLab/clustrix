@@ -108,7 +108,12 @@ class TestAsyncExecution:
         assert result.get_result(timeout=STUCK) == "done"
 
     def test_a_job_that_raised_reports_failed_and_carries_the_original(self):
-        """``get_result`` raises RuntimeError, as documented, chained to the cause."""
+        """``get_result`` raises what the job raised, of its own type.
+
+        It used to wrap it in RuntimeError (the original as ``__cause__``),
+        which an ``except ValueError`` around the call never caught, unlike
+        the same call made without ``async_submit``. A note names the job.
+        """
         configure(cluster_type="local")
 
         @cluster(async_submit=True)
@@ -117,11 +122,16 @@ class TestAsyncExecution:
 
         result = failing_task()
 
-        with pytest.raises(RuntimeError, match="Test error") as raised:
+        with pytest.raises(ValueError, match="Test error") as raised:
             result.get_result(timeout=STUCK)
 
-        assert result.job_id in str(raised.value)
-        assert isinstance(raised.value.__cause__, ValueError)
+        if sys.version_info >= (3, 11):
+            assert f"(raised by async job {result.job_id})" in raised.value.__notes__
+        # Asked twice, the note is not added twice.
+        with pytest.raises(ValueError):
+            result.get_result(timeout=STUCK)
+        if sys.version_info >= (3, 11):
+            assert len(raised.value.__notes__) == 1
         assert result.get_status() == "failed"
 
     def test_sync_and_async_give_the_same_answer(self):
@@ -257,7 +267,8 @@ class TestTheExecutorItself:
             results = pool.wait_for_all(timeout=STUCK)
 
             assert results[good.job_id] == 42
-            assert isinstance(results[bad.job_id], RuntimeError)
+            # What the job raised, of its own type (get_result re-raises it).
+            assert isinstance(results[bad.job_id], KeyError)
             assert "missing" in str(results[bad.job_id])
             assert pool.get_status_summary() == {
                 "running": 0,
@@ -364,10 +375,12 @@ class TestAsyncOverSSH:
 
         handle = remote_failure()
 
-        with pytest.raises(RuntimeError, match="raised on the far side") as raised:
+        # Of its own type, with the remote traceback as its cause -- as the
+        # call raises it without async_submit.
+        with pytest.raises(ValueError, match="raised on the far side") as raised:
             handle.get_result(timeout=120)
 
-        assert isinstance(raised.value.__cause__, ValueError)
+        assert "raised on the far side" in str(raised.value.__cause__)
         assert handle.get_status() == "failed"
 
 

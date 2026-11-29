@@ -9,6 +9,32 @@ import clustrix.config as config_module
 import clustrix.credential_manager as credential_manager_module
 import clustrix.decorator as decorator_module
 from clustrix.config import CONFIG_DIR_ENV_VAR
+from hypothesis import settings as hypothesis_settings
+
+# Hypothesis profiles for the property tests (tests/unit/test_property_*.py,
+# #126). Chosen with HYPOTHESIS_PROFILE; "dev" when it is unset.
+#
+# A test that runs real bash, SSH or HTTPS per example sets a smaller
+# max_examples of its own; the profile governs the in-process ones.
+#
+# * "ci": what the workflows run. Derandomized, so a run tests the same
+#   examples every time and a red run is a regression in the code, never a
+#   new random draw on an unrelated pull request.
+# * "dev": the default locally. Random, so repeated runs explore.
+# * "explore": many more examples, for a deliberate hunt before a release.
+#
+# No deadline in any of them: several properties run real bash and real
+# interpreters, whose start-up time says nothing about the code under test.
+hypothesis_settings.register_profile(
+    "ci", max_examples=100, derandomize=True, deadline=None, print_blob=True
+)
+hypothesis_settings.register_profile(
+    "dev", max_examples=100, deadline=None, print_blob=True
+)
+hypothesis_settings.register_profile(
+    "explore", max_examples=2000, deadline=None, print_blob=True
+)
+hypothesis_settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "dev"))
 
 
 def pytest_configure(config):
@@ -22,6 +48,31 @@ def pytest_configure(config):
         "cluster_network: mark test as requiring network access to a private "
         "test cluster named by CLUSTRIX_TEST_*_HOST",
     )
+
+
+@pytest.fixture(autouse=True)
+def keep_the_coverage_tracer():
+    """A test that changes this thread's trace function must put it back.
+
+    One test set its own with ``sys.settrace`` and then cleared it with
+    ``sys.settrace(None)``, which removed coverage's tracer: in a serial run
+    nothing after that test was measured, and coverage read 77.9% where the
+    same tests under pytest-xdist read 85.1% (#101). This fails the test
+    that does it, and puts the tracer back so the rest of the run is still
+    measured.
+    """
+    import sys
+
+    tracer = sys.gettrace()
+    yield
+    if sys.gettrace() is not tracer:
+        found = sys.gettrace()
+        sys.settrace(tracer)
+        pytest.fail(
+            f"the test left trace function {found!r} where {tracer!r} was; "
+            "save sys.gettrace() and restore it instead of sys.settrace(None)",
+            pytrace=False,
+        )
 
 
 @pytest.fixture
@@ -215,7 +266,12 @@ def cluster_tools(tmp_path_factory):
     def provision(work_dir) -> str:
         work = pathlib.Path(work_dir)
         work.mkdir(parents=True, exist_ok=True)
-        (work / "tools").symlink_to(tools, target_is_directory=True)
+        # tools/ itself a real 0700 directory: one reached through a link
+        # is moved aside and rebuilt (ConnectionManager.private_build_directory).
+        # What is in it links to the shared downloads.
+        (work / "tools").mkdir(mode=0o700)
+        for entry in tools.iterdir():
+            (work / "tools" / entry.name).symlink_to(entry)
         return str(work)
 
     return provision

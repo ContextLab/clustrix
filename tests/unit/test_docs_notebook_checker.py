@@ -779,4 +779,6 @@ def test_every_tutorial_digest_matches_its_configuration_file():
         problems = checker._config_pin_problems(notebook)
         assert problems == [], (notebook.name, problems)
         pinned += checker._read_notebook(notebook).__repr__().count("CONFIG_SHA256 =")
-    assert pinned == 5
+    # One pin per tutorial that loads a configuration -- tutorial 8 loads
+    # tutorial 4's. A checker that found none would pass the loop.
+    assert pinned == 6

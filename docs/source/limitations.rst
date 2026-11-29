@@ -252,12 +252,20 @@ environment variable -- this is handled for you, but it does mean the payload
 briefly exists in a Hub repo under your namespace.
 
 
-Results can only be collected by the process that submitted them
------------------------------------------------------------------
+Some results can only be collected by the process that submitted them
+----------------------------------------------------------------------
 
-The per-job HMAC key lives in ``SchedulerManager.active_jobs``, in memory. If
-your interpreter exits while a job is queued, the job still runs, but its
-result can no longer be authenticated:
+On ``ssh`` and ``slurm`` each job's HMAC key is kept in its record,
+``~/.clustrix/jobs/<key>.json`` (mode 0600, written before submission), so a
+later process collects a result its submitter never did: an identical call
+takes the job back, and ``clustrix.resume(KEY)`` collects it by key (see
+:doc:`api/public_api`). Without a record the key lives only in the
+submitting process. There is none on HuggingFace Jobs, when the
+configuration directory was redirected (``CLUSTRIX_CONFIG_DIR``), when the
+configuration came from an untrusted source, or when the call's arguments
+could not be keyed (a warning says so). Then, if your interpreter exits
+while the job is queued, the job still runs, but its result can no longer be
+authenticated:
 
 .. code-block:: text
 
@@ -304,18 +312,29 @@ A shared work directory is refused, and an unreadable ACL is trusted
 --------------------------------------------------------------------
 
 On ``ssh`` and ``slurm``, ``remote_work_dir`` must be private: owned by
-this account, writable by neither group nor others, under ancestors owned by
-this account or root that are writable by others only with the sticky bit
-(:ref:`work-root-check`). Two consequences:
+this account, under ancestors owned by this account or root, and none of
+them writable by anyone but this account, root, or an administrator root
+delegated to (:ref:`work-root-check` gives the exact rules: a private
+group, a root-owned directory's group the account is not in, the NFSv4 ACL
+on NFS, the sticky bit, a directory only its owner can search). Three
+consequences:
 
 * **A group-shared work directory is refused**, a lab's shared project
   directory included, with ``Set remote_work_dir to a directory of your
   own.`` There is no setting that allows one. *Workaround:* set
   ``remote_work_dir`` to a private directory, for example
   ``/scratch/<you>/clustrix`` or the default ``~/.clustrix/jobs``.
-* **An ACL is trusted when it cannot be read.** A directory with an ACL is
-  checked with ``getfacl`` or ``nfs4_getfacl``. On a host with neither, the
-  ACL is not read, a WARNING names the path, and the job runs.
+* **An administrator group is trusted on the account's say-so.** Write
+  held by a group the account is not in -- the group of a root-owned
+  directory, or a named group in an NFSv4 ACL -- is trusted, judged by
+  ``id -G``/``id -Gn``. Groups that hold everyone (``Authenticated Users``,
+  ``Domain Users``, ``Everyone`` and the like), unmapped ids and SIDs are
+  never trusted this way.
+* **An ACL is trusted when it cannot be read.** A directory whose ``ls``
+  mode shows an ACL is checked with ``getfacl`` (``nfs4_getfacl`` on NFS,
+  ``ls -le`` on macOS). Where the tool is missing or fails, the ACL is not
+  read, a WARNING names the path, its mode bits alone are judged, and the
+  job runs.
 
 
 Backends that are not supported
@@ -369,6 +388,10 @@ What to do about it on Windows:
   order <configuration>`. When you move it, authorise the host by setting
   ``SSH_HOST`` in the credential file; handing the same hostname back through
   ``configure`` or ``load_config`` does not lift the refusal.
+* Job records (:doc:`resuming_jobs`) are not kept on Windows at all: a record
+  holds the key a result is verified with, so clustrix keeps none where it
+  cannot verify a file is yours alone. Calls run and return as usual; they
+  cannot be resumed, reused or looked up by key.
 * Treat a saved clustrix config on Windows as you would any other unprotected
   file: do not put it on a shared drive, and do not commit it.
 
