@@ -252,12 +252,20 @@ environment variable -- this is handled for you, but it does mean the payload
 briefly exists in a Hub repo under your namespace.
 
 
-Results can only be collected by the process that submitted them
------------------------------------------------------------------
+Some results can only be collected by the process that submitted them
+----------------------------------------------------------------------
 
-The per-job HMAC key lives in ``SchedulerManager.active_jobs``, in memory. If
-your interpreter exits while a job is queued, the job still runs, but its
-result can no longer be authenticated:
+On ``ssh`` and ``slurm`` each job's HMAC key is kept in its record,
+``~/.clustrix/jobs/<key>.json`` (mode 0600, written before submission), so a
+later process collects a result its submitter never did: an identical call
+takes the job back, and ``clustrix.resume(KEY)`` collects it by key (see
+:doc:`api/public_api`). Without a record the key lives only in the
+submitting process. There is none on HuggingFace Jobs, when the
+configuration directory was redirected (``CLUSTRIX_CONFIG_DIR``), when the
+configuration came from an untrusted source, or when the call's arguments
+could not be keyed (a warning says so). Then, if your interpreter exits
+while the job is queued, the job still runs, but its result can no longer be
+authenticated:
 
 .. code-block:: text
 

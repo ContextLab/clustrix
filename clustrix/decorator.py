@@ -787,7 +787,15 @@ def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> List
     for job_id in job_ids:
         try:
             status = executor.get_job_status(job_id)
-        except Exception:  # noqa: BLE001 - not knowing is no reason to leave it
+        except (
+            Exception
+        ) as error:  # noqa: BLE001 - not knowing is no reason to leave it
+            logger.info(
+                "Could not ask for job %s's status before cancelling it (%s); "
+                "cancelling it anyway.",
+                job_id,
+                error,
+            )
             status = "unknown"
         if status in ("completed", "failed"):
             continue

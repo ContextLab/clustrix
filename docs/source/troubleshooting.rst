@@ -177,10 +177,14 @@ submission was not. See :doc:`execution_model`.
 
 **"No result-signing key is recorded for Job ... "**
 
-This process does not hold the key. Keys live in memory for the life of the
-submitting process only, so a *different* process cannot collect a job's result
--- and a fresh interpreter after a notebook restart is a different process.
-Job results are not portable across processes.
+No key is held for that job here. On ``ssh`` and ``slurm`` each job's key is
+kept in its record, ``~/.clustrix/jobs/<key>.json`` (mode 0600), so a later
+process -- a fresh interpreter after a notebook restart -- collects the result
+with an identical call or ``clustrix.resume(KEY)``. There is no record, and so
+no key, when the configuration directory was redirected
+(``CLUSTRIX_CONFIG_DIR``), the configuration came from an untrusted source, the
+call's arguments could not be keyed (a warning says so), or the job ran on
+HuggingFace Jobs. See :doc:`api/public_api`.
 
 **"Host key verification failed for '<host>' ..."**
 
@@ -258,8 +262,10 @@ A scheduler backend blocks in a poll loop, and that loop has a deadline:
 ``TimeoutError`` naming the job's last known status and the remote directory
 its files are in. The job is deliberately **not** cancelled -- it may still be
 queued, and cancelling someone's allocation because the client got bored is
-not that function's decision -- so the result can still be collected by hand
-from the directory the message names. Raise ``job_wait_timeout`` for a queue
+not that function's decision. On ``ssh`` and ``slurm`` the message also
+names the job's record key: ``clustrix status KEY`` shows the job, an
+identical call or ``clustrix.resume(KEY)`` collects its result once it has
+finished, and ``clustrix cancel KEY`` stops it. Raise ``job_wait_timeout`` for a queue
 that legitimately runs longer, or set it to ``None`` to wait indefinitely.
 Polling starts one second apart and backs off to ``job_poll_interval``
 (30 seconds), which is the longest gap between checks.

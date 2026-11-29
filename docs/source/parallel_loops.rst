@@ -335,13 +335,16 @@ function that was not divided:
   your program has installed its own SIGTERM handler, that handler is left
   in charge: the jobs are cancelled if it raises (``sys.exit`` does) and
   keep running if it returns. A call made from a thread other than the main
-  one is not covered, and neither is ``async_submit=True``, which does not
-  wait.
+  one is not covered by SIGTERM. With ``async_submit=True``, Ctrl-C in
+  ``get_result()``, or while Python waits for outstanding jobs at exit,
+  cancels them too.
 
 Not covered: **SIGKILL** (``kill -9``), a crash of the interpreter, and
-loss of power or network cannot be caught. The jobs stay on the cluster;
-cancel them with ``scancel``, or ``kill`` on an ssh host. A job that fails,
-and one that outlasts ``job_wait_timeout``, is not cancelled either.
+loss of power or network cannot be caught. The jobs stay on the cluster:
+``clustrix jobs`` lists them, ``clustrix cancel KEY`` (a piece's key, or the
+loop's group key for every piece) stops them, and calling the function again
+takes back the pieces that finished and runs only the rest. A job that
+fails, and one that outlasts ``job_wait_timeout``, is not cancelled either.
 
 What is checked while the loop runs
 -----------------------------------

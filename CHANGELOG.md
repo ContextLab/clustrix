@@ -233,7 +233,20 @@ Remote jobs:
   `clustrix status KEY` show what a recorded job is doing now
   (queued/running/completed/failed/cancelled/unknown; "3 of 8 done" for a
   divided loop). They ask the scheduler without waiting, and never download a
-  result or show its key. Not yet: HuggingFace Jobs and resuming on another machine. The
+  result or show its key. `clustrix.cancel(key)` / `clustrix cancel KEY`
+  stop a recorded job or every piece of a loop. Keys may be given by their
+  first 8+ characters.
+  `AsyncJobResult.cancel()` now stops the remote job (it returned False and
+  the SLURM job ran on). Ctrl-C in `get_result()`, or while Python waits for
+  outstanding async jobs at exit, cancels them, and the wait at exit is
+  announced. `AsyncJobResult.scheduler_job_id` and `.key` are exposed.
+  **Changed:** `get_result()` raises the job's own exception type, as a
+  waiting call does, instead of a RuntimeError wrapping it.
+  A result over `max_result_bytes` names its kept directory and the key that
+  `clustrix.resume` collects it with; a job directory keeps the result once
+  (`result_raw.pkl` is moved, not copied). Files a job wrote are named in a
+  warning before `cleanup_on_success` removes them, and a failed job's
+  exception carries the last lines it printed. Not yet: HuggingFace Jobs and resuming on another machine. The
   key cannot see what the function reads that no argument or `inputs`
   entry names.
 - **Loading a configuration from an `https://` URL**:

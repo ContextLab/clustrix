@@ -1449,6 +1449,9 @@ class TestNamesClustrixWritesItself:
                 venv_info=venv_info,
             )
             named |= set(re.findall(r"open\('([^'/]+)'", script))
+            # Stage 3 moves result_raw.pkl to result.pkl rather than writing it.
+            for pair in re.findall(r"os\.replace\('([^'/]+)', '([^'/]+)'\)", script):
+                named |= set(pair)
             named |= {
                 os.path.basename(path)
                 for path in re.findall(r"/w/job_1/([\w.%-]+)", script)

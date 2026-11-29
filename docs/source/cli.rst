@@ -19,6 +19,7 @@ is shown as ``/home/researcher``.
      --help  Show this message and exit.
 
    Commands:
+     cancel       Cancel the job recorded under KEY, or every piece of a loop.
      config       Show Clustrix settings, or change them and save the change.
      credentials  Manage Clustrix credentials.
      jobs         List the job records on this machine (never their result...
@@ -320,6 +321,39 @@ pieces share a group key (``group`` in :func:`clustrix.jobs`).
 ``clustrix status GROUP`` shows the loop as a whole (``loop e81cb1dfaa77: 4 of 4
 done, live completed`` for one that has finished), then one line per piece. HuggingFace Jobs keep
 no records yet.
+
+``clustrix cancel KEY``
+-----------------------
+
+``clustrix cancel KEY`` stops a recorded job as an interrupted call stops
+it: ``scancel`` on SLURM, a kill of the job's process on an ssh host. Its
+record then says ``cancelled``, so the next identical call submits it again.
+With a loop's group key it cancels every piece that has not finished. A job
+that has already completed or failed is left alone: a completed one's
+result can still be collected. ``status`` and ``cancel`` both take the
+twelve characters ``clustrix jobs`` shows. The exit status is non-zero when
+nothing was cancelled, for an unknown key, and for a record for another
+target, which is refused without connecting to its host.
+
+Here ``nap.py`` called ``nap(600)`` from another terminal:
+
+.. code-block:: console
+
+   $ clustrix jobs --live
+   c266f8b32ad3  slurm@127.0.0.1  job 1538  recorded submitted  live running
+   $ clustrix cancel c266f8b32ad3
+   c266f8b32ad3  slurm@127.0.0.1  job 1538  recorded submitted  cancelled
+   $ clustrix jobs --live
+   c266f8b32ad3  slurm@127.0.0.1  job 1538  recorded cancelled  live cancelled  (recorded as cancelled)
+   $ clustrix cancel c266f8b32ad3
+   c266f8b32ad3  slurm@127.0.0.1  job 1538  recorded cancelled  not cancelled: recorded as cancelled
+   $ echo $?
+   1
+
+The waiting ``nap.py`` then ended with
+``JobFailedError: Job 1538 was cancelled (according to sacct:
+state=CANCELLED ...)``. A cancel line shows the state the record had when
+it was read, then the outcome.
 
 ``clustrix ssh-setup``
 ----------------------
