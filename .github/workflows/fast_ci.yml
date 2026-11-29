@@ -232,11 +232,11 @@ jobs:
 
       # Audits what `pip install -e ".[dev,test,widget]"` installed: every
       # runtime and development dependency at the version a contributor
-      # gets today. --strict fails when a package cannot be audited at all,
-      # rather than skipping it; --skip-editable leaves out clustrix itself,
-      # which is this checkout, not a published release.
+      # gets today. --skip-editable leaves out clustrix itself, which is this
+      # checkout, not a published release. (Not --strict: it counts that
+      # deliberate skip as a failure.)
       - name: pip-audit
-        run: pip-audit --strict --skip-editable --progress-spinner off
+        run: pip-audit --skip-editable --progress-spinner off
 
   status-check:
     name: CI Status
