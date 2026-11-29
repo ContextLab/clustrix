@@ -1,5 +1,5 @@
 {
- "_about": "What a divided loop's calls into code that is not the project's do, by dotted name (module.function, module.Class.method), in four tiers: safe, stateful, effects, varies. The longest listed prefix of a call's name decides; a name no prefix covers is unknown. 'constructors' are safe to call though their methods are not. A method named in 'effect_methods', or starting with one of 'effect_method_prefixes' and not in 'pure_methods', is an effect whatever it is called on; a method of a value that cannot be resolved passes only when named in 'pure_methods'. 'callable_arguments' (by name) and 'callable_method_arguments' (by method name) list the arguments a call calls; 'calls_nothing_it_is_handed' lists calls whose arguments are never called. Read by clustrix/loop_calls.py, whose docstring says what each tier means.",
+ "_about": "What a divided loop's calls into code that is not the project's do, by dotted name (module.function, module.Class.method), in four tiers: safe, stateful, effects, varies. The longest listed prefix of a call's name decides; a name no prefix covers is unknown. 'constructors' are safe to call though their methods are not. A method named in 'effect_methods', or starting with one of 'effect_method_prefixes' and not in 'pure_methods', is an effect whatever it is called on; a method of a value that cannot be resolved passes only when named in 'pure_methods'. 'callable_arguments' (by longest prefix of the name; '*' for any argument) and 'callable_method_arguments' (by method name) list the arguments a call may call, and 'callable_keywords' the keywords that do for any library call: each such argument must resolve before the loop runs, or the call is unresolved. A listed function that may call an argument must be listed there; 'calls_nothing_it_is_handed' lists calls whose arguments are never called. Read by clustrix/loop_calls.py, whose docstring says what each tier means.",
  "safe": [
   "builtins.abs",
   "builtins.all",
@@ -1088,7 +1088,174 @@
    0
   ],
   "numpy.piecewise": [
-   2
+   2,
+   "funclist"
+  ],
+  "operator.call": [
+   0
+  ],
+  "re.sub": [
+   1,
+   "repl"
+  ],
+  "re.subn": [
+   1,
+   "repl"
+  ],
+  "re.Pattern.sub": [
+   0,
+   "repl"
+  ],
+  "re.Pattern.subn": [
+   0,
+   "repl"
+  ],
+  "json.dumps": [
+   "default",
+   "cls"
+  ],
+  "json.loads": [
+   "object_hook",
+   "object_pairs_hook",
+   "parse_float",
+   "parse_int",
+   "parse_constant",
+   "cls"
+  ],
+  "json.JSONEncoder": [
+   "default"
+  ],
+  "json.JSONDecoder": [
+   "object_hook",
+   "object_pairs_hook",
+   "parse_float"
+  ],
+  "textwrap.indent": [
+   2,
+   "predicate"
+  ],
+  "difflib.SequenceMatcher": [
+   0,
+   "isjunk"
+  ],
+  "difflib.ndiff": [
+   2,
+   3,
+   "linejunk",
+   "charjunk"
+  ],
+  "weakref.finalize": [
+   1
+  ],
+  "weakref.ref": [
+   1
+  ],
+  "contextlib.ExitStack.callback": [
+   0
+  ],
+  "contextlib.ExitStack.push": [
+   0
+  ],
+  "numpy.lib.function_base.vectorize": [
+   0,
+   "pyfunc"
+  ],
+  "scipy.optimize": [
+   "*"
+  ],
+  "scipy.integrate": [
+   "*"
+  ],
+  "scipy.ndimage.generic_filter": [
+   "*"
+  ],
+  "scipy.ndimage.generic_filter1d": [
+   "*"
+  ],
+  "scipy.ndimage.generic_gradient_magnitude": [
+   "*"
+  ],
+  "scipy.ndimage.generic_laplace": [
+   "*"
+  ],
+  "scipy.ndimage.geometric_transform": [
+   "*"
+  ],
+  "scipy.stats.bootstrap": [
+   "*"
+  ],
+  "scipy.stats.permutation_test": [
+   "*"
+  ],
+  "scipy.stats.monte_carlo_test": [
+   "*"
+  ],
+  "scipy.misc.derivative": [
+   "*"
+  ],
+  "sklearn.preprocessing.FunctionTransformer": [
+   "*"
+  ],
+  "sklearn.preprocessing._function_transformer.FunctionTransformer": [
+   "*"
+  ],
+  "sklearn.metrics.make_scorer": [
+   "*"
+  ],
+  "sklearn.metrics._scorer.make_scorer": [
+   "*"
+  ],
+  "sklearn.model_selection": [
+   "scoring"
+  ],
+  "sklearn.metrics.pairwise_distances": [
+   "metric"
+  ],
+  "sklearn.neighbors": [
+   "metric",
+   "weights"
+  ],
+  "jax": [
+   "*"
+  ],
+  "numba": [
+   "*"
+  ],
+  "networkx": [
+   "weight",
+   "heuristic",
+   "key"
+  ],
+  "xarray.apply_ufunc": [
+   "*"
+  ],
+  "matplotlib.animation.FuncAnimation": [
+   "*"
+  ],
+  "matplotlib.ticker.FuncFormatter": [
+   "*"
+  ],
+  "torch.vmap": [
+   "*"
+  ],
+  "torch.func": [
+   "*"
+  ],
+  "torch.autograd.functional": [
+   "*"
+  ],
+  "torch.autograd.grad": [
+   "*"
+  ],
+  "torch.utils.checkpoint": [
+   "*"
+  ],
+  "torch.optim": [
+   "closure"
+  ],
+  "torch.nn.modules.module.Module.apply": [
+   0,
+   "fn"
   ]
  },
  "callable_method_arguments": {
@@ -1141,8 +1308,41 @@
   ],
   "register_full_backward_hook": [
    0
+  ],
+  "reduce": [
+   0,
+   "func"
+  ],
+  "map_elements": [
+   0,
+   "function"
+  ],
+  "map_batches": [
+   0,
+   "function"
+  ],
+  "map_rows": [
+   0,
+   "function"
   ]
  },
+ "callable_keywords": [
+  "key",
+  "func",
+  "function",
+  "fn",
+  "callback",
+  "callbacks",
+  "predicate",
+  "hook",
+  "closure",
+  "default_factory",
+  "object_hook",
+  "object_pairs_hook",
+  "init_func",
+  "score_func",
+  "isjunk"
+ ],
  "calls_nothing_it_is_handed": [
   "builtins.isinstance",
   "builtins.issubclass",

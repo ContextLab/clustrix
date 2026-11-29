@@ -334,6 +334,19 @@ ROUTES: Dict[str, Tuple[str, str, str, str, str, Optional[str]]] = {
         "sorted(open(LOGFILE).read().split()) if os.path.exists(LOGFILE) else []",
         None,
     ),
+    # A listed function that calls what it is handed, handed a callable
+    # the loop picks at run time: textwrap.indent's predicate.
+    "effect_in_callable_picked_by_the_loop": (
+        "E",
+        "scan 3 (coordinator)",
+        "import os\nimport textwrap\nLOGFILE = os.path.abspath('{name}.log')\n"
+        "def write_line(line):\n    with open(LOGFILE, 'a') as h:\n"
+        "        h.write(line.strip() + '\\n')\n    return True\n"
+        "PREDICATES = [write_line]",
+        "p = PREDICATES[x % 1]\n    textwrap.indent(str(x), ' ', p)\n    return x",
+        "sorted(open(LOGFILE).read().split()) if os.path.exists(LOGFILE) else []",
+        None,
+    ),
     # The whole logging package was listed safe: a FileHandler writes.
     "effect_through_logging_handler": (
         "E",

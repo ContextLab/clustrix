@@ -669,3 +669,69 @@ def test_a_frame_s_methods_are_decided_by_name_and_class():
     assert report("DF.to_csv('f.csv')", {"DF": frame}).effects
     assert report("DF.apply(raises_the_level)", {"DF": frame}).stateful
     assert report("DF.plot()", {"DF": frame}).why_not_witnessed() is not None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "p = PREDICATES[x % 1]\ntextwrap.indent('a', ' ', p)\n",
+        "p = PREDICATES[x % 1]\ntextwrap.indent('a', ' ', predicate=p)\n",
+        "r = PREDICATES[x % 1]\nre.sub('a', r, 'abc')\n",
+        "f = PREDICATES[x % 1]\nscipy.optimize.minimize_scalar(f)\n",
+        "f = PREDICATES[x % 1]\nlist(iter(f, None))\n",
+        "c = PREDICATES[x % 1]\ncollections.OrderedDict(callback=c)\n",
+        "f = PREDICATES[x % 1]\njson.dumps(x, default=f)\n",
+    ],
+)
+def test_a_listed_function_that_may_call_a_loop_variable_refuses(body):
+    """The library function is listed safe, and it calls what it is handed
+    (``textwrap.indent``'s predicate, ``re.sub``'s replacement, anything
+    ``scipy.optimize`` is given, ``iter(f, sentinel)``, a ``callback=``):
+    a callable the loop picks at run time cannot be read, so the call is
+    unresolved. Before, only ``map``/``sorted``-like calls said which
+    arguments they call, and these passed."""
+    import collections
+    import re
+
+    import scipy.optimize
+
+    env = {
+        "PREDICATES": [bool],
+        "re": re,
+        "scipy": scipy,
+        "collections": collections,
+        "json": json,
+    }
+    calls = body_report(body, env)
+
+    assert calls.unresolved, calls
+    assert "cannot be resolved" in calls.why_not_witnessed()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "re.sub('a', 'b', str(x))\n",
+        "list(iter([x]))\n",
+        "json.dumps(x)\n",
+        "textwrap.indent(str(x), ' ')\n",
+    ],
+)
+def test_a_listed_function_handed_no_callable_passes(body):
+    import re
+
+    calls = body_report(body, {"re": re, "json": json})
+
+    assert calls == loop_calls.Calls()
+
+
+def test_an_unlisted_library_function_handed_a_loop_variable_is_unknown():
+    import email.utils
+
+    calls = body_report(
+        "f = PREDICATES[x % 1]\nemail.utils.formatdate(f)\n",
+        {"email": email, "PREDICATES": [bool]},
+    )
+
+    assert calls.unknown == ["line 3: email.utils.formatdate()"]
+    assert calls.why_not_witnessed() is not None

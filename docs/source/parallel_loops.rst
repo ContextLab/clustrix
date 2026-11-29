@@ -632,9 +632,9 @@ class through the ``__new__``, ``__init__`` and ``__post_init__`` it
 inherits, ``self.method()`` and ``super()``) or to a library function
 listed as safe or stateful in ``clustrix/library_calls.json`` -- and every
 function such a library call is handed (``map(f, xs)``,
-``sorted(xs, key=f)``, ``df.apply(f)``) is one of those too -- each piece
-runs the first item of the
-piece after it once more, after its own items. What that extra iteration
+``sorted(xs, key=f)``, ``df.apply(f)``) is one of those too, known before
+the loop runs (a function the loop picks from a list as it goes gives no
+witness) -- each piece runs the first item of the piece after it once more, after its own items. What that extra iteration
 prints, logs or warns is thrown away, and it writes to a log of its own.
 The caller compares what it wrote with what the same iteration wrote as the
 first of its own piece. If they differ, an iteration depends on what earlier

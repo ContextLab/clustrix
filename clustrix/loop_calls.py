@@ -37,14 +37,19 @@ unless it is a method whose name is in ``pure_methods`` -- names no common
 type uses for anything but computing (``strip``, ``append``, ``sum``).
 
 What a library call is handed may be called by it. ``callable_arguments``
-names, for ``map``, ``sorted``, ``functools.reduce``, ``numpy.vectorize``
-and the rest, which arguments are called (``callable_method_arguments``
-the same by method name: ``apply``, ``sort``); each must resolve and is
-classified as a call, or the call is unresolved. Any other argument of a
-library call that resolves to something callable is classified as a call
-too, except for the calls in ``calls_nothing_it_is_handed``
-(``isinstance``). What this does not see: a callable a library function
-not in ``callable_arguments`` receives through a variable of the loop.
+names, by the longest listed prefix, which arguments a listed function may
+call -- ``map``, ``sorted``'s ``key``, ``re.sub``'s replacement,
+``textwrap.indent``'s predicate, ``"*"`` (any) for ``scipy.optimize``,
+``jax`` and the rest; ``callable_method_arguments`` the same by method name
+(``apply``, ``sort``), and ``callable_keywords`` (``key``, ``callback``)
+for every library call. Each such argument must resolve before the loop
+runs and is classified as a call; a loop variable or a computed value
+there makes the call unresolved. Any other argument of a library call that
+resolves to something callable is classified as a call too, except for the
+calls in ``calls_nothing_it_is_handed`` (``isinstance``). A library
+function the table does not list is unknown and refuses, whatever it is
+handed. So the table must list every listed function that may call an
+argument: one it leaves out is the way a loop-chosen callable gets past.
 
 ``parallelize.run`` uses the report to decide whether each piece re-runs
 the next piece's first iteration (the overlap witness): only when the loop
@@ -92,6 +97,7 @@ class _Table(NamedTuple):
     pure_methods: FrozenSet[str]
     callable_arguments: Dict[str, Tuple[_Key, ...]]
     callable_method_arguments: Dict[str, Tuple[_Key, ...]]
+    callable_keywords: Tuple[str, ...]
     calls_nothing_it_is_handed: FrozenSet[str]
 
 
@@ -120,6 +126,7 @@ def _table() -> _Table:
         pure,
         {k: tuple(v) for k, v in data["callable_arguments"].items()},
         {k: tuple(v) for k, v in data["callable_method_arguments"].items()},
+        tuple(data["callable_keywords"]),
         frozenset(data["calls_nothing_it_is_handed"]),
     )
 
@@ -158,13 +165,22 @@ def is_pure_method(name: str) -> bool:
 
 
 def callable_arguments(library: str, method: Optional[str]) -> Tuple[_Key, ...]:
-    """Which arguments of ``library`` (or of a method named ``method``)
-    the call calls: positions and keyword names."""
+    """Which arguments a call of ``library`` (a method named ``method``,
+    when it is one of an object) may call: positions and keyword names, by
+    the longest listed prefix of the name; ``"*"`` for any of them. The
+    keywords in ``callable_keywords`` (``key``, ``callback``) count for
+    every library call."""
     table = _table()
-    found = table.callable_arguments.get(library)
-    if found is None and method is not None:
-        found = table.callable_method_arguments.get(method)
-    return found or ()
+    found: Tuple[_Key, ...] = ()
+    parts = library.split(".") if library else []
+    for end in range(len(parts), 0, -1):
+        listed = table.callable_arguments.get(".".join(parts[:end]))
+        if listed is not None:
+            found = listed
+            break
+    if method is not None:
+        found += table.callable_method_arguments.get(method, ())
+    return found + table.callable_keywords
 
 
 def calls_nothing_it_is_handed(library: str) -> bool:
@@ -830,14 +846,25 @@ class _Reader:
             elif not is_pure_method(named[0][1]):
                 self.unresolved(f"{where}{named[0][1]}()")
             return
+        if library and calls_nothing_it_is_handed(library):
+            return
         called = callable_arguments(library, method)
+        if (
+            library == "builtins.iter"
+            and sum(isinstance(key, int) for key in given) == 2
+        ):
+            # iter(f, sentinel) calls f until it returns the sentinel.
+            called += (0,)
+        if "*" in called:
+            # It may call any of them: each must be told before the loop.
+            for _key, path in site.arguments:
+                self.argument(site.line, path, scope, depth, required=True)
+            return
         for key in called:
             if key in given:
                 self.argument(site.line, given[key], scope, depth, required=True)
             elif unpacked:
                 self.unresolved(f"{where}{library or method}() (arguments unpacked)")
-        if library and calls_nothing_it_is_handed(library):
-            return
         for key, path in site.arguments:
             if key not in called:
                 self.argument(site.line, path, scope, depth, required=False)
