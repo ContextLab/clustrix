@@ -48,7 +48,7 @@ from .config import (
     ClusterConfig,
     SUPPORTED_CLUSTER_TYPES,
     config_document,
-    classify,
+    read_settings,
     configure,
     default_cores_were_given,
     display_url,
@@ -1455,11 +1455,7 @@ class ModernClustrixWidget:
             # ceiling let a 1.7MB YAML cost eight seconds of startup.
             if not path.is_file() or path.stat().st_size > 256_000:
                 return False
-            with open(path, encoding="utf-8") as handle:
-                if path.suffix.lower() == ".json":
-                    data = json.load(handle)
-                else:
-                    data = yaml.safe_load(handle)
+            data = read_settings(path, found=True).document
         except (OSError, UnicodeDecodeError) as exc:
             # Not the same answer as the one below, and the difference is the
             # whole point. This file was never read, so "it is not a profile
@@ -1548,10 +1544,7 @@ class ModernClustrixWidget:
                 # therefore where it was found, exactly as
                 # ``ProfileManager._restore`` records it -- calling it the
                 # user's explicit choice would hand it the cluster password.
-                offered = classify(filename, found=True)
-                self.profile_manager.load_from_file(
-                    str(offered.path or filename), source=offered.source
-                )
+                self.profile_manager.load_from_file(filename, found=True)
             except (ValueError, OSError, yaml.YAMLError, json.JSONDecodeError) as e:
                 print(f"Could not import: {e}")
                 self.set_status("error", "import failed")

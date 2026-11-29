@@ -16,15 +16,9 @@ from .config import (  # noqa: F401
     classify,
     default_config_dir,
     get_config_dir,
+    read_settings,
     write_text_securely,
 )
-
-# ``dotenv_values`` rather than ``load_dotenv``: the latter copies the whole
-# file into ``os.environ``, which is the process-wide export this module
-# deliberately does not do. python-dotenv is a hard dependency, so there is
-# one parser for the credential file and :func:`format_env_assignment` is
-# written against it.
-from dotenv import dotenv_values
 
 logger = logging.getLogger(__name__)
 
@@ -111,9 +105,9 @@ def parse_env_file(path: Path) -> Dict[str, str]:
     password containing ``${HOME}`` came back as the home directory, and a
     credential file is a list of secrets, not a shell script.
     """
-    return {
-        k: v for k, v in dotenv_values(path, interpolate=False).items() if v is not None
-    }
+    if not Path(path).is_file():
+        return {}
+    return read_settings(path, found=True, dotenv=True).document
 
 
 def format_env_assignment(key: str, value: str) -> str:

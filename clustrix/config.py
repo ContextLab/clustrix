@@ -15,8 +15,10 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+import io
 import warnings
 import yaml
+from dotenv import dotenv_values
 import os
 import shlex
 from pathlib import Path
@@ -493,14 +495,11 @@ class ClusterConfig:
         to ``__post_init__``'s default, because the default is ``runtime``
         and this content came off a disk.
         """
-        origin = classify(config_path, found=False)
-        if origin.path is None or not origin.path.exists():
-            raise FileNotFoundError(f"Configuration file not found: {config_path}")
-
-        config_data = parse_config_file(origin.path)
-
+        settings = read_settings(config_path, found=False)
         return cls.from_file_content(
-            config_data, origin.source, origin=str(origin.path)
+            settings.document,
+            settings.origin.source,
+            origin=str(settings.origin.path),
         )
 
     @classmethod
@@ -2862,7 +2861,7 @@ def load_config(
     it). Without ``sha256`` it is read as ``CONFIG_SOURCE_URL``, an
     *untrusted* source: the settings only a trusted source may set are
     removed with a warning, and no credential is offered to the host it
-    names. With ``sha256``, see ``config_document_from_url``: content
+    names. With ``sha256``, see :func:`read_settings`: content
     whose digest the calling code pinned counts as chosen by that code. See
     :ref:`configuration from a URL <config-from-a-url>`.
 
@@ -2903,46 +2902,14 @@ def load_config(
     if is_config_url(config_path):
         # Fetched before the lock is taken: the network is slow, and the
         # lock serialises every reader of the live configuration.
-        document, source = config_document_from_url(
-            config_path, sha256=sha256, ssl_context=ssl_context
+        settings = read_settings(
+            config_path, found=False, sha256=sha256, ssl_context=ssl_context
         )
         with _DEFAULT_CONFIG_LOCK:
-            _adopt_config_document(document, source, display_url(config_path))
+            _load_config_locked(settings)
         return
-    if sha256 is not None:
-        check_sha256(Path(config_path).expanduser().read_bytes(), sha256, config_path)
     with _DEFAULT_CONFIG_LOCK:
-        _load_config_locked(config_path)
-
-
-def config_document_from_url(
-    url: str,
-    *,
-    sha256: Optional[str] = None,
-    ssl_context: Optional[ssl.SSLContext] = None,
-) -> Tuple[Any, str]:
-    """The document at ``url`` and the source a configuration built from it has.
-
-    **Trust follows who chose the content.** Without ``sha256`` nobody did:
-    the server's owner can change the bytes between one run and the next,
-    unseen, so the source is ``CONFIG_SOURCE_URL`` and untrusted. With
-    ``sha256``, the digest is in the caller's own code and fixes the content
-    exactly, as if its text had been pasted into the call; the bytes are
-    checked against it (a mismatch raises, naming both digests) and the
-    source is ``CONFIG_SOURCE_RUNTIME``, the same as ``configure(...)``. There
-    is no other way to lift the untrusted mark from a URL.
-
-    Either way a ``config_sources`` record in the document is dropped: a
-    document does not get to say where it came from.
-    """
-    document = read_config_url(url, sha256=sha256, ssl_context=ssl_context)
-    if isinstance(document, dict):
-        document = {
-            k: v
-            for k, v in document.items()
-            if k not in (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
-        }
-    return document, (CONFIG_SOURCE_RUNTIME if sha256 else CONFIG_SOURCE_URL)
+        _load_config_locked(read_settings(config_path, found=False, sha256=sha256))
 
 
 def check_sha256(content: bytes, sha256: str, where: str) -> None:
@@ -3253,58 +3220,25 @@ def read_config_url(
     have that digest (:func:`check_sha256`). A path ending in ``.json`` is
     parsed as JSON, anything else as YAML without anchors or aliases.
 
-    This only fetches and parses. What the document may set is decided by
-    the source a configuration is built under; see
-    ``config_document_from_url``.
+    The document :func:`read_settings` returns for ``url``, which this is
+    a name for.
     """
-    body = fetch_config_url(url, ssl_context=ssl_context)
-    if sha256 is not None:
-        check_sha256(body, sha256, url)
-    shown = display_url(url)
-    try:
-        text = body.decode("utf-8")
-        if urllib.parse.urlsplit(url).path.lower().endswith(".json"):
-            return json.loads(text)
-        return yaml.load(text, Loader=_NoAliasesLoader)
-    except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{shown} is not a YAML or JSON document: {e}") from None
+    return read_settings(
+        url, found=False, sha256=sha256, ssl_context=ssl_context
+    ).document
 
 
-def _load_config_locked(
-    config_path: str, file_source: str = CONFIG_SOURCE_EXPLICIT_FILE
-) -> str:
+def _load_config_locked(settings: "Settings") -> str:
     """Body of :func:`load_config`; callers must hold ``_DEFAULT_CONFIG_LOCK``.
 
-    The search of the standard locations comes through here too, naming the
-    source its candidate's location carries -- one locked body for both
-    doors, which is what makes an explicit load queue behind an in-flight
-    search instead of racing it.
+    Makes what :func:`read_settings` read the live configuration and returns
+    its source. The search of the standard locations comes through here too
+    -- one locked body for both doors, which is what makes an explicit load
+    queue behind an in-flight search instead of racing it.
     """
-    return _load_config_file(config_path, file_source)
-
-
-def parse_config_file(path: Path) -> Any:
-    """The parsed content of a YAML (``.yml``/``.yaml``) or JSON file.
-
-    A file at a standard location an untrusted source occupies --
-    ``./clustrix.yml``, or ``config.yml`` under a redirected
-    ``$CLUSTRIX_CONFIG_DIR`` -- taints its host however it is read: naming
-    that path to ``load_config`` or ``load_from_file`` does not make the
-    bytes the user's, and the automatic search would have read the same
-    ones. Recorded here, the one place every file read goes through.
-    """
-    with open(path, "r") as f:
-        if path.suffix.lower() in [".yml", ".yaml"]:
-            content = yaml.safe_load(f)
-        else:
-            content = json.load(f)
-    origin = classify(path, found=False)
-    source = None if origin.trusted else origin.source
-    if source and isinstance(content, dict):
-        record_discovered_hostname(content.get("cluster_host"), source)
-    if isinstance(content, dict):
-        _warn_if_secrets_are_readable_by_others(path, content)
-    return content
+    return _adopt_config_document(
+        settings.document, settings.origin.source, settings.origin.location
+    )
 
 
 def _warn_if_secrets_are_readable_by_others(path: Path, content: dict) -> None:
@@ -3330,30 +3264,6 @@ def _warn_if_secrets_are_readable_by_others(path: Path, content: dict) -> None:
             f"so other users on this machine can read it. Run: chmod 600 "
             f"{shlex.quote(str(path))}"
         )
-
-
-def _load_config_file(config_path: str, file_source: str) -> str:
-    """Read ``config_path`` into the live config and return its source.
-
-    One reader for both doors, because they must agree about the provenance
-    record: :func:`load_config`, where the caller named the path, and
-    :func:`_load_default_config`, where clustrix found the file by searching
-    the standard locations. ``file_source`` is what the *location* says; the
-    return value is what the file gets after its own record has been allowed
-    to downgrade it. Callers must hold ``_DEFAULT_CONFIG_LOCK``.
-
-    Unknown settings, a removed backend name and a removed setting that
-    was set to something are refused by
-    :meth:`ClusterConfig.from_file_content` (and by ``__post_init__`` under
-    it), naming this file either way.
-    """
-    searched = file_source != CONFIG_SOURCE_EXPLICIT_FILE
-    origin = classify(config_path, found=searched, search=searched)
-    if origin.path is None or not origin.path.exists():
-        raise FileNotFoundError(f"Configuration file not found: {config_path}")
-    return _adopt_config_document(
-        parse_config_file(origin.path), origin.source, str(config_path)
-    )
 
 
 def stricter_source(first: str, second: str) -> str:
@@ -3538,10 +3448,113 @@ def classify(
     )
 
 
+@dataclass(frozen=True)
+class Settings:
+    """What :func:`read_settings` read: where it came from, and the parsed
+    document (a mapping for any file clustrix can use)."""
+
+    origin: Origin
+    document: Any
+
+
+def _parse_settings(
+    body: bytes, name: str, *, from_url: bool, dotenv: bool, shown: str
+) -> Any:
+    """``body`` parsed: with ``dotenv`` (a ``.env``) as ``KEY=value``
+    lines, ``.json`` as JSON, anything else as YAML (a URL's without anchors
+    or aliases). Called only by :func:`read_settings`."""
+    if from_url:
+        try:
+            text = body.decode("utf-8")
+            if name.lower().endswith(".json"):
+                return json.loads(text)
+            # _NoAliasesLoader is a SafeLoader that also refuses aliases.
+            return yaml.load(text, Loader=_NoAliasesLoader)
+        except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
+            raise ValueError(f"{shown} is not a YAML or JSON document: {e}") from None
+    text = body.decode("utf-8")
+    if dotenv:
+        # ``dotenv_values`` rather than ``load_dotenv``: the latter copies
+        # the whole file into ``os.environ``, a process-wide export clustrix
+        # does not do. One parser for the credential file;
+        # ``credential_manager.format_env_assignment`` is written against it.
+        return {
+            key: value
+            for key, value in dotenv_values(
+                stream=io.StringIO(text), interpolate=False
+            ).items()
+            if value is not None
+        }
+    if name.lower().endswith(".json"):
+        return json.loads(text)
+    return yaml.safe_load(text)
+
+
+def read_settings(
+    location: Any,
+    *,
+    found: bool,
+    sha256: Optional[str] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+    search: bool = False,
+    dotenv: bool = False,
+) -> Settings:
+    """The only function that opens configuration bytes.
+
+    A configuration file, a profile bundle or store, a URL or a ``.env``:
+    every reader hands the *location* here, never a source. The source is
+    :func:`classify`'s, decided once; the bytes are read once, from
+    ``Origin.path``, checked against ``sha256`` when given, and parsed by
+    name.
+
+    **Trust follows who chose the content.** A URL without ``sha256`` is
+    ``url``, untrusted: the server's owner can change the bytes between
+    one run and the next. With ``sha256`` the digest is in the caller's own
+    code and fixes the content exactly, so it is ``runtime``. A document
+    does not get to say where it came from: a URL's ``config_sources``
+    record is dropped.
+    """
+    origin = classify(location, found=found, sha256=sha256, search=search)
+    from_url = is_config_url(location)
+    if from_url:
+        body = fetch_config_url(location, ssl_context=ssl_context)
+        name = urllib.parse.urlsplit(location).path
+    else:
+        if origin.path is None or not origin.path.exists():
+            raise FileNotFoundError(f"Configuration file not found: {location}")
+        # Opened, not ``read_bytes``: a FIFO named like a configuration file
+        # is read as its writer supplies it.
+        with open(origin.path, "rb") as handle:
+            body = handle.read()
+        name = origin.path.name
+    if sha256 is not None:
+        check_sha256(body, sha256, str(location))
+    document = _parse_settings(
+        body, name, from_url=from_url, dotenv=dotenv, shown=origin.location
+    )
+    if isinstance(document, dict) and not dotenv:
+        if from_url:
+            document = {
+                key: value
+                for key, value in document.items()
+                if key not in (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
+            }
+        if not origin.trusted:
+            # However it is read: naming the file does not make the bytes
+            # the user's when the search would have read the same ones.
+            record_discovered_hostname(document.get("cluster_host"), origin.source)
+        if not from_url:
+            # Named as the caller spelled it; the mode is the target's.
+            _warn_if_secrets_are_readable_by_others(
+                Path(location).expanduser(), document
+            )
+    return Settings(origin, document)
+
+
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:
     """Make parsed ``config_data`` the live config and return its source.
 
-    The part of :func:`_load_config_file` after the bytes are parsed, shared
+    The part of :func:`_load_config_locked` after the bytes are parsed, shared
     with a URL load so that both apply the same provenance rules. Callers
     must hold ``_DEFAULT_CONFIG_LOCK``.
     """
@@ -3904,7 +3917,7 @@ def _default_config_candidates() -> List[Tuple[Path, str]]:
     """The paths searched for a user configuration file, in priority order.
 
     Each candidate carries the source its *location* establishes; a record
-    inside the file may still lower it -- see ``_load_config_file``. A
+    inside the file may still lower it -- see ``_adopt_config_document``. A
     ``~/.clustrix`` the process cannot read and a deleted working directory
     are reported rather than silently skipped: silently searching three of
     six locations is how a config file that is definitely there appears not
@@ -4011,9 +4024,15 @@ def _read_config_bundle(path: Path) -> Optional[Tuple[int, List[str]]]:
     except OSError:
         return None
     try:
-        parsed = parse_config_file(path)
+        parsed = read_settings(path, found=True).document
     except Exception:
         return None
+    return _bundle_shape(parsed)
+
+
+def _bundle_shape(parsed: Any) -> Optional[Tuple[int, List[str]]]:
+    """The profile count and names if ``parsed`` has a profile bundle's
+    shape (see :func:`_read_config_bundle`), else ``None``."""
     if not isinstance(parsed, dict) or not parsed:
         return None
     field_names = {field.name for field in fields(ClusterConfig)}
@@ -4071,7 +4090,28 @@ def _load_default_config() -> None:
         if not found:
             continue
         source = classify(path, found=True, search=True).source
-        bundle = _read_config_bundle(path)
+        bundle = None
+        try:
+            # Declared around the whole read as well as inside it:
+            # ``from_file_content`` declares the source for the object it
+            # builds, and that inner declaration rightly wins for that
+            # object; this outer one is what puts the read into
+            # ``_UNTRUSTED_LOADS_IN_FLIGHT`` for its whole duration, without
+            # which the thread guard gave the working-directory and
+            # redirected searches -- the two reads it exists for -- no cover
+            # at all. Read once: the shape test and the load see one parse.
+            with config_built_from_file(source):
+                settings = read_settings(path, found=True, search=True)
+                bundle = _bundle_shape(settings.document)
+                if bundle is None:
+                    effective = _load_config_locked(settings)
+        except Exception as exc:
+            raise ConfigFileError(
+                f"The clustrix configuration file {path} was found but could "
+                f"not be loaded: {exc}. Its settings are NOT in effect. Fix "
+                f"the file, move it aside, or load a different one with "
+                f"clustrix.config.load_config(path)."
+            ) from exc
         if bundle is not None:
             count, names = bundle
             logger.warning(
@@ -4085,24 +4125,6 @@ def _load_default_config() -> None:
                 ", ".join(names),
             )
             continue
-        try:
-            # Declared around the whole read as well as inside it:
-            # ``_load_config_file`` declares the source it computes for the
-            # object it builds, and that inner declaration rightly wins for
-            # that object; this outer one is what puts the read into
-            # ``_UNTRUSTED_LOADS_IN_FLIGHT`` for its whole duration, without
-            # which the thread guard gave the working-directory and
-            # redirected searches -- the two reads it exists for -- no cover
-            # at all.
-            with config_built_from_file(source):
-                effective = _load_config_locked(str(path), source)
-        except Exception as exc:
-            raise ConfigFileError(
-                f"The clustrix configuration file {path} was found but could "
-                f"not be loaded: {exc}. Its settings are NOT in effect. Fix "
-                f"the file, move it aside, or load a different one with "
-                f"clustrix.config.load_config(path)."
-            ) from exc
         logger.info("Loaded clustrix configuration from %s (%s)", path, effective)
         _report_files_not_read(path, candidates[index + 1 :])
         if effective != source:

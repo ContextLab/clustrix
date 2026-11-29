@@ -1,7 +1,6 @@
 """Profile management system for cluster configurations."""
 
 import contextlib
-import json
 import logging
 import os
 import stat
@@ -9,7 +8,6 @@ import ssl
 import time
 import urllib.parse
 import warnings
-import yaml
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Any, Tuple
 
@@ -38,10 +36,8 @@ from .config import (
     config_document,
     get_config_dir,
     get_config_source,
-    check_sha256,
-    config_document_from_url,
+    read_settings,
     display_url,
-    is_config_url,
     normalize_hostname,
     set_config_source,
     strip_secret_fields,
@@ -395,11 +391,7 @@ def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
     if not path.exists():
         raise FileNotFoundError(f"No profile store at {path}")
 
-    with open(path, encoding="utf-8") as handle:
-        if path.suffix.lower() == ".json":
-            data = json.load(handle)
-        else:
-            data = yaml.safe_load(handle)
+    data = read_settings(path, found=True).document
 
     profiles = data.get("profiles") if isinstance(data, dict) else None
     if not isinstance(profiles, dict):
@@ -557,9 +549,7 @@ class ProfileManager:
         problems: Dict[str, str] = {}
         try:
             loaded, raw_profiles, active = self._read_bundle(
-                str(self.store_path),
-                classify(self.store_path, found=True).source,
-                problems,
+                str(self.store_path), found=True, problems=problems
             )
             self._adopt(loaded, active)
             self._mark_synced(raw_profiles)
@@ -602,7 +592,7 @@ class ProfileManager:
             != CONFIG_SOURCE_USER_CONFIG_DIR
         ):
             return
-        data = self._read_document(str(self.store_path))
+        data = self._read_document(str(self.store_path), found=True)
         recorded = data.get(PROFILE_SOURCES_KEY)
         if not isinstance(recorded, dict):
             recorded = {}
@@ -635,7 +625,7 @@ class ProfileManager:
             )
         try:
             with self._store_lock():
-                data = self._read_document(str(self.store_path))
+                data = self._read_document(str(self.store_path), found=True)
                 recorded = data.get(PROFILE_SOURCES_KEY)
                 if not isinstance(recorded, dict):
                     recorded = {}
@@ -752,9 +742,7 @@ class ProfileManager:
         problems: Dict[str, str] = {}
         try:
             on_disk, raw_profiles, _ = self._read_bundle(
-                str(self.store_path),
-                classify(self.store_path, found=True).source,
-                problems,
+                str(self.store_path), found=True, problems=problems
             )
         except Exception as e:  # noqa: BLE001
             # Whatever is there now, this manager cannot read it -- so it is
@@ -1040,8 +1028,8 @@ class ProfileManager:
     def load_from_file(
         self,
         filepath: str,
-        source: Optional[str] = None,
         *,
+        found: bool = False,
         problems: Optional[Dict[str, str]] = None,
     ) -> None:
         """Replace the current profiles with those in `filepath`.
@@ -1051,12 +1039,10 @@ class ProfileManager:
         the manager holding a partial set with the built-in templates gone and
         active_profile naming something that no longer existed.
 
-        ``source`` is where the file came from, for the credential layer's
-        benefit: by default what ``clustrix.config.classify``
-        says, the classifier every path-taking API uses -- ``explicit-file``
-        for a path a caller named, unless it is a standard location an
-        untrusted source occupies. ``_restore`` passes the provenance of the
-        directory it found the store in, since nobody named that one.
+        Where the file came from is ``clustrix.config.classify``'s answer,
+        through ``read_settings``: ``found`` is False for a path a caller
+        named and True for a file clustrix found itself -- the store
+        ``_restore`` reads, or one the widget's Load offers.
 
         ``problems``, when given, turns a profile that cannot be built from
         a failure of the whole load into an entry in that mapping (name to
@@ -1064,12 +1050,7 @@ class ProfileManager:
         profile written by a newer clustrix does not hide the others; a
         caller who does not pass it keeps the all-or-nothing behaviour.
         """
-        named = classify(filepath, found=False)
-        if source is None:
-            source = named.source
-        loaded, _, active = self._read_bundle(
-            str(named.path or filepath), source, problems
-        )
+        loaded, _, active = self._read_bundle(filepath, found=found, problems=problems)
         self._adopt(loaded, active)
 
     def _adopt(self, loaded: Dict[str, ClusterConfig], active: Any) -> None:
@@ -1082,18 +1063,16 @@ class ProfileManager:
         )
 
     @staticmethod
-    def _read_document(filepath: str) -> Dict[str, Any]:
+    def _read_document(filepath: str, *, found: bool) -> Dict[str, Any]:
         """The parsed bundle at ``filepath``: a mapping, or an error."""
-        filepath_obj = Path(filepath)
-        if not filepath_obj.exists():
-            raise FileNotFoundError(f"Configuration file not found: {filepath}")
+        return ProfileManager._bundle_document(
+            read_settings(filepath, found=found).document, filepath
+        )
 
-        with open(filepath_obj, encoding="utf-8") as f:
-            if filepath_obj.suffix.lower() == ".json":
-                data = json.load(f)
-            else:
-                data = yaml.safe_load(f)
-
+    @staticmethod
+    def _bundle_document(data: Any, filepath: str) -> Dict[str, Any]:
+        """``data`` checked to be a bundle: a mapping with a ``profiles``
+        mapping, or an error naming ``filepath``."""
         if not isinstance(data, dict):
             raise ValueError(f"{filepath} does not contain a profile bundle")
         profiles_section = data.get("profiles") or {}
@@ -1104,21 +1083,25 @@ class ProfileManager:
 
     def _raw_profiles(self, filepath: Path) -> Dict[str, Any]:
         """The ``profiles`` mapping of the store, exactly as it is on disk."""
-        return dict(self._read_document(str(filepath))["profiles"])
+        return dict(self._read_document(str(filepath), found=True)["profiles"])
 
     def _read_bundle(
         self,
         filepath: str,
-        source: str,
+        *,
+        found: bool,
         problems: Optional[Dict[str, str]] = None,
     ) -> Tuple[Dict[str, ClusterConfig], Dict[str, Any], Any]:
         """Build every profile in ``filepath`` without touching this manager.
 
         Returns the profiles, the raw ``profiles`` mapping they were built
         from, and the bundle's ``active_profile``. See :meth:`load_from_file`
-        for ``source`` and ``problems``.
+        for ``found`` and ``problems``.
         """
-        data = self._read_document(filepath)
+        settings = read_settings(filepath, found=found)
+        source = settings.origin.source
+        filepath = str(settings.origin.path or filepath)
+        data = self._bundle_document(settings.document, filepath)
 
         recorded_sources = data.get(PROFILE_SOURCES_KEY)
         if not isinstance(recorded_sources, dict):
@@ -1253,9 +1236,9 @@ class ProfileManager:
     ) -> str:
         """Import a single profile from a file or an ``https://`` URL.
 
-        A URL is fetched and given its source by
-        ``clustrix.config.config_document_from_url`` (``sha256`` and
-        ``ssl_context`` are passed to it). Without ``sha256`` the profile is
+        A URL or a file is read and given its source by
+        ``clustrix.config.read_settings`` (``sha256`` and ``ssl_context``
+        are passed to it). Without ``sha256`` the profile is
         ``CONFIG_SOURCE_URL``, untrusted: the settings only a trusted source
         may set are removed with a warning, and the store records the source
         so that it stays untrusted after a restart. With it, the bytes must
@@ -1270,34 +1253,7 @@ class ProfileManager:
         overwrites a setting somebody made. Otherwise a free name is made by
         adding `` (1)``, `` (2)``...
         """
-        config_dict: Any
-        if is_config_url(filepath):
-            config_dict, source = config_document_from_url(
-                filepath, sha256=sha256, ssl_context=ssl_context
-            )
-            stem = Path(urllib.parse.urlsplit(filepath).path).stem
-            origin = display_url(filepath)
-        else:
-            # Classified once; the one Path it resolved is checked, read
-            # and hashed.
-            named = classify(filepath, found=False)
-            if named.path is None or not named.path.exists():
-                raise FileNotFoundError(f"Configuration file '{filepath}' not found")
-            filepath_obj = named.path
-            if sha256 is not None:
-                check_sha256(filepath_obj.read_bytes(), sha256, filepath)
-            with open(filepath_obj, "r", encoding="utf-8") as f:
-                if filepath_obj.suffix.lower() == ".json":
-                    config_dict = json.load(f)
-                else:  # Assume YAML
-                    config_dict = yaml.safe_load(f)
-            # Never a constant here, or ``import_profile("clustrix.yml")``
-            # is trusted.
-            source = named.source
-            stem = filepath_obj.stem
-            origin = filepath
-
-        # Where the existing profiles came from, read *before* the import:
+        # Where the existing profiles came from, read *before* the import is read:
         # it records the hostname it names as the import's, and from then on
         # get_config_source() of an existing profile naming the same host
         # answers with the import's source -- which would make a trusted
@@ -1305,13 +1261,28 @@ class ProfileManager:
         sources_before = {
             name: get_config_source(profile) for name, profile in self.profiles.items()
         }
+        # Never a constant here, or ``import_profile("clustrix.yml")`` is
+        # trusted: the source is the classifier's, through the one reader.
+        settings = read_settings(
+            filepath, found=False, sha256=sha256, ssl_context=ssl_context
+        )
+        config_dict: Any = settings.document
+        source = settings.origin.source
+        read_from = settings.origin.path
+        if read_from is None:
+            stem = Path(urllib.parse.urlsplit(filepath).path).stem
+            origin = display_url(filepath)
+        else:
+            stem = read_from.stem
+            origin = filepath
+
         # A record the file carries may lower the source: from_file_content
         # handles CONFIG_SOURCES_KEY itself.
         config = ClusterConfig.from_file_content(
             config_dict,
             source,
             origin=origin,
-            directory=None if is_config_url(filepath) else filepath_obj.parent,
+            directory=None if read_from is None else read_from.parent,
         )
         # The source stamped on the object, not the hostname-adjusted answer.
         incoming = getattr(config, "_clustrix_config_source", None)

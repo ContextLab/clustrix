@@ -113,6 +113,13 @@ Backends and configuration:
   written only where the drop ran. A profile store in `~/.clustrix` written
   before provenance records is kept, with one logged warning naming the
   restricted settings it holds.
+  One function, `config.read_settings(location, *, found, sha256=None)`,
+  now opens every configuration file, profile bundle or store, URL and
+  `.env`; callers pass a location, never a source, and
+  `ProfileManager.load_from_file` takes `found=` instead of `source=`.
+  `parse_config_file` and `config_document_from_url` are gone. An AST
+  inventory (`tests/unit/test_one_reader_opens_configuration.py`) fails
+  on any new reader of bytes in `clustrix/` until it says what it reads.
 - **`ClusterConfig.venv_info` is removed.** Nothing read it. A saved file
   holding it at `null` still loads; any other value raises `ValueError`, and
   `ClusterConfig(venv_info=...)` raises `TypeError`.

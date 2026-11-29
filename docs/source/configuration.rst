@@ -269,7 +269,9 @@ another is tracked in
    them (below), and refuses the credential; the automatic search names the
    file and the line to delete if the settings are in fact yours. Every one
    of those calls classifies the path with one function
-   (``config.classify``), so ``import_profile("clustrix.yml")`` is the
+   (``config.classify``), and one function reads every such file, URL
+   and ``.env`` (``config.read_settings``), so
+   ``import_profile("clustrix.yml")`` is the
    working-directory file exactly as the search reads it. The path is
    expanded (``~``) and resolved once, and that one path is checked, read,
    hashed and classified. A named file anywhere inside an unlisted

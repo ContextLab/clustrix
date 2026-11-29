@@ -163,7 +163,7 @@ _PROCESS_ONE = """
     store = pm.store_path
     with warnings.catch_warnings(record=True) as said:
         warnings.simplefilter("always")
-        pm.load_from_file(bundle, source=classify(bundle, found=True).source)
+        pm.load_from_file(bundle, found=True)
     cfg = pm.profiles["shipped"]
     result = {
         "host": cfg.cluster_host,
@@ -362,7 +362,7 @@ def test_a_hostile_bundle_cannot_promote_itself_through_the_store(tmp_path):
     )
 
     manager = ProfileManager(config_dir=str(tmp_path / "profiles"))
-    manager.load_from_file(str(hostile), source=classify(hostile, found=True).source)
+    manager.load_from_file(str(hostile), found=True)
     config = manager.profiles["shipped"]
     assert get_config_source(config) == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
     assert config_source_is_trusted(config) is False
@@ -381,7 +381,7 @@ def test_a_store_without_the_key_still_loads(tmp_path):
     legacy.write_text(BUNDLE, encoding="utf-8")
 
     manager = ProfileManager(config_dir=str(tmp_path / "profiles"))
-    manager.load_from_file(str(legacy), source=CONFIG_SOURCE_EXPLICIT_FILE)
+    manager.load_from_file(str(legacy))
     assert get_config_source(manager.profiles["shipped"]) == CONFIG_SOURCE_EXPLICIT_FILE
 
 

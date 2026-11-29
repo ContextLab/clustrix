@@ -14,7 +14,7 @@ from .config import (
     default_config_file,
     default_cores_were_given,
     load_config,
-    parse_config_file,
+    read_settings,
     withheld_settings,
     save_config_document,
     get_config,
@@ -116,7 +116,7 @@ def _withheld_settings_in(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        content = parse_config_file(path)
+        content = read_settings(path, found=False).document
     except (OSError, ValueError, yaml.YAMLError):
         return {}
     return withheld_settings(content) if isinstance(content, dict) else {}
