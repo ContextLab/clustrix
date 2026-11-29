@@ -21,6 +21,7 @@ from clustrix.config import ClusterConfig
 from clustrix.executor_connections import ConnectionManager
 from clustrix.executor_schedulers import SchedulerManager
 from clustrix.utils import JOB_RESULT_KEY_NAME
+from clustrix.work_root import WorkRootRefused
 
 from tests.ssh_server import LocalSSHServer
 
@@ -156,3 +157,79 @@ def test_every_later_step_uses_the_resolved_path(scheduler, tmp_path):
     job_dir, _ = scheduler._prepare_job_dir(str(work))
 
     assert job_dir.startswith(str(real_root.resolve()) + "/"), job_dir
+
+
+def test_a_0775_subtree_under_a_home_only_its_owner_can_search_is_accepted(
+    scheduler, tmp_path
+):
+    """tensor's layout: ``~`` is 0700 and umask 0002 left ``~/.clustrix``
+    0775. No one else can reach it, so its group write is no risk. Each
+    level clustrix makes is 0700, and the existing 0775 one is not touched."""
+    home = tmp_path / "served" / "home"
+    home.mkdir()
+    home.chmod(0o700)
+    dot = home / ".clustrix"
+    dot.mkdir()
+    dot.chmod(0o775)
+    work = dot / "made" / "usecases"
+
+    job_dir, _ = scheduler._prepare_job_dir(str(work))
+
+    assert os.path.isdir(job_dir)
+    assert _mode(dot) == 0o775, "an existing directory was changed"
+    assert _mode(dot / "made") == 0o700, "a level clustrix made is not 0700"
+    assert _mode(work) == 0o700
+
+
+def _group_with_another_member():
+    """A group of this account's that lists some other account as a member."""
+    import grp
+    import pwd
+
+    me = pwd.getpwuid(os.getuid()).pw_name
+    for gid in os.getgroups():
+        try:
+            members = grp.getgrgid(gid).gr_mem
+        except KeyError:
+            continue
+        if any(member != me for member in members):
+            return gid
+    pytest.skip("this account is in no group that lists another member")
+
+
+def test_a_0775_work_directory_whose_group_has_another_member_is_refused(
+    scheduler, tmp_path
+):
+    """The reason comes first, and names the directory, the mode and the group."""
+    gid = _group_with_another_member()
+    home = tmp_path / "served" / "home"
+    home.mkdir()
+    home.chmod(0o755)
+    work = home / "work"
+    work.mkdir()
+    os.chown(work, -1, gid)
+    work.chmod(0o775)
+
+    with pytest.raises(WorkRootRefused) as refused:
+        scheduler._prepare_job_dir(str(work))
+
+    message = str(refused.value)
+    print(message)
+    assert message.startswith(
+        f"clustrix: the work directory {work.resolve()} can be written to by "
+        f"other users (mode drwxrwxr-x: group {gid})."
+    )
+    assert "_cx_" not in message, "the remote script is quoted in the reason"
+    assert _mode(work) == 0o775 and not _job_dirs(work)
+
+
+def test_a_failing_remote_command_leads_with_what_it_printed(scheduler):
+    with pytest.raises(RuntimeError) as failed:
+        scheduler.connection_manager.execute_remote_command(
+            "echo first >&2; echo 'the real reason' >&2; exit 3", check=True
+        )
+    message = str(failed.value)
+    print(message)
+    assert message.startswith(
+        "Remote command failed (exit 3): first\nthe real reason\nThe command: "
+    )

@@ -1,0 +1,320 @@
+"""The work-root decision, on what real hosts printed (S4).
+
+``clustrix.work_root.judge`` is a pure function of the facts
+``facts_script`` gathers. The ``ls``, ``getfacl``, ``nfs4_getfacl`` and
+``getent`` text below was captured read-only on Dartmouth Discovery (DartFS,
+an Isilon NFSv4 export) and on the tensor GPU hosts (XFS) for account
+f002d6b; both were refused by the earlier check, falsely. It is real data,
+framed the way ``facts_script`` frames it (``<nonce> <fact> <value>``), not a
+stand-in for anything.
+
+Where a fact was not captured it is said so beside it: the work directory
+itself (made by clustrix, so 0700), ``/`` and Discovery's ``id -G``.
+"""
+
+import pytest
+
+from clustrix.work_root import WorkRootRefused, judge, parse_facts
+
+NONCE = "0123456789abcdef"
+
+# --- Discovery, captured -----------------------------------------------------
+DISCOVERY_HOME_LS = "drwxrwx--x+ 29 404157 480987 /dartfs-hpc/rc/home/b/f002d6b"
+DISCOVERY_HOME_GETFACL = "user::rwx\ngroup::rwx\nother::--x"
+DISCOVERY_HOME_NFS4 = """\
+A::OWNER@:rwaDdxtTnNcCoy
+A::GROUP@:rxtncy
+A::EVERYONE@:xtncy
+A:g:rc-DartFSadmin@KIEWIT.DARTMOUTH.EDU:rwaDdxtTnNcCoy
+A:g:rc-webserver@KIEWIT.DARTMOUTH.EDU:xcy"""
+DISCOVERY_B_LS = "drwxrwx---+ 0 555758 /dartfs-hpc/rc/home/b"
+DISCOVERY_MKHOME_NFS4 = """\
+A:fd:GROUP@:rwaDdxtTnNcCoy
+A:dg:Authenticated Users@KIEWIT.DARTMOUTH.EDU:rxtncy"""
+DISCOVERY_RC_NFS4 = """\
+A:g:Domain Users@KIEWIT.DARTMOUTH.EDU:rxtncy
+A:fdg:rc-DartFSadmin@KIEWIT.DARTMOUTH.EDU:rwaDdxtTnNcCoy
+A:dg:Authenticated Users@KIEWIT.DARTMOUTH.EDU:rxtncy"""
+DISCOVERY_TOP_LS = "drwxr-xr-x. 0 0 /dartfs-hpc"
+
+
+def _ls(mode, owner, group, path):
+    """An ``ls -ldn`` line; ``facts_script`` reads only these four fields."""
+    return f"{mode} 2 {owner} {group} 4096 Nov 28 12:00 {path}"
+
+
+def _output(account, directories):
+    """What ``facts_script`` prints: ``directories`` from the work dir up."""
+    lines = [f"{NONCE} {key} {value}" for key, value in account.items()]
+    for d in directories:
+        lines.append(f"{NONCE} dir {d['path']}")
+        lines.append(f"{NONCE} ls {d['ls']}")
+        lines.append(f"{NONCE} statfs {d.get('statfs', '')}")
+        lines.append(f"{NONCE} df {d.get('df', '')}")
+        for kind in ("posix", "nfs4"):
+            if kind in d:
+                text, status = d[kind]
+                lines += [
+                    f"{NONCE} begin {kind}",
+                    text,
+                    "",
+                    f"{NONCE} end {kind} {status}",
+                ]
+    return "\n".join(lines) + "\n"
+
+
+DISCOVERY_ACCOUNT = {
+    "root": "/dartfs-hpc/rc/home/b/f002d6b/.clustrix",
+    "uid": "404157",
+    "gid": "480987",
+    "user": "f002d6b",
+    # Not captured: the account's supplementary groups. rc-users is its
+    # primary group, which holds every RC user.
+    "groups": "480987",
+    "groupnames": "rc-users",
+    # Not captured: getent's member list for rc-users. Empty here; the group
+    # is not named f002d6b, so it is not private whatever getent lists.
+    "getent": "",
+}
+
+UNSUPPORTED = ("", 1)  # nfs4_getfacl: "Operation to request attribute not supported"
+
+
+def _discovery(
+    home_nfs4=DISCOVERY_HOME_NFS4, b_nfs4=DISCOVERY_MKHOME_NFS4, nfs=True, **acct
+):
+    fs, df4 = ("nfs", "nfs4") if nfs else ("xfs", "xfs")
+    home = "/dartfs-hpc/rc/home/b/f002d6b"
+    dirs = [
+        # Not captured: the work directory, as clustrix makes it.
+        {
+            "path": home + "/.clustrix",
+            "ls": _ls("drwx------", 404157, 480987, home + "/.clustrix"),
+            "statfs": fs,
+            "df": f"x {df4} 1 1 1 1% /dartfs-hpc/rc/home/b",
+            "posix": ("user::rwx\ngroup::---\nother::---", 0),
+            "nfs4": ("A::OWNER@:rwaDxtTnNcCy\nA::GROUP@:tcy\nA::EVERYONE@:tcy", 0),
+        },
+        {
+            "path": home,
+            "ls": DISCOVERY_HOME_LS,
+            "statfs": fs,
+            "df": f"x {df4} 1 1 1 1% /dartfs-hpc/rc/home/b",
+            "posix": (DISCOVERY_HOME_GETFACL, 0),
+            "nfs4": (home_nfs4, 0),
+        },
+        {
+            "path": "/dartfs-hpc/rc/home/b",
+            "ls": DISCOVERY_B_LS.replace(" 0 555758", " 1 0 555758"),
+            "statfs": fs,
+            "df": f"x {df4} 1 1 1 1% /dartfs-hpc/rc/home",
+            "nfs4": (b_nfs4, 0),
+        },
+        {
+            "path": "/dartfs-hpc/rc/home",
+            "ls": _ls("drwxrwx---+", 0, 555758, "/dartfs-hpc/rc/home"),
+            "statfs": fs,
+            "df": f"x {df4} 1 1 1 1% /dartfs-hpc/rc/home",
+            "nfs4": (DISCOVERY_MKHOME_NFS4, 0),
+        },
+        {
+            "path": "/dartfs-hpc/rc",
+            "ls": _ls("drwxrwx---+", 0, 555758, "/dartfs-hpc/rc"),
+            "statfs": fs,
+            "df": f"x {df4} 1 1 1 1% /dartfs-hpc/rc",
+            "nfs4": (DISCOVERY_RC_NFS4, 0),
+        },
+        {
+            "path": "/dartfs-hpc",
+            "ls": DISCOVERY_TOP_LS.replace(" 0 0", " 1 0 0"),
+            "statfs": "xfs",
+            "nfs4": UNSUPPORTED,
+        },
+        # Not captured: / on RHEL.
+        {"path": "/", "ls": _ls("dr-xr-xr-x.", 0, 0, "/"), "statfs": "xfs"},
+    ]
+    return parse_facts(_output({**DISCOVERY_ACCOUNT, **acct}, dirs), NONCE)
+
+
+def _refused(facts):
+    with pytest.raises(WorkRootRefused) as refused:
+        judge(facts)
+    message = str(refused.value)
+    print(message)
+    assert message.startswith("clustrix: ")
+    assert message.endswith("Set remote_work_dir to a directory of your own.")
+    return message
+
+
+def test_discovery_is_accepted():
+    assert judge(_discovery()) == []
+
+
+def test_discovery_by_its_mode_bits_alone_is_refused():
+    """What the earlier check did: the NFSv4 ACL is what makes it pass."""
+    message = _refused(_discovery(nfs=False))
+    assert "drwxrwx--x" in message and "group 480987" in message
+
+
+def test_discovery_everyone_with_write_is_refused():
+    acl = DISCOVERY_HOME_NFS4.replace("A::EVERYONE@:xtncy", "A::EVERYONE@:wxtncy")
+    message = _refused(_discovery(home_nfs4=acl))
+    assert "A::EVERYONE@:wxtncy" in message
+    assert message.startswith(
+        "clustrix: /dartfs-hpc/rc/home/b/f002d6b, above the work directory"
+    )
+
+
+def test_discovery_named_group_the_user_is_in_with_write_is_refused():
+    acl = DISCOVERY_HOME_NFS4 + "\nA:g:rc-users@KIEWIT.DARTMOUTH.EDU:rwaxtncy"
+    assert "a group you are in" in _refused(_discovery(home_nfs4=acl))
+
+
+def test_discovery_named_group_is_matched_case_insensitively():
+    acl = DISCOVERY_HOME_NFS4 + "\nA:g:RC-Users@KIEWIT.DARTMOUTH.EDU:axtncy"
+    _refused(_discovery(home_nfs4=acl))
+
+
+def test_discovery_named_group_with_a_space_counts_as_one_you_are_in():
+    acl = DISCOVERY_HOME_NFS4 + "\nA:g:Domain Users@KIEWIT.DARTMOUTH.EDU:Dxtncy"
+    _refused(_discovery(home_nfs4=acl, groupnames="rc-users domain users"))
+
+
+def test_discovery_group_at_with_write_for_a_group_the_user_is_in_is_refused():
+    """GROUP@ is the owning group, rc-users here, which holds every user."""
+    acl = DISCOVERY_HOME_NFS4.replace("A::GROUP@:rxtncy", "A::GROUP@:rwxtncy")
+    message = _refused(_discovery(home_nfs4=acl))
+    assert "GROUP@" in message and "480987" in message
+
+
+def test_discovery_root_delegated_group_is_refused_when_the_user_is_a_member():
+    """``b`` is root's and its GROUP@ (rc-mkhome) may write: trusted only
+    because the account is not in rc-mkhome."""
+    _refused(_discovery(groups="480987 555758"))
+
+
+def test_discovery_named_user_with_write_is_refused():
+    acl = DISCOVERY_HOME_NFS4 + "\nA::f006f0v@KIEWIT.DARTMOUTH.EDU:rwaxtncy"
+    assert "f006f0v" in _refused(_discovery(home_nfs4=acl))
+
+
+def test_discovery_delete_and_write_acl_count_as_write():
+    for perms in ("Dx", "dx", "Cx", "ox"):
+        acl = DISCOVERY_HOME_NFS4.replace("A::EVERYONE@:xtncy", f"A::EVERYONE@:{perms}")
+        _refused(_discovery(home_nfs4=acl))
+
+
+def test_discovery_deny_and_inherit_only_aces_grant_nothing():
+    acl = DISCOVERY_HOME_NFS4 + "\nD::EVERYONE@:rwaD\nA:fdi:EVERYONE@:rwaD"
+    assert judge(_discovery(home_nfs4=acl)) == []
+
+
+def test_discovery_an_unparseable_ace_is_refused():
+    acl = DISCOVERY_HOME_NFS4 + "\nA::EVERYONE@:rwQ"
+    assert "could not read" in _refused(_discovery(home_nfs4=acl))
+
+
+# --- tensor, captured ----------------------------------------------------------
+TENSOR_ACCOUNT = {
+    "root": "/home/f002d6b/.clustrix/usecases",
+    "uid": "1002",
+    "gid": "1003",
+    "user": "f002d6b",
+    "groups": "1003",
+    "groupnames": "f002d6b",
+    "getent": "f002d6b:x:1003:",
+}
+
+
+def _tensor(
+    home_mode="drwx------",
+    work_mode="drwxrwxr-x.",
+    clustrix_mode="drwxrwxr-x.",
+    **acct,
+):
+    dirs = [
+        {
+            "path": "/home/f002d6b/.clustrix/usecases",
+            "ls": _ls(work_mode, 1002, 1003, "/home/f002d6b/.clustrix/usecases"),
+            "statfs": "xfs",
+        },
+        {
+            "path": "/home/f002d6b/.clustrix",
+            "ls": _ls(clustrix_mode, 1002, 1003, "/home/f002d6b/.clustrix"),
+            "statfs": "xfs",
+        },
+        {
+            "path": "/home/f002d6b",
+            "ls": _ls(home_mode + ".", 1002, 1003, "/home/f002d6b"),
+            "statfs": "xfs",
+        },
+        {"path": "/home", "ls": _ls("drwxr-xr-x.", 0, 0, "/home"), "statfs": "xfs"},
+        {"path": "/", "ls": _ls("dr-xr-xr-x.", 0, 0, "/"), "statfs": "xfs"},
+    ]
+    return parse_facts(_output({**TENSOR_ACCOUNT, **acct}, dirs), NONCE)
+
+
+def test_tensor_is_accepted():
+    assert judge(_tensor()) == []
+
+
+def test_tensor_group_write_under_a_barrier_is_accepted_even_if_not_private():
+    """``~`` is 0700: no one else reaches ``~/.clustrix``. The work directory
+    itself must still be private, so it is 0700 here."""
+    assert judge(_tensor(work_mode="drwx------.", getent="f002d6b:x:1003:alice")) == []
+
+
+def test_a_non_private_group_with_an_extra_member_is_refused():
+    message = _refused(_tensor(getent="f002d6b:x:1003:alice"))
+    assert message.startswith(
+        "clustrix: the work directory /home/f002d6b/.clustrix/usecases can be "
+        "written to by other users"
+    )
+    assert "drwxrwxr-x" in message and "group 1003" in message
+
+
+def test_a_group_not_named_for_the_user_is_refused():
+    _refused(_tensor(getent="lab:x:1003:"))
+
+
+def test_other_write_with_no_barrier_above_is_refused():
+    facts = _tensor(
+        home_mode="drwxr-xr-x", clustrix_mode="drwxrwxrwx.", work_mode="drwx------."
+    )
+    message = _refused(facts)
+    assert message.startswith(
+        "clustrix: /home/f002d6b/.clustrix, above the work directory "
+        "/home/f002d6b/.clustrix/usecases, can be written to by other users "
+        "(mode drwxrwxrwx: other users) without the sticky bit"
+    )
+
+
+def test_group_write_is_refused_when_the_home_does_not_bar_the_way():
+    facts = _tensor(home_mode="drwxr-xr-x", work_mode="drwx------.", getent="")
+    assert "/home/f002d6b/.clustrix, above the work directory" in _refused(facts)
+
+
+def test_other_write_below_a_barrier_is_still_refused():
+    """Only group write is excused below a barrier."""
+    dirs = [
+        {"path": "/b/w", "ls": _ls("drwx------", 1002, 1003, "/b/w")},
+        {"path": "/b", "ls": _ls("drwxrwxrwx", 1002, 1003, "/b")},
+        {"path": "/", "ls": _ls("drwx------", 0, 0, "/")},
+    ]
+    facts = parse_facts(_output({**TENSOR_ACCOUNT, "root": "/b/w"}, dirs), NONCE)
+    _refused(facts)
+
+
+def test_facts_missing_the_ancestors_are_refused():
+    text = _output(TENSOR_ACCOUNT, [])
+    with pytest.raises(WorkRootRefused, match="could not read"):
+        parse_facts(text, NONCE)
+
+
+def test_lines_without_the_nonce_are_not_facts():
+    text = "Welcome!\n" + _output(
+        {**TENSOR_ACCOUNT, "root": "/"},
+        [{"path": "/", "ls": _ls("drwxr-xr-x", 1002, 1003, "/")}],
+    )
+    forged = text + "deadbeef uid 0\n"
+    assert parse_facts(forged, NONCE).account.uid == 1002
