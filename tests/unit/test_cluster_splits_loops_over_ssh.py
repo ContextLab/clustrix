@@ -18,6 +18,7 @@ import sys
 import pytest
 
 from clustrix import cluster, configure, explain
+from clustrix import decorator as decorator_module
 from tests.ssh_server import LocalSSHServer
 
 pytestmark = pytest.mark.timeout(300)
@@ -225,16 +226,10 @@ def test_a_split_found_unsafe_on_the_host_is_rerun_whole_and_says_so(ssh, caplog
     assert jobs_submitted(ssh, before) == 4
 
 
-def test_a_value_that_cannot_be_sent_again_runs_the_function_whole(ssh, caplog):
-    """A simulated ML researcher's loop failed on an ssh host with
-    ``PicklingError: Can't pickle sentinel: it's not the same object as
-    typing_extensions.sentinel``: the optimizer came back from the job that
-    ran the code before the loop, and the copy could not be pickled again
-    for the pieces. ``Token`` does what that object did -- it pickles where
-    it was made and on the host, and not once it is back where it was made
-    -- so the whole function, given the caller's own arguments, is the one
-    route left, and the call must take it instead of raising."""
-    configure(max_parallel_jobs=2)
+def token_class():
+    """A class whose objects pickle where they were made and on the host,
+    and not once they are back where they were made (as a simulated ML
+    researcher's optimizer did)."""
     import pickle
 
     def rebuilt(origin):
@@ -255,6 +250,81 @@ def test_a_value_that_cannot_be_sent_again_runs_the_function_whole(ssh, caplog):
                     "Can't pickle Token: it's not the same object as sentinels.Token"
                 )
             return (rebuilt, (self.origin,))
+
+    return Token
+
+
+def test_a_piece_that_cannot_be_sent_starts_no_job_for_the_others(
+    ssh, caplog, tmp_path
+):
+    """An adversarial review: the first piece was submitted, the second
+    could not be pickled, and the whole function then ran again -- the
+    first piece's iterations ran twice (10 lines written, not 6)."""
+    configure(max_parallel_jobs=2)
+    Token = token_class()
+    log = str(tmp_path / "lines.txt")
+
+    def writes_a_line_each(values, log):
+        import math
+
+        base = math.sqrt(4)
+        out = []
+        for value in values:
+            with open(log, "a") as fh:
+                fh.write(f"{value}\n")
+            out.append(type(value).__name__ if base else None)
+        return out
+
+    values = [1, 2, 3, Token(os.getpid())]
+    expected = writes_a_line_each(values, log)
+    with open(log) as fh:
+        assert len(fh.readlines()) == 4
+    os.remove(log)
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=1)(writes_a_line_each)(values, log)
+
+    print(caplog.text)
+    assert result == expected
+    with open(log) as fh:
+        assert len(fh.readlines()) == 4, "each iteration ran once"
+
+
+def test_a_loop_too_short_to_divide_that_cannot_be_sent_runs_whole(ssh, caplog):
+    """When the loop was judged not worth dividing, the remainder was sent
+    as one job with no fallback: a value that could not be sent raised."""
+    configure(max_parallel_jobs=2)
+    Token = token_class()
+
+    def weighted(values, token):
+        import math
+
+        base = math.sqrt(4)
+        out = []
+        for value in values:
+            out.append((value * base, type(token).__name__))
+        return out
+
+    decorator_module._REMOTE_COST[weighted.__code__] = (1e-6, 100.0)
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=1)(weighted)([1, 2, 3], Token(os.getpid()))
+
+    assert result == [(2.0, "Token"), (4.0, "Token"), (6.0, "Token")]
+    assert "too short to be worth dividing into jobs" in caplog.text
+    assert "the whole function runs as one job instead" in caplog.text
+
+
+def test_a_value_that_cannot_be_sent_again_runs_the_function_whole(ssh, caplog):
+    """A simulated ML researcher's loop failed on an ssh host with
+    ``PicklingError: Can't pickle sentinel: it's not the same object as
+    typing_extensions.sentinel``: the optimizer came back from the job that
+    ran the code before the loop, and the copy could not be pickled again
+    for the pieces. ``Token`` does what that object did -- it pickles where
+    it was made and on the host, and not once it is back where it was made
+    -- so the whole function, given the caller's own arguments, is the one
+    route left, and the call must take it instead of raising."""
+    configure(max_parallel_jobs=2)
+    Token = token_class()
 
     @cluster(cores=1)
     def weighted(values, token):

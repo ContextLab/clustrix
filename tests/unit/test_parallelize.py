@@ -471,11 +471,35 @@ def run_with_fallback(func, *args, jobs=2, backend=in_process):
     return result, reasons
 
 
+# Changes its argument. Compiled from a string, so its source cannot be
+# read: with source the change is found before anything runs (below), and
+# these tests are about the check that runs behind that.
+exec("def first_of(state, x):\n    return state.setdefault('first', x)\n")
+
+
 def mutates_what_it_reads(xs, state):
+    out = []
+    for x in xs:
+        out.append(first_of(state, x))  # noqa: F821 -- defined by the exec above
+    return out
+
+
+def mutates_what_it_reads_in_sight(xs, state):
     out = []
     for x in xs:
         out.append(state.setdefault("first", x))
     return out
+
+
+def test_a_change_inside_an_expression_in_the_body_is_refused_from_source():
+    """``out.append(state.setdefault(...))``, ``out.append(opt.step())``:
+    the change is not a statement of its own, and an object whose pickle
+    leaves its state out would be changed unseen in every piece."""
+    plan = parallelize.plan(mutates_what_it_reads_in_sight)
+    assert not plan.parallelizable
+    assert "the loop changes state (a method called on it" in (
+        parallelize.explain(mutates_what_it_reads_in_sight)
+    )
 
 
 def test_a_loop_that_mutates_shared_state_falls_back_to_the_true_answer():
@@ -1217,7 +1241,7 @@ def test_the_code_before_the_loop_runs_once_even_when_the_split_is_abandoned():
         state = expensive_setup()
         out = []
         for x in xs:
-            out.append(state.setdefault("first", x))
+            out.append(first_of(state, x))  # noqa: F821 -- exec-defined above
         return out
 
     result, reasons = run_with_fallback(setup_then_mutate, [7, 8, 9])

@@ -991,10 +991,14 @@ def _run_split_remotely(
             len(chunks),
             max(len(chunk) for chunk in chunks),
         )
+        # Every piece is pickled before any is submitted: a piece that cannot
+        # be sent makes the loop run another way, and jobs already started
+        # for the others would have run their iterations as well.
+        payloads = [shipped(body, (env, chunk)) for chunk in chunks]
         job_ids: List[str] = []
         results: list = []
         try:
-            for position, chunk in enumerate(chunks):
+            for position, payload in enumerate(payloads):
                 chunk_config = job_config
                 if device_groups is not None:
                     chunk_config = {
@@ -1002,9 +1006,7 @@ def _run_split_remotely(
                         "cuda_visible_devices": device_groups[position],
                     }
                 submitted = time.perf_counter()
-                job_ids.append(
-                    executor.submit_job(shipped(body, (env, chunk)), chunk_config)
-                )
+                job_ids.append(executor.submit_job(payload, chunk_config))
                 submitting.append(time.perf_counter() - submitted)
             for job_id in job_ids:
                 results.append(executor.wait_for_result(job_id))

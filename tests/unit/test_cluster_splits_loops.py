@@ -1261,3 +1261,323 @@ class TestSigtermStopsTheCall:
         thread.join()
 
         assert seen == [signal.SIG_DFL]
+
+
+# --------------------------------------------------------------------------
+# Cases an adversarial review of the loop checks divided into wrong answers
+# --------------------------------------------------------------------------
+#
+# Each is called undecorated and through @cluster(cores=4), from the same
+# starting state, and the two must agree -- in the result and in what the
+# call left behind.
+
+
+def batches(log):
+    for t in range(4):
+        log.append(t)
+        yield t
+
+
+def progress():
+    import itertools
+
+    log = []
+    out = []
+    for x in itertools.chain.from_iterable([batches(log)]):
+        out.append((x, len(log)))
+    return out
+
+
+def two_then_fails():
+    yield 10
+    yield 20
+    raise RuntimeError("the source broke")
+
+
+def collects_until_the_source_breaks(into):
+    import itertools
+
+    for x in itertools.chain.from_iterable([two_then_fails()]):
+        into.append(x)
+    return into
+
+
+class LazyIterable:
+    """Produces its items only when iterated, and says when it was."""
+
+    def __init__(self, log):
+        self.log = log
+
+    def __iter__(self):
+        self.log.append("iterated")
+        return iter([2, 3])
+
+
+def chained_with_a_lazy_iterable():
+    import itertools
+
+    log = []
+    out = []
+    for x in itertools.chain(range(2), LazyIterable(log)):
+        out.append((x, len(log)))
+    return out
+
+
+@needs_two_cpus
+def test_chain_from_iterable_over_a_generator_is_not_listed_early():
+    """Listing the chain before the loop ran the generator inside its list
+    to the end first: every iteration saw the whole log ([(0, 4), ...])."""
+    expected = progress()
+    assert expected == [(0, 1), (1, 2), (2, 3), (3, 4)]
+
+    assert cluster(cores=4)(progress)() == expected
+
+
+@needs_two_cpus
+def test_a_source_that_breaks_half_way_leaves_what_a_direct_call_leaves():
+    direct: list = []
+    with pytest.raises(RuntimeError, match="the source broke"):
+        collects_until_the_source_breaks(direct)
+    assert direct == [10, 20]
+
+    decorated: list = []
+    with pytest.raises(RuntimeError, match="the source broke"):
+        cluster(cores=4)(collects_until_the_source_breaks)(decorated)
+    assert decorated == direct
+
+
+@needs_two_cpus
+def test_chain_over_an_object_that_iterates_lazily_is_not_listed_early():
+    expected = chained_with_a_lazy_iterable()
+    assert expected == [(0, 0), (1, 0), (2, 1), (3, 1)]
+
+    assert cluster(cores=4)(chained_with_a_lazy_iterable)() == expected
+
+
+class CountingRandom(random.Random):
+    """Its state is a counter in its __dict__: getstate() does not show it,
+    and the pickle a piece is sent leaves it out."""
+
+    def __init__(self):
+        super().__init__(0)
+        self.n = 0
+
+    def random(self):
+        self.n += 1
+        return self.n
+
+
+MYR = CountingRandom()
+KEYED = {random.Random(3): "noise"}
+HIDDEN = random.Random(5)
+HIDDEN_NAME = "HIDDEN"
+
+
+def reset_review_generators():
+    """Back to the starting state, in place: a worker that imports this
+    module gets the same objects in the same state either way."""
+    MYR.seed(0)
+    MYR.n = 0
+    for generator in KEYED:
+        generator.seed(3)
+    HIDDEN.seed(5)
+
+
+def counts(k):
+    out = []
+    for _ in range(k):
+        out.append(MYR.random())
+    return out
+
+
+def from_a_key():
+    for generator in KEYED:
+        return generator.random()
+
+
+def keyed(k):
+    out = []
+    for _ in range(k):
+        out.append(from_a_key())
+    return out
+
+
+def by_globals():
+    return globals()["HIDDEN"].random()
+
+
+def by_getattr():
+    return getattr(sys.modules[__name__], HIDDEN_NAME).random()
+
+
+def through_globals(k):
+    out = []
+    for _ in range(k):
+        out.append(by_globals())
+    return out
+
+
+def through_getattr(k):
+    out = []
+    for _ in range(k):
+        out.append(by_getattr())
+    return out
+
+
+def globals_in_the_body(k):
+    out = []
+    for _ in range(k):
+        out.append(globals()["HIDDEN"].random())
+    return out
+
+
+@needs_two_cpus
+@pytest.mark.parametrize(
+    "func",
+    [counts, keyed, through_globals, through_getattr, globals_in_the_body],
+    ids=lambda f: f.__name__,
+)
+def test_a_generator_reached_another_way_gives_the_sequential_draws(func):
+    reset_review_generators()
+    expected = func(8)
+    assert len(set(expected)) == 8, expected
+    reset_review_generators()
+
+    result = cluster(cores=4)(func)(8)
+
+    print(result)
+    assert result == expected
+    reset_review_generators()
+
+
+class Stepper:
+    """Counts its steps; its pickle leaves the count out, as an optimizer's
+    pickle may leave out what it was given. A piece is sent a fresh one, so
+    a change to it is lost there and no fingerprint sees it."""
+
+    def __init__(self):
+        self.n = 0
+
+    def step(self):
+        self.n += 1
+        return self.n
+
+    def __iadd__(self, other):
+        self.n += other
+        return self
+
+    def __reduce__(self):
+        return (Stepper, ())
+
+
+def by_setattr(o):
+    setattr(o, "n", o.n + 1)
+    return o.n
+
+
+def by_returned_step(o):
+    return o.step()
+
+
+def by_assigned_step(o):
+    v = o.step()
+    return v
+
+
+def by_augmented(o):
+    o += 1
+    return o.n
+
+
+def by_alias(o):
+    p = o
+    p.step()
+    return o.n
+
+
+def by_vars(o):
+    vars(o)["n"] += 1
+    return o.n
+
+
+def by_a_helper_s_return(o):
+    return by_returned_step(o)
+
+
+def stepped_by_setattr(o, k):
+    out = []
+    for _ in range(k):
+        out.append(by_setattr(o))
+    return out
+
+
+def stepped_by_returned_step(o, k):
+    out = []
+    for _ in range(k):
+        out.append(by_returned_step(o))
+    return out
+
+
+def stepped_by_assigned_step(o, k):
+    out = []
+    for _ in range(k):
+        out.append(by_assigned_step(o))
+    return out
+
+
+def stepped_by_augmented(o, k):
+    out = []
+    for _ in range(k):
+        out.append(by_augmented(o))
+    return out
+
+
+def stepped_by_alias(o, k):
+    out = []
+    for _ in range(k):
+        out.append(by_alias(o))
+    return out
+
+
+def stepped_by_vars(o, k):
+    out = []
+    for _ in range(k):
+        out.append(by_vars(o))
+    return out
+
+
+def stepped_by_a_helper_s_return(o, k):
+    out = []
+    for _ in range(k):
+        out.append(by_a_helper_s_return(o))
+    return out
+
+
+def stepped_in_the_body(o, k):
+    out = []
+    for _ in range(k):
+        out.append(o.step())
+    return out
+
+
+@needs_two_cpus
+@pytest.mark.parametrize(
+    "func",
+    [
+        stepped_by_setattr,
+        stepped_by_returned_step,
+        stepped_by_assigned_step,
+        stepped_by_augmented,
+        stepped_by_alias,
+        stepped_by_vars,
+        stepped_by_a_helper_s_return,
+        stepped_in_the_body,
+    ],
+    ids=lambda f: f.__name__,
+)
+def test_a_change_to_an_argument_the_pickle_does_not_carry_is_not_lost(func):
+    expected = func(Stepper(), 8)
+    assert expected == list(range(1, 9))
+
+    assert cluster(cores=4)(func)(Stepper(), 8) == expected
+    assert not explain(func).count("SPLIT"), explain(func)

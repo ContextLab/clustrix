@@ -814,6 +814,162 @@ def _mutation_root(stmt: ast.stmt) -> Optional[str]:
     return None
 
 
+#: Methods taken to read their object, not change it. Any other method
+#: called on a value counts as changing it: an object whose pickle leaves
+#: out its state (an optimizer, a counter in a Random subclass) would
+#: otherwise be sent to every piece unchanged and the change lost.
+_READING_METHODS = frozenset(
+    (
+        "get keys values items copy count index find rfind startswith endswith "
+        "lower upper strip lstrip rstrip split rsplit join format encode decode "
+        "replace isdigit isalpha isnumeric partition splitlines "
+        "mean sum std var min max prod any all argmax argmin argsort cumsum "
+        "cumprod nonzero round astype reshape ravel flatten transpose dot "
+        "tolist item tobytes squeeze unsqueeze view clone detach cpu numpy "
+        "size dim norm abs exp log sqrt to_numpy describe head tail "
+        "iterrows itertuples isna isnull notna groupby agg apply sort_values "
+        "predict predict_proba predict_log_proba decision_function score "
+        "issubset issuperset union intersection difference isdisjoint "
+        "__len__ __getitem__ __contains__ __iter__ __repr__ __str__ __format__"
+    ).split()
+)
+
+
+def _chain_root(node: ast.AST) -> Optional[str]:
+    """``o`` for ``o``, ``o.a``, ``o[k].b``: the name an expression reaches
+    through attributes and items only (not through a call)."""
+    while isinstance(node, (ast.Attribute, ast.Subscript, ast.Starred)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _aliases(statements: Sequence[ast.stmt], roots: Set[str]) -> Dict[str, str]:
+    """Names in ``statements`` bound to (part of) one of ``roots``: ``p =
+    o``, ``p = o.layer``, ``for p in o.params``, ``with o as p`` -- each to
+    the root it reaches."""
+    found: Dict[str, str] = {name: name for name in roots}
+    pairs: List[Tuple[ast.AST, ast.AST]] = []
+    for stmt in _statements(statements):
+        if isinstance(stmt, ast.Assign):
+            pairs.extend((target, stmt.value) for target in stmt.targets)
+        elif isinstance(stmt, (ast.AnnAssign, ast.NamedExpr)) and stmt.value:
+            pairs.append((stmt.target, stmt.value))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            pairs.append((stmt.target, stmt.iter))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            pairs.extend(
+                (item.optional_vars, item.context_expr)
+                for item in stmt.items
+                if item.optional_vars is not None
+            )
+    changed = True
+    while changed:
+        changed = False
+        for target, value in pairs:
+            values: List[ast.AST] = [value]
+            if isinstance(value, (ast.Tuple, ast.List)):
+                values = list(value.elts)
+            for part in values:
+                root = _chain_root(part)
+                if root not in found:
+                    continue
+                for node in ast.walk(target):
+                    if isinstance(node, ast.Name) and node.id not in found:
+                        found[node.id] = found[root]
+                        changed = True
+    return found
+
+
+def _changes_through(
+    statements: Sequence[ast.stmt],
+    aliases: Dict[str, str],
+    statement_level_seen: bool = False,
+) -> Dict[str, int]:
+    """{root: first line} for every change ``statements`` may make to an
+    object reached from one of ``aliases``: an attribute or item stored,
+    deleted or augmented (``o.n += 1``, ``o += 1``, ``vars(o)[k] = v``),
+    ``setattr``/``delattr`` on it, or a method called on it anywhere in an
+    expression (``return o.step()``, ``v = o.step()``) other than one in
+    ``_READING_METHODS``.
+
+    With ``statement_level_seen`` (the loop body, which ``_analyse_loop``
+    has read already), a change written as its own statement directly on
+    one of the roots (``out.append(v)``, ``acc[k] = v``, ``total += v``) is
+    left to that analysis; only what it does not see is reported -- a
+    change inside an expression, or through a name bound to a root."""
+    changes: Dict[str, int] = {}
+
+    def note(node: Optional[ast.AST], line: int, top: bool = False) -> None:
+        if node is None:
+            return
+        if isinstance(node, ast.Call) and _dotted(node.func) == "vars" and node.args:
+            node = node.args[0]
+        root = _chain_root(node)
+        if root is None or root not in aliases:
+            return
+        if statement_level_seen and top and aliases[root] == root:
+            return
+        changes.setdefault(aliases[root], line)
+
+    for stmt in _statements(statements):
+        if isinstance(stmt, _NESTED_SCOPES):
+            continue
+        targets: List[ast.AST] = []
+        if isinstance(stmt, ast.Assign):
+            targets = list(stmt.targets)
+        elif isinstance(stmt, (ast.AugAssign, ast.AnnAssign)):
+            targets = [stmt.target]
+        elif isinstance(stmt, ast.Delete):
+            targets = list(stmt.targets)
+        for target in targets:
+            for node in ast.walk(target):
+                if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(
+                    node.ctx, (ast.Store, ast.Del)
+                ):
+                    note(node.value, stmt.lineno, top=True)
+            if isinstance(stmt, ast.AugAssign) and isinstance(target, ast.Name):
+                # ``o += 1``: in place for a list, an array, a tensor.
+                note(target, stmt.lineno, top=True)
+        for node in ast.walk(stmt) if not isinstance(stmt, _COMPOUND) else _head(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _dotted(node.func)
+            if name in ("setattr", "delattr") and node.args:
+                note(node.args[0], node.lineno)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr not in _READING_METHODS
+            ):
+                top = isinstance(stmt, ast.Expr) and stmt.value is node
+                note(node.func.value, node.lineno, top=top)
+    return changes
+
+
+def _head(stmt: ast.stmt):
+    """The expressions a compound statement evaluates itself (a ``for``'s
+    iterable, an ``if``'s test, a ``with``'s items), not its body, which
+    ``_statements`` visits on its own."""
+    for name in ("test", "iter", "subject"):
+        part = getattr(stmt, name, None)
+        if part is not None:
+            yield from _in_scope(part)
+    for item in getattr(stmt, "items", []) or []:
+        yield from _in_scope(item)
+
+
+_COMPOUND = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    *((ast.Match,) if hasattr(ast, "Match") else ()),
+    *((ast.TryStar,) if hasattr(ast, "TryStar") else ()),
+)
+
+
 # --------------------------------------------------------------------------
 # Analysis
 # --------------------------------------------------------------------------
@@ -901,6 +1057,9 @@ class _HelperFacts:
     #: The first call into a process-wide generator it makes, directly or
     #: through a function it calls: (where, the call as written).
     rng: Optional[Tuple[str, str]] = None
+    #: Where it, or a function it calls, reaches a global by a computed
+    #: name (``globals()[name]``, ``getattr(module, name)``).
+    dynamic: Optional[str] = None
 
 
 #: Calls that create, change or remove files, or change directory, by a
@@ -954,6 +1113,36 @@ def _is_absolute_path_literal(node: ast.expr) -> bool:
         and isinstance(node.value, str)
         and node.value.startswith(("/", "~"))
     )
+
+
+#: Names through which code reaches a global it does not write down. The
+#: run-time search (``__cx_generators``) reads them off compiled code, so
+#: ``getattr`` is there whatever its arguments; read from source, a
+#: ``getattr`` whose name is a string literal is not a lookup by a computed
+#: name.
+_DYNAMIC_LOOKUPS = frozenset(
+    ("globals", "vars", "getattr", "__dict__", "eval", "exec", "__import__")
+)
+
+
+def _dynamic_lookups(statements: Sequence[ast.stmt]) -> List[int]:
+    """Lines where ``statements`` reach a value by a name computed at run
+    time: ``globals()[...]``, ``vars(m)``, ``m.__dict__``, ``eval``,
+    ``exec``, ``__import__``, ``getattr(m, name)`` with ``name`` not a
+    literal."""
+    lines = []
+    for stmt in statements:
+        for node in _in_scope(stmt):
+            if isinstance(node, ast.Call) and _dotted(node.func) == "getattr":
+                if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
+                    lines.append(node.lineno)
+            elif isinstance(node, ast.Name) and node.id in _DYNAMIC_LOOKUPS - {
+                "getattr"
+            }:
+                lines.append(node.lineno)
+            elif isinstance(node, ast.Attribute) and node.attr == "__dict__":
+                lines.append(node.lineno)
+    return sorted(lines)
 
 
 def _changes_files(statements: Sequence[ast.AST]) -> Optional[Tuple[int, str]]:
@@ -1046,13 +1235,15 @@ def _helper(
     arguments = node.args
     positional = [a.arg for a in [*arguments.posonlyargs, *arguments.args]]
     parameters = set(_parameter_names(arguments))
-    rebound = _stored(node.body)
     facts = _HelperFacts(positional=positional, changes={})
     where = f"{func.__qualname__}, line"
-    for stmt in _statements(node.body):
-        root = _mutation_root(stmt)
-        if root in parameters and root not in rebound:
-            facts.changes.setdefault(root, stmt.lineno)
+    # A parameter the helper rebinds is still the caller's object until it
+    # does, so it is not excused: when unsure, it counts as changed.
+    aliases = _aliases(node.body, parameters)
+    facts.changes.update(_changes_through(node.body, aliases))
+    dynamic = _dynamic_lookups(node.body)
+    if dynamic:
+        facts.dynamic = f"{where} {dynamic[0]}"
     calls = _global_rng_calls(node.body)
     if calls:
         facts.rng = (f"{where} {calls[0][0]}", calls[0][2])
@@ -1065,13 +1256,12 @@ def _helper(
                 continue
             if facts.rng is None and inner.rng is not None:
                 facts.rng = inner.rng
+            if facts.dynamic is None and inner.dynamic is not None:
+                facts.dynamic = inner.dynamic
             for parameter, value in _arguments_of(call, inner):
-                if (
-                    isinstance(value, ast.Name)
-                    and value.id in parameters
-                    and value.id not in rebound
-                ):
-                    facts.changes.setdefault(value.id, call.lineno)
+                root = _chain_root(value)
+                if root is not None and root in aliases:
+                    facts.changes.setdefault(aliases[root], call.lineno)
     return facts
 
 
@@ -1088,7 +1278,7 @@ def _arguments_of(call: ast.Call, facts: _HelperFacts) -> List[Tuple[str, ast.ex
     return [(p, v) for p, v in pairs if p in facts.changes]
 
 
-def _helper_blockers(func: Callable, loop: ast.For) -> List[Blocker]:
+def _helper_blockers(func: Callable, loop: ast.For, outer: Set[str]) -> List[Blocker]:
     """What the project functions the loop body calls show, read from their
     source: an argument they change in place, which would make a value the
     body only seems to read carry from one iteration to the next
@@ -1097,6 +1287,20 @@ def _helper_blockers(func: Callable, loop: ast.For) -> List[Blocker]:
     otherwise is found only after every piece has run."""
     private = _stored(loop.body) | _stored([loop.target])
     blockers: List[Blocker] = []
+    # In the body itself: ``out.append(opt.step())``, ``p = opt;
+    # p.step()`` -- a change the statement-level analysis does not see.
+    shared = outer - private
+    for name, line in _changes_through(
+        loop.body, _aliases(loop.body, shared), statement_level_seen=True
+    ).items():
+        blockers.append(
+            Blocker(
+                line,
+                f"the loop changes {name} (a method called on it, or on a name "
+                "bound to it, inside an expression), so an iteration can see "
+                "what an earlier one did",
+            )
+        )
     for stmt in loop.body:
         for call in _in_scope(stmt):
             if not isinstance(call, ast.Call):
@@ -1114,7 +1318,19 @@ def _helper_blockers(func: Callable, loop: ast.For) -> List[Blocker]:
                         + _shared_generator_advice(name),
                     )
                 )
+            if facts.dynamic is not None:
+                blockers.append(
+                    Blocker(
+                        call.lineno,
+                        f"{called}() looks a global up by a computed name "
+                        f"({facts.dynamic}), so which values the loop reads "
+                        "cannot be known before it runs",
+                    )
+                )
             for parameter, value in _arguments_of(call, facts):
+                root = _chain_root(value)
+                if root is not None and root not in private:
+                    value = ast.Name(id=root)
                 if isinstance(value, ast.Name) and value.id not in private:
                     blockers.append(
                         Blocker(
@@ -1829,24 +2045,58 @@ def {_P}lazy({_P}items, {_P}env, {_P}read):
         "wrap it in list(...) if they can all be produced before the first "
         "iteration"
     )
-    stack = [{_P}items]
+    # Listing runs the iterator to its end before the first iteration, so it
+    # is sound only when nothing it will pull from runs code of its own:
+    # every source is a walker above or a plain container, and so on down.
+    # ``chain`` pulls from the elements of what it holds (its arguments,
+    # or the iterable given to ``from_iterable``), so those are sources
+    # too; a generator or any other object there is pulled lazily, and its
+    # side effects (or an error half way) would move before the loop.
+    plain = (
+        list, tuple, range, str, bytes, bytearray, dict, set, frozenset,
+        type({{}}.keys()), type({{}}.values()), type({{}}.items()),
+    )
+    atoms = (int, float, complex, bool, type(None), str, bytes)
+    container_iterators = {{
+        type(iter([])), type(iter(())), type(iter({{}})), type(iter(set())),
+        type(iter("")), type(iter(b"")), type(iter({{}}.values())),
+        type(iter({{}}.items())), type(reversed([])), type(reversed(())),
+    }}
+    pending = [({_P}items, False)]
     seen = set()
-    while stack:
-        obj = stack.pop()
-        if id(obj) in seen:
+    while pending:
+        obj, elements_are_sources = pending.pop()
+        if (id(obj), elements_are_sources) in seen:
             continue
-        seen.add(id(obj))
-        if isinstance(obj, type):
+        seen.add((id(obj), elements_are_sources))
+        if isinstance(obj, type) or type(obj) in atoms:
             # From Python 3.12 the itertools classes are heap types, so an
             # iterator's class is among its referents -- and a class has a
             # ``__next__`` attribute without being an iterator itself.
             continue
-        if type(obj) is tuple:
-            stack.extend(obj)
-        elif hasattr(obj, "__next__"):
-            if type(obj) not in walkers:
-                return reason % type(obj).__name__
-            stack.extend(gc.get_referents(obj))
+        kind = type(obj)
+        if elements_are_sources:
+            # Something whose elements will each be iterated: it must be a
+            # plain container, or an iterator straight over one.
+            if kind in container_iterators:
+                pending.extend(
+                    (r, True) for r in gc.get_referents(obj)
+                    if not isinstance(r, type)
+                )
+            elif kind in plain:
+                pending.extend((element, False) for element in obj)  # a dict: its keys
+            else:
+                return reason % kind.__name__
+        elif kind in plain:
+            continue  # iterating it runs nothing; its elements are items
+        elif kind in walkers:
+            sources = kind is itertools.chain
+            pending.extend(
+                (r, sources) for r in gc.get_referents(obj)
+                if not isinstance(r, type)
+            )
+        else:
+            return reason % kind.__name__
     # Listable -- unless the body can reach the iterator and advance it.
     for name in {_P}read:
         if name in {_P}env:
@@ -2207,11 +2457,13 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes):
                 names |= used(const)
         return names
 
+    dynamic = frozenset({_DYNAMIC_LOOKUPS!r})
     stack = []
     scope = globals()
     for name in {_P}names:
         if name in scope and name not in {_P}env:
             stack.append((name, scope[name], {_P}attributes))
+
     for name in sorted({_P}env):
         stack.append((name, {_P}env[name], {_P}attributes))
     found = {{}}
@@ -2230,17 +2482,31 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes):
             if not atomic.issuperset(map(type, obj)):
                 stack.extend((label, e, None) for e in obj)
         elif kind is dict:
+            # Keys too: a generator can be one.
             if not atomic.issuperset(map(type, obj.values())):
                 stack.extend((label, e, None) for e in obj.values())
+            if not atomic.issuperset(map(type, obj)):
+                stack.extend((label, e, None) for e in obj)
         elif isinstance(obj, types.ModuleType):
-            if names:
+            if names is True:
+                filename = getattr(obj, "__file__", None)
+                if filename and not library(filename):
+                    stack.extend((label, e, True) for e in list(vars(obj).values()))
+            elif names:
                 space = vars(obj)
                 stack.extend((label, space[n], names) for n in names if n in space)
         elif isinstance(obj, types.FunctionType):
             if not library(obj.__code__.co_filename):
                 names = used(obj.__code__)
                 space = obj.__globals__
-                stack.extend((label, space[n], names) for n in names if n in space)
+                if names & dynamic:
+                    # It reaches globals by a computed name: all of them.
+                    names = True
+                    stack.extend((label, e, True) for e in list(space.values()))
+                else:
+                    stack.extend(
+                        (label, space[n], names) for n in names if n in space
+                    )
                 for cell in obj.__closure__ or ():
                     try:
                         stack.append((label, cell.cell_contents, names))
@@ -2299,6 +2565,12 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes):
                 add(digest, obj.get_state())
             else:
                 digest.update(bytes(obj.get_state().tolist()))
+            # A subclass may keep state of its own (``random.Random`` with a
+            # counter in ``random()``): getstate() does not show it, and the
+            # pickle a piece is sent drops it, so it is read here too.
+            own = getattr(obj, "__dict__", None)
+            if own:
+                add(digest, own)
         except Exception:
             # SystemRandom keeps no state. Anything else unreadable gets a
             # digest that never matches, so it counts as moved rather than
@@ -3128,7 +3400,29 @@ def plan(func: Callable) -> ParallelPlan:
         analysis, sites, assumed_code = _analyse_loop(
             stmt, before, after, set(parameters), functools.partial(_is_code, func)
         )
-        analysis.blockers.extend(_helper_blockers(func, stmt))
+        # Values the function holds before the loop; not modules it
+        # imported or functions and classes it defined, which are code.
+        code_before = _stored(
+            [
+                s
+                for s in before
+                if isinstance(s, (ast.Import, ast.ImportFrom, *_NESTED_SCOPES))
+            ]
+        )
+        analysis.blockers.extend(
+            _helper_blockers(
+                func, stmt, (set(parameters) | _stored(before)) - code_before
+            )
+        )
+        analysis.blockers.extend(
+            Blocker(
+                line,
+                "the loop looks a global up by a computed name (globals(), "
+                "vars(), getattr(module, name), ...), so which values it reads "
+                "cannot be known before it runs",
+            )
+            for line in _dynamic_lookups(stmt.body)[:1]
+        )
         result.loops.append(analysis)
         if result.chosen is not None or not analysis.parallelizable:
             continue
@@ -3495,7 +3789,10 @@ def run(
 
     if should_split is not None and not should_split(len(items)):
         started = time.perf_counter()
-        result = invoke(split.rest, env, items)
+        try:
+            result = invoke(split.rest, env, items)
+        except CannotShip as error:
+            return whole(str(error))
         if on_unsplit is not None:
             on_unsplit(len(items), time.perf_counter() - started)
         return result

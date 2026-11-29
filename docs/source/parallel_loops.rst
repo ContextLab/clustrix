@@ -173,12 +173,32 @@ trigger it.
        create one per iteration and pass it as generator=, e.g. g =
        torch.Generator().manual_seed(seed + i); torch.rand(3,
        generator=g)``
-   * - A value passed to a function of your project that changes it in
-       place (a method call whose result is discarded, or an assignment to
-       an attribute or item of the parameter, there or in a function it
-       passes the value on to)
+   * - A value passed to a function of your project that may change it:
+       any method called on the parameter, or on a name bound to it or to
+       part of it (``p = o; p.step()``, ``return o.step()``), other than a
+       short list of reading methods (``get``, ``items``, ``mean``,
+       ``predict``, ...); an attribute or item assigned, deleted or
+       augmented (``o.n += 1``, ``o += 1``, ``vars(o)[k] = v``);
+       ``setattr``/``delattr`` on it -- there or in a function it passes
+       the value on to. A method that only reads is refused too unless it
+       is on that list: the check cannot tell, and an object whose pickle
+       leaves out its state (``__reduce__`` returning a fresh one) would be
+       changed unseen in every piece
      - ``opt is passed to train_epoch, which changes it (opt, line 19), so
        an iteration can see what an earlier one did``
+   * - The same in the body itself, where the change is not a statement of
+       its own (``out.append(opt.step())``) or is made through a name bound
+       in the body (``p = opt; p.step()``)
+     - ``the loop changes opt (a method called on it, or on a name bound to
+       it, inside an expression), so an iteration can see what an earlier
+       one did``
+   * - A global looked up by a computed name, in the body or in a function
+       of your project it calls: ``globals()[...]``, ``vars(module)``,
+       ``module.__dict__``, ``getattr(module, name)`` with ``name`` not a
+       literal, ``eval``, ``exec``, ``__import__``
+     - ``the loop looks a global up by a computed name (globals(), vars(),
+       getattr(module, name), ...), so which values it reads cannot be
+       known before it runs``
    * - A function defined before the loop that reads a variable the loop, or
        the code after it, assigns
      - ``a function defined before the loop reads total, which is assigned
@@ -411,7 +431,15 @@ Aliasing
 Items produced as the loop goes
    A list, a dict, an array, a ``range`` and iterators that only walk those
    (``zip``, ``enumerate``, ``reversed``, ``itertools.product``, ...) are
-   listed before the loop is divided. A generator, ``map``, ``filter``, an
+   listed before the loop is divided -- only when everything they will pull
+   from is, all the way down, such a container of exactly that type (not a
+   subclass, which may define its own ``__iter__``). ``itertools.chain``
+   pulls from each of its arguments, and ``chain.from_iterable(x)`` from
+   each element of ``x``, so those must be containers too:
+   ``chain.from_iterable([batches(log)])`` over a generator, or
+   ``chain(range(2), LazyIterable())``, runs in order. Listed early, the
+   generator's side effects all happened before the first iteration, and
+   one that raised half way left nothing of the iterations before it. A generator, ``map``, ``filter``, an
    open file or any other iterator is **not**: it may read what the loop
    changes, raise half way, print, or never end, and listing it first would
    move all of that to before the first iteration. Such a loop runs in order
@@ -448,8 +476,13 @@ Hidden randomness
    (``NET.run(a)``), and ``model.RNG.normal()`` written in the body. A
    simulated user's loops of each kind were divided before this check, and
    every piece drew the same numbers. A generator that appears during a
-   piece (one made on first use) counts as moved. Only the bit generator's
-   state is read, never the object pickled. Functions and classes of the
+   piece (one made on first use) counts as moved. Dict keys are searched as
+   well as values. Only the bit generator's state is read, never the object
+   pickled -- and, for a generator with an instance ``__dict__`` (a
+   ``random.Random`` subclass whose ``random()`` keeps a counter there,
+   which ``getstate()`` does not show and its pickle drops), that
+   ``__dict__`` too. A function without readable source that looks globals
+   up by a computed name has all of its module's globals searched. Functions and classes of the
    standard library and of installed packages are not entered, so a
    generator kept inside an installed library is not seen. The search
    visits at most five million objects; beyond that the loop runs in
@@ -505,7 +538,30 @@ lives anywhere else:
 
 * a module-level cache or counter that a called function updates (a
   random generator there is checked: see `What is checked while the loop
-  runs`_),
+  runs`_), or that the body updates under a name a call gave it. In this
+  shape, from an adversarial review, a direct call returns 8 and the divided
+  one 0, because each worker appends to its own copy of ``RESULTS``:
+
+  .. code-block:: python
+
+     RESULTS = []
+
+     def get_results():
+         return RESULTS
+
+     @contextlib.contextmanager
+     def opened(target):
+         yield target
+
+     def record(n):
+         for i in range(n):
+             with opened(get_results()) as results:
+                 results.append(i)
+         return len(RESULTS)
+
+  ``results`` is bound inside the iteration, so it looks private to it.
+  Pass ``parallel=False``, or collect into a list the function creates and
+  extend ``RESULTS`` after the loop,
 * a library's internal state, a random generator inside an installed
   library included, and a function's effects that its source does not show
   (a method called on an object whose type is not known before it runs,
