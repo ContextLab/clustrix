@@ -384,15 +384,23 @@ def test_a_small_function_called_thousands_of_times_does_not_pay_for_a_pool():
     expected = small_job(arguments)
     assert decorated(arguments) == expected  # the one divided, measuring call
 
-    started = time.perf_counter()
-    for _ in range(2000):
-        small_job(arguments)
-    plain_seconds = time.perf_counter() - started
-
-    started = time.perf_counter()
-    for _ in range(2000):
-        result = decorated(arguments)
-    decorated_seconds = time.perf_counter() - started
+    # Ten alternating blocks of 200 calls each, each side its fastest block
+    # times ten (timeit's rule: contention only ever adds time). Timing the
+    # 2000 of each in two windows compared two different loads: under
+    # ``pytest -n 8`` the decorated window often had other tests' pools
+    # starting in it, and came out at 2.0x for a cost of 1.4x.
+    plain_blocks, decorated_blocks = [], []
+    for _ in range(10):
+        started = time.perf_counter()
+        for _ in range(200):
+            small_job(arguments)
+        plain_blocks.append(time.perf_counter() - started)
+        started = time.perf_counter()
+        for _ in range(200):
+            result = decorated(arguments)
+        decorated_blocks.append(time.perf_counter() - started)
+    plain_seconds = 10 * min(plain_blocks)
+    decorated_seconds = 10 * min(decorated_blocks)
 
     print(
         f"\n2000 calls: undecorated {plain_seconds:.3f}s "

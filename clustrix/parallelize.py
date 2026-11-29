@@ -1925,11 +1925,6 @@ def {_P}fingerprint({_P}env, {_P}names, {_P}known=None):
     # (number, object)}} -- which is the pickler's own bookkeeping, so it
     # costs nothing extra.
     import hashlib
-    import pickle
-    try:
-        from cloudpickle import Pickler
-    except ImportError:
-        Pickler = pickle.Pickler
 
     class Digest:
         def __init__(self):
@@ -1948,7 +1943,7 @@ def {_P}fingerprint({_P}env, {_P}names, {_P}known=None):
         # not before, if the pickle came first.
         state = {_P}state({_P}env[name])
         try:
-            pickler = Pickler(digest, protocol=4)
+            pickler = {_P}digest_pickler(digest)
             pickler.dump({_P}env[name])
             if {_P}known is not None:
                 {_P}known.update(pickler.memo.copy())
@@ -2017,6 +2012,46 @@ def {_P}libraries():
     return library, library_class
 
 
+def {_P}digest_pickler({_P}file):
+    # A pickler for digests, never for sending: a torch tensor is written as
+    # its contents. torch pickles a tensor's storage through torch.save,
+    # whose bytes name the storage by where it lives, so one state pickled
+    # twice (a Generator's get_state(), made afresh each time; a tensor and
+    # its copy in a worker) gave two digests, and a loop was refused, fell
+    # back or had its failing item go unnamed, depending on the heap.
+    import sys
+    try:
+        from cloudpickle import Pickler
+    except ImportError:
+        from pickle import Pickler
+    torch = sys.modules.get("torch")
+
+    class DigestPickler(Pickler):
+        def reducer_override(self, obj):
+            if torch is not None and isinstance(obj, torch.Tensor):
+                try:
+                    data = obj.detach().cpu().contiguous()
+                    raw = data.view(-1).view(torch.uint8).numpy().tobytes()
+                    return (
+                        tuple,
+                        ((type(obj).__qualname__, str(data.dtype),
+                          tuple(data.shape), obj.requires_grad, raw),),
+                    )
+                except Exception:
+                    pass  # sparse, quantized, meta: torch's own pickle
+            parent = getattr(super(), "reducer_override", None)
+            return NotImplemented if parent is None else parent(obj)
+
+    return DigestPickler({_P}file, protocol=4)
+
+
+def {_P}digest_dumps({_P}value):
+    import io
+    buffer = io.BytesIO()
+    {_P}digest_pickler(buffer).dump({_P}value)
+    return buffer.getvalue()
+
+
 def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):
     # A digest of what a value holds, independent of where it lives:
     # containers (subclasses too) by their contents, arrays by their data,
@@ -2038,10 +2073,7 @@ def {_P}state({_P}value, {_P}limit=100000, {_P}grads=True):
     import hashlib
     import sys
     import types
-    try:
-        from cloudpickle import dumps
-    except ImportError:
-        from pickle import dumps
+    dumps = {_P}digest_dumps
     numpy = sys.modules.get("numpy")
     ndarray = numpy.ndarray if numpy is not None else ()
     torch = sys.modules.get("torch")
@@ -3216,13 +3248,10 @@ def {_P}mark({_P}error, {_P}at, {_P}items):
 def {_P}item_digest({_P}item):
     # cloudpickle, as the item was sent: stdlib pickle cannot pickle a
     # class of __main__ (or a lambda) in a worker, and the item would go
-    # unidentified. The caller digests its own items the same way.
+    # unidentified. The caller digests its own items the same way; a tensor
+    # by its contents (``digest_pickler``), or its copy would not match.
     import hashlib
-    try:
-        from cloudpickle import dumps
-    except ImportError:
-        from pickle import dumps
-    return hashlib.sha256(dumps({_P}item, 4)).hexdigest()
+    return hashlib.sha256({_P}digest_dumps({_P}item)).hexdigest()
 
 
 def {_P}whole({_P}func, {_P}args, {_P}kwargs):

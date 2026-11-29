@@ -2903,6 +2903,37 @@ def test_an_item_that_cannot_be_matched_names_the_iterations_it_could_be():
     assert not hasattr(raised.value, "_clustrix_failed_item")
 
 
+def fails_for_the_seventh_tensor(values):
+    out = []
+    for value in values:
+        if int(value[0]) == 6:
+            raise ValueError("diverged")
+        out.append(float(value.sum()))
+    return out
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_a_tensor_item_is_identified_by_its_contents_not_its_address():
+    """torch pickles a tensor's storage through torch.save, whose bytes name
+    the storage by where it lives: the worker's copy of the item never
+    digested like the caller's, so the item that raised went unnamed. The
+    same bytes made a module-level ``torch.Generator`` look as though its
+    pickle lost its state whenever the heap moved under it (1 run in 12 of
+    ``pytest -n 8``)."""
+    torch = pytest.importorskip("torch")
+    values = [torch.full((3,), float(i)) for i in range(8)]
+
+    with pytest.raises(ValueError, match="diverged") as raised:
+        split_run(
+            fails_for_the_seventh_tensor, values, jobs=2, backend=in_worker_processes
+        )
+
+    notes = "\n".join(raised.value.__notes__)
+    print(notes)
+    assert "Raised in iteration 7 of 8 (a Tensor of 3 items)" in notes
+    assert raised.value._clustrix_failed_item is values[6]
+
+
 def adds_one_in_place(a):
     import numpy as np
 
