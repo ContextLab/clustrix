@@ -12,6 +12,7 @@ Where a fact was not captured it is said so beside it: the work directory
 itself (made by clustrix, so 0700), ``/`` and Discovery's ``id -G``.
 """
 
+import os
 import subprocess
 
 import pytest
@@ -511,6 +512,11 @@ def test_a_fact_with_a_control_character_is_refused(bad):
         parse_facts(text, NONCE)
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="runs the facts script under /bin/sh on a directory whose name holds "
+    "a control character; Windows has neither",
+)
 def test_the_host_refuses_a_work_dir_that_resolves_to_a_control_character(tmp_path):
     """Real shell, real directories: a clean path that links to a bad one."""
     bad = tmp_path / "a\x01b"
