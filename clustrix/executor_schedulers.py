@@ -16,6 +16,7 @@ import tempfile
 import pickle
 import json
 import logging
+import re
 from typing import Dict, Any, Optional
 
 from .utils import (
@@ -38,6 +39,12 @@ from .auto_stage import link_into_job_directory
 from .executor_scheduler_status import SchedulerStatusManager
 
 logger = logging.getLogger(__name__)
+
+#: In ``tools/``: a random id made once with it, so an environment can tell
+#: whether it was built with this ``tools/`` (``_prove_build_directories``).
+TOOLS_GENERATION_NAME = ".clustrix_generation"
+#: In each environment: the ``tools/`` generation it is built with.
+ENVIRONMENT_GENERATION_NAME = ".clustrix_tools_generation"
 
 
 class SchedulerManager:
@@ -147,6 +154,64 @@ class SchedulerManager:
             **serializer_requirements(),
         }
 
+    def _prove_build_directories(self, tools: str, envs: str, environment: str) -> None:
+        """Make ``tools/``, ``envs/`` and ``environment`` safe to build in.
+
+        Each is proven private or moved aside and made anew
+        (``ConnectionManager.private_build_directory``). Every environment
+        is built with what is in ``tools/``, so:
+
+        * a ``tools/`` being replaced has ``envs/`` moved aside first; and
+        * ``tools/`` carries a random generation id
+          (:data:`TOOLS_GENERATION_NAME`, made once, atomically) that each
+          environment records (:data:`ENVIRONMENT_GENERATION_NAME`). An
+          environment holding anything without this ``tools/``'s id -- one
+          built before a ``tools/`` was replaced by a process that died
+          before it could move ``envs/`` aside, or by a clustrix that wrote
+          no id -- is moved aside and built again.
+        """
+        manager = self.connection_manager
+        manager.private_build_directory(tools, dependents=(envs,))
+        mine = f"{tools}/{TOOLS_GENERATION_NAME}"
+        offered = f"{mine}.{secrets.token_hex(8)}"
+        # ln fails if the id exists: it is made whole, once, and kept.
+        out, _ = manager.execute_remote_command(
+            f"umask 077; printf '%s\\n' {secrets.token_hex(16)} > {shlex.quote(offered)}"
+            f" && {{ ln {shlex.quote(offered)} {shlex.quote(mine)} 2>/dev/null; "
+            f"rm -f {shlex.quote(offered)}; cat {shlex.quote(mine)}; }}",
+            check=True,
+        )
+        generation = out.strip()
+        if not re.fullmatch(r"[0-9a-f]{32}", generation):
+            raise RuntimeError(
+                f"clustrix: {mine} holds {generation!r}, not an id clustrix "
+                f"wrote. Remove {tools} and submit again."
+            )
+        manager.private_build_directory(envs)
+        manager.private_build_directory(environment)
+        recorded = f"{environment}/{ENVIRONMENT_GENERATION_NAME}"
+        out, _ = manager.execute_remote_command(
+            f'if [ "$(cat {shlex.quote(recorded)} 2>/dev/null)" = {generation} ]; '
+            f'then echo same; elif [ -z "$(ls -A {shlex.quote(environment)})" ]; '
+            "then echo empty; else echo other; fi",
+            check=True,
+        )
+        if out.strip() == "same":
+            return
+        if out.strip() != "empty":
+            manager.move_aside(
+                environment,
+                f"it was not built with {tools} as it is now "
+                f"(generation {generation}).",
+            )
+            manager.private_build_directory(environment)
+        staged = f"{recorded}.{secrets.token_hex(8)}"
+        manager.execute_remote_command(
+            f"umask 077; printf '%s\\n' {generation} > {shlex.quote(staged)} "
+            f"&& mv -f {shlex.quote(staged)} {shlex.quote(recorded)}",
+            check=True,
+        )
+
     def _setup_job_environment(self, remote_job_dir: str, func_data: Dict[str, Any]):
         """Build the Python environment the generated job script will activate.
 
@@ -191,14 +256,7 @@ class SchedulerManager:
             tools, envs, environment = build_directories(
                 remote_job_dir, requirements, self.config, cpu_torch
             )
-            _, replaced = self.connection_manager.private_build_directory(tools)
-            if replaced:
-                self.connection_manager.move_aside(
-                    envs,
-                    f"{tools} was replaced, and every environment was built with it.",
-                )
-            for directory in (envs, environment):
-                self.connection_manager.private_build_directory(directory)
+            self._prove_build_directories(tools, envs, environment)
             logger.info("Setting up the job's Python environment on the cluster")
             venv_info = setup_two_venv_environment(
                 self.connection_manager.ssh_client,
