@@ -2239,11 +2239,19 @@ class ModernClustrixWidget:
         }
 
     def _config_for_backend(self) -> ClusterConfig:
-        """The configuration a test or a job started from this form uses."""
+        """The configuration a test or a job started from this form uses.
+
+        The settings in ``NOT_APPLIED_FROM_A_PROFILE`` (host-key checking,
+        the HuggingFace image) are the live configuration's, never the
+        profile's: a profile does not apply them, and nothing checks them at
+        use. "Test connection", "Run test job" and key setup all start here.
+        """
+        live = get_config()
         return ClusterConfig(
             **{
                 **self._settings_without_a_control(),
                 **self._config_data_for_backend(),
+                **{field: getattr(live, field) for field in NOT_APPLIED_FROM_A_PROFILE},
             }
         )
 

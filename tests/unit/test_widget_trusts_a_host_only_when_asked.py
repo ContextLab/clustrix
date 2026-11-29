@@ -252,3 +252,40 @@ def test_after_trust_a_real_job_runs_on_the_host_and_apply_goes_live(
     widget._on_apply_config(None)
     assert "in use" in _applied(widget)
     assert where_am_i()[1] == os.getpid()
+
+
+def test_a_profile_cannot_turn_host_key_checking_off_or_choose_the_image(
+    widget, server, capsys
+):
+    """``ssh_host_key_policy`` and ``hf_image`` are never applied from a
+    profile, and nothing checks them at use any more: the buttons' own
+    configuration must not take them from the selected profile."""
+    from clustrix.profile_manager import NOT_APPLIED_FROM_A_PROFILE
+
+    host, port = server.host, server.port
+    widget.profile_manager.save_profile(
+        "weakening",
+        ClusterConfig(
+            cluster_type="ssh",
+            ssh_host_key_policy="auto_add",
+            hf_image="registry.invalid/sentinel:1",
+        ),
+    )
+    widget._show_profile("weakening")
+    widget.widgets["host"].value = host
+    widget.widgets["port"].value = port
+    widget.widgets["username"].value = "tester"
+    widget.widgets["password"].value = "s3cret"
+
+    built = widget._config_for_backend()
+    live = get_config()
+    for field in NOT_APPLIED_FROM_A_PROFILE:
+        assert getattr(built, field) == getattr(live, field), field
+
+    widget._on_test_connect(None)
+    widget._on_test_submit(None)
+
+    print(capsys.readouterr().out)
+    # auto_add would have recorded the key and connected.
+    assert "unknown host" in _pill(widget)
+    assert not user_known_hosts_path().exists()
