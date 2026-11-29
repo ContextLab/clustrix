@@ -181,7 +181,10 @@ def verify_signed_payload(
         )
 
     expected = hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(tag, expected):
+    # Compared as bytes: the tag is whatever the remote file held, and
+    # ``compare_digest`` raises TypeError on a str with a non-ASCII
+    # character, so a forged tag escaped as the wrong exception (#126).
+    if not hmac.compare_digest(tag.encode("utf-8", "replace"), expected.encode()):
         raise PayloadAuthenticationError(
             f"{what} payload failed its integrity check. Refusing to " "deserialize it."
         )
