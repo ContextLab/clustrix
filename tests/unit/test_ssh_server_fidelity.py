@@ -344,3 +344,81 @@ def test_close_leaves_no_thread_or_child_process_running(tmp_path):
         time.sleep(0.05)
     alive = [proc.pid for proc in server._processes if proc.poll() is None]
     assert not alive, f"child processes outlived close(): {alive}"
+
+
+# -- channel requests and sessions -----------------------------------------
+
+
+def _client_for(server):
+    client = paramiko.SSHClient()
+    client.load_host_keys(os.devnull)
+    for host_key in server.host_keys():
+        client.get_host_keys().add(
+            f"[{server.host}]:{server.port}", host_key.get_name(), host_key
+        )
+    client.connect(
+        server.host,
+        port=server.port,
+        username="tester",
+        password="hunter2",
+        look_for_keys=False,
+        allow_agent=False,
+    )
+    return client
+
+
+def test_a_fast_command_is_answered_before_its_channel_closes(tmp_path):
+    """sshd answers an exec request before the command can say anything.
+
+    This server started the command inside the request handler, and paramiko
+    sent the reply only after the handler returned, so a command that
+    finished first closed the channel ahead of the reply and the client
+    raised ``SSHException: Channel closed.`` -- the intermittent failure of
+    ``test_concurrent_submissions_get_their_own_private_directory_and_key``
+    under load. Holding each reply 0.5 s makes that window certain.
+    """
+    with LocalSSHServer(
+        root=str(tmp_path), password="hunter2", exec_reply_delay=0.5
+    ) as server:
+        client = _client_for(server)
+        try:
+            for command in ("true", "chmod 700 .", "exit 3"):
+                out, err, status = _run(client, command)
+                print(f"{command!r}: exit {status}, out {out!r}, err {err!r}")
+                assert (out, err) == ("", "")
+                assert status == (3 if command == "exit 3" else 0)
+            assert _run(client, "echo fast")[0] == "fast\n"
+        finally:
+            client.close()
+
+
+def test_max_sessions_refuses_a_channel_open_the_way_sshd_does(tmp_path):
+    """Past ``max_sessions`` open channels on one connection, the next open
+    is refused with ``Connect failed`` -- what a real sshd at its default
+    ``MaxSessions 10`` answered the 11th of 20 concurrent channels -- and a
+    channel is free again once it has closed."""
+    with LocalSSHServer(
+        root=str(tmp_path), password="hunter2", max_sessions=2
+    ) as server:
+        client = _client_for(server)
+        try:
+            transport = client.get_transport()
+            held = [transport.open_session(), transport.open_sftp_client()]
+            with pytest.raises(paramiko.ChannelException) as refused:
+                transport.open_session(timeout=10)
+            print("third channel:", refused.value)
+            assert refused.value.code == paramiko.OPEN_FAILED_CONNECT_FAILED
+            held[0].close()
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    transport.open_session(timeout=10).close()
+                    break
+                except paramiko.ChannelException:
+                    assert (
+                        time.monotonic() < deadline
+                    ), "a closed channel was never freed"
+                    time.sleep(0.05)
+            held[1].close()
+        finally:
+            client.close()

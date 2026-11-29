@@ -11,7 +11,8 @@ import secrets
 import shlex
 import threading
 import time
-from typing import Callable, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from typing import Callable, Iterator, Optional, Sequence, Tuple, TypeVar
 
 import paramiko
 
@@ -29,6 +30,40 @@ REMOTE_COMMAND_TIMEOUT = 300
 #: Seconds between SSH keepalive messages on an idle connection, so that a
 #: NAT or firewall in between does not silently drop it while a job runs.
 KEEPALIVE_INTERVAL = 30
+
+#: The most channels one connection holds open at once for commands and
+#: transfers. OpenSSH refuses a channel past ``MaxSessions`` (10 by default)
+#: on one connection, and twenty threads sharing one connection to a real
+#: sshd got ten answers and ten ``ChannelException``s. Two below the default
+#: leaves room for the long-lived ``sftp_client`` channel and an
+#: ``auto_stage`` transfer, which are not counted here.
+MAX_CHANNELS_PER_CONNECTION = 8
+
+#: Seconds a refused channel open is tried again while none of this
+#: connection's channels is open: the host may still be counting one whose
+#: close it has not yet received. After that the refusal is its answer.
+_REFUSED_OPEN_GRACE = 2.0
+
+_Channel = TypeVar("_Channel", paramiko.Channel, paramiko.SFTPClient)
+
+
+def _channel_open_was_refused(exc: BaseException, transport) -> bool:
+    """Whether ``exc`` is the host refusing to open a channel.
+
+    paramiko keeps one saved exception per transport, so when several
+    threads' opens are refused at once one of them raises the
+    ``ChannelException`` and the others only ``Unable to open channel.``
+    on a transport that is still up.
+    """
+    if isinstance(exc, paramiko.ChannelException):
+        return True
+    return (
+        type(exc) is paramiko.SSHException
+        and str(exc) == "Unable to open channel."
+        and transport is not None
+        and transport.is_active()
+    )
+
 
 #: How much of a command an error message quotes. A probe naming thousands
 #: of paths is megabytes long, and quoting it whole buried the reason.
@@ -100,6 +135,10 @@ class ConnectionManager:
         # second thread across the network round trip in between.
         self._sftp_lock = threading.Lock()
         self._remote_home = None  # cache for resolve_remote_path()
+        # How many of the channels below are open, against
+        # MAX_CHANNELS_PER_CONNECTION; notified whenever one is closed.
+        self._channel_slots = threading.Condition()
+        self._channels_open = 0
 
     @property
     def sftp_client(self) -> Optional[paramiko.SFTPClient]:
@@ -284,6 +323,58 @@ class ConnectionManager:
         transport = self.ssh_client.get_transport() if self.ssh_client else None
         return transport is not None and transport.is_active()
 
+    @contextmanager
+    def _channel(self, open_one: Callable[[], _Channel]) -> Iterator[_Channel]:
+        """A channel from ``open_one()``, held open within the bound, then closed.
+
+        Every per-call command and transfer opens its channel here, so one
+        connection shared by many threads never asks the host for more than
+        ``MAX_CHANNELS_PER_CONNECTION`` at once. A host that allows fewer
+        (``MaxSessions`` below the default) refuses the open; it is tried
+        again whenever another of this connection's channels closes, and
+        raised once none is left to wait for. Only the *open* is retried:
+        nothing has run on a channel that never opened.
+        """
+        with self._channel_slots:
+            while self._channels_open >= MAX_CHANNELS_PER_CONNECTION:
+                self._channel_slots.wait()
+            self._channels_open += 1
+        try:
+            channel = self._open_within_the_hosts_limit(open_one)
+            try:
+                yield channel
+            finally:
+                channel.close()
+        finally:
+            with self._channel_slots:
+                self._channels_open -= 1
+                self._channel_slots.notify_all()
+
+    def _open_within_the_hosts_limit(
+        self, open_one: Callable[[], _Channel]
+    ) -> _Channel:
+        """``open_one()``, retried while the host refuses it for a channel of ours."""
+        alone_since: Optional[float] = None
+        while True:
+            try:
+                return open_one()
+            except paramiko.SSHException as exc:
+                transport = self.ssh_client.get_transport() if self.ssh_client else None
+                if not _channel_open_was_refused(exc, transport):
+                    raise
+                with self._channel_slots:
+                    others_open = self._channels_open - 1
+                    if others_open > 0:
+                        # One of them closing frees a session on the host.
+                        alone_since = None
+                        self._channel_slots.wait(timeout=1.0)
+                        continue
+                now = time.monotonic()
+                alone_since = now if alone_since is None else alone_since
+                if now - alone_since >= _REFUSED_OPEN_GRACE:
+                    raise
+                time.sleep(0.1)
+
     def _open_sftp(self) -> paramiko.SFTPClient:
         """An SFTP channel whose reads give up after ``REMOTE_COMMAND_TIMEOUT``.
 
@@ -321,31 +412,40 @@ class ConnectionManager:
         # VPN, a login node that hung, a NAT that forgot the connection --
         # held the read forever: every job status poll goes through here, so
         # job_wait_timeout never fired and the call never returned.
-        # bandit B601: the remote-command entry point; callers shlex.quote values.
-        stdin, stdout, stderr = self.ssh_client.exec_command(  # nosec B601
-            command, timeout=REMOTE_COMMAND_TIMEOUT
-        )
-        try:
-            out = stdout.read().decode(errors=errors)
-            err = stderr.read().decode(errors=errors)
-        except TimeoutError as exc:
-            stdout.channel.close()
-            raise TimeoutError(
-                f"{self.config.cluster_host} sent nothing for "
-                f"{REMOTE_COMMAND_TIMEOUT}s in reply to a remote command, so "
-                f"it was abandoned: {_shortened(command)}"
-            ) from exc
-        if check:
-            status = stdout.channel.recv_exit_status()
-            if status != 0:
-                # What went wrong first: the command can be kilobytes of
-                # shell, and quoted ahead of stderr it buried the reason.
-                reason = "\n".join(err.strip().splitlines()[-_STDERR_LINES:])
-                raise RuntimeError(
-                    f"Remote command failed (exit {status}): "
-                    f"{reason or '(nothing on stderr)'}\n"
-                    f"The command: {_shortened(command)}"
-                )
+        transport = self.ssh_client.get_transport()
+        if transport is None:
+            raise RuntimeError(
+                "SSH client not connected. Call setup_ssh_connection() first."
+            )
+        # What SSHClient.exec_command does, with the open kept apart from the
+        # exec: a refused open is retried (``_channel``), a refused or
+        # interrupted exec is not, since the command may have run.
+        with self._channel(
+            lambda: transport.open_session(timeout=REMOTE_COMMAND_TIMEOUT)
+        ) as channel:
+            channel.settimeout(REMOTE_COMMAND_TIMEOUT)
+            # bandit B601: the remote-command entry point; callers shlex.quote values.
+            channel.exec_command(command)  # nosec B601
+            try:
+                out = channel.makefile("r").read().decode(errors=errors)
+                err = channel.makefile_stderr("r").read().decode(errors=errors)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"{self.config.cluster_host} sent nothing for "
+                    f"{REMOTE_COMMAND_TIMEOUT}s in reply to a remote command, so "
+                    f"it was abandoned: {_shortened(command)}"
+                ) from exc
+            if check:
+                status = channel.recv_exit_status()
+                if status != 0:
+                    # What went wrong first: the command can be kilobytes of
+                    # shell, and quoted ahead of stderr it buried the reason.
+                    reason = "\n".join(err.strip().splitlines()[-_STDERR_LINES:])
+                    raise RuntimeError(
+                        f"Remote command failed (exit {status}): "
+                        f"{reason or '(nothing on stderr)'}\n"
+                        f"The command: {_shortened(command)}"
+                    )
         return out, err
 
     def verified_work_root(self, work_dir: str, build_directory: bool = False) -> str:
@@ -490,11 +590,8 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self._open_sftp()
-        try:
+        with self._channel(self._open_sftp) as sftp:
             sftp.put(local_path, remote_path)
-        finally:
-            sftp.close()
 
     def download_file(self, remote_path: str, local_path: str):
         """Download file from remote cluster."""
@@ -502,11 +599,8 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self._open_sftp()
-        try:
+        with self._channel(self._open_sftp) as sftp:
             sftp.get(remote_path, local_path)
-        finally:
-            sftp.close()
 
     def read_remote_file(self, remote_path: str, max_bytes: int, what: str) -> bytes:
         """The bytes of ``remote_path``, refused above ``max_bytes`` (#126).
@@ -525,8 +619,7 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self._open_sftp()
-        try:
+        with self._channel(self._open_sftp) as sftp:
             size = sftp.stat(remote_path).st_size
             if size is not None and size > max_bytes:
                 raise ResultTooLargeError(what, size, max_bytes)
@@ -547,8 +640,6 @@ class ConnectionManager:
                         raise ResultTooLargeError(what, None, max_bytes)
                     chunks.append(chunk)
             return b"".join(chunks)
-        finally:
-            sftp.close()
 
     def create_remote_file(
         self, remote_path: str, content: str, mode: Optional[int] = None
@@ -562,14 +653,11 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        sftp = self._open_sftp()
-        try:
+        with self._channel(self._open_sftp) as sftp:
             with sftp.open(remote_path, "w") as f:
                 if mode is not None:
                     sftp.chmod(remote_path, mode)
                 f.write(content)
-        finally:
-            sftp.close()
 
     def remote_file_exists(self, remote_path: str) -> bool:
         """Check if file exists on remote cluster.
@@ -592,28 +680,25 @@ class ConnectionManager:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
-        # Opened outside the try: a channel that failed to open is not one to
-        # close, and failing to open one says nothing about the file, so it
+        # The channel is closed whatever happens (``_channel``), and this
+        # method is the reason that matters: a missing file is its
+        # *expected* answer, and sftp.stat raises for it. While the close
+        # sat inside the try, every "no, that file is not there" leaked an
+        # SFTP channel for the life of the connection, and the exception
+        # that caused it was swallowed -- so a submitter polling for a result
+        # file ran out of channels with nothing in the log to say why. A
+        # channel that failed to open says nothing about the file, so that
         # propagates.
-        sftp = self._open_sftp()
-        # The close has to be in a finally, and this method is the reason:
-        # a missing file is its *expected* answer, not an error, and
-        # sftp.stat raises for it. With the close inside the try, every
-        # "no, that file is not there" leaked an SFTP channel for the life
-        # of the connection, and the exception that caused it was swallowed
-        # -- so a submitter polling for a result file ran out of channels
-        # with nothing in the log to say why.
-        try:
-            sftp.stat(remote_path)
-            return True
-        except FileNotFoundError:
-            # The one exception that *is* an answer. paramiko maps the
-            # server's SFTP_NO_SUCH_FILE onto errno ENOENT, which Python
-            # raises as FileNotFoundError; PermissionError and friends are
-            # deliberately not caught here.
-            return False
-        finally:
-            sftp.close()
+        with self._channel(self._open_sftp) as sftp:
+            try:
+                sftp.stat(remote_path)
+                return True
+            except FileNotFoundError:
+                # The one exception that *is* an answer. paramiko maps the
+                # server's SFTP_NO_SUCH_FILE onto errno ENOENT, which Python
+                # raises as FileNotFoundError; PermissionError and friends
+                # are deliberately not caught here.
+                return False
 
     def connect(self):
         """Connect to the cluster, or reconnect when the held session is dead.
