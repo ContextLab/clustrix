@@ -2318,10 +2318,22 @@ def process_tree_cancel_command(pid: int) -> str:
 
 
 def _process_tree_signal(pid: int) -> str:
+    """``kill -TERM`` of ``pid``'s tree, in any POSIX shell.
+
+    No ``--`` before the pids: dash's ``kill`` refuses it ("Illegal number:
+    -") and signals nothing, and dash is ``/bin/sh`` -- the login shell
+    ``useradd`` gives an account -- on Debian and Ubuntu. What ``--`` guarded
+    against is a pid read as an option: every pid here is a positive
+    integer (``pgrep`` prints nothing else), and a non-positive one, which
+    ``kill`` takes as a process group, is refused.
+    """
+    pid = int(pid)
+    if pid <= 0:
+        raise ValueError(f"not a process id: {pid}")
     return (
         '_clustrix_tree() { echo "$1"; for _c in $(pgrep -P "$1"); do '
         '_clustrix_tree "$_c"; done; }; '
-        f"kill -TERM -- $(_clustrix_tree {int(pid)})"
+        f"kill -TERM $(_clustrix_tree {pid})"
     )
 
 

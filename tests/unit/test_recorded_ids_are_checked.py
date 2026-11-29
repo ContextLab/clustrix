@@ -114,3 +114,92 @@ def test_without_proc_a_recorded_pid_is_not_killed(tmp_path):
     finally:
         sleeper.kill()
         sleeper.wait()
+
+
+# -- the kill command, in every shell a host may run it in -----------------
+
+#: sshd runs a command through the account's login shell. Ubuntu's
+#: ``useradd`` gives an account ``/bin/sh``, which there is dash; macOS ships
+#: ``/bin/dash`` too. Each shell found here runs the command for real.
+SHELLS = [
+    shell
+    for shell in ("/bin/sh", "/bin/dash", "/bin/bash", "/bin/zsh")
+    if os.path.exists(shell)
+]
+
+
+def _tree():
+    """A shell with a child and a grandchild, as a build or job is."""
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", "sh -c 'sleep 60; true' & sleep 60; true"],
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 10
+    while True:
+        found = subprocess.run(
+            ["pgrep", "-P", str(proc.pid)], capture_output=True, text=True
+        ).stdout.split()
+        if len(found) == 2:
+            return proc
+        assert time.monotonic() < deadline, "the tree never started"
+        time.sleep(0.05)
+
+
+def _alive(pid):
+    """Running, not merely unreaped: where PID 1 does not reap (a container
+    whose init is ``sleep``) a killed process stays a zombie, which
+    ``kill -0`` still finds."""
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shells")
+@pytest.mark.parametrize("shell", SHELLS)
+def test_the_kill_command_stops_the_whole_tree_in_any_shell(shell):
+    """``kill -TERM -- PIDS`` is refused by dash's ``kill`` ("Illegal number:
+    -"), so on a host whose login shell is dash nothing was signalled: a
+    timed-out environment build ran on holding its lock, and a cancel said
+    ``unsignalled``. It passed on macOS, whose ``/bin/sh`` is bash."""
+    from clustrix.utils import process_tree_cancel_command, process_tree_kill_command
+
+    for command, expected in (
+        (process_tree_kill_command, ""),
+        (process_tree_cancel_command, "killed\n"),
+    ):
+        proc = _tree()
+        tree = [proc.pid] + [
+            int(p)
+            for p in subprocess.run(
+                ["pgrep", "-g", str(proc.pid)], capture_output=True, text=True
+            ).stdout.split()
+            if int(p) != proc.pid
+        ]
+        try:
+            ran = subprocess.run(
+                [shell, "-c", command(proc.pid)], capture_output=True, text=True
+            )
+            print(shell, command.__name__, repr(ran.stdout), repr(ran.stderr))
+            assert ran.stdout == expected
+            proc.wait(timeout=10)
+            deadline = time.monotonic() + 10
+            while any(_alive(pid) for pid in tree[1:]):
+                assert time.monotonic() < deadline, f"{shell}: survivors {tree}"
+                time.sleep(0.05)
+        finally:
+            try:
+                os.killpg(proc.pid, 9)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.parametrize("pid", [0, -1, -4242])
+def test_a_pid_that_is_not_positive_is_refused(pid):
+    """``kill -TERM -4242`` signals process group 4242 and ``kill 0`` the
+    caller's own group; with no ``--`` in the command a pid must be > 0."""
+    from clustrix.utils import process_tree_cancel_command, process_tree_kill_command
+
+    for command in (process_tree_kill_command, process_tree_cancel_command):
+        with pytest.raises(ValueError):
+            command(pid)
