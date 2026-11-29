@@ -772,15 +772,17 @@ def resume(key: str) -> Any:
         return executor.wait_for_result(job_id)
 
 
-def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> None:
+def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> List[str]:
     """Cancel jobs whose results nobody is going to collect.
 
-    A job that has already completed or failed is left alone: there is
-    nothing to stop, and on an ssh host its pid may by now belong to some
-    other process. A completed one keeps its record as submitted, so the
-    next identical call takes its result back (#183); a cancelled one's
-    record says cancelled, so the next call submits it again.
+    Returns the ids of the jobs it cancelled. A job that has already
+    completed or failed is left alone: there is nothing to stop, and on an
+    ssh host its pid may by now belong to some other process. A completed
+    one keeps its record as submitted, so the next identical call takes its
+    result back (#183); a cancelled one's record says cancelled, so the next
+    call submits it again.
     """
+    cancelled = []
     for job_id in job_ids:
         try:
             status = executor.get_job_status(job_id)
@@ -788,14 +790,20 @@ def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> None
             status = "unknown"
         if status in ("completed", "failed"):
             continue
+        # Taken before the job is stopped, so a wait for it on another
+        # thread, which sees it fail, does not record it as failed.
+        record = executor.records.pop(job_id, None)
         try:
             executor.cancel_job(job_id)
         except Exception as error:  # noqa: BLE001 - best effort
             logger.warning("Could not cancel job %s: %s", job_id, error)
+            if record is not None:
+                executor.records[job_id] = record
             continue
-        record = executor.records.pop(job_id, None)
         if record is not None:
             record.save(state=job_records.CANCELLED)
+        cancelled.append(job_id)
+    return cancelled
 
 
 #: What is known about a function's loop is kept against its *code object*,

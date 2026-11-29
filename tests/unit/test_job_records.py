@@ -444,3 +444,101 @@ def test_cli_jobs_and_status_print_no_result_key():
     assert "job 4242" in listed.output and "k" * 64 not in listed.output
     shown = runner.invoke(cli, ["status", "e" * 64])
     assert shown.exit_code == 1
+
+
+# -- cancel (clustrix.cancel / clustrix cancel KEY) ---------------------------
+
+
+def test_cancel_refuses_a_record_for_another_target_without_connecting():
+    import clustrix
+    from clustrix.config import configure
+
+    key = _key(_plain)
+    _record_on_disk(key, ClusterConfig(**SLURM))
+    configure(cluster_type="slurm", cluster_host="elsewhere.invalid", username="u")
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="record is for slurm on h") as raised:
+        clustrix.cancel(key)
+    print(raised.value)
+    assert time.monotonic() - started < 2
+    # Still submitted: nothing was cancelled or recorded.
+    (listed,) = clustrix.jobs()
+    assert listed["state"] == "submitted"
+
+
+def test_cancel_on_an_unreachable_host_says_so_and_changes_nothing():
+    import socket
+
+    import clustrix
+    from clustrix.config import configure
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    target = dict(
+        cluster_type="slurm",
+        cluster_host="127.0.0.1",
+        cluster_port=port,
+        username="u",
+        ssh_host_key_policy="auto_add",
+    )
+    configure(**target)
+    key = _key(_plain, config=ClusterConfig(**target))
+    _record_on_disk(key, ClusterConfig(**target))
+    (outcome,) = clustrix.cancel(key)
+    print(outcome["outcome"])
+    assert outcome["outcome"].startswith("not cancelled: could not reach 127.0.0.1")
+    assert "result_key" not in outcome
+    assert clustrix.jobs()[0]["state"] == "submitted"
+
+
+def test_cancel_leaves_an_ended_or_unsubmitted_record_alone():
+    import clustrix
+    from clustrix.config import configure
+
+    configure(**SLURM)
+    config = ClusterConfig(**SLURM)
+    key = _key(_plain)
+    record = job_records.JobRecord.new(key, config)
+    record.staged("/remote/job_1_0123abcd", "k" * 64)
+    # No connection is needed to decide either: h does not resolve.
+    assert clustrix.cancel(key)[0]["outcome"] == (
+        "not cancelled: never submitted, so no job to stop"
+    )
+    record.save(state=job_records.DELIVERED)
+    assert clustrix.cancel(key)[0]["outcome"] == "not cancelled: recorded as delivered"
+    with pytest.raises(LookupError):
+        clustrix.cancel("e" * 64)
+
+
+def test_a_key_may_be_given_by_its_first_characters():
+    import clustrix
+    from clustrix.config import configure
+
+    configure(cluster_type="slurm", cluster_host="elsewhere.invalid", username="u")
+    first, second = _key(_plain), _key(_plain, job_config={"cores": 2})
+    for key in (first, second):
+        _record_on_disk(key, ClusterConfig(**SLURM))
+    assert clustrix.status(first[:12])["key"] == first
+    with pytest.raises(LookupError, match="No job record"):
+        clustrix.status(first[:7])  # shorter than SHORTEST_KEY
+    common = os.path.commonprefix([first, second])
+    if len(common) >= 8:  # astronomically unlikely, but then it is ambiguous
+        with pytest.raises(LookupError, match="give more of it"):
+            clustrix.status(common)
+
+
+def test_cli_cancel_exits_non_zero_when_nothing_was_cancelled():
+    from click.testing import CliRunner
+
+    from clustrix.cli import cli
+    from clustrix.config import configure
+
+    configure(cluster_type="slurm", cluster_host="elsewhere.invalid", username="u")
+    key = _key(_plain)
+    _record_on_disk(key, ClusterConfig(**SLURM))
+    runner = CliRunner()
+    elsewhere = runner.invoke(cli, ["cancel", key[:12]])
+    print(elsewhere.output)
+    assert elsewhere.exit_code == 1 and "record is for slurm on h" in elsewhere.output
+    assert runner.invoke(cli, ["cancel", "e" * 64]).exit_code == 1

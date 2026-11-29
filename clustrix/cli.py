@@ -301,7 +301,7 @@ def status(key):
     """Show where @cluster runs, or what the job recorded under KEY is doing.
 
     With KEY (a call key or a divided loop's group key, from ``clustrix
-    jobs``): the job's recorded and live state, asked of the backend
+    jobs``, or its first twelve characters): the job's recorded and live state, asked of the backend
     without waiting; exits non-zero for an unknown key.
 
     Without: with an ssh or slurm host configured, the host is connected
@@ -344,6 +344,30 @@ def status(key):
     finally:
         if executor is not None:
             executor.disconnect()
+
+
+@cli.command()
+@click.argument("key")
+def cancel(key):
+    """Cancel the job recorded under KEY, or every piece of a loop.
+
+    KEY is a call key or a divided loop's group key from ``clustrix jobs``
+    (or its first twelve characters). The job is stopped (scancel, or a
+    kill of its process on an ssh host) and recorded as cancelled. A job
+    that has already finished is left alone. Exits non-zero for an unknown
+    key, a record for another target, or a job that was not cancelled.
+    """
+    from .job_status import cancel as cancel_job
+
+    try:
+        done = cancel_job(key)
+    except (LookupError, ValueError) as error:
+        click.echo(str(error), err=True)
+        raise SystemExit(1)
+    for entry in done:
+        click.echo(f"{_job_line(entry)}  {entry['outcome']}")
+    if any(entry["outcome"] != "cancelled" for entry in done):
+        raise SystemExit(1)
 
 
 @cli.command(name="ssh-setup")

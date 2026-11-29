@@ -1,5 +1,5 @@
 from .decorator import cluster, resume
-from .job_status import jobs, status
+from .job_status import cancel, jobs, status
 from .config import ClusterConfig, configure, get_config
 from .executor import ClusterExecutor
 from .parallelize import explain
@@ -51,6 +51,7 @@ from .notebook_magic import auto_display_on_import, load_ipython_extension
 __version__ = "0.2.0"
 __all__ = [
     "cluster",
+    "cancel",
     "jobs",
     "resume",
     "status",

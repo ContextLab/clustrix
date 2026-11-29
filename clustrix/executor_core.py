@@ -6,8 +6,10 @@ one of them: ``@cluster`` runs it on this machine (``clustrix.loop_workers``).
 """
 
 import shlex
+import threading
 import time
 import logging
+from concurrent.futures import CancelledError
 from typing import Any, Dict, Optional, Sequence, Set
 
 import cloudpickle
@@ -17,6 +19,7 @@ from .executor_connections import ConnectionManager
 from .executor_schedulers import SchedulerManager
 from .hf_jobs import HFJobsManager
 from .job_records import (
+    CANCELLED,
     DELIVERED,
     FAILED,
     SUBMITTED,
@@ -71,6 +74,10 @@ class ClusterExecutor:
         self.held: Dict[str, str] = {}
         # Jobs whose directory outlives delivery (``keep_files``).
         self.kept: Set[str] = set()
+        # Set by whoever cancelled this executor's job from another thread
+        # (``AsyncJobResult.cancel``): the wait for it stops at its next
+        # pause instead of polling on until the scheduler says it failed.
+        self.stop_waiting = threading.Event()
 
         # Connection will be established on-demand
 
@@ -173,17 +180,32 @@ class ClusterExecutor:
             ValueError: the record has no job id, or names a directory that
                 is not a job directory clustrix made in the work root.
         """
-        job_id = record.data.get("job_id")
-        if not job_id:
-            raise ValueError("the record was never given a job id")
-        remote_dir = record.data.get("remote_dir")
-        if not self._recorded_dir_is_ours(remote_dir):
-            raise ValueError("the record names a directory clustrix did not make")
+        job_id = self._recorded_job_id(record)
         self.scheduler_manager.active_jobs[job_id] = record.job_info()
         try:
             return self.scheduler_manager.check_job_status(job_id)
         finally:
             self.scheduler_manager.active_jobs.pop(job_id, None)
+
+    def track_recorded(self, record: JobRecord) -> str:
+        """Take on a recorded job so it can be cancelled; returns its job id.
+
+        Nothing is waited for or collected. Raises as
+        :meth:`recorded_job_status` does.
+        """
+        job_id = self._recorded_job_id(record)
+        self.scheduler_manager.active_jobs[job_id] = record.job_info()
+        self.active_jobs[job_id] = {"manager": "scheduler", "job_id": job_id}
+        self.records[job_id] = record
+        return job_id
+
+    def _recorded_job_id(self, record: JobRecord) -> str:
+        job_id = record.data.get("job_id")
+        if not job_id:
+            raise ValueError("the record was never given a job id")
+        if not self._recorded_dir_is_ours(record.data.get("remote_dir")):
+            raise ValueError("the record names a directory clustrix did not make")
+        return job_id
 
     def adopt(self, record: JobRecord, reuse: bool = False) -> Optional[str]:
         """Take back a job an earlier client submitted, from its record.
@@ -401,7 +423,11 @@ class ClusterExecutor:
             elif status == "failed":
                 record = self.records.pop(job_id, None)
                 if record is not None:
-                    record.save(state=FAILED)
+                    # Not over a cancellation: a job cancelled by another
+                    # client (``clustrix cancel KEY``) reads failed here.
+                    now = JobRecord.load(record.key, self.config)
+                    if now is None or now.state != CANCELLED:
+                        record.save(state=FAILED)
                 # SSH-based error handling
                 error_log = self.scheduler_manager.get_error_log(job_id)
                 original_exception = self.scheduler_manager.extract_original_exception(
@@ -454,7 +480,8 @@ class ClusterExecutor:
                 )
 
             # Wait before next poll
-            time.sleep(pause)
+            if self.stop_waiting.wait(pause):
+                raise CancelledError(f"Job {job_id} was cancelled")
             pause = min(pause * POLL_BACKOFF, self.config.job_poll_interval)
 
     def get_job_status(self, job_id: str) -> str:
