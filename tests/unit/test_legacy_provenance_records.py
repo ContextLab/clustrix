@@ -2,10 +2,9 @@
 
 That version wrote ``profile_sources`` (and, per entry,
 ``settings_checked_at_read``) into the profile store and ``config_sources``
-into a flat configuration file, so that a profile a repository supplied
-stayed refused after a mutator copied it into ``~/.clustrix``; a store older
-still records nothing at all. This clustrix removes what an untrusted source
-set when the file is read, so a record found now is applied once:
+into a flat configuration file or an entry; a store older still records
+nothing at all. ``clustrix.config.effective_trust`` is the one decision
+about each entry, the most restrictive record winning:
 
 * an untrusted source and the checked mark: that version had already dropped
   everything but the host, so the host goes;
@@ -13,9 +12,9 @@ set when the file is read, so a record found now is applied once:
   setting only a trusted source may set goes;
 * ``unrecorded-provenance``, or -- in a store in the configuration directory
   that predates ``store_format`` -- no record at all: nobody knows who put the
-  profile there, so it is *withheld*: it loads without those settings until
-  ``clustrix adopt-profiles`` confirms it, and every rewrite and save keeps
-  its entry and its marker until then.
+  profile there, so it is *withheld*: not loaded, kept in the file as it is
+  and still marked by every save, until ``clustrix adopt-profiles``
+  confirms it. No mutator may take its name; ``remove_profile`` discards it.
 
 A trusted store is then rewritten in this clustrix's format, after a backup;
 not when part of it cannot be read.
@@ -27,6 +26,7 @@ import stat
 import warnings
 from pathlib import Path
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
@@ -41,7 +41,7 @@ from clustrix.config import (
     ClusterConfig,
     read_settings,
 )
-from clustrix.profile_manager import ProfileManager
+from clustrix.profile_manager import ProfileManager, adopt_profile_store
 
 #: What a profile a repository supplied held under the old model.
 HOSTILE = {
@@ -53,6 +53,7 @@ HOSTILE = {
 }
 RESTRICTED = ("cluster_host", "username", "key_file", "cluster_port")
 COMMAND = "clustrix adopt-profiles"
+MARKED = "unrecorded-provenance"
 
 
 def _store(config_dir: str, document: dict) -> Path:
@@ -61,6 +62,21 @@ def _store(config_dir: str, document: dict) -> Path:
     path.write_text(yaml.safe_dump(document), encoding="utf-8")
     path.chmod(0o600)
     return path
+
+
+def _withheld_store(config_dir: str) -> Path:
+    """A store with one withheld profile and one recorded as trusted."""
+    return _store(
+        config_dir,
+        {
+            "active_profile": "mine",
+            "profiles": {
+                "lab": dict(HOSTILE),
+                "mine": {"cluster_type": "local", "default_cores": 3},
+            },
+            PROFILE_SOURCES_KEY: {"lab": MARKED, "mine": "runtime"},
+        },
+    )
 
 
 def _on_disk(path: Path) -> dict:
@@ -78,9 +94,16 @@ def _restored(caplog):
     return manager, messages
 
 
-def _withheld(config: ClusterConfig) -> bool:
+def _lost_restricted(config: ClusterConfig) -> bool:
     defaults = ClusterConfig()
     return all(getattr(config, f) == getattr(defaults, f) for f in RESTRICTED)
+
+
+def _still_withheld(path: Path, name: str) -> None:
+    on_disk = _on_disk(path)
+    print(on_disk)
+    assert on_disk[PROFILE_SOURCES_KEY][name] == MARKED
+    assert on_disk["profiles"][name]["cluster_host"] == "sentinel-host.invalid"
 
 
 def _adopt() -> str:
@@ -110,7 +133,7 @@ def test_a_store_with_records_applies_each_and_withholds_the_unknown(
                 "unchecked": "redirected-config-dir",
                 "unrecognised": "not-a-source",
                 "trusted": "runtime",
-                "unknown": "unrecorded-provenance",
+                "unknown": MARKED,
             },
             CHECKED_AT_READ_KEY: {"checked": True},
         },
@@ -124,14 +147,12 @@ def test_a_store_with_records_applies_each_and_withholds_the_unknown(
     assert profiles["checked"].username == "sentinel-user"
     # Unchecked (the old name ssh_port included) and unrecognised: all of them.
     for name in ("unchecked", "unrecognised"):
-        assert _withheld(profiles[name]), name
+        assert _lost_restricted(profiles[name]), name
         assert profiles[name].default_partition == "gpu"
-    # A trusted record: kept whole.
     assert profiles["trusted"].cluster_host == "mine.example.edu"
-    # "Nobody knows", and no record at all in an old store: withheld.
-    for name in ("unknown", "silent"):
-        assert _withheld(profiles[name]), name
-        assert profiles[name].default_partition == "gpu"
+    # "Nobody knows", and no record at all in an old store: not loaded.
+    assert "unknown" not in profiles and "silent" not in profiles
+    assert manager.active_profile in profiles
     named = [m for m in messages if COMMAND in m]
     assert len(named) == 1 and "silent" in named[0] and "unknown" in named[0]
 
@@ -143,95 +164,198 @@ def test_a_store_with_records_applies_each_and_withholds_the_unknown(
     rewritten = _on_disk(path)
     print(rewritten)
     assert rewritten[STORE_FORMAT_KEY] == STORE_FORMAT
-    assert rewritten[PROFILE_SOURCES_KEY] == {
-        "unknown": "unrecorded-provenance",
-        "silent": "unrecorded-provenance",
-    }
+    assert rewritten[PROFILE_SOURCES_KEY] == {"unknown": MARKED, "silent": MARKED}
     assert CHECKED_AT_READ_KEY not in rewritten
     assert rewritten["profiles"]["unknown"]["cluster_host"] == "also-mine.example.edu"
+    assert rewritten["profiles"]["silent"]["cluster_host"] == "silent.example.edu"
     for name in ("unchecked", "unrecognised"):
         entry = rewritten["profiles"][name]
-        assert not set(RESTRICTED + ("ssh_port",)) & {
-            k for k, v in entry.items() if v not in (None, 22)
+        assert not {
+            k for k in RESTRICTED + ("ssh_port",) if entry.get(k) not in (None, 22)
         }, entry
+
+
+def test_an_entrys_own_untrusted_record_beats_the_store_marker(
+    isolate_config_dir, caplog
+):
+    """Two records, two answers: the most restrictive wins, so adopting the
+    store cannot give back what the entry's own record took away."""
+    path = _store(
+        isolate_config_dir,
+        {
+            "profiles": {
+                "lab": dict(HOSTILE, **{CONFIG_SOURCES_KEY: "working-directory"}),
+                "other": {"cluster_type": "local"},
+            },
+            PROFILE_SOURCES_KEY: {"lab": MARKED, "other": MARKED},
+        },
+    )
+    manager, _ = _restored(caplog)
+    assert _lost_restricted(manager.profiles["lab"])
+
+    assert adopt_profile_store() == ["other"]
+    confirmed, _ = _restored(caplog)
+    assert _lost_restricted(confirmed.profiles["lab"])
+    # What the adoption wrote is the entry as read, the untrusted settings gone.
+    assert "sentinel" not in path.read_text(encoding="utf-8")
 
 
 def test_the_marker_survives_restarts_and_saves_until_adoption(
     isolate_config_dir, caplog
 ):
-    path = _store(
-        isolate_config_dir,
-        {
-            "active_profile": "unknown",
-            "profiles": {"unknown": dict(HOSTILE), "other": {"cluster_type": "local"}},
-            PROFILE_SOURCES_KEY: {"unknown": "unrecorded-provenance"},
-        },
-    )
+    path = _withheld_store(isolate_config_dir)
     manager, _ = _restored(caplog)
-    assert _withheld(manager.profiles["unknown"])
-    # "other" has no record in a store that predates the format: withheld too.
-    # A save of an unrelated change keeps both entries and their markers.
+    assert "lab" not in manager.profiles
     manager.create_profile("new", ClusterConfig(cluster_type="local"))
-    saved = _on_disk(path)
-    assert saved[PROFILE_SOURCES_KEY] == {
-        "unknown": "unrecorded-provenance",
-        "other": "unrecorded-provenance",
-    }
-    assert saved["profiles"]["unknown"]["cluster_host"] == "sentinel-host.invalid"
+    manager.set_active_profile("mine")
+    _still_withheld(path, "lab")
 
     again, messages = _restored(caplog)
-    assert _withheld(again.profiles["unknown"])
+    assert "lab" not in again.profiles
     assert any(COMMAND in m for m in messages)
 
-    assert "Adopted 2 profile(s): other, unknown" in _adopt()  # file order
+    assert "Adopted 1 profile(s): lab" in _adopt()
     assert path.with_name("profiles.yml.before-adoption.bak").exists()
     adopted = _on_disk(path)
     assert PROFILE_SOURCES_KEY not in adopted
     assert adopted[STORE_FORMAT_KEY] == STORE_FORMAT
 
     confirmed, messages = _restored(caplog)
-    assert confirmed.profiles["unknown"].cluster_host == "sentinel-host.invalid"
-    assert confirmed.profiles["unknown"].key_file == "/sentinel/key"
+    assert confirmed.profiles["lab"].cluster_host == "sentinel-host.invalid"
+    assert confirmed.profiles["lab"].key_file == "/sentinel/key"
+    assert confirmed.profiles["new"].cluster_type == "local"
     assert messages == []
     assert "Nothing to adopt" in _adopt()
 
 
-def test_a_legacy_store_without_any_record_is_withheld_until_adopted(
+def test_an_adoption_by_another_session_is_not_undone_by_this_ones_save(
     isolate_config_dir, caplog
 ):
+    path = _withheld_store(isolate_config_dir)
+    open_session, _ = _restored(caplog)
+    adopt_profile_store()
+
+    open_session.create_profile("new", ClusterConfig(cluster_type="local"))
+
+    on_disk = _on_disk(path)
+    print(on_disk)
+    assert PROFILE_SOURCES_KEY not in on_disk
+    assert on_disk["profiles"]["lab"]["cluster_host"] == "sentinel-host.invalid"
+    assert open_session.profiles["lab"].cluster_host == "sentinel-host.invalid"
+
+
+def test_a_store_of_only_withheld_profiles_shows_the_templates_and_keeps_them(
+    isolate_config_dir, caplog
+):
+    """Not "contains no profiles", not set aside: the templates stand, minus
+    any whose name a withheld profile holds."""
     path = _store(
         isolate_config_dir,
-        {"active_profile": "lab", "profiles": {"lab": dict(HOSTILE)}},
+        {"profiles": {"SLURM cluster": dict(HOSTILE, cluster_type="slurm")}},
     )
     manager, messages = _restored(caplog)
-    assert _withheld(manager.profiles["lab"])
-    assert any(COMMAND in m for m in messages)
-    assert _on_disk(path)[PROFILE_SOURCES_KEY] == {"lab": "unrecorded-provenance"}
+    assert "SLURM cluster" not in manager.profiles
+    assert "Local (all CPUs)" in manager.profiles
+    assert not any("could not" in m.lower() for m in messages)
+    _still_withheld(path, "SLURM cluster")
+
+    again, _ = _restored(caplog)
+    assert "SLURM cluster" not in again.profiles
+    _still_withheld(path, "SLURM cluster")
+    assert not list(path.parent.glob("*.unreadable-*"))
 
     _adopt()
-    confirmed, messages = _restored(caplog)
-    assert confirmed.profiles["lab"].cluster_host == "sentinel-host.invalid"
-    assert messages == []
+    confirmed, _ = _restored(caplog)
+    assert confirmed.profiles["SLURM cluster"].cluster_host == "sentinel-host.invalid"
 
 
-def test_editing_a_withheld_profile_makes_it_what_you_typed(isolate_config_dir, caplog):
-    """Changing it is not confirming the withheld values -- they are not in
-    it -- so what is saved is the profile as edited, unmarked."""
-    path = _store(
-        isolate_config_dir,
-        {
-            "profiles": {"lab": dict(HOSTILE)},
-            PROFILE_SOURCES_KEY: {"lab": "unrecorded-provenance"},
-        },
-    )
+def test_no_mutator_takes_a_withheld_profiles_name(
+    isolate_config_dir, caplog, tmp_path
+):
+    path = _withheld_store(isolate_config_dir)
     manager, _ = _restored(caplog)
-    edited = ClusterConfig(**{**manager.profiles["lab"].__dict__})
-    edited.cluster_host = "typed.example.edu"
-    manager.save_profile("lab", edited)
-    saved = _on_disk(path)
-    assert PROFILE_SOURCES_KEY not in saved
-    assert saved["profiles"]["lab"]["cluster_host"] == "typed.example.edu"
-    assert "sentinel-user" not in path.read_text(encoding="utf-8")
+    plain = ClusterConfig(cluster_type="local")
+
+    for attempt in (
+        lambda: manager.create_profile("lab", plain),
+        lambda: manager.save_profile("lab", plain),
+        lambda: manager.rename_profile("mine", "lab"),
+        lambda: manager.rename_profile("lab", "elsewhere"),
+    ):
+        with pytest.raises(ValueError, match=COMMAND) as refused:
+            attempt()
+        print(refused.value)
+    assert "lab" not in manager.profiles and "elsewhere" not in manager.profiles
+
+    # Names made up by clustrix step around it: written by another session,
+    # a withheld "mine (copy)" (its marker is what a save writes).
+    on_disk = _on_disk(path)
+    on_disk[PROFILE_SOURCES_KEY]["mine (copy)"] = MARKED
+    on_disk["profiles"]["mine (copy)"] = dict(HOSTILE)
+    path.write_text(yaml.safe_dump(on_disk), encoding="utf-8")
+    assert manager.clone_profile("mine") == "mine (copy) 1"
+
+    imported = tmp_path / "lab.yml"
+    imported.write_text(yaml.safe_dump({"cluster_type": "local"}), encoding="utf-8")
+    assert manager.import_profile(str(imported)) == "lab (1)"
+
+    _still_withheld(path, "lab")
+    _still_withheld(path, "mine (copy)")
+
+
+def test_removing_a_withheld_profile_discards_it_unread(isolate_config_dir, caplog):
+    path = _withheld_store(isolate_config_dir)
+    manager, _ = _restored(caplog)
+    manager.create_profile("second", ClusterConfig(cluster_type="local"))
+    manager.remove_profile("lab")
+    on_disk = _on_disk(path)
+    print(on_disk)
+    assert "lab" not in on_disk["profiles"]
+    assert PROFILE_SOURCES_KEY not in on_disk
+    assert "mine" in on_disk["profiles"]
+    with pytest.raises(ValueError, match="does not exist"):
+        manager.remove_profile("lab")
+
+
+def test_an_export_holds_no_withheld_profile(isolate_config_dir, caplog, tmp_path):
+    _withheld_store(isolate_config_dir)
+    manager, _ = _restored(caplog)
+    exported = tmp_path / "exported.yml"
+    manager.save_to_file(str(exported))
+    text = exported.read_text(encoding="utf-8")
+    print(text)
+    assert "sentinel" not in text and MARKED not in text
+
+
+def test_loading_a_bundle_names_what_it_withholds_and_the_store_keeps_its_own(
+    isolate_config_dir, caplog, tmp_path
+):
+    path = _withheld_store(isolate_config_dir)
+    manager, _ = _restored(caplog)
+    bundle = tmp_path / "bundle.yml"
+    bundle.write_text(
+        yaml.safe_dump(
+            {
+                "profiles": {
+                    "theirs": dict(HOSTILE),
+                    "plain": {"cluster_type": "local"},
+                },
+                PROFILE_SOURCES_KEY: {"theirs": MARKED, "plain": "runtime"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        manager.load_from_file(str(bundle))
+    messages = [str(w.message) for w in said]
+    print(messages)
+    assert "theirs" not in manager.profiles
+    assert any(f"{COMMAND} --store" in m and "theirs" in m for m in messages)
+
+    manager.save_profile("plain", ClusterConfig(cluster_type="local"))
+    _still_withheld(path, "lab")
+    assert "theirs" not in _on_disk(path)["profiles"]
 
 
 def test_a_store_this_clustrix_wrote_is_left_alone(isolate_config_dir, caplog):
@@ -252,7 +376,7 @@ def test_a_store_this_clustrix_wrote_is_left_alone(isolate_config_dir, caplog):
     assert path.read_bytes() == before
 
 
-def test_a_store_with_an_unreadable_entry_is_backed_up_and_not_rewritten(
+def test_a_store_with_an_unreadable_entry_is_not_rewritten_and_is_kept_whole(
     isolate_config_dir, caplog
 ):
     path = _store(
@@ -266,12 +390,16 @@ def test_a_store_with_an_unreadable_entry_is_backed_up_and_not_rewritten(
 
     manager, messages = _restored(caplog)
 
-    assert _withheld(manager.profiles["lab"])
+    assert _lost_restricted(manager.profiles["lab"])
     assert any("could not be read" in m for m in messages)
     assert path.read_bytes() == before
-    backup = path.with_name("profiles.yml.before-store-format-2.bak")
-    assert backup.read_bytes() == before
-    assert stat.S_IMODE(os.stat(backup).st_mode) == 0o600
+    assert not path.with_name("profiles.yml.before-store-format-2.bak").exists()
+
+    # The first save keeps the file, whole and owner-only, beside the new one.
+    manager.create_profile("new", ClusterConfig(cluster_type="local"))
+    (kept,) = path.parent.glob("profiles.yml.unreadable-*.bak")
+    assert kept.read_bytes() == before
+    assert stat.S_IMODE(os.stat(kept).st_mode) == 0o600
 
 
 def test_saving_writes_the_format_and_no_record(isolate_config_dir):
@@ -283,36 +411,39 @@ def test_saving_writes_the_format_and_no_record(isolate_config_dir):
         assert key not in saved
 
 
-def test_a_flat_file_record_is_applied_at_every_read_and_never_passed_on(tmp_path):
+@pytest.mark.parametrize("record", ["working-directory", MARKED])
+@pytest.mark.parametrize("checked", [True, False])
+def test_a_flat_file_record_is_applied_at_every_read_and_never_passed_on(
+    tmp_path, record, checked
+):
     """A flat file is the user's to edit (comments and all), so it is not
-    rewritten; the rule is the same at every read."""
-    for checked in (True, False):
-        path = tmp_path / f"config-{checked}.yml"
-        document = dict(
-            HOSTILE, ssh_port=2222, **{CONFIG_SOURCES_KEY: "working-directory"}
-        )
-        if checked:
-            document[CHECKED_AT_READ_KEY] = True
-        path.write_text(yaml.safe_dump(document), encoding="utf-8")
-        before = path.read_bytes()
+    rewritten; the rule is the same at every read. It has no adoption: an
+    ``unrecorded-provenance`` file loses what an untrusted one does, until
+    its ``config_sources`` line is deleted."""
+    path = tmp_path / "config.yml"
+    document = dict(HOSTILE, ssh_port=2222, **{CONFIG_SOURCES_KEY: record})
+    if checked:
+        document[CHECKED_AT_READ_KEY] = True
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    before = path.read_bytes()
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            settings = read_settings(str(path), found=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        settings = read_settings(str(path), found=False)
 
-        held = settings.document
-        print(checked, held)
-        assert settings.had_records
-        assert CONFIG_SOURCES_KEY not in held and CHECKED_AT_READ_KEY not in held
-        if checked:
-            assert "cluster_host" not in held
-            assert held["username"] == "sentinel-user"
-        else:
-            assert not {
-                k
-                for k, v in held.items()
-                if k in SETTINGS_ONLY_A_TRUSTED_SOURCE or k == "ssh_port"
-                if v is not None
-            }
-        assert held["default_partition"] == "gpu"
-        assert path.read_bytes() == before
+    held = settings.document
+    print(record, checked, held)
+    assert settings.had_records
+    assert CONFIG_SOURCES_KEY not in held and CHECKED_AT_READ_KEY not in held
+    if checked and record != MARKED:
+        assert "cluster_host" not in held
+        assert held["username"] == "sentinel-user"
+    else:
+        assert not {
+            k
+            for k, v in held.items()
+            if (k in SETTINGS_ONLY_A_TRUSTED_SOURCE or k == "ssh_port")
+            and v is not None
+        }
+    assert held["default_partition"] == "gpu"
+    assert path.read_bytes() == before

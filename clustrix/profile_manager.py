@@ -3,13 +3,14 @@
 import contextlib
 import logging
 import os
+import shlex
 import stat
 import ssl
 import time
 import urllib.parse
 import warnings
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Any, Tuple
+from typing import Dict, Iterator, List, Optional, Any, Tuple
 
 try:
     import fcntl
@@ -21,17 +22,14 @@ except ImportError:  # everywhere but Windows
     msvcrt = None  # type: ignore[assignment]
 from dataclasses import asdict
 
-from .config import PROFILE_SOURCES_KEY as _CONFIG_PROFILE_SOURCES_KEY
 from .config import (
-    CONFIG_SOURCE_UNRECORDED_PROVENANCE,
-    STORE_FORMAT,
-    STORE_FORMAT_KEY,
     ClusterConfig,
     Settings,
     config_document,
     get_config_dir,
     read_settings,
     display_url,
+    store_document,
     strip_secret_fields,
     without_defaults,
     write_config_file_securely,
@@ -200,7 +198,6 @@ def _clustrix_owned(directory: Path):
 #: store, recording per profile the configuration source it carried.
 #: Read by :func:`clustrix.config.read_settings` and
 #: :func:`adopt_profile_store`; never written by a save.
-PROFILE_SOURCES_KEY = _CONFIG_PROFILE_SOURCES_KEY
 
 
 #: The command that confirms withheld profiles. Named by every message about
@@ -208,19 +205,77 @@ PROFILE_SOURCES_KEY = _CONFIG_PROFILE_SOURCES_KEY
 ADOPT_COMMAND = "clustrix adopt-profiles"
 
 
-def _back_up_once(path: Path, suffix: str) -> Path:
+def _move_aside_once(path: Path, suffix: str) -> None:
     """Keep the store as it is now beside it, once: ``<name><suffix>``.
 
-    A hard link to the current file, so no byte is read or copied and the
-    backup has the store's own (owner-only) mode; every write of the store
-    replaces the file rather than changing it, so the link keeps this
-    version. An existing backup is kept: it is the oldest, most original one.
+    Moved, not copied (``os.replace`` keeps the inode, so the bytes are
+    neither read nor rewritten), and made owner-only. The caller writes the
+    new store straight after, under the store's lock, having read what it
+    needs first. An existing backup is kept -- it is the oldest, most
+    original one -- and the store is then simply replaced.
     """
     backup = path.with_name(path.name + suffix)
     if not backup.exists():
-        os.link(path, backup)
+        os.replace(path, backup)
         os.chmod(backup, 0o600)
-    return backup
+
+
+#: Locked for the length of one read-merge-write. A file of its own,
+#: because the store is replaced on every save and a lock held on the
+#: old inode excludes nobody.
+LOCK_FILENAME = ".profiles.lock"
+
+
+@contextlib.contextmanager
+def _locked_store(config_dir: Path) -> Iterator[None]:
+    """Hold the store in ``config_dir`` for one read-merge-write, against
+    other sessions.
+
+    An advisory ``flock`` on an empty file beside the store; on Windows,
+    which has no ``fcntl``, ``msvcrt.locking`` on the file's first byte.
+    The file stays; the lock is released when the handle closes, so a
+    crashed session leaves nothing held.
+
+    Windows used to take no lock at all ("only as atomic as the interval
+    between its read and its write"), and that interval lost work: four
+    processes creating five profiles each on GitHub's Windows runner
+    left ten of the twenty missing.
+    """
+    lock_path = config_dir / LOCK_FILENAME
+    # Appending nothing creates the file 0600 if it is missing and never
+    # replaces one that is there -- replacing it would hand a second
+    # session a different inode to lock.
+    write_text_securely(lock_path, "", append=True)
+    with open(lock_path, "r") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+            return
+        # LK_LOCK retries for about ten seconds and then raises; a save
+        # waiting on another session's save waits for as long as it takes.
+        # Locking past the end of a file is allowed, so the file stays
+        # empty.
+        handle.seek(0)
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError:
+                continue
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _withheld_refusal(name: str) -> ValueError:
+    return ValueError(
+        f"Profile '{name}' is saved but withheld: an earlier development "
+        f"version of clustrix wrote it with no record of where it came from. "
+        f"If you recognise it, run {ADOPT_COMMAND}; remove_profile('{name}') "
+        f"discards it."
+    )
 
 
 def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
@@ -237,11 +292,14 @@ def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
     you confirm them here. Check that you recognise every profile first.
 
     The store is rewritten in this clustrix's format with those entries as
-    written (``read_settings`` hands them over in ``Settings.held_back``;
-    nothing is built from them there) and no record, after the file as it
-    was is kept beside it (``profiles.yml.before-adoption.bak``). An entry a
-    record says came from an untrusted source is not withheld -- it lost
-    what it may not set when it was read -- and adopting cannot give it back.
+    written -- read from disk here, under the store's lock: ``read_settings``
+    hands them over in ``Settings.held_back`` and nothing anywhere keeps
+    them in memory -- and no record, after the file as it was is kept
+    beside it (``profiles.yml.before-adoption.bak``). An entry a record
+    says came from an untrusted source is not withheld (the most
+    restrictive record wins, :func:`clustrix.config.effective_trust`): it
+    lost what it may not set when it was read, and adopting cannot give it
+    back.
 
     Returns the profiles confirmed, in file order; an empty list means the
     store withheld nothing and was left as it is.
@@ -253,32 +311,25 @@ def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
     if not path.exists():
         raise FileNotFoundError(f"No profile store at {path}")
 
-    settings = read_settings(path, found=True, report=False)
-    if settings.shape != "profiles":
-        raise ValueError(f"{path} does not contain a profile bundle")
-    held = dict(settings.held_back)
-    if not held:
-        return []
-    unusable = [
-        str(name)
-        for name, entry in settings.profiles
-        if str(name) not in held and not isinstance(entry, dict)
-    ]
-    if unusable:
-        raise ValueError(
-            f"{path} holds profiles that cannot be read ({', '.join(unusable)}); "
-            f"fix or remove them, then run {ADOPT_COMMAND} again"
+    with _locked_store(path.parent):
+        settings = read_settings(path, found=True, report=False)
+        if settings.shape != "profiles":
+            raise ValueError(f"{path} does not contain a profile bundle")
+        held = dict(settings.held_back)
+        if not held:
+            return []
+        unusable = [str(name) for name, entry in settings.profiles if entry is None]
+        if unusable:
+            raise ValueError(
+                f"{path} holds profiles that cannot be read "
+                f"({', '.join(unusable)}); fix or remove them, then run "
+                f"{ADOPT_COMMAND} again"
+            )
+        active = (settings.records or {}).get("active_profile")
+        _move_aside_once(path, ".before-adoption.bak")
+        write_config_file_securely(
+            path, store_document(active, {**dict(settings.profiles), **held}, {})
         )
-    profiles = {name: held.get(str(name), entry) for name, entry in settings.profiles}
-    _back_up_once(path, ".before-adoption.bak")
-    write_config_file_securely(
-        path,
-        {
-            **(settings.records or {}),
-            STORE_FORMAT_KEY: STORE_FORMAT,
-            "profiles": profiles,
-        },
-    )
     return list(held)
 
 
@@ -313,13 +364,6 @@ class ProfileManager:
         #: True while the store on disk holds something ``_restore`` could
         #: not read. ``_persist`` sets the file aside before writing over it.
         self._store_holds_unread_data = False
-        #: Profiles whose restricted settings are withheld pending
-        #: ``clustrix adopt-profiles``: each name's entry exactly as the store
-        #: holds it, and the profile as it was built (without them). A save
-        #: writes the entry back, with its marker, while the profile is
-        #: unchanged; nothing is built from it.
-        self._held_back: Dict[str, Dict[str, Any]] = {}
-        self._held_back_as_built: Dict[str, Dict[str, Any]] = {}
         #: The store as it stood the last time this manager read or wrote it
         #: (raw, per profile), and this manager's own profiles at that same
         #: moment (in the form they are saved in). Together they are the
@@ -427,8 +471,16 @@ class ProfileManager:
             loaded, raw_profiles, active, settings = self._read_bundle(
                 str(self.store_path), found=True, problems=problems
             )
+            withheld = [name for name, _ in settings.held_back]
+            if not loaded:
+                # Every saved profile is withheld: the templates stand, and
+                # none may take a withheld profile's name.
+                loaded = {
+                    name: config
+                    for name, config in self.profiles.items()
+                    if name not in withheld
+                }
             self._adopt(loaded, active)
-            self._hold_back(settings.held_back, loaded)
             self._mark_synced(raw_profiles)
         except Exception as e:  # noqa: BLE001
             self._store_holds_unread_data = True
@@ -450,50 +502,66 @@ class ProfileManager:
                 "been changed, and it will be moved aside to a .bak file "
                 "next to it before any profile is saved."
             )
-        if self._held_back:
-            warnings.warn(
-                f"{len(self._held_back)} profile(s) in {self.store_path} "
-                f"({', '.join(sorted(self._held_back))}) were saved by an "
-                f"earlier development version of clustrix with no record of "
-                f"where they came from, so their host, account, key, commands "
-                f"and directories are not used. If you recognise every one, "
-                f"run: {ADOPT_COMMAND}"
-            )
+        if withheld:
+            self._warn_withheld(withheld, self.store_path, "")
         self._convert_store(settings)
 
-    def _hold_back(
-        self,
-        held: Iterable[Tuple[str, Dict[str, Any]]],
-        loaded: Dict[str, ClusterConfig],
-    ) -> None:
-        """Remember the withheld entries (``Settings.held_back``) that loaded."""
-        for name, entry in held:
-            if name in loaded:
-                self._held_back[name] = entry
-                self._held_back_as_built[name] = self._persisted_form(loaded[name])
+    @staticmethod
+    def _warn_withheld(names: List[str], path: Path, option: str) -> None:
+        warnings.warn(
+            f"{len(names)} profile(s) in {path} ({', '.join(names)}) were "
+            f"saved by an earlier development version of clustrix with no "
+            f"record of where they came from, so they are not loaded: nothing "
+            f"says who put them there. They stay in the file. If you "
+            f"recognise every one, run: {ADOPT_COMMAND}{option}"
+        )
+
+    def _withheld_on_disk(self) -> Dict[str, Dict[str, Any]]:
+        """The store's withheld entries, read from disk now; never kept.
+
+        A store that could not be read is set aside before the next save
+        (:meth:`_set_unread_store_aside`), withheld entries and all, so it
+        has none to keep or to refuse names for.
+        """
+        if self._store_holds_unread_data or not self.store_path.exists():
+            return {}
+        settings = read_settings(str(self.store_path), found=True, report=False)
+        return dict(settings.held_back)
+
+    def _refuse_withheld_name(self, *names: Any) -> None:
+        """A withheld profile's name is taken: a profile saved under it
+        would replace an entry nobody has looked at."""
+        withheld = self._withheld_on_disk()
+        for name in names:
+            if name in withheld:
+                raise _withheld_refusal(name)
 
     def _convert_store(self, settings: Any) -> None:
         """Rewrite, once, a trusted store an earlier development version
         wrote, in this clustrix's format.
 
-        The store as it was is kept beside it first, in any case
-        (``profiles.yml.before-store-format-2.bak``); it is rewritten only
-        when every profile in it loaded and nothing in it is unread, since
-        anything else would be lost. What is written
+        Only when every profile in it loaded and nothing in it is unread,
+        since anything else would be lost; the store as it was is then kept
+        beside it (``profiles.yml.before-store-format-2.bak``). A store with
+        an entry that could not be read is left as it is -- it is its own
+        backup -- and moved aside, whole, before the next save
+        (:meth:`_set_unread_store_aside`). What is written
         is what was read: the filtered profiles -- a record that said an
         untrusted source supplied one was applied at the read -- and each
-        withheld entry as written, still marked, so the rewrite confirms
-        nothing (:func:`adopt_profile_store` does). A store in an untrusted
+        withheld entry as written, still marked (read again from disk by
+        :meth:`save_to_file`), so the rewrite confirms nothing
+        (:func:`adopt_profile_store` does). A store in an untrusted
         location is not rewritten: it is not clustrix's to change.
         """
         if settings.current_format or not settings.origin.trusted:
             return
         try:
             with self._store_lock():
-                _back_up_once(self.store_path, ".before-store-format-2.bak")
                 if self._store_holds_unread_data:
                     return
-                self.save_to_file(str(self.store_path))
+                withheld = self._withheld_on_disk()
+                _move_aside_once(self.store_path, ".before-store-format-2.bak")
+                self._write(self.store_path, withheld)
                 self._mark_synced(self._raw_profiles(self.store_path))
         except OSError as e:
             # The profiles are loaded and filtered; only the rewrite is
@@ -540,51 +608,11 @@ class ProfileManager:
             name: self._persisted_form(config) for name, config in self.profiles.items()
         }
 
-    #: Locked for the length of one read-merge-write. A file of its own,
-    #: because the store is replaced on every save and a lock held on the
-    #: old inode excludes nobody.
-    LOCK_FILENAME = ".profiles.lock"
+    LOCK_FILENAME = LOCK_FILENAME
 
-    @contextlib.contextmanager
-    def _store_lock(self) -> Iterator[None]:
-        """Hold the store for one read-merge-write, against other sessions.
-
-        An advisory ``flock`` on an empty file beside the store; on Windows,
-        which has no ``fcntl``, ``msvcrt.locking`` on the file's first byte.
-        The file stays; the lock is released when the handle closes, so a
-        crashed session leaves nothing held.
-
-        Windows used to take no lock at all ("only as atomic as the interval
-        between its read and its write"), and that interval lost work: four
-        processes creating five profiles each on GitHub's Windows runner
-        left ten of the twenty missing.
-        """
-        lock_path = self.config_dir / self.LOCK_FILENAME
-        # Appending nothing creates the file 0600 if it is missing and never
-        # replaces one that is there -- replacing it would hand a second
-        # session a different inode to lock.
-        write_text_securely(lock_path, "", append=True)
-        with open(lock_path, "r") as handle:
-            if fcntl is not None:
-                fcntl.flock(handle, fcntl.LOCK_EX)
-                yield
-                return
-            # LK_LOCK retries for about ten seconds and then raises; a save
-            # waiting on another session's save waits for as long as it takes.
-            # Locking past the end of a file is allowed, so the file stays
-            # empty.
-            handle.seek(0)
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                    break
-                except OSError:
-                    continue
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    def _store_lock(self) -> Any:
+        """Hold the store for one read-merge-write (:func:`_locked_store`)."""
+        return _locked_store(self.config_dir)
 
     def _merge_from_disk(self) -> None:
         """Fold in what another session saved since this one last looked.
@@ -604,7 +632,7 @@ class ProfileManager:
         problems: Dict[str, str] = {}
         try:
             # Quiet: the restore already said what this store may not set.
-            on_disk, raw_profiles, _, settings = self._read_bundle(
+            on_disk, raw_profiles, _, _ = self._read_bundle(
                 str(self.store_path), found=True, problems=problems, report=False
             )
         except Exception as e:  # noqa: BLE001
@@ -630,30 +658,23 @@ class ProfileManager:
             chosen = ours if changed_here or not changed_on_disk else on_disk.get(name)
             if chosen is not None:
                 merged[name] = chosen
-            if chosen is not ours:
-                # Taken from disk, so what disk withholds (or no longer
-                # does, once adopted) is the answer for it now.
-                self._held_back.pop(name, None)
-                self._held_back_as_built.pop(name, None)
-        self._hold_back(
-            [
-                (name, entry)
-                for name, entry in settings.held_back
-                if name in merged and merged[name] is not self.profiles.get(name)
-            ],
-            merged,
-        )
         if merged:
             self._adopt(merged, self.active_profile)
 
-    def _persist(self) -> None:
-        """Write profiles out so the next session starts where this one left off."""
+    def _persist(self, discard: Tuple[str, ...] = ()) -> None:
+        """Write profiles out so the next session starts where this one left off.
+
+        ``discard`` names withheld entries to leave out of the store.
+        """
         try:
             with self._store_lock():
                 self._merge_from_disk()
                 if self._store_holds_unread_data and self.store_path.exists():
                     self._set_unread_store_aside()
-                self.save_to_file(str(self.store_path))
+                withheld = self._withheld_on_disk()
+                for name in discard:
+                    withheld.pop(name, None)
+                self._write(self.store_path, withheld)
                 self._mark_synced(self._raw_profiles(self.store_path))
         except Exception as e:  # noqa: BLE001
             warnings.warn(f"Could not save profiles to {self.store_path}: {e}")
@@ -678,6 +699,7 @@ class ProfileManager:
         self._check_new_profile(name, config)
         if name in self.profiles:
             raise ValueError(f"Profile '{name}' already exists")
+        self._refuse_withheld_name(name)
 
         self.profiles[name] = config
         self.active_profile = name
@@ -694,13 +716,15 @@ class ProfileManager:
             base_name = f"{original_name} (copy)"
             counter = 1
             new_name = base_name
-            while new_name in self.profiles:
+            withheld = self._withheld_on_disk()
+            while new_name in self.profiles or new_name in withheld:
                 new_name = f"{base_name} {counter}"
                 counter += 1
 
         self._check_new_profile(new_name)
         if new_name in self.profiles:
             raise ValueError(f"Profile '{new_name}' already exists")
+        self._refuse_withheld_name(new_name)
 
         # Create a copy of the config
         original_config = self.profiles[original_name]
@@ -712,7 +736,14 @@ class ProfileManager:
         return new_name
 
     def remove_profile(self, name: str) -> None:
-        """Remove a profile. Cannot remove if it's the only profile."""
+        """Remove a profile. Cannot remove if it's the only profile.
+
+        A withheld profile (one ``clustrix adopt-profiles`` has not
+        confirmed) is discarded from the store, unread.
+        """
+        if name not in self.profiles and name in self._withheld_on_disk():
+            self._persist(discard=(name,))
+            return
         if len(self.profiles) <= 1:
             raise ValueError("Cannot remove the last remaining profile")
 
@@ -743,6 +774,8 @@ class ProfileManager:
     def save_profile(self, name: str, config: ClusterConfig) -> None:
         """Save/update a profile configuration."""
         self._check_new_profile(name, config)
+        if name not in self.profiles:
+            self._refuse_withheld_name(name)
         self.profiles[name] = config
         if self.active_profile is None:
             self.active_profile = name
@@ -752,11 +785,13 @@ class ProfileManager:
     def rename_profile(self, old_name: str, new_name: str) -> None:
         """Rename an existing profile."""
         if old_name not in self.profiles:
+            self._refuse_withheld_name(old_name)
             raise ValueError(f"Profile '{old_name}' does not exist")
 
         self._check_new_profile(new_name)
         if new_name in self.profiles:
             raise ValueError(f"Profile '{new_name}' already exists")
+        self._refuse_withheld_name(new_name)
 
         config = self.profiles.pop(old_name)
         self.profiles[new_name] = config
@@ -831,6 +866,10 @@ class ProfileManager:
     def save_to_file(self, filepath: str) -> None:
         """Save all profiles to a configuration file, owner-readable only.
 
+        Written over the store itself, the store's withheld profiles are
+        kept, as they are on disk and still marked; to any other file, only
+        the profiles this manager holds.
+
         Two properties this deliberately shares with
         :meth:`clustrix.config.ClusterConfig.save_to_file`, because it used
         to have neither:
@@ -870,40 +909,32 @@ class ProfileManager:
         something the user typed without telling them would be its own
         surprise.
         """
+        path = Path(filepath)
+        self._write(path, self._withheld_on_disk() if path == self.store_path else {})
+
+    def _write(self, path: Path, withheld: Dict[str, Dict[str, Any]]) -> None:
+        """:meth:`save_to_file`, with ``withheld`` -- the store's withheld
+        entries, read from disk by the caller -- written back as they are."""
         # No record of where a profile came from: none is needed, because
         # nothing a source clustrix does not trust set is ever in a profile
-        # -- it was removed when the file was read. The one exception is a
-        # withheld profile, unchanged since it was read: its entry goes back
-        # as it was, still marked, until ``clustrix adopt-profiles``.
+        # -- it was removed when the file was read. Withheld profiles are
+        # not in memory at all; their entries go back as they are on disk.
         profiles = {
             name: strip_secret_fields(asdict(config))
             for name, config in self.profiles.items()
         }
         self._announce_dropped_secrets(profiles)
-        withheld = [
-            name
-            for name in profiles
-            if name in self._held_back
-            and profiles[name] == self._held_back_as_built.get(name)
-        ]
-        data: Dict[str, Any] = {
-            "active_profile": self.active_profile,
-            STORE_FORMAT_KEY: STORE_FORMAT,
-            "profiles": {
-                name: (
-                    strip_secret_fields(self._held_back[name])
-                    if name in withheld
-                    else entry
-                )
-                for name, entry in profiles.items()
-            },
+        withheld = {
+            name: strip_secret_fields(entry) for name, entry in withheld.items()
         }
-        if withheld:
-            data[PROFILE_SOURCES_KEY] = {
-                name: CONFIG_SOURCE_UNRECORDED_PROVENANCE for name in withheld
-            }
-
-        write_config_file_securely(Path(filepath), data)
+        taken = sorted(set(withheld) & set(profiles))
+        if taken:
+            # Every mutator refuses these names; only a concurrent writer
+            # could get here, and neither entry is dropped for the other.
+            raise _withheld_refusal(taken[0])
+        write_config_file_securely(
+            path, store_document(self.active_profile, profiles, withheld)
+        )
 
     def load_from_file(
         self,
@@ -930,10 +961,17 @@ class ProfileManager:
         profile written by a newer clustrix does not hide the others; a
         caller who does not pass it keeps the all-or-nothing behaviour.
         """
-        loaded, _, active, _ = self._read_bundle(
+        loaded, _, active, settings = self._read_bundle(
             filepath, found=found, problems=problems
         )
         self._adopt(loaded, active)
+        withheld = [name for name, _ in settings.held_back]
+        if withheld:
+            self._warn_withheld(
+                withheld,
+                Path(str(settings.origin.path or filepath)),
+                f" --store {shlex.quote(str(settings.origin.path or filepath))}",
+            )
 
     def _adopt(self, loaded: Dict[str, ClusterConfig], active: Any) -> None:
         """Make ``loaded`` the profile set. Swapped in whole, never piecemeal."""
@@ -941,7 +979,7 @@ class ProfileManager:
         # An active profile naming something absent would make
         # get_active_profile() return None for the rest of the session.
         self.active_profile = (
-            active if active in self.profiles else next(iter(self.profiles))
+            active if active in self.profiles else next(iter(self.profiles), None)
         )
 
     @staticmethod
@@ -1017,7 +1055,7 @@ class ProfileManager:
                     raise
                 problems[str(name)] = str(e)
 
-        if not loaded:
+        if not loaded and not settings.held_back:
             raise ValueError(f"{filepath} contains no profiles")
 
         return loaded, dict(profiles_section), data.get("active_profile"), settings
@@ -1089,8 +1127,12 @@ class ProfileManager:
 
         original_name = profile_name
         counter = 1
-        while profile_name in self.profiles and not self._holds_the_same(
-            self.profiles[profile_name], config, config_dict
+        withheld = self._withheld_on_disk()
+        while profile_name in withheld or (
+            profile_name in self.profiles
+            and not self._holds_the_same(
+                self.profiles[profile_name], config, config_dict
+            )
         ):
             profile_name = f"{original_name} ({counter})"
             counter += 1

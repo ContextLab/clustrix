@@ -64,7 +64,7 @@ INVENTORY = {
     ("cli_credentials.py", "_write_credentials_to_env_file"): (
         "the .env text it rewrites, lines kept; values are never parsed here"
     ),
-    ("profile_manager.py", "ProfileManager._store_lock"): "the store's lock file",
+    ("profile_manager.py", "_locked_store"): "the store's lock file",
     ("auto_stage.py", "_local_sample_digest"): "a staged input file, hashed",
     ("executor_connections.py", "ConnectionManager.create_remote_file"): "SFTP write",
     ("executor_connections.py", "ConnectionManager.read_remote_file"): "SFTP read",
@@ -182,13 +182,9 @@ def test_nothing_outside_read_settings_parses_a_configuration_format():
     }
 
 
-#: The one use outside config.py: ``adopt_profile_store`` reads and writes a
-#: legacy store's ``profile_sources`` record, whose values are these names.
-#: It stays until the profile-store rework replaces it.
-CONFIG_SOURCE_NAMES_ALLOWED_OUTSIDE_CONFIG_PY = {
-    ("profile_manager.py", "CONFIG_SOURCE_EXPLICIT_FILE"),
-    ("profile_manager.py", "CONFIG_SOURCE_UNRECORDED_PROVENANCE"),
-}
+#: None: a profile store's records are read by ``effective_trust`` and
+#: written by ``store_document``, both in config.py.
+CONFIG_SOURCE_NAMES_ALLOWED_OUTSIDE_CONFIG_PY: set = set()
 
 
 def test_no_config_source_name_is_used_outside_config_py():
@@ -205,6 +201,59 @@ def test_no_config_source_name_is_used_outside_config_py():
                 used.append((path.name, name))
     print(sorted(set(used)))
     assert set(used) <= CONFIG_SOURCE_NAMES_ALLOWED_OUTSIDE_CONFIG_PY
+
+
+#: The record keys and the marker an earlier development version wrote, by
+#: constant and by spelling.
+RECORD_NAMES = {
+    "CONFIG_SOURCES_KEY",
+    "PROFILE_SOURCES_KEY",
+    "CHECKED_AT_READ_KEY",
+    "CONFIG_SOURCE_UNRECORDED_PROVENANCE",
+}
+RECORD_SPELLINGS = {
+    "config_sources",
+    "profile_sources",
+    "settings_checked_at_read",
+    "unrecorded-provenance",
+}
+#: The functions that may touch them: the one trust decision, the one
+#: reader of a bundle's record about an entry, and the one writer of a store.
+RECORD_READERS = {
+    "effective_trust",
+    "_trust_of_record",
+    "_store_record",
+    "store_document",
+}
+
+
+def test_only_effective_trust_reads_a_provenance_record():
+    """Two code paths that each read a record reach two answers (an entry's
+    own ``config_sources`` was once ignored by one of them). Every path
+    consumes ``effective_trust``'s answer instead; module-level definitions
+    are the only other place the names appear."""
+    found = []
+    for path in sorted(PACKAGE.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(function):
+                name = None
+                if isinstance(node, ast.Name) and node.id in RECORD_NAMES:
+                    name = node.id
+                if isinstance(node, ast.Constant) and node.value in RECORD_SPELLINGS:
+                    name = repr(node.value)
+                if name:
+                    found.append((path.name, function.name, name))
+        if path.name != "config.py":
+            for node in ast.walk(tree):
+                if isinstance(node, ast.alias) and node.name in RECORD_NAMES:
+                    found.append((path.name, "<import>", node.name))
+    print(sorted(set(found)))
+    outside = {f for f in found if f[0] != "config.py" or f[1] not in RECORD_READERS}
+    assert outside == set()
+    assert {f[1] for f in found} == RECORD_READERS
 
 
 # -- what the one reader does ----------------------------------------------
