@@ -12,3 +12,21 @@ needs_permission_denial = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0,
     reason="running as root: a 0o000 file is still readable, so nothing is denied",
 )
+
+# POSIX permission bits express "only the owner may read this file". Windows
+# has no such bit: readability is governed by NTFS ACLs, ``os.fchmod`` does not
+# exist there before Python 3.13, and ``os.chmod`` only toggles the read-only
+# attribute. So on Windows there is no mode for these tests to assert, because
+# clustrix genuinely does not (and with only stdlib cannot) restrict who may
+# read a saved config file or a job record, nor see who owns one. That gap is
+# documented for users in docs/source/limitations.rst and
+# docs/source/resuming_jobs.rst -- it is a real Windows caveat, not a test
+# inconvenience.
+_POSIX_MODE_REASON = (
+    "File permission bits are a POSIX property; on Windows readability is "
+    "governed by NTFS ACLs and chmod only toggles the read-only attribute, so "
+    "'owner-only readable' is not a property that exists to be asserted. See "
+    "docs/source/limitations.rst."
+)
+
+requires_posix_modes = pytest.mark.skipif(os.name == "nt", reason=_POSIX_MODE_REASON)

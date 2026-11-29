@@ -17,28 +17,11 @@ import pytest
 import yaml
 
 from clustrix.config import SECRET_FIELDS, ClusterConfig
+from tests.markers import requires_posix_modes
 
 
 def _mode(path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
-
-
-# POSIX permission bits express "only the owner may read this file". Windows
-# has no such bit: readability is governed by NTFS ACLs, ``os.fchmod`` does not
-# exist there before Python 3.13, and ``os.chmod`` only toggles the read-only
-# attribute. So on Windows there is no mode for these tests to assert, because
-# clustrix genuinely does not (and with only stdlib cannot) restrict who may
-# read a saved config file. That gap is documented for users in
-# docs/source/limitations.rst -- it is a real Windows caveat, not a test
-# inconvenience.
-_POSIX_MODE_REASON = (
-    "File permission bits are a POSIX property; on Windows readability is "
-    "governed by NTFS ACLs and chmod only toggles the read-only attribute, so "
-    "'owner-only readable' is not a property that exists to be asserted. See "
-    "docs/source/limitations.rst."
-)
-
-requires_posix_modes = pytest.mark.skipif(os.name == "nt", reason=_POSIX_MODE_REASON)
 
 
 def assert_owner_only_mode(path) -> None:
@@ -46,7 +29,7 @@ def assert_owner_only_mode(path) -> None:
 
     Used by tests whose primary subject is something else (secret redaction,
     round-tripping) but which also check the mode in passing: on Windows the
-    permission property does not exist (see ``_POSIX_MODE_REASON``) while the
+    permission property does not exist (see ``tests.markers.requires_posix_modes``) while the
     rest of the test still applies, so only this check is dropped there.
     """
     if os.name == "nt":
