@@ -100,3 +100,6 @@ tests/real_world/screenshots/
 # Local agent tooling (worktrees, compound lessons)
 .claude/worktrees/
 .claude/compound/
+
+# Hypothesis example database (tests/unit/test_property_*.py)
+.hypothesis/

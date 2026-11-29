@@ -3,7 +3,10 @@
 # for versioning -- but merely being installed at build time registers its
 # file finder, which put every git-tracked file into the sdist: .claude/,
 # .github/ and all of tests/. What ships is decided by MANIFEST.in.
-requires = ["setuptools>=64", "wheel"]
+# setuptools 83.0.0 fixes CVE-2026-59890: MANIFEST.in exclusions matched
+# without Unicode normalization, so an NFD file name could slip a file the
+# manifest excludes into the sdist. 84.1.0 fixes GHSA-xmj3-9gf7-h52w.
+requires = ["setuptools>=84.1.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -77,8 +80,9 @@ dev = [
     "scikit-learn>=1.0",  # tests/test_decorator_real.py trains a real model;
     # it passed locally only because a developer environment happened to
     # have sklearn, and failed in CI where nothing declared it
-    "black==26.3.1",  # pinned - unbounded ">=" let CI pull a newer black (see
-    # #110); 26.3.1 is the first release without GHSA cache-file-write issue
+    "black==26.10.1",  # pinned - unbounded ">=" let CI pull a newer black (see
+    # #110). 26.10.1 fixes CVE-2026-114134 (GHSA-cg8m-r9f2-5wm2), which
+    # pip-audit reports against 26.3.1; it formats this tree identically.
     "flake8>=3.8", 
     "mypy>=0.812",
     "types-PyYAML",
@@ -119,6 +123,14 @@ dev = [
     # tests/unit/test_packaging_metadata.py builds a real sdist to check what
     # ships in it.
     "build>=1.0",
+    # Property-based tests of the trust boundary (#126): tests/unit/
+    # test_property_*.py. Profiles are registered in tests/conftest.py.
+    "hypothesis>=6.100",
+    # The security scanners CI runs (fast_ci.yml, security-scan), so the same
+    # check can be run before a push: bandit over clustrix/ with the
+    # exceptions in [tool.bandit], pip-audit over the installed dependencies.
+    "bandit>=1.8",
+    "pip-audit>=2.7",
 ]
 test = [
     "pytest>=6.0",
@@ -142,8 +154,9 @@ all = [
     # Development dependencies
     "pytest>=6.0",
     "pytest-cov>=2.0",
-    "black==26.3.1",  # pinned - unbounded ">=" let CI pull a newer black (see
-    # #110); 26.3.1 is the first release without GHSA cache-file-write issue
+    "black==26.10.1",  # pinned - unbounded ">=" let CI pull a newer black (see
+    # #110). 26.10.1 fixes CVE-2026-114134 (GHSA-cg8m-r9f2-5wm2), which
+    # pip-audit reports against 26.3.1; it formats this tree identically.
     "flake8>=3.8",
     "mypy>=0.812",
     # Documentation dependencies
