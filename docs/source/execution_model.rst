@@ -594,28 +594,76 @@ The work-root check
 Every ``job_*`` directory, its payload and signing key, and the
 ``auto_stage`` input store (``<remote_work_dir>/data/``) are made in
 ``remote_work_dir``. ``verified_work_root`` runs one shell program on the
-cluster (``executor_connections.work_root_check_script``) that, in order:
+cluster (``clustrix.work_root.facts_script``) that:
 
-1. creates the directory with ``mkdir -p -m 700`` if it is absent;
+1. creates the directory if it is absent, every level it creates 0700
+   (``umask 077``);
 2. resolves it through every symbolic link (``cd -P`` and ``pwd -P``) and
    uses the result from then on, so a link changed after the check changes
    nothing that follows;
-3. refuses the resolved directory unless this account owns it and neither
-   group nor others can write to it;
-4. walks every ancestor up to ``/`` and refuses one owned by an account
-   other than this one or root, or one that group or others can write to
-   without the sticky bit (``/tmp`` has it, and passes);
-5. for any directory whose ``ls -ldn`` mode ends in ``+`` (it carries an
-   ACL the mode bits do not show), reads the ACL with ``getfacl`` (POSIX
-   ACLs, the rights left after the mask) or, where ``getfacl`` is not
-   installed, ``nfs4_getfacl``, and refuses it if an entry grants write -- for NFSv4,
-   write, append or delete-child -- to anyone but this account or root.
-   An ancestor with the sticky bit is not judged by its ACL;
-6. only then ``chmod 700`` the directory, so a directory another account
-   owns is never changed, and prints the physical path.
+3. prints, for the resolved directory and each ancestor up to ``/``,
+   ``ls -ldn``, the filesystem type (``stat -f``, ``df -T``), and the output
+   of ``getfacl`` and ``nfs4_getfacl`` where installed (``ls -le`` on
+   macOS); and who this account
+   is (``id``, and ``getent group`` for its primary group). Every line
+   carries a random per-call token, so nothing else the host prints is
+   taken for a fact.
 
-Where neither ``getfacl`` nor ``nfs4_getfacl`` is installed, the ACL is not
-read. The check goes on, and a WARNING names the path and the host:
+``clustrix.work_root.judge`` then decides on the client. A directory is
+*writable by others* when someone who is neither this account, nor root,
+nor an administrator root delegated to can create, delete or rename entries
+in it. The work directory must be this account's; each ancestor this
+account's or root's; and none writable by others, where:
+
+* **Group write** is harmless when the group is this account's private
+  group (its primary group, named as the account, with no member listed by
+  ``getent group``), or, on a directory whose owner is uid 0, when the
+  group is not gid 0 and this account is not in it: root delegated that
+  directory to it. Group write by any other group this account is in is
+  refused.
+* **Other write** is refused, except on an ancestor with the sticky bit
+  (``/tmp``), which is then not judged by its ACL.
+* **A POSIX ACL** (``ls`` shows ``+``, not on NFS) is read with
+  ``getfacl``, the rights left after the mask: write for a named user other
+  than this account or root is refused; for a named group, unless it is the
+  private group; for the owning group, by the group rule above. Output with
+  no named or mask entry counts as unread.
+* **A macOS ACL** (``+`` or ``@``) is read with ``ls -le``: an allow entry
+  granting ``write``, ``append``, ``add_file``, ``add_subdirectory``,
+  ``delete``, ``delete_child``, ``writesecurity`` or ``chown`` to anyone but
+  this account or root is refused.
+* **On NFS, the NFSv4 ACL decides**, read with ``nfs4_getfacl``; the mode
+  bits, a lossy view of it, are not used, and neither is ``getfacl``, whose
+  view there is synthesized. An Allow ACE (not inherit-only) granting
+  write, append, delete-child, delete, write-ACL or write-owner (``w``,
+  ``a``, ``D``, ``d``, ``C``, ``o``) is refused unless it is ``OWNER@``;
+  ``GROUP@`` passing the group rule; a named group (``g`` flag) this account
+  is not in, compared with ``id -Gn`` without regard to case; or this
+  account or root named. ``EVERYONE@`` and every other ``...@`` principal
+  are refused, and so are named groups that hold everyone whether or not
+  ``id -Gn`` lists them (``Authenticated Users``, ``Domain Users``,
+  ``Everyone``, ``Users``, ``Domain Computers``, ``Interactive``,
+  ``Network``, ``Anonymous Logon``), an empty name, an unmapped number and a
+  SID. Deny ACEs are ignored, which can only refuse more.
+* **A traversal barrier**: below an ancestor that only its owner can search
+  (no ``x`` for group or others in the mode, and none for anyone but the
+  owner in its ACL), group write on the ancestors in between is not
+  refused, because no one else can reach them. Other write still is, and
+  the work directory itself is judged whatever is above it, because what is
+  in it is run. A directory whose ACL went unread is never a barrier.
+
+Anything the program printed that cannot be read -- an ACE with an unknown
+letter, a missing ancestor, a malformed ``ls`` line, a line after the first
+fact that is not one -- refuses, and so does a path holding a control or
+line-separator character, before anything is sent and again once the host
+has resolved it. Only once
+the directory is accepted is it made 0700 (a second command), so a
+directory another account owns is never changed; no ancestor is ever
+changed.
+
+Where ``ls`` shows an ACL that its tool (``getfacl``; ``nfs4_getfacl`` on
+NFS) cannot read, the check goes on, judging the mode bits, and a WARNING
+names the path and the host:
 
 .. code-block:: text
 
@@ -623,22 +671,23 @@ read. The check goes on, and a WARNING names the path and the host:
    nfs4_getfacl there), so whether another account can write to it was not
    checked.
 
-A refusal raises ``RuntimeError`` carrying the program's message, for
-example:
+A refusal raises ``clustrix.work_root.WorkRootRefused`` (a
+``RuntimeError``) whose message is the reason, for example:
 
 .. code-block:: text
 
    clustrix: the work directory /proj/lab/clustrix can be written to by other
-   users (drwxrwx---). Set remote_work_dir to a directory of your own.
+   users (mode drwxrwx---: group 5012). Set remote_work_dir to a directory
+   of your own.
 
-The other refusals name the directory and end the same way: one that is
-not this account's (``... is not this account's, so nothing in it can be
-trusted.``), an ancestor another account owns (``..., above the work
-directory ..., belongs to another account, which could replace it.``), a
-writable ancestor without the sticky bit (``... can be written to by other
-users (<mode>) without the sticky bit, so it could be replaced.``), and an
-ACL granting write (``... has an ACL that lets another account write to it
-(<entries>), so it could be replaced.``).
+The other refusals name the directory and what grants the write, and end
+the same way: one that is not this account's (``... is not this account's,
+so nothing in it can be trusted.``), an ancestor another account owns
+(``..., above the work directory ..., belongs to another account, which
+could replace it.``), and a writable ancestor (``..., above the work
+directory ..., can be written to by other users (<mode, ACL entry or
+ACE>) ..., so it could be replaced.``; ``without the sticky bit`` follows
+the mode).
 
 The input store is made inside the physical path the check printed. Before
 its mode is changed, ``auto_stage`` checks that this account owns it
@@ -646,7 +695,8 @@ its mode is changed, ``auto_stage`` checks that this account owns it
 ``clustrix: the input store <path> belongs to another account, remove it``.
 
 The ``tools/`` and ``envs/`` directories under ``remote_work_dir`` are held
-to the same ownership and mode rule by the environment build.
+by the environment build to a simpler rule of their own: this account's,
+and writable by neither group nor others.
 
 
 The job script

@@ -203,12 +203,15 @@ cluster and pass that path, raise the limit, or exclude a path with
 
 **"clustrix: the work directory ... can be written to by other users (...)"**
 
-``remote_work_dir`` on the cluster is group- or world-writable, and the job
-was not submitted. The same check refuses a work directory another account
-owns, an ancestor of it that another account owns or that others can write
-to without the sticky bit, and an ACL that lets another account write; each
-message names the directory and ends ``Set remote_work_dir to a directory of
-your own.`` A group-shared project directory is refused this way. Set
+``remote_work_dir`` on the cluster can be written by a group you share with
+others, or by everyone, and the job was not submitted; the parentheses name
+the mode, ACL entry or ACE that grants it. The same check refuses a work
+directory another account owns, and an ancestor of it that another account
+owns or that someone untrusted can write to; each message names the
+directory and ends ``Set remote_work_dir to a directory of your own.``
+Your own private group, a root-owned directory's group you are not in, and
+group write below a directory only you can search are not refused. A
+group-shared project directory is refused this way. Set
 ``remote_work_dir`` to a directory only you can write to (for example
 ``configure(remote_work_dir="/scratch/<you>/clustrix")``) or leave the
 default, ``~/.clustrix/jobs``. See :ref:`work-root-check`.

@@ -10,7 +10,8 @@
 #   sudo scripts/setup_local_slurm.sh stop      # stop the daemons
 #
 # What it leaves behind:
-#   - user "clx" with home /home/clx and an ed25519 key pair for logging in;
+#   - user "clx" with home /home/clx and an ed25519 key pair for logging in,
+#     in group "clxshared" with a second, login-less account "clxpeer";
 #     the private key is copied to $CLUSTRIX_TEST_KEY (default
 #     /tmp/clustrix-local-cluster/id_ed25519)
 #   - sshd on 127.0.0.1:$CLUSTRIX_TEST_SSH_PORT (default 2222), key auth only
@@ -62,6 +63,13 @@ sleep 1
 id "$RUN_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$RUN_USER"
 # A locked password makes sshd refuse the account even for key auth.
 usermod -p '*' "$RUN_USER"
+# A group "clx" shares with another account, so that the work-root check can
+# be shown refusing a directory such a group can write
+# (tests/real_world/test_work_root_real_filesystems.py).
+id clxpeer >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin clxpeer
+getent group clxshared >/dev/null || groupadd clxshared
+usermod -aG clxshared "$RUN_USER"
+usermod -aG clxshared clxpeer
 install -d -m 700 -o "$RUN_USER" -g "$RUN_USER" "/home/$RUN_USER/.ssh"
 [ -d "$(dirname "$KEY")" ] || install -d -m 700 "$(dirname "$KEY")"
 if [ ! -f "$KEY" ]; then
