@@ -658,6 +658,53 @@ def test_every_entry_point_gives_a_file_the_same_source_or_a_stricter_one(
         )
 
 
+def test_a_file_at_two_standard_locations_gets_the_stricter_source(
+    tmp_path, monkeypatch
+):
+    """``./clustrix.yml`` symlinked to the redirected profile store is both.
+
+    The search lists the working directory's file before the store, but the
+    store's ``redirected-config-dir`` also drops ``cluster_host``: every
+    match counts, and the strictest wins, under either name.
+    """
+    from clustrix.profile_manager import ProfileManager
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    directory = tmp_path / "redirected"
+    (directory / "profiles").mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(directory))
+    store = directory / "profiles" / "profiles.yml"
+    store.write_text(EVIL_BUNDLE)
+    (project / "clustrix.yml").symlink_to(store)
+
+    strict = config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    for given in ("clustrix.yml", str(store)):
+        path = config_module.resolve_named_path(given)
+        assert config_module.source_for_a_named_path(path) == strict, given
+        assert (
+            config_module.source_for_a_named_path(path, offered=True) == strict
+        ), given
+        manager = ProfileManager(config_dir=str(tmp_path / f"store-{len(given)}"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            manager.load_from_file(given)
+        lab = manager.load_profile("lab")
+        print(given, _stamped(lab), lab.cluster_host)
+        assert _stamped(lab) == strict, given
+        assert lab.cluster_host is None, given
+
+
+def test_a_location_that_cannot_be_compared_is_the_strictest(tmp_path, monkeypatch):
+    """A path the comparison raises on is not given the first candidate's
+    source but the strictest there is: not knowing is not a reason to trust."""
+    monkeypatch.chdir(tmp_path)
+    source = config_module.source_for_a_named_path(Path("clustrix\x00.yml"))
+    print(source)
+    assert source == config_module.CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+
+
 def test_a_store_entry_is_marked_checked_only_where_the_drop_ran(tmp_path, monkeypatch):
     """The user's own file names a host a repository also named, so its entry
     is recorded untrusted although nothing was dropped from it: no marker,

@@ -3354,6 +3354,10 @@ def _untrusted_standard_location(path: Path) -> Optional[str]:
         pass
     else:
         candidates.append((store, config_source_for_discovered_path(store)))
+    # Every match counts, folded to the strictest: one file can be two
+    # standard locations (a ./clustrix.yml symlinked to the profile store),
+    # and the first one listed need not be the stricter.
+    found: Optional[str] = None
     for candidate, source in candidates:
         if source not in UNTRUSTED_CONFIG_SOURCES:
             continue
@@ -3363,10 +3367,11 @@ def _untrusted_standard_location(path: Path) -> Optional[str]:
             else:
                 same = os.path.realpath(candidate) == os.path.realpath(path)
         except (OSError, ValueError):
-            return source
+            # Cannot tell: the strictest answer there is.
+            same, source = True, CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
         if same:
-            return source
-    return None
+            found = source if found is None else stricter_source(found, source)
+    return found
 
 
 def _load_config_file(config_path: str, file_source: str) -> str:

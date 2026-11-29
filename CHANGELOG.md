@@ -95,7 +95,10 @@ Backends and configuration:
   profile store that `ProfileManager` restores by itself gives it the
   restore's source, and a file the widget's Load offers gets the stricter
   of its standard location's source and the found-file answer. For one
-  file, no entry point gives a weaker source than another. `local_cache_dir` and `local_work_dir`
+  file, no entry point gives a weaker source than another. A file at two
+  standard locations (a `./clustrix.yml` symlinked to the profile store)
+  gets the stricter of their sources, and a path that cannot be compared
+  gets the strictest. `local_cache_dir` and `local_work_dir`
   are restricted too. The `settings_checked_at_read` mark is per entry and
   written only where the drop ran. A profile store in `~/.clustrix` written
   before provenance records is kept, with one logged warning naming the

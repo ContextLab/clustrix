@@ -271,8 +271,9 @@ another is tracked in
    itself (``<config dir>/profiles/profiles.yml``) gets the same source
    when you name it, and a file the widget's Load offers from its list gets
    whichever is stricter: its location's source, or the source of a file
-   clustrix found there. For one file, no way of reading it is more trusted
-   than another.
+   clustrix found there. A file that is two of these locations at once (a
+   ``./clustrix.yml`` linked to the profile store) gets the stricter of the
+   two. For one file, no way of reading it is more trusted than another.
 
    **To adopt a project's configuration on purpose**, do what
    ``clustrix`` already tells you to do for a working-directory file: put
