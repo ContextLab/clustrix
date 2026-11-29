@@ -99,6 +99,36 @@ def test_a_listed_directory_swapped_mid_read_is_never_trusted(tmp_path):
     assert _read(listed / "config.yml") == "trusted lab.example.edu"
 
 
+def test_an_origin_is_judged_by_one_reading_of_the_trusted_roots(tmp_path):
+    """Under the same directory swap, every classification is consistent:
+    a file given an anchor (a trusted directory) is in a configuration
+    directory, so an old profile store there still needs its records.
+    The anchor and ``in_config_dir`` were once taken from two readings of
+    the roots, and a swap between them could give the first without the
+    second."""
+    listed = _listed(tmp_path)
+    evil = tmp_path / "clone" / "evil"
+    evil.mkdir()
+    (evil / "config.yml").write_text(EVIL)
+    aside = tmp_path / "clone" / "aside"
+
+    def swap():
+        os.rename(listed, aside)
+        os.rename(evil, listed)
+        os.rename(listed, evil)
+        os.rename(aside, listed)
+
+    def judge():
+        origin = config_module.classify(listed / "config.yml", found=True)
+        if origin.anchor is not None and not origin.in_config_dir:
+            return "anchored outside a configuration directory"
+        return "anchored" if origin.anchor is not None else "not anchored"
+
+    outcomes = _race(swap, judge)
+    assert outcomes["anchored outside a configuration directory"] == 0, outcomes
+    assert outcomes["anchored"] > 0 and outcomes["not anchored"] > 0, outcomes
+
+
 def test_a_trusted_file_swapped_for_a_symlink_mid_read_is_never_trusted(tmp_path):
     listed = _listed(tmp_path)
     evil = tmp_path / "clone" / "evil.yml"

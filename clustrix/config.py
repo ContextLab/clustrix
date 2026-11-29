@@ -2623,8 +2623,17 @@ def _inside(path: Path, root: Path) -> bool:
     return real == real_root or real_root in real.parents
 
 
+#: The trusted roots as read once (:func:`_trusted_roots`): each root's
+#: path and the identity it must have.
+_Roots = List[Tuple[str, int, int]]
+
+
 def _untrusted_by_location(
-    path: Path, found: bool, search: bool, parent_trusted: Optional[bool] = None
+    path: Path,
+    found: bool,
+    search: bool,
+    roots: _Roots,
+    parent_trusted: Optional[bool] = None,
 ) -> Optional[str]:
     """The untrusted source ``path``'s location gives it, or ``None``.
 
@@ -2644,8 +2653,11 @@ def _untrusted_by_location(
       keeps the first rule's ``working-directory``.
 
     A comparison that raises is ``redirected-config-dir``, the strictest.
-    ``parent_trusted``, when given, is the caller's answer for whether
-    ``path``'s directory is trusted, judged once (see :func:`classify`).
+    ``roots`` is the one reading of the trusted roots :func:`classify`
+    judges everything by. ``parent_trusted``, when given, is its judgment of
+    ``path``'s directory (whether it has an anchor), which is then not made
+    again: a directory compared twice can compare differently while it is
+    being renamed, and the read is pinned to the first answer.
     """
     source: Optional[str] = None
 
@@ -2655,7 +2667,7 @@ def _untrusted_by_location(
 
     try:
         if parent_trusted is None:
-            parent_trusted = trusted_config_directory(path.parent)
+            parent_trusted = trusted_directory_anchor(path.parent, roots) is not None
         try:
             cwd: Optional[Path] = Path.cwd()
         except OSError:
@@ -2672,7 +2684,7 @@ def _untrusted_by_location(
                 config_dir = None
             if (
                 config_dir is not None
-                and not trusted_config_directory(config_dir)
+                and trusted_directory_anchor(config_dir, roots) is None
                 and _inside(path, config_dir)
             ):
                 add(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
@@ -2725,22 +2737,30 @@ def classify(
         path = expanded.resolve()
     except (OSError, RuntimeError, TypeError, ValueError):
         return Origin(shown, None, CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
-    # The resolved path's directory is judged once, and that answer is both
-    # what trusts it and what the read is pinned to: judged twice, the two
-    # could see different directories under the same name.
+    # The trusted roots are read once, and everything here is judged by that
+    # one reading: whether the directory is trusted, the anchor the read is
+    # pinned to, and whether the file is in a configuration directory. Read
+    # twice, a rename in between could give a file an anchor and yet say it
+    # is in no configuration directory, skipping the records an old store
+    # there needs.
     try:
-        anchor = trusted_directory_anchor(path.parent)
+        roots = _trusted_roots()
+    except (OSError, ValueError):
+        return Origin(shown, path, CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    try:
+        anchor = trusted_directory_anchor(path.parent, roots)
     except (OSError, ValueError):
         anchor = None
     answers = [
         answer
         for answer in (
-            _untrusted_by_location(spelled, found, search),
-            _untrusted_by_location(path, found, search, anchor is not None),
+            _untrusted_by_location(spelled, found, search, roots),
+            _untrusted_by_location(path, found, search, roots, anchor is not None),
         )
         if answer is not None
     ]
-    in_config_dir = _in_a_config_dir(path)
+    # A file in a trusted directory is in a configuration directory.
+    in_config_dir = anchor is not None or _in_a_config_dir(path, roots)
     if answers:
         strictest = answers[0]
         for answer in answers[1:]:
@@ -2755,16 +2775,17 @@ def classify(
     )
 
 
-def _in_a_config_dir(path: Path) -> bool:
-    """Whether ``path`` is inside ``~/.clustrix``, :func:`get_config_dir` or
-    a listed directory, by identity; yes when that cannot be told."""
+def _in_a_config_dir(path: Path, roots: _Roots) -> bool:
+    """Whether ``path`` is inside one of ``roots`` (``~/.clustrix`` and the
+    listed directories) or :func:`get_config_dir`, by identity; yes when
+    that cannot be told."""
     try:
-        roots = [Path(root) for root, _, _ in _trusted_roots()]
+        directories = [Path(root) for root, _, _ in roots]
         try:
-            roots.append(get_config_dir())
+            directories.append(get_config_dir())
         except RuntimeError:
             pass
-        return any(_inside(path, root) for root in roots)
+        return any(_inside(path, directory) for directory in directories)
     except (OSError, ValueError):
         return True
 
@@ -3815,10 +3836,13 @@ def _trusted_roots() -> List[Tuple[str, int, int]]:
     return [(str(default), *identity), *_trusted_config_dir_entries()]
 
 
-def trusted_directory_anchor(path: Any) -> Optional[Anchor]:
+def trusted_directory_anchor(
+    path: Any, roots: Optional[_Roots] = None
+) -> Optional[Anchor]:
     """The :class:`Anchor` that makes the directory ``path`` trusted
-    (:func:`trusted_config_directory`), or ``None``."""
-    for root, dev, ino in _trusted_roots():
+    (:func:`trusted_config_directory`), or ``None``. ``roots``: a reading of
+    :func:`_trusted_roots` to judge by, read now when not given."""
+    for root, dev, ino in _trusted_roots() if roots is None else roots:
         if _same_directory(path, root):
             return Anchor(root, dev, ino)
         profiles = _real_profiles_directory(root)
