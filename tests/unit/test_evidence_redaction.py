@@ -181,9 +181,12 @@ def test_this_machines_domain_is_rewritten_and_checked(redaction):
 
     fqdn = redaction._this_hosts_fqdn()
     redact = redaction.Redactor()
-    if "." not in fqdn:
-        pytest.skip(f"this machine has no domain to check ({fqdn!r})")
-    domain = fqdn.split(".", 1)[1]
+    domain = fqdn.split(".", 1)[1] if "." in fqdn else ""
+    if "." not in domain:
+        # Redactor.domain ignores a one-label domain such as macOS's mDNS
+        # "local" (GitHub's macOS runners are "<name>.local"): rewriting that
+        # word everywhere would mangle ordinary text, and it names no site.
+        pytest.skip(f"this machine has no multi-label domain to check ({fqdn!r})")
     out = redact(f"sibling.{domain} and {domain}")
     print(out)
     assert domain.lower() not in out.lower()

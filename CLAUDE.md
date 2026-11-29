@@ -33,7 +33,7 @@ Also absent: the cost monitoring / cloud pricing API (`cost_tracking_decorator`,
 
 ```bash
 pip install -e ".[dev]"                 # add ",widget" for the notebook widget
-python scripts/pre_push_check.py        # black (repeated, up to 5 passes), then flake8, mypy, pytest once each
+python scripts/pre_push_check.py        # black (repeated, up to 5 passes), then flake8, mypy, CLAUDE.md claims, docs examples, pytest once each
 python scripts/check_claude_md.py       # this file's checkable claims still hold
 python scripts/check_quality.py         # same checks, once
 pytest tests/ -m "not real_world" --ignore=tests/real_world   # exactly what CI runs
@@ -41,7 +41,7 @@ pytest tests/real_world/ -m real_world  # real SSH/SLURM/HF calls
 python scripts/run_real_world_tests.py --filesystem | --ssh | --all
 ```
 
-**Before every commit and push, run `python scripts/pre_push_check.py` until every check passes.** It repeats only black; flake8, mypy, `scripts/check_claude_md.py` and pytest run once each, so a flaky test fails the run rather than passing on a retry. Pre-commit hooks run black, flake8 and mypy and block a failing commit; CI fails on any of black, flake8, mypy, pytest. The pre-push hook (`.git/hooks/pre-push`) runs the real-world tests when cluster credentials are available and blocks the push on failure; without credentials it warns and allows the push.
+**Before every commit and push, run `python scripts/pre_push_check.py` until every check passes.** It repeats only black; flake8, mypy, `scripts/check_claude_md.py`, `scripts/check_docs_examples.py` and pytest run once each, so a flaky test fails the run rather than passing on a retry. Pre-commit hooks run black, flake8 and mypy and block a failing commit; CI fails on any of black, flake8, mypy, pytest. The pre-push hook (`.git/hooks/pre-push`) runs the real-world tests when cluster credentials are available and blocks the push on failure; without credentials it warns and allows the push.
 
 ## Rules for examples and docs
 

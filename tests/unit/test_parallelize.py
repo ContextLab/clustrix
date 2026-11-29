@@ -13,6 +13,7 @@ are *not* independent must be refused, with a reason that names the line.
 import copy
 import math
 import multiprocessing
+import sys
 from concurrent.futures import ProcessPoolExecutor
 
 import cloudpickle
@@ -2178,6 +2179,10 @@ def _squares(n):
     return out
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="exception notes (BaseException.add_note) arrived in Python 3.11",
+)
 def test_an_iteration_error_from_a_divided_loop_carries_the_note():
     def failing(body, env, chunks):
         raise KeyError("b")
@@ -2185,7 +2190,6 @@ def test_an_iteration_error_from_a_divided_loop_carries_the_note():
     plan = parallelize.plan(_squares)
     with pytest.raises(KeyError) as raised:
         parallelize.run(plan, _squares, (6,), {}, failing, 3)
-    print(getattr(raised.value, "__notes__", None))
     assert "Raised in an iteration" in " ".join(raised.value.__notes__)
 
 
