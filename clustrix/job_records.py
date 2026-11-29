@@ -592,7 +592,7 @@ class _TreeDigester:
                         "or too linked to fingerprint. Name the files the "
                         "function reads instead."
                     )
-                if time.monotonic() > self.deadline:
+                if time.monotonic() >= self.deadline:
                     raise Unkeyable(
                         f"@cluster(inputs=[...]) names {str(self.named)!r}, which "
                         f"took more than {MAX_TREE_SECONDS:g} s to fingerprint "
