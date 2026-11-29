@@ -22,6 +22,7 @@ from .config import (
     SUPPORTED_CLUSTER_TYPES,
 )
 from .executor import ClusterExecutor
+from .credential_release import hostname_matches
 from .ssh_utils import setup_ssh_keys, detect_working_ssh_key
 from .cli_credentials import (
     setup_credentials_interactive,
@@ -141,7 +142,14 @@ def _refuse_to_lose_withheld_settings(destination: Path, kept: dict, held: dict)
     help="Type of cluster scheduler",
 )
 @click.option("--cluster-host", help="Cluster hostname")
+@click.option("--port", "cluster_port", type=int, help="SSH port (default 22)")
 @click.option("--username", help="Username for cluster access")
+@click.option("--key-file", help="Private key used to log in to the cluster")
+@click.option("--partition", help="Default SLURM partition")
+@click.option(
+    "--remote-work-dir",
+    help="Directory on the cluster for job files (default ~/.clustrix/jobs)",
+)
 @click.option(
     "--cores", type=int, help="Default number of cores (-1 for every core available)"
 )
@@ -155,7 +163,11 @@ def _refuse_to_lose_withheld_settings(destination: Path, kept: dict, held: dict)
 def config(
     cluster_type,
     cluster_host,
+    cluster_port,
     username,
+    key_file,
+    partition,
+    remote_work_dir,
     cores,
     memory,
     time,
@@ -171,7 +183,11 @@ def config(
         for name, value in (
             ("cluster_type", cluster_type),
             ("cluster_host", cluster_host),
+            ("cluster_port", cluster_port),
             ("username", username),
+            ("key_file", key_file),
+            ("default_partition", partition),
+            ("remote_work_dir", remote_work_dir),
             ("default_cores", cores),
             ("default_memory", memory),
             ("default_time", time),
@@ -202,7 +218,11 @@ def config(
         click.echo("Current Clustrix Configuration:")
         click.echo(f"  cluster_type: {current_config.cluster_type}")
         click.echo(f"  cluster_host: {current_config.cluster_host}")
+        click.echo(f"  cluster_port: {current_config.cluster_port}")
         click.echo(f"  username: {current_config.username}")
+        click.echo(f"  key_file: {current_config.key_file}")
+        click.echo(f"  default_partition: {current_config.default_partition}")
+        click.echo(f"  remote_work_dir: {current_config.remote_work_dir}")
         cores = current_config.default_cores
         if not default_cores_were_given(current_config):
             cores = f"not set ({cores} per ssh or slurm job; every CPU locally)"
@@ -252,6 +272,7 @@ def status():
     click.echo("Cluster Status:")
     click.echo(f"  Type: {current_config.cluster_type}")
     click.echo(f"  Host: {current_config.cluster_host}")
+    click.echo(f"  Port: {current_config.cluster_port}")
     click.echo(f"  User: {current_config.username}")
 
     # Try to connect and get status
@@ -283,7 +304,12 @@ def status():
     help="SSH key type",
 )
 @click.option("--force-refresh", is_flag=True, help="Force generation of new SSH keys")
-def ssh_setup(host, user, port, alias, key_type, force_refresh):
+@click.option(
+    "--key-file",
+    help="A key to check first (default: the configured key_file, when the "
+    "configuration names this host)",
+)
+def ssh_setup(host, user, port, alias, key_type, force_refresh, key_file):
     """Set up SSH keys for cluster authentication."""
 
     click.echo(f"🔐 Setting up SSH keys for {host}")
@@ -306,7 +332,16 @@ def ssh_setup(host, user, port, alias, key_type, force_refresh):
     # Check for existing keys first (unless force refresh)
     if not force_refresh:
         click.echo("🔍 Checking for existing SSH keys...")
-        existing_key = detect_working_ssh_key(host, user, port)
+        # The configured key_file is a key, wherever it lives: checking only
+        # ~/.ssh reported "No existing working SSH keys found" for a key that
+        # worked. Taken from the configuration only when it names this host.
+        if key_file is None:
+            configured = get_config()
+            if configured.key_file and hostname_matches(host, configured.cluster_host):
+                key_file = configured.key_file
+        existing_key = detect_working_ssh_key(
+            host, user, port, key_files=[key_file] if key_file else ()
+        )
 
         if existing_key:
             click.echo(f"✅ Found working SSH key: {existing_key}")

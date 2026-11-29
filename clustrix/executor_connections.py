@@ -307,6 +307,7 @@ class ConnectionManager:
         # the victim's private key to the same chosen host with no decision
         # taken at all. Naming ``config-field`` first keeps the precedence
         # this path has always had, and puts the branch behind the rule.
+        credential_refusal = None
         try:
             target = CredentialTarget.for_config(self.config)
         except ValueError as exc:
@@ -321,11 +322,10 @@ class ConnectionManager:
             connect_kwargs["look_for_keys"] = release.local_identities
             connect_kwargs["allow_agent"] = release.local_identities
             if release.refusal is not None:
-                logger.warning(
-                    "Not using a stored SSH credential for %s: %s.",
-                    self.config.cluster_host,
-                    release.refusal,
-                )
+                # Said once the host has answered: before a connection is
+                # refused it is noise, and it used to be the first line a
+                # wrong cluster_port produced.
+                credential_refusal = release.refusal
             elif release.password:
                 connect_kwargs["password"] = release.password
                 logger.info("Using SSH password from %s", release.method)
@@ -350,11 +350,28 @@ class ConnectionManager:
         connect_kwargs["banner_timeout"] = connect_timeout
         connect_kwargs["auth_timeout"] = connect_timeout
 
+        def explain_credential_refusal():
+            if credential_refusal is not None:
+                logger.warning(
+                    "Not using a stored SSH credential for %s: %s.",
+                    self.config.cluster_host,
+                    credential_refusal,
+                )
+
         try:
             client.connect(**connect_kwargs)
+        except paramiko.ssh_exception.NoValidConnectionsError as exc:
+            client.close()
+            raise ConnectionRefusedError(
+                f"Connection refused on {self.config.cluster_host}:"
+                f"{self.config.cluster_port}: nothing accepted an SSH connection "
+                f"there. Check cluster_host and cluster_port (the port is "
+                f"usually 22)."
+            ) from exc
         except BaseException as exc:
             client.close()
             if not isinstance(exc, TimeoutError):
+                explain_credential_refusal()
                 raise
             # The bare exception says "timed out" and nothing else.
             raise TimeoutError(
@@ -364,6 +381,7 @@ class ConnectionManager:
                 "or a VPN that is not connected) or too busy to accept the "
                 "connection."
             ) from exc
+        explain_credential_refusal()
         transport = client.get_transport()
         if transport is not None:
             transport.set_keepalive(KEEPALIVE_INTERVAL)

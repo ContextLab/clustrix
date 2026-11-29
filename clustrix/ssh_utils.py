@@ -11,7 +11,7 @@ import subprocess
 import logging
 import platform
 from pathlib import Path
-from typing import Optional, Tuple, List, Dict, Any
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import paramiko
 from clustrix.config import ClusterConfig
 from clustrix.credential_release import CredentialTarget, hostless_secret_refusal
@@ -132,9 +132,16 @@ def detect_working_ssh_key(
     username: str,
     port: int = 22,
     config: Optional[ClusterConfig] = None,
+    key_files: Sequence[str] = (),
 ) -> Optional[str]:
-    """Check if any existing SSH key already works for this host."""
-    return detect_existing_ssh_key(hostname, username, port, config=config)
+    """Check if any existing SSH key already works for this host.
+
+    ``key_files`` are tried first -- the configured ``key_file``, which
+    need not be in ``~/.ssh``.
+    """
+    return detect_existing_ssh_key(
+        hostname, username, port, config=config, key_files=key_files
+    )
 
 
 def validate_ssh_key(
@@ -177,6 +184,7 @@ def detect_existing_ssh_key(
     username: str,
     port: int = 22,
     config: Optional[ClusterConfig] = None,
+    key_files: Sequence[str] = (),
 ) -> Optional[str]:
     """
     Check if SSH keys already work for the given host.
@@ -191,7 +199,8 @@ def detect_existing_ssh_key(
     Returns:
         Path to working SSH key, or None if no key works
     """
-    ssh_keys = find_ssh_keys()
+    named = [str(Path(k).expanduser()) for k in key_files if k]
+    ssh_keys = named + [k for k in find_ssh_keys() if k not in named]
 
     for key_path in ssh_keys:
         try:

@@ -48,14 +48,18 @@ included, starts from that file.
 
 .. code-block:: console
 
-   $ clustrix config --cluster-type slurm --cluster-host 127.0.0.1 --username clx --cores 2 --memory 4GB --time 00:30:00
+   $ clustrix config --cluster-type slurm --cluster-host 127.0.0.1 --port 2222 --username clx --key-file ~/.ssh/id_ed25519 --cores 2 --memory 4GB --time 00:30:00
    Configuration updated successfully!
    Configuration saved to /home/researcher/.clustrix/config.yml
    $ clustrix config
    Current Clustrix Configuration:
      cluster_type: slurm
      cluster_host: 127.0.0.1
+     cluster_port: 2222
      username: clx
+     key_file: ~/.ssh/id_ed25519
+     default_partition: None
+     remote_work_dir: ~/.clustrix/jobs
      default_cores: 2
      default_memory: 4GB
      default_time: 00:30:00
@@ -71,8 +75,16 @@ included, starts from that file.
        ``huggingface``
    * - ``--cluster-host``
      - ``cluster_host``
+   * - ``--port``
+     - ``cluster_port`` (default ``22``)
    * - ``--username``
      - ``username``
+   * - ``--key-file``
+     - ``key_file``, the private key used to log in
+   * - ``--partition``
+     - ``default_partition``
+   * - ``--remote-work-dir``
+     - ``remote_work_dir``, where job files go on the cluster
    * - ``--cores``
      - ``default_cores``; ``-1`` means every core available
    * - ``--memory``
@@ -83,8 +95,7 @@ included, starts from that file.
      - Save to this file instead of the per-user file. A file saved this way
        is not read automatically; load it with ``clustrix load``.
 
-Other settings (the port, the key file, the remote work directory and the
-rest of :doc:`configuration`) have no option. Put them in a YAML file and use
+Other settings (the rest of :doc:`configuration`) have no option. Put them in a YAML file and use
 ``clustrix load``, or use :func:`clustrix.configure` in Python.
 
 Values are validated, and nothing is saved when one is refused:
@@ -222,6 +233,23 @@ defaults to ``local``, so the function runs on this machine, and with no
 ``default_cores`` set, the line gives that number. For ``huggingface`` the backend is named and no
 connection is attempted: this command does not check a HuggingFace token.
 
+A port nothing listens on is reported as that, not as a credential
+problem:
+
+.. code-block:: console
+
+   $ clustrix config --port 2299
+   Configuration updated successfully!
+   Configuration saved to /home/researcher/.clustrix/config.yml
+   $ clustrix status
+   Cluster Status:
+     Type: slurm
+     Host: 127.0.0.1
+     Port: 2299
+     User: clx
+     Connection: ✗ Failed
+     Error: Connection refused on 127.0.0.1:2299: nothing accepted an SSH connection there. Check cluster_host and cluster_port (the port is usually 22).
+
 A host that has never been connected to is refused (see
 :ref:`host-key-verification`):
 
@@ -231,14 +259,15 @@ A host that has never been connected to is refused (see
    Cluster Status:
      Type: slurm
      Host: 127.0.0.1
+     Port: 2222
      User: clx
      Connection: ✗ Failed
      Error: Host key verification failed for '[127.0.0.1]:2222': this host is not in your known_hosts file(s), so clustrix refused the connection rather than risk a machine-in-the-middle attack.
-     Offered key: ssh-ed25519 SHA256:t71ZfprzQXrLFRY47Bhv+RehzAB+NGmKLeKfi1cK//c
+     Offered key: ssh-ed25519 SHA256:nLQunshUKOZ2kusu6pk9hFdkoD0rUrhWiWqAeTzS5Ys
 
    To fix this:
-     1. If you recognize and trust this host, add its key with:
-          ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts
+     1. If the fingerprint above matches the one the host's administrators publish, record exactly this key: the notebook widget's 'Trust this host', clustrix.ssh_security.trust_offered_host_key(error) on this exception, or from a shell:
+          mkdir -p -m 700 /home/researcher/.ssh && printf '%s\n' '[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDJjjfVeF0tBhpbntUBSQq6vC7bZJ3Z9FWM7Qg/KXGiJ' >> /home/researcher/.ssh/known_hosts && chmod 600 /home/researcher/.ssh/known_hosts
         then retry.
      2. If you understand the risk and want clustrix to trust unknown host keys automatically (NOT recommended -- this is exactly the behavior that enables MITM attacks), set on ClusterConfig:
           ssh_host_key_policy="auto_add"
@@ -246,15 +275,19 @@ A host that has never been connected to is refused (see
    $ echo $?
    1
 
-After checking the fingerprint and adding the key:
+The shell command appends exactly the key that was offered -- it does not
+scan the host again, which would trust whatever answered the second time --
+and works when ``~/.ssh`` does not exist yet. After checking the fingerprint
+and running it:
 
 .. code-block:: console
 
-   $ ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts
+   $ mkdir -p -m 700 /home/researcher/.ssh && printf '%s\n' '[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDJjjfVeF0tBhpbntUBSQq6vC7bZJ3Z9FWM7Qg/KXGiJ' >> /home/researcher/.ssh/known_hosts && chmod 600 /home/researcher/.ssh/known_hosts
    $ clustrix status
    Cluster Status:
      Type: slurm
      Host: 127.0.0.1
+     Port: 2222
      User: clx
      Connection: ✓ Connected
    $ echo $?
@@ -281,9 +314,15 @@ password once, and optionally writes a ``~/.ssh/config`` entry. See
      --alias TEXT              Alias name for SSH config entry
      --key-type [ed25519|rsa]  SSH key type
      --force-refresh           Force generation of new SSH keys
+     --key-file TEXT           A key to check first (default: the configured
+                               key_file, when the configuration names this
+                               host)
      --help                    Show this message and exit.
 
-It first looks for a key that already works and stops if it finds one. It
+It first looks for a key that already works and stops if it finds one: the
+``--key-file`` given, or else the configured ``key_file`` when the
+configuration's ``cluster_host`` is this ``--host``, then the keys in
+``~/.ssh``. It
 then prompts for the password; the password is not accepted as an option. In
 this documentation build the command was run up to the password prompt and
 not beyond it.
