@@ -120,6 +120,13 @@ Backends and configuration:
   `parse_config_file` and `config_document_from_url` are gone. An AST
   inventory (`tests/unit/test_one_reader_opens_configuration.py`) fails
   on any new reader of bytes in `clustrix/` until it says what it reads.
+  Only `load_config`, `read_config_url` and `ProfileManager.import_profile`
+  fetch a URL; a bundle, store or `.env` reader handed one refuses it
+  without a request. A malformed file or URL document is reported by
+  problem, line and column only: the YAML error used to quote the
+  offending line, which could be a password. Reading a file (including
+  the widget's check of whether a file is a profile bundle) no longer
+  records its host; adopting it does.
 - **`ClusterConfig.venv_info` is removed.** Nothing read it. A saved file
   holding it at `null` still loads; any other value raises `ValueError`, and
   `ClusterConfig(venv_info=...)` raises `TypeError`.

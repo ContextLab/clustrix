@@ -11,11 +11,17 @@ configuration: a file, a profile bundle or store, a URL, a ``.env``.
 """
 
 import ast
+import socket
+import traceback
 from pathlib import Path
 
 import pytest
+import yaml
 
 import clustrix
+from clustrix import config as config_module
+from clustrix.config import ClusterConfig, load_config, read_settings
+from clustrix.profile_manager import ProfileManager
 
 PACKAGE = Path(clustrix.__file__).resolve().parent
 
@@ -42,7 +48,7 @@ READERS = {
 CONFIGURATION = "configuration"
 INVENTORY = {
     ("config.py", "read_settings"): CONFIGURATION,
-    ("config.py", "_parse_settings"): CONFIGURATION,
+    ("config.py", "_parse_document"): CONFIGURATION,
     ("config.py", "_Fetch._fetch"): CONFIGURATION,
     (
         "config.py",
@@ -130,14 +136,18 @@ def test_every_reader_in_clustrix_is_in_the_inventory_and_nothing_else_is():
 
 def test_only_read_settings_reaches_the_configuration_parser_and_fetcher():
     """``_parse_settings`` and ``fetch_config_url`` have one caller each:
-    ``read_settings``. (``read_config_url`` is a name for its document.)"""
+    ``read_settings``; ``_parse_document`` only through ``_parse_settings``,
+    which keeps the document's text out of a parse error. (``read_config_url``
+    is a name for read_settings' document.)"""
     callers = _functions_calling({"_parse_settings", "fetch_config_url"})
     print(callers)
     assert set(callers) == {("config.py", "read_settings")}
+    parser = _functions_calling({"_parse_document"})
+    assert set(parser) == {("config.py", "_parse_settings")}
     configuration = {k for k, v in INVENTORY.items() if v == CONFIGURATION}
     assert configuration == {
         ("config.py", "read_settings"),
-        ("config.py", "_parse_settings"),
+        ("config.py", "_parse_document"),
         ("config.py", "_Fetch._fetch"),
     }
 
@@ -161,7 +171,7 @@ def test_nothing_outside_read_settings_parses_a_configuration_format():
     in_configuration_modules = {k for k in parsers if k[0] in modules}
     print(in_configuration_modules)
     assert in_configuration_modules == {
-        ("config.py", "_parse_settings"),
+        ("config.py", "_parse_document"),
         ("config.py", "_listed_entries"),
     }
 
@@ -181,3 +191,137 @@ def test_no_config_source_name_is_used_outside_config_py():
                 used.append((path.name, name))
     print(sorted(set(used)))
     assert used == []
+
+
+# -- what the one reader does ----------------------------------------------
+
+
+def _everything_shown(error: BaseException) -> str:
+    """The message and the whole traceback, chained exceptions included."""
+    return "".join(traceback.format_exception(error))
+
+
+#: A malformed line holding a password: a YAML error quotes the offending
+#: line under a caret, and a JSON error keeps the document in ``.doc``.
+MALFORMED = {
+    "bad.yml": "cluster_type: ssh\npassword: hunter2: [\n",
+    "bad.json": '{"cluster_type": "ssh", "password": "hunter2" "x"}',
+}
+
+
+@pytest.mark.parametrize("name", sorted(MALFORMED))
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "read_settings",
+        "load_config",
+        "ClusterConfig.load_from_file",
+        "ProfileManager.load_from_file",
+        "ProfileManager.import_profile",
+    ],
+)
+def test_a_parse_error_says_what_and_where_but_not_the_text(tmp_path, name, reader):
+    path = tmp_path / name
+    path.write_text(MALFORMED[name], encoding="utf-8")
+    call = {
+        "read_settings": lambda: read_settings(str(path), found=False),
+        "load_config": lambda: load_config(str(path)),
+        "ClusterConfig.load_from_file": lambda: ClusterConfig.load_from_file(str(path)),
+        "ProfileManager.load_from_file": lambda: ProfileManager(
+            config_dir=str(tmp_path / "store")
+        ).load_from_file(str(path)),
+        "ProfileManager.import_profile": lambda: ProfileManager(
+            config_dir=str(tmp_path / "store")
+        ).import_profile(str(path)),
+    }[reader]
+    with pytest.raises((ValueError, yaml.YAMLError)) as raised:
+        call()
+    shown = _everything_shown(raised.value)
+    print(shown)
+    assert "hunter2" not in shown
+    assert "line" in str(raised.value) and "column" in str(raised.value)
+    assert str(path) in str(raised.value)
+
+
+def test_a_malformed_yaml_file_is_still_a_yaml_error(tmp_path):
+    """Callers that catch ``yaml.YAMLError`` (``%clustrix load``) keep
+    catching it."""
+    path = tmp_path / "bad.yml"
+    path.write_text(MALFORMED["bad.yml"], encoding="utf-8")
+    with pytest.raises(yaml.YAMLError):
+        read_settings(str(path), found=False)
+
+
+@pytest.fixture
+def listener():
+    """A real TCP listener on 127.0.0.1: what connects to it was requested."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    server.settimeout(0.5)
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+def _nothing_connected(server: socket.socket) -> bool:
+    try:
+        connection, _ = server.accept()
+    except socket.timeout:
+        return True
+    connection.close()
+    return False
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "read_settings",
+        "ProfileManager.load_from_file",
+        "ClusterConfig.load_from_file",
+        "_read_config_bundle",
+    ],
+)
+def test_a_reader_of_files_refuses_a_url_without_a_request(tmp_path, listener, reader):
+    port = listener.getsockname()[1]
+    url = f"https://someone:SECRET-PW@127.0.0.1:{port}/profiles.yml?token=SECRET-Q"
+    call = {
+        "read_settings": lambda: read_settings(url, found=True),
+        "ProfileManager.load_from_file": lambda: ProfileManager(
+            config_dir=str(tmp_path / "store")
+        ).load_from_file(url),
+        "ClusterConfig.load_from_file": lambda: ClusterConfig.load_from_file(url),
+        "_read_config_bundle": lambda: config_module._read_config_bundle(url),
+    }[reader]
+    if reader == "_read_config_bundle":
+        # A probe answers "not a bundle" rather than raising.
+        assert call() is None
+    else:
+        with pytest.raises(ValueError, match="is a URL") as raised:
+            call()
+        shown = _everything_shown(raised.value)
+        print(shown)
+        assert "SECRET" not in shown
+    assert _nothing_connected(listener), "a file reader fetched the URL"
+
+
+def test_reading_a_file_records_nothing_only_adopting_it_does(tmp_path, monkeypatch):
+    """A probe (is this a profile bundle?) reads a ``./clustrix.yml`` from
+    the project and must leave no trace; the host is recorded when the
+    configuration is adopted, not when the bytes are read."""
+    host = "probed-only.example.invalid"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "clustrix.yml").write_text(
+        f"cluster_type: ssh\ncluster_host: {host}\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(repo)
+    assert host not in config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES
+
+    read_settings("clustrix.yml", found=True)
+    config_module._read_config_bundle(repo / "clustrix.yml")
+    widget = pytest.importorskip("clustrix.modern_notebook_widget")
+    widget.ModernClustrixWidget._looks_like_a_profile_bundle(repo / "clustrix.yml")
+    print(dict(config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES))
+    assert host not in config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES

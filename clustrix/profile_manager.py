@@ -1264,7 +1264,11 @@ class ProfileManager:
         # Never a constant here, or ``import_profile("clustrix.yml")`` is
         # trusted: the source is the classifier's, through the one reader.
         settings = read_settings(
-            filepath, found=False, sha256=sha256, ssl_context=ssl_context
+            filepath,
+            found=False,
+            sha256=sha256,
+            ssl_context=ssl_context,
+            allow_url=True,
         )
         config_dict: Any = settings.document
         source = settings.origin.source

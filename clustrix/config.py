@@ -2903,7 +2903,11 @@ def load_config(
         # Fetched before the lock is taken: the network is slow, and the
         # lock serialises every reader of the live configuration.
         settings = read_settings(
-            config_path, found=False, sha256=sha256, ssl_context=ssl_context
+            config_path,
+            found=False,
+            sha256=sha256,
+            ssl_context=ssl_context,
+            allow_url=True,
         )
         with _DEFAULT_CONFIG_LOCK:
             _load_config_locked(settings)
@@ -3224,7 +3228,7 @@ def read_config_url(
     a name for.
     """
     return read_settings(
-        url, found=False, sha256=sha256, ssl_context=ssl_context
+        url, found=False, sha256=sha256, ssl_context=ssl_context, allow_url=True
     ).document
 
 
@@ -3416,7 +3420,7 @@ def classify(
     """
     if is_config_url(location):
         return Origin(
-            display_url(location),
+            display_location(location),
             None,
             CONFIG_SOURCE_RUNTIME if sha256 else CONFIG_SOURCE_URL,
         )
@@ -3457,22 +3461,68 @@ class Settings:
     document: Any
 
 
+class UndecodableConfigError(ValueError):
+    """A configuration file whose bytes are not UTF-8 text."""
+
+
+def _parse_problem(error: Exception) -> str:
+    """What is wrong with a document and where, without any of its text.
+
+    A YAML error's ``str()`` quotes the offending line with a caret under
+    it, a JSON error keeps the whole document in ``.doc`` and a decode error
+    the bytes in ``.object``: any of them can be a password. Only the
+    problem, the line and the column are kept.
+    """
+    if isinstance(error, yaml.MarkedYAMLError):
+        mark = error.problem_mark or error.context_mark
+        problem = error.problem or error.context or "not valid YAML"
+        if mark is None:
+            return problem
+        return f"{problem} at line {mark.line + 1}, column {mark.column + 1}"
+    if isinstance(error, json.JSONDecodeError):
+        return f"{error.msg} at line {error.lineno}, column {error.colno}"
+    if isinstance(error, UnicodeDecodeError):
+        return f"not UTF-8 text (byte {error.start})"
+    return f"not a valid document ({type(error).__name__})"
+
+
 def _parse_settings(
+    body: bytes, name: str, *, from_url: bool, dotenv: bool, shown: str
+) -> Any:
+    """See :func:`_parse_document`; a failure is re-raised by
+    :func:`_parse_problem`'s account of it alone -- a ``yaml.YAMLError``
+    for a YAML file, a ``ValueError`` otherwise -- ``from None``, so no
+    traceback carries the text."""
+    try:
+        return _parse_document(
+            body, name, from_url=from_url, dotenv=dotenv, shown=shown
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
+        problem = _parse_problem(e)
+        undecodable = isinstance(e, UnicodeDecodeError)
+    if undecodable and not from_url:
+        # Its own type: the widget tells a file it could not read as text
+        # (warned) from one that is not a profile bundle (quiet).
+        raise UndecodableConfigError(f"{shown} is {problem}")
+    if from_url:
+        raise ValueError(f"{shown} is not a YAML or JSON document: {problem}")
+    if name.lower().endswith(".json") or dotenv:
+        raise ValueError(f"{shown} is not a valid document: {problem}")
+    raise yaml.YAMLError(f"{shown} is not a valid YAML document: {problem}")
+
+
+def _parse_document(
     body: bytes, name: str, *, from_url: bool, dotenv: bool, shown: str
 ) -> Any:
     """``body`` parsed: with ``dotenv`` (a ``.env``) as ``KEY=value``
     lines, ``.json`` as JSON, anything else as YAML (a URL's without anchors
     or aliases). Called only by :func:`read_settings`."""
-    if from_url:
-        try:
-            text = body.decode("utf-8")
-            if name.lower().endswith(".json"):
-                return json.loads(text)
-            # _NoAliasesLoader is a SafeLoader that also refuses aliases.
-            return yaml.load(text, Loader=_NoAliasesLoader)
-        except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
-            raise ValueError(f"{shown} is not a YAML or JSON document: {e}") from None
     text = body.decode("utf-8")
+    if from_url:
+        if name.lower().endswith(".json"):
+            return json.loads(text)
+        # _NoAliasesLoader is a SafeLoader that also refuses aliases.
+        return yaml.load(text, Loader=_NoAliasesLoader)
     if dotenv:
         # ``dotenv_values`` rather than ``load_dotenv``: the latter copies
         # the whole file into ``os.environ``, a process-wide export clustrix
@@ -3490,6 +3540,14 @@ def _parse_settings(
     return yaml.safe_load(text)
 
 
+def display_location(location: Any) -> str:
+    """``location`` as it may be printed: a URL by :func:`display_url`
+    (no credentials, query or fragment), a path as given."""
+    if is_config_url(location):
+        return display_url(location)
+    return str(location)
+
+
 def read_settings(
     location: Any,
     *,
@@ -3498,6 +3556,7 @@ def read_settings(
     ssl_context: Optional[ssl.SSLContext] = None,
     search: bool = False,
     dotenv: bool = False,
+    allow_url: bool = False,
 ) -> Settings:
     """The only function that opens configuration bytes.
 
@@ -3513,9 +3572,23 @@ def read_settings(
     code and fixes the content exactly, so it is ``runtime``. A document
     does not get to say where it came from: a URL's ``config_sources``
     record is dropped.
+
+    **Only a URL entry point fetches.** ``allow_url`` is False unless the
+    caller is one that takes a URL (``load_config``, ``read_config_url``,
+    ``ProfileManager.import_profile``); a bundle, store or ``.env`` reader
+    handed a URL refuses it without a request.
+
+    Nothing is recorded here: reading is not adopting, and a probe (is this
+    a profile bundle?) must leave no trace.
     """
     origin = classify(location, found=found, sha256=sha256, search=search)
     from_url = is_config_url(location)
+    if from_url and not allow_url:
+        raise ValueError(
+            f"{origin.location} is a URL, and this reads a file. Load a URL "
+            f"with clustrix.config.load_config(url) or "
+            f"ProfileManager().import_profile(url)."
+        )
     if from_url:
         body = fetch_config_url(location, ssl_context=ssl_context)
         name = urllib.parse.urlsplit(location).path
@@ -3528,7 +3601,7 @@ def read_settings(
             body = handle.read()
         name = origin.path.name
     if sha256 is not None:
-        check_sha256(body, sha256, str(location))
+        check_sha256(body, sha256, origin.location)
     document = _parse_settings(
         body, name, from_url=from_url, dotenv=dotenv, shown=origin.location
     )
@@ -3539,10 +3612,6 @@ def read_settings(
                 for key, value in document.items()
                 if key not in (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
             }
-        if not origin.trusted:
-            # However it is read: naming the file does not make the bytes
-            # the user's when the search would have read the same ones.
-            record_discovered_hostname(document.get("cluster_host"), origin.source)
         if not from_url:
             # Named as the caller spelled it; the mode is the target's.
             _warn_if_secrets_are_readable_by_others(

@@ -48,6 +48,8 @@ from .config import (
     ClusterConfig,
     SUPPORTED_CLUSTER_TYPES,
     config_document,
+    UndecodableConfigError,
+    display_location,
     read_settings,
     configure,
     default_cores_were_given,
@@ -1456,7 +1458,7 @@ class ModernClustrixWidget:
             if not path.is_file() or path.stat().st_size > 256_000:
                 return False
             data = read_settings(path, found=True).document
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UndecodableConfigError) as exc:
             # Not the same answer as the one below, and the difference is the
             # whole point. This file was never read, so "it is not a profile
             # bundle" is a guess: it may be exactly the profile store the user
@@ -1472,7 +1474,7 @@ class ModernClustrixWidget:
                 exc,
             )
             return False
-        except (yaml.YAMLError, json.JSONDecodeError) as exc:
+        except (yaml.YAMLError, ValueError) as exc:
             # Read in full and it is not parseable, so it is genuinely not a
             # profile bundle. A real answer, and a quiet one: a working tree
             # is full of YAML that has nothing to do with clustrix.
@@ -1552,7 +1554,10 @@ class ModernClustrixWidget:
             self._drafts.clear()
             names = self.profile_manager.get_profile_names()
             self._show_profile(self.profile_manager.active_profile or names[0])
-            print(f"Imported {len(names)} profile(s) from {filename}:")
+            print(
+                f"Imported {len(names)} profile(s) from "
+                f"{display_location(filename)}:"
+            )
             print("  " + ", ".join(names))
             self.set_status("ok", "imported")
 

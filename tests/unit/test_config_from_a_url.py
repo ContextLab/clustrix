@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+import traceback
+
 from clustrix.config import (
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
@@ -240,6 +242,19 @@ def _publish(root: Path, name: str, document) -> str:
 
 
 # -- fetching ---------------------------------------------------------------
+
+
+def test_a_malformed_document_at_a_url_is_reported_without_its_text(served):
+    """The URL error used to interpolate the YAML error, which quotes the
+    offending line: here, a password."""
+    root, server, context = served
+    _publish(root, "bad.yml", "cluster_type: ssh\npassword: hunter2: [\n")
+    with pytest.raises(ValueError) as raised:
+        read_config_url(f"{server.base}/bad.yml", ssl_context=context)
+    shown = "".join(traceback.format_exception(raised.value))
+    print(shown)
+    assert "hunter2" not in shown
+    assert "line 2" in str(raised.value)
 
 
 def test_a_yaml_and_a_json_document_are_fetched_and_parsed(served):
