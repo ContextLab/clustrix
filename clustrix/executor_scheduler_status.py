@@ -41,6 +41,24 @@ ERROR_LOG_TAIL_LINES = 8
 ERROR_LOG_LINE_WIDTH = 300
 
 
+def _folded_echo(command_line: str, program_lines: int) -> str:
+    """``command_line`` (ending ``-c "``) with the program it echoed folded
+    into a marker, at most :data:`ERROR_LOG_LINE_WIDTH` long.
+
+    A long script or interpreter path can make the line longer than that;
+    the cut is then taken from the middle of the echoed command, so both the
+    start (bash's report: the script, line and ``Killed``) and the marker
+    survive. Cutting the end, as for any other line, removed the marker --
+    which happened whenever the job directory's path was long.
+    """
+    marker = f'-c "<the job program, {program_lines} lines>"'
+    head = command_line[: -len('-c "')]
+    if len(head) + len(marker) <= ERROR_LOG_LINE_WIDTH:
+        return head + marker
+    elided = " ... "
+    return head[: ERROR_LOG_LINE_WIDTH - len(marker) - len(elided)] + elided + marker
+
+
 def condense_error_log(text: str) -> List[str]:
     """The lines of a job's error log worth showing: its end, minus the echo.
 
@@ -64,9 +82,7 @@ def condense_error_log(text: str) -> List[str]:
             except ValueError:
                 end = -1
             if end > 0:
-                kept.append(
-                    f'{line.rstrip()}<the job program, {end - index - 1} lines>"'
-                )
+                kept.append(_folded_echo(line.rstrip(), end - index - 1))
                 index = end + 1
                 continue
         kept.append(line)

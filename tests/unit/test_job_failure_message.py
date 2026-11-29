@@ -70,6 +70,29 @@ def test_the_echoed_program_is_folded_into_the_line_that_reports_the_kill(
     assert "filler_" not in "\n".join(condensed)
 
 
+def test_a_fold_keeps_its_marker_however_long_the_paths_are():
+    """The job directory and interpreter paths are the user's: a long one
+    pushed the folded line past the width, and the cut took the marker off
+    (seen whenever pytest-xdist lengthened the temporary path)."""
+    script = "/scratch/" + "deep/" * 60 + "job.sh"
+    python = "/opt/" + "envs/" * 40 + "bin/python"
+    log = (
+        f'{script}: line 6: 4242 Killed: 9 {python} -c "\n'
+        + "\n".join(f"filler_{n} = {n}" for n in range(5))
+        + '\n"\n'
+    )
+
+    condensed = condense_error_log(log)
+    print(condensed)
+
+    assert len(condensed) == 1
+    assert len(condensed[0]) <= ERROR_LOG_LINE_WIDTH
+    assert condensed[0].startswith(f"{script[:40]}")
+    assert condensed[0].endswith('-c "<the job program, 5 lines>"')
+    assert " ... " in condensed[0]
+    assert "filler_" not in condensed[0]
+
+
 def test_the_message_is_short_and_the_whole_log_stays_on_the_exception(
     killed_job_log,
 ):

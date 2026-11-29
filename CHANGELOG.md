@@ -572,6 +572,12 @@ Remote jobs:
 
 ### Fixed
 
+- **A killed job's folded command line keeps its marker when the paths are
+  long.** The line bash prints for a killed `python -c` is folded to
+  `-c "<the job program, N lines>"`, then cut to 300 characters; a long job
+  directory or interpreter path pushed the marker past the cut, so the
+  message ended in the middle of a path. The cut is now taken from the
+  middle of the echoed command.
 - **An `ssh` job with `gpus=N` and no divided loop saw every GPU on the
   host.** On an eight-GPU host a `gpus=2` function counted 8 devices:
   nothing set `CUDA_VISIBLE_DEVICES` for a job run whole. It is now given
