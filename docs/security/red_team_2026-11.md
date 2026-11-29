@@ -1,7 +1,7 @@
 # Red-team pass, November 2026 (#126)
 
 Scope: sections 1-5 of issue #126, against `dev` at `7d3ff16`
-(2026-11-28), on branch `chore/redteam-ci`. Section 6 (cost safety) has no
+(2026-11-28; sections 5 and F5, F6 against `ccd4b17`, 2026-11-29), on branch `chore/redteam-ci`. Section 6 (cost safety) has no
 subject left: `tests/integration/` and the billable tests were deleted.
 
 Method: property-based tests with Hypothesis (generated inputs, real
@@ -11,17 +11,18 @@ named below runs in the ordinary unit suite; CI runs them with
 `HYPOTHESIS_PROFILE=ci` (derandomized, 100 examples for the in-process
 properties). `HYPOTHESIS_PROFILE=explore` runs 2,000 examples.
 
-Every finding below links to the commit that fixed it, or is listed as open.
+Every finding below names the test that pins its fix, or is listed as open.
 
 ## Findings
 
 | # | Where | What | Status |
 |-|-|-|-|
-| F1 | `clustrix/utils.py`, `verify_signed_payload` | A result or error tag holding a non-ASCII character made `hmac.compare_digest` raise `TypeError` instead of `PayloadAuthenticationError`. Nothing was unpickled, but the refusal reached the caller as a different exception. | Fixed, `07e64d6` (test: `b422163`) |
-| F2 | `clustrix/config.py`, `validate_cluster_type` | `cluster_type: []` (or a mapping) in any configuration file raised `TypeError: unhashable type` instead of the `ValueError` every other bad value gets. | Fixed, `6d08794` (test: `8c0976a`) |
-| F3 | `pyproject.toml`, dev extra | pip-audit: black 26.3.1, CVE-2026-114134 / GHSA-cg8m-r9f2-5wm2 (the black GitHub Action, which this project does not use). | Fixed, pinned 26.10.1, `3240110`; formats all 207 files identically |
-| F4 | `pyproject.toml`, `[build-system]` | pip-audit against the local environment: setuptools 78.1.0, CVE-2025-47273, CVE-2026-59890 (MANIFEST.in exclusions matched without Unicode normalization), GHSA-xmj3-9gf7-h52w. The build floor was `setuptools>=64`. | Fixed, floor `>=84.1.0`, `3240110` |
-| F5 | `clustrix/ssh_utils.py`, `generate_ssh_key` | A non-empty `passphrase` is passed to `ssh-keygen` as `-N <passphrase>`, so it is in the process's argument list while `ssh-keygen` runs. No caller in `clustrix/` passes one: both calls (`ssh_utils.py`, `generate_ssh_key_pair` and `setup_ssh_keys`) leave it empty. | Open |
+| F1 | `clustrix/utils.py`, `verify_signed_payload` | A result or error tag holding a non-ASCII character made `hmac.compare_digest` raise `TypeError` instead of `PayloadAuthenticationError`. Nothing was unpickled, but the refusal reached the caller as a different exception. | Fixed (test: `test_every_wrong_tag_is_refused_with_the_authentication_error`) |
+| F2 | `clustrix/config.py`, `validate_cluster_type` | `cluster_type: []` (or a mapping) in any configuration file raised `TypeError: unhashable type` instead of the `ValueError` every other bad value gets. | Fixed (test: `tests/unit/test_property_config_sources.py`) |
+| F3 | `pyproject.toml`, dev extra | pip-audit: black 26.3.1, CVE-2026-114134 / GHSA-cg8m-r9f2-5wm2 (the black GitHub Action, which this project does not use). | Fixed, pinned 26.10.1; formats all 207 files identically |
+| F4 | `pyproject.toml`, `[build-system]` | pip-audit against the local environment: setuptools 78.1.0, CVE-2025-47273, CVE-2026-59890 (MANIFEST.in exclusions matched without Unicode normalization), GHSA-xmj3-9gf7-h52w. The build floor was `setuptools>=64`. | Fixed, floor `>=84.1.0` |
+| F5 | `clustrix/ssh_utils.py`, `generate_ssh_key` | A non-empty `passphrase` was passed to `ssh-keygen` as `-N <passphrase>`, so it was in the process's argument list while `ssh-keygen` ran. No caller in `clustrix/` passed one: both calls (`generate_ssh_key_pair` and `setup_ssh_keys`) left it empty. | Fixed, the parameter removed (test: `test_a_passphrase_cannot_be_given`) |
+| F6 | `clustrix/executor_scheduler_status.py`, `condense_error_log` | A failed job's message quotes bash's kill report cut at 300 characters. A deep enough job directory cut away `Killed` and half of the `-c "<the job program, N lines>"` note. Found when the long `popen-gwN` path under pytest-xdist pushed the line over the width. Not a security finding: it made a stopped job's message lose its cause. | Fixed (test: `test_a_long_kill_report_is_cut_before_the_fold_not_through_it`) |
 
 No finding was a command injection or a way to have a forged payload
 unpickled.
@@ -61,10 +62,10 @@ an endless `/dev/zero` link, refused while read
 `e5d571d`).
 
 **Not tested.**
-- Replay of a job's *own* earlier result: the key is per job, so a payload
-  from another job is refused (the "tag under another key" case), but a
-  second `result.pkl` signed with the same job's key cannot be told apart
-  from the first.
+- Replay of a job's *own* result: the key is per job, so a result from
+  another job is refused (section 5), but the tag covers only the bytes,
+  so two `result.pkl` files signed with the same job's key cannot be told
+  apart. Only a holder of that key can make the second one.
 - The issue's "restricted unpickler" item has no subject: clustrix does not
   restrict unpickling. `loads_remote_payload` is dill's unpickler with one
   class-resolution change; its safety rests entirely on the HMAC check
@@ -169,7 +170,10 @@ an untrusted source kept a trusted-only setting.
 
 **Found by reading.** F5.
 
-**Not tested.** File modes under a hostile umask; whether a credential
+**Not tested.** File modes under a hostile umask, beyond the job
+directory and key (section 5) and the files the existing
+`test_credential_file_permissions.py` and `test_persisted_files_are_private.py`
+cover; whether a credential
 reaches a log, a traceback or a temporary file; `/proc/<pid>/environ`.
 Local configuration files are parsed with `yaml.safe_load`, which accepts
 anchors and aliases, while a URL document refuses them
@@ -177,13 +181,47 @@ anchors and aliases, while a URL document refuses them
 measured. The #177 items S2, S3 (credential release) were fixed before this
 pass (`e602d99`, `c8c1393`) and were not re-attacked.
 
-## 5. Concurrency and resource exhaustion
+## 5. Concurrency, umask, and replay of a result
 
-Not attacked in this pass. What exists: results are size-bounded (section
-1); `tests/unit/test_sftp_channel_leak.py` checks that SFTP channels do not accumulate over a connection's life. Many
-simultaneous submissions, file-descriptor and thread growth, job-ID
-collisions, and timeout and cancellation paths under load were not
-tested.
+**Attacked.** The job directory and signing key every SSH and SLURM
+submission gets (`SchedulerManager._prepare_job_dir`): whether a
+result signed for one job is accepted in another, whether simultaneous
+submissions can share a directory or a key, and what modes they get
+under a permissive umask.
+
+**How.** In `tests/unit/test_property_result_authentication.py`, over a
+real SSH connection to the in-process server, with directories and keys
+made by `_prepare_job_dir` itself:
+
+- `test_an_earlier_jobs_signed_result_is_refused_in_a_later_job`: a
+  genuinely signed `result.pkl` and its tag, copied from one job into
+  the next, is refused by `_verify_result_signature`. The same bytes
+  verify in the job that made them.
+- `test_concurrent_submissions_get_their_own_private_directory_and_key`:
+  sixteen threads submit at once over one connection, under umask 000 in
+  the process that serves SFTP and runs `mkdir`. The result is sixteen
+  distinct directories at 0700 and sixteen distinct 64-hex-digit keys,
+  each in a 0600 file that holds exactly its key.
+
+**Found.** Nothing. By reading:
+- The key is `secrets.token_hex(32)`, drawn per submission (`executor_schedulers.py`).
+  HuggingFace Jobs draw theirs the same way per submission (`hf_jobs.py`).
+- The directory name carries `secrets.token_hex(4)`, and `mkdir -m 700`
+  without `-p` fails on a name that already exists rather than sharing it.
+- The key file is opened over SFTP and `chmod`ed to 0600 before the key
+  is written. For that moment the file exists empty, at the server's
+  default mode, but inside a directory no other account can enter.
+
+**Not tested.**
+- Thousands of submissions, or file-descriptor and thread growth over a
+  long run. (`tests/unit/test_sftp_channel_leak.py` checks that SFTP
+  channels do not accumulate over a connection's life.)
+- Timeout and cancellation paths under load.
+- A remote host whose `mkdir` ignores `-m`.
+- The umask on a real cluster: the test sets it in the process that is
+  the server.
+
+Results are size-bounded (section 1).
 
 ## Scanners
 
@@ -195,7 +233,7 @@ are import-level (B403 pickle/dill imported, B404 subprocess imported);
 those two checks are skipped in `[tool.bandit]`, and every use of those
 modules is still checked. The other 53 were read at their call sites and
 judged false positives; each carries `# nosec <id>` on its line and a
-`# bandit <id>: <reason>` comment above it (`7f86a91`):
+`# bandit <id>: <reason>` comment above it:
 
 | Check | Count | Why it is not a vulnerability |
 |-|-|-|
@@ -203,7 +241,7 @@ judged false positives; each carries `# nosec <id>` on its line and a
 | B603 subprocess without shell | 10 | argument lists, no shell |
 | B607 partial executable path | 4 | `git`, `ssh-keygen`, `nvidia-smi` by name |
 | B301 pickle/dill load | 6 | the caller's own payload, bytes whose HMAC verified, or a worker's own pipe from its parent |
-| B105/B107 hard-coded password | 8 | UI labels and placeholders, a `None` placeholder, the no-passphrase default |
+| B105/B107 hard-coded password | 8 | UI labels and placeholders, a `None` placeholder, the no-passphrase default (that one went with F5) |
 | B101 assert | 6 | type narrowing and internal invariants, not checks on input |
 | B102 exec | 2 | `plan()`'s rewrite of the user's own function; a clustrix constant |
 | B615 HF download without revision | 2 | each file SHA-256-checked against the package manifest; a manifest parsed as fixed-schema JSON |
