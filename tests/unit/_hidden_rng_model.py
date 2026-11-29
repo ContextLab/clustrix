@@ -40,6 +40,11 @@ def spawned(a):
     return a + RNG.spawn(1)[0].normal()
 
 
+def reseeds_the_global_generator(a):
+    np.random.seed(int(a))
+    return a + np.random.normal()
+
+
 def only_looks(a):
     """Reads the generator without drawing from it."""
     return a + len(type(RNG).__name__)

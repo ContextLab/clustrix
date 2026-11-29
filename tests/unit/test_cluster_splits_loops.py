@@ -295,6 +295,23 @@ def test_a_tiny_loop_is_divided_once_to_measure_it_and_then_runs_here(caplog):
 
 
 @needs_two_cpus
+def test_a_real_run_after_a_smoke_test_says_it_was_not_divided(caplog):
+    """A simulated user ran a small test first, then the real sweep: the
+    real one ran undivided on the smoke test's measurement, and only an
+    INFO line said so. It is a WARNING once the run turns out long."""
+    decorated = cluster(cores=4)(labelled)
+    six = list(range(6))
+    decorated(six, 0)  # the smoke test: divided, measured as cheap
+
+    with caplog.at_level(logging.INFO, logger="clustrix.decorator"):
+        result = decorated(six, MIN_SECONDS_WORTH_DIVIDING / 2)
+
+    assert pids_of(result) == {os.getpid()}
+    said = records(caplog, logging.WARNING, "this call took")
+    assert len(said) == 1 and "The next call is divided" in said[0], caplog.text
+
+
+@needs_two_cpus
 def test_the_decision_follows_the_cost_as_it_changes_between_calls():
     """Each call is judged by the measurement the call before it left, and
     every call leaves one -- divided or not."""
@@ -508,16 +525,20 @@ def test_a_function_whose_source_is_gone_runs_here_and_says_why(caplog):
 # --------------------------------------------------------------------------
 
 
-def bump(counter, amount):
-    """Changes its argument -- which no reading of the caller's source shows."""
-    counter["total"] += amount
-    return counter["total"]
+# Changes its argument. Compiled from a string, so its source cannot be read:
+# with source, the change is found before anything runs (test_parallelize),
+# and these tests are about the checks that run behind that.
+exec(
+    "def bump(counter, amount):\n"
+    "    counter['total'] += amount\n"
+    "    return counter['total']\n"
+)
 
 
 def tallied(values, counter):
     out = []
     for value in values:
-        out.append(bump(counter, value))
+        out.append(bump(counter, value))  # noqa: F821 -- defined by the exec above
     return out
 
 
@@ -639,7 +660,7 @@ def printing_tally(values, counter):
     out = []
     for value in values:
         print(f"adding {value}")
-        out.append(bump(counter, value))
+        out.append(bump(counter, value))  # noqa: F821 -- defined by the exec above
     return out
 
 

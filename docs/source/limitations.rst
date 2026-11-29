@@ -26,15 +26,31 @@ Loop parallelisation
 * A loop is not divided when an iteration uses a value from the previous
   one, contains ``break`` or ``return``, assigns a name that is used after
   the loop, changes something the function did not create, or uses the
-  global ``random`` or NumPy generator at all (seeding it included). :func:`clustrix.explain` names the line and the reason.
-* Run-time checks catch a shared value being modified and the global random
-  state moving, and fall back to the sequential loop.
+  global ``random``, NumPy or torch generator at all (seeding it included)
+  -- in the body, or in a function of your project the body calls, read
+  from its source. A value the body passes to such a function that changes
+  it in place (``train_epoch(model, opt, X, y)`` calling ``opt.step()``) is
+  not read-only either. :func:`clustrix.explain` names the line and the
+  reason.
+* Run-time checks catch a shared value being modified, the global random
+  state moving, and any other ``random.Random``, NumPy ``Generator`` /
+  ``RandomState`` or (when torch is loaded) ``torch.Generator`` the loop can
+  reach being drawn from -- through the globals, defaults and closures of
+  the project functions it calls -- and fall back to the sequential loop.
 * **No check sees state outside the values the loop was handed**: a
-  module-level cache, a file, a database, a GPU's random state. Side effects
-  of that kind happen once per iteration, in an unspecified order, and
-  locally in a worker process rather than in the caller.
+  module-level cache, a file, a database, a GPU's random state, a random
+  generator kept inside an installed library. Side effects of that kind
+  happen once per iteration, in an unspecified order, and locally in a
+  worker process rather than in the caller.
 * There are no SLURM job arrays. Each piece of a divided loop is a separate
-  ``sbatch`` submission, at most ``max_parallel_jobs`` at once.
+  ``sbatch`` submission, at most ``max_parallel_jobs`` at once. A job costs
+  seconds of submission and start-up whatever it does; a divided run whose
+  jobs cost far more than their work is reported, and the next call runs
+  the loop as one job.
+* On ``ssh`` and ``slurm``, code before the loop that makes or changes files
+  by a relative path (``os.makedirs("results")``) keeps the function one
+  job, with a warning: that code would run in a job directory the pieces do
+  not share.
 * ``@cluster(gpus=1)`` has been run on an ``ssh`` host with eight RTX A6000s
   and on a GPU partition of a university SLURM cluster, and HuggingFace Jobs
   with ``hf_flavor="t4-small"`` computed on a ``Tesla T4`` with torch

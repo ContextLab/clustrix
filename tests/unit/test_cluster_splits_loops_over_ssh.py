@@ -109,8 +109,36 @@ def test_a_failing_iteration_raises_its_own_exception_here(ssh):
             out.append(value)
         return out
 
-    with pytest.raises(LookupError, match="nothing is filed under 4"):
+    with pytest.raises(LookupError, match="nothing is filed under 4") as raised:
         checked(list(range(6)))
+
+    if sys.version_info >= (3, 11):
+        notes = "\n".join(raised.value.__notes__)
+        assert "Raised in the iteration over 4 (number 5 of 6)" in notes, notes
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_a_piece_that_outlasts_its_wait_is_not_described_as_an_iteration(ssh):
+    """The note naming an iteration is for an error an iteration raised. A
+    simulated user saw it attached to a job that never ran the loop."""
+    configure(max_parallel_jobs=2, job_wait_timeout=2)
+
+    @cluster(cores=1)
+    def slow(values):
+        out = []
+        for value in values:
+            import time
+
+            time.sleep(8)
+            out.append(value)
+        return out
+
+    with pytest.raises(TimeoutError) as raised:
+        slow([1, 2])
+
+    assert not any(
+        "Raised in" in note for note in getattr(raised.value, "__notes__", [])
+    )
 
 
 def test_work_before_and_after_the_loop_runs_on_the_host_not_here(ssh):
@@ -195,6 +223,112 @@ def test_a_split_found_unsafe_on_the_host_is_rerun_whole_and_says_so(ssh, caplog
     assert "tallied: not split -- the loop changed" in caplog.text
     # pre (it defines bump), two chunks, then the whole loop again.
     assert jobs_submitted(ssh, before) == 4
+
+
+def test_a_value_that_cannot_be_sent_again_runs_the_function_whole(ssh, caplog):
+    """A simulated ML researcher's loop failed on an ssh host with
+    ``PicklingError: Can't pickle sentinel: it's not the same object as
+    typing_extensions.sentinel``: the optimizer came back from the job that
+    ran the code before the loop, and the copy could not be pickled again
+    for the pieces. ``Token`` does what that object did -- it pickles where
+    it was made and on the host, and not once it is back where it was made
+    -- so the whole function, given the caller's own arguments, is the one
+    route left, and the call must take it instead of raising."""
+    configure(max_parallel_jobs=2)
+    import pickle
+
+    def rebuilt(origin):
+        token = Token(origin)
+        token.rebuilt = True
+        return token
+
+    class Token:
+        def __init__(self, origin):
+            self.origin = origin
+            self.rebuilt = False
+
+        def __reduce__(self):
+            import os
+
+            if self.rebuilt and os.getpid() == self.origin:
+                raise pickle.PicklingError(
+                    "Can't pickle Token: it's not the same object as sentinels.Token"
+                )
+            return (rebuilt, (self.origin,))
+
+    @cluster(cores=1)
+    def weighted(values, token):
+        import math
+
+        base = math.sqrt(4)
+        out = []
+        for value in values:
+            out.append((value * base, type(token).__name__))
+        return out
+
+    before = len(ssh.commands)
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = weighted([1, 2, 3], Token(os.getpid()))
+
+    assert result == [(2.0, "Token"), (4.0, "Token"), (6.0, "Token")]
+    assert "cannot be sent to a job (RuntimeError: Cannot serialize" in caplog.text
+    assert "the submitted payload -> item 0 -> key 'token'" in caplog.text
+    assert "the whole function runs as one job instead" in caplog.text
+    assert jobs_submitted(ssh, before) == 2, "before the loop, then the whole"
+
+
+def test_a_directory_made_before_the_loop_keeps_the_function_one_job(ssh, caplog):
+    """A simulated user's ``os.makedirs("results")`` before the loop ran as
+    a job of its own, in its own directory; the pieces, each in another,
+    raised FileNotFoundError writing into results/."""
+    configure(max_parallel_jobs=3)
+
+    @cluster(cores=1)
+    def outputs_per_iteration(n):
+        import os
+
+        os.makedirs("results", exist_ok=True)
+        written = []
+        for i in range(n):
+            with open(f"results/result_{i}.txt", "w") as fh:
+                fh.write(str(i * i))
+            written.append(os.path.getsize(f"results/result_{i}.txt"))
+        return written
+
+    account = explain(outputs_per_iteration)
+    assert "on ssh and slurm the whole function runs as one job" in account
+    assert "os.makedirs('results', exist_ok=True)" in account
+
+    before = len(ssh.commands)
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = outputs_per_iteration(6)
+
+    assert result == [1, 1, 1, 1, 2, 2]
+    assert jobs_submitted(ssh, before) == 1
+    assert "outputs_per_iteration runs as one job, its loop undivided" in caplog.text
+
+
+def test_a_returned_path_inside_a_deleted_job_directory_is_warned_of(ssh, caplog):
+    configure(max_parallel_jobs=2, cleanup_on_success=True)
+
+    @cluster(cores=1)
+    def writes_and_returns_paths(n):
+        out = []
+        for i in range(n):
+            import os
+
+            path = os.path.abspath(f"out_{i}.txt")
+            with open(path, "w") as fh:
+                fh.write("x")
+            out.append(path)
+        return out
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        paths = writes_and_returns_paths(4)
+
+    assert all(p.startswith(ssh.jobs_dir + "/job_") for p in paths), paths
+    assert not any(os.path.exists(p) for p in paths), "the directories are gone"
+    assert "returned 4 path(s) inside job directories" in caplog.text
 
 
 #: What ``nvidia-smi`` reported on the eight-GPU ``ssh`` host where both

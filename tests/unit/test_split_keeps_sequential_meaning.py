@@ -219,16 +219,28 @@ def draws_from_torch_in_the_loop(n):
     return out
 
 
-def torch_draw():
+def torch_draw_with_source():
     import torch
 
     return torch.rand(1).item()
 
 
+# Compiled from a string, so its source cannot be read and only running it
+# shows that it draws from torch's global generator.
+exec("def torch_draw():\n    import torch\n    return torch.rand(1).item()\n")
+
+
 def draws_from_torch_in_a_helper(n):
     out = []
     for i in range(n):
-        out.append(i + torch_draw())
+        out.append(i + torch_draw())  # noqa: F821 -- defined by the exec above
+    return out
+
+
+def draws_from_torch_in_a_helper_with_source(n):
+    out = []
+    for i in range(n):
+        out.append(i + torch_draw_with_source())
     return out
 
 
@@ -240,6 +252,20 @@ def test_torch_s_global_generator_in_the_body_is_refused(pool):
     print(explanation)
     assert how == "refused"
     assert "torch.rand() uses a random generator shared" in explanation
+
+
+def test_torch_s_global_generator_in_a_helper_is_refused_from_its_source(pool):
+    """Read from the helper's source before anything runs, with advice for
+    torch: a torch.Generator passed as generator=, not NumPy's generator."""
+    pytest.importorskip("torch")
+
+    how, explanation = outcome(draws_from_torch_in_a_helper_with_source, pool, 4)
+
+    print(explanation)
+    assert how == "refused"
+    assert "torch_draw_with_source() calls torch.rand()" in explanation
+    assert "torch.Generator().manual_seed(seed + i)" in explanation
+    assert "default_rng" not in explanation
 
 
 def test_torch_s_global_generator_in_a_helper_is_caught_at_run_time(pool):

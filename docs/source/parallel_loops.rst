@@ -165,12 +165,28 @@ trigger it.
        what it returns and what it leaves behind depend on the order of the
        iterations; create one per iteration instead, e.g. rng =
        np.random.default_rng(seed + i)``
+   * - The same, in a function of your project that the body calls, read
+       from that function's source (and the ones it calls, four deep). torch
+       gets torch's advice
+     - ``train_once() calls torch.manual_seed() (train_once, line 7),
+       which uses a random generator shared by the whole process, ...;
+       create one per iteration and pass it as generator=, e.g. g =
+       torch.Generator().manual_seed(seed + i); torch.rand(3,
+       generator=g)``
+   * - A value passed to a function of your project that changes it in
+       place (a method call whose result is discarded, or an assignment to
+       an attribute or item of the parameter, there or in a function it
+       passes the value on to)
+     - ``opt is passed to train_epoch, which changes it (opt, line 19), so
+       an iteration can see what an earlier one did``
    * - A function defined before the loop that reads a variable the loop, or
        the code after it, assigns
      - ``a function defined before the loop reads total, which is assigned
        again in or after the loop; it would go on seeing the old value``
    * - Inside the loop's own ``try`` or ``with``, any write to a collector
-       other than ``acc.append(v)``, ``acc.appendleft(v)`` and ``acc[k] = v``:
+       (a name defined before the loop; ``with open(p, "w") as fh:
+       fh.write(...)`` changes ``fh``, which belongs to the iteration, and
+       is divided) other than ``acc.append(v)``, ``acc.appendleft(v)`` and ``acc[k] = v``:
        ``counts[k] += 1`` under ``except KeyError``, ``seen.remove(x)`` under
        ``contextlib.suppress``, and ``extend``, ``add``, ``update``,
        ``insert`` or ``total += v``, each of which can raise for an argument
@@ -240,7 +256,15 @@ Where the pieces run
        job, not the total. The code before and after the loop runs as its own
        job, unless it only unpacks arguments or returns what was collected,
        in which case it runs in the caller. If one job fails, the jobs after
-       it are cancelled and the error is raised.
+       it are cancelled and the error is raised. If the code before the
+       loop makes or changes files by a relative path (``os.makedirs(
+       "results")``, ``open("log.txt", "w")``, ``Path("out").mkdir()``),
+       the function runs as one job instead, with a warning: that code would
+       run in a job directory of its own, and the pieces, each in another,
+       would not find what it made. Running them all in one directory is
+       not done, because inputs are linked into each job's own directory
+       (:ref:`limitation-input-files`). Make the directory inside the loop
+       (``os.makedirs("results", exist_ok=True)``) or use an absolute path.
    * - ``huggingface``
      - Same as ``ssh``/``slurm``: one HuggingFace job per piece. A divided
        loop is not among the cases that were run on HuggingFace Jobs
@@ -260,7 +284,13 @@ Local behaviour in more detail
   says the whole loop would take at least 0.2 seconds; otherwise it runs in
   the calling process, and is timed again. With logging at ``INFO`` the
   message is, for example, ``tiny: its loop is too short to be worth dividing
-  (about 0.001s in all); it runs in this process.``
+  (about 0.001s in all); it runs in this process.`` The measurement is per
+  iteration and comes from the previous call, so a small test run followed
+  by the real one with heavier arguments runs the real one undivided; when
+  that run takes 0.2 s or more, a ``WARNING`` says so (``... this call took
+  12.4s. The next call is divided.``).
+* Starting the workers costs about 1 to 4 seconds the first time; they are
+  kept for later calls.
 * What the iterations print is shown after the loop has finished, in
   iteration order.
 * Each worker's numerical libraries are told their share of the CPUs
@@ -320,6 +350,25 @@ There are no SLURM job arrays yet. Each piece is a separate ``sbatch``
 submission, and Clustrix does not throttle beyond ``max_parallel_jobs``
 (default 100); set it to what your site allows.
 
+A job has a cost of its own whatever it computes: submission, waiting in
+the queue, finding the environment, starting two interpreters, collecting
+the result. On the single-node SLURM installation used for testing, a
+simulated user's loop of 1000 iterations that did 0.0005 s of work in all
+ran as 100 jobs and took 207 s. Each piece now times its own iterations.
+When a divided run spent at least 10 s, and more than ten times the
+iterations' work, on everything else (not counting the time the first job took to find or build the environment), a warning says so; and the next call
+of that function runs its loop as one job (with a warning) unless the work
+expected from the last measurement has grown to a tenth of what the jobs
+cost. ``parallel=False`` says so in the code; a lower ``max_parallel_jobs``
+makes fewer, larger jobs.
+
+Files a job writes stay on the cluster and are not brought back. When a
+job succeeds its directory is deleted (``cleanup_on_success=True``, the
+default), so a result that contains paths inside job directories
+(``os.path.abspath("out.txt")`` returned from an iteration) is reported
+with a warning: those files are gone. Write them under an absolute path of
+your own, return their contents, or set ``cleanup_on_success=False``.
+
 Stopping a call that is waiting for jobs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -377,17 +426,34 @@ Mutation
    Each piece fingerprints the values it reads and the items it was given,
    before and after it runs. A difference means an iteration changed something
    the others share. Module-level data and enclosing-function variables that
-   the loop body *names* are included; what a called function reads from its
-   own module is not.
+   the loop body *names* are included; other data a called function reads
+   from its own module is not (random generators excepted, below).
 
 Hidden randomness
    The state of the global ``random`` and NumPy generators, and of torch's
    CPU generator, is compared around each piece, which catches a helper that
    draws from them. torch's CUDA generators are not read (that would
-   initialise CUDA); a GPU's random state is listed below. When NumPy or
-   torch is installed it is imported before the comparison, so a loop that
-   imports it for the first time (``import torch`` imports both) is not
-   mistaken for one that drew from it.
+   initialise CUDA); a GPU's random state is listed below.
+
+   So is every other random generator the loop can reach: a
+   ``random.Random``, a NumPy ``Generator``, ``RandomState``, bit generator
+   or ``SeedSequence`` (``spawn`` moves only the last), and, when torch is
+   already loaded, a ``torch.Generator``. The search starts from what the
+   body names and follows containers, attributes, closures, default
+   arguments, bound methods, classes, and the globals that a function's code
+   names; a module is entered only through the attributes the code that
+   reached it names. That covers ``rng = np.random.default_rng(0)`` at
+   module level read by a helper, the same in an imported project module,
+   in a helper's default argument, in a module-level object
+   (``NET.run(a)``), and ``model.RNG.normal()`` written in the body. A
+   simulated user's loops of each kind were divided before this check, and
+   every piece drew the same numbers. A generator that appears during a
+   piece (one made on first use) counts as moved. Only the bit generator's
+   state is read, never the object pickled. Functions and classes of the
+   standard library and of installed packages are not entered, so a
+   generator kept inside an installed library is not seen. The search
+   visits at most five million objects; beyond that the loop runs in
+   order.
 
 Identity
    An object that existed before the loop is not copied into what the loop
@@ -437,8 +503,13 @@ What no check can see
 The checks cover the values the loop was handed. They do not cover state that
 lives anywhere else:
 
-* a module-level cache or counter that a called function updates,
-* a library's internal state,
+* a module-level cache or counter that a called function updates (a
+  random generator there is checked: see `What is checked while the loop
+  runs`_),
+* a library's internal state, a random generator inside an installed
+  library included, and a function's effects that its source does not show
+  (a method called on an object whose type is not known before it runs,
+  code compiled from a string, code of an installed package),
 * files and databases,
 * a GPU's random state,
 * process-wide settings made before the loop -- ``decimal.getcontext().prec``,
@@ -486,8 +557,47 @@ Two things differ from a direct call and are not corrected. Iterations after
 the failing one may already have run, so what they printed or wrote appears
 although a direct call would have stopped. And an iteration that can only
 succeed after an earlier one changed some hidden state raises in a worker
-where a direct call would have returned; the exception carries a note saying
-the loop was divided, and ``parallel=False`` is the fix.
+where a direct call would have returned; ``parallel=False`` is the fix.
+
+On Python 3.11 and later the exception carries a note naming the iteration,
+for example ``Raised in the iteration over {'alpha': 0.7} (number 8 of 12)
+of the loop in sweep, which clustrix had divided among processes; the
+results of the other iterations are not returned. ...`` The item is shown
+briefly (``reprlib``); its number is left out when two items look alike. An
+error that no iteration raised -- a job that outlasted
+``job_wait_timeout``, an environment that could not be built -- gets no
+such note.
+
+As in a direct call, one failing iteration means no return value. To keep
+the results of the others, catch the error inside the body and collect it:
+
+.. code-block:: python
+
+   from clustrix import cluster, configure
+
+   configure(cluster_type="local")
+
+
+   @cluster(cores=4)
+   def sweep(alphas):
+       results = {}
+       for alpha in alphas:
+           try:
+               results[alpha] = 1 / (alpha - 0.7)
+           except ZeroDivisionError as error:
+               results[alpha] = error
+       return results
+
+
+   print(sweep([0.5, 0.6, 0.7, 0.8]))
+
+.. code-block:: text
+
+   {0.5: -5.000000000000001, 0.6: -10.000000000000002, 0.7: ZeroDivisionError('float division by zero'), 0.8: 9.999999999999991}
+
+Any write to ``results`` inside ``try`` other than ``results[k] = v``,
+``append`` and ``appendleft`` keeps the loop undivided (see the table
+above). There is no ``on_error`` option.
 
 .. _parallel-loops-gpus:
 
@@ -648,6 +758,8 @@ Not available
   ``gpus=N`` has and has not been run on is in the warning above.
 * Division of a loop inside a helper function, or nested under ``if``,
   ``with`` or ``try``.
+* An ``on_error`` option that returns the other iterations' results; catch
+  the error in the body instead (`When an iteration raises`_).
 
 See also
 --------

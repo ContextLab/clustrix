@@ -9,6 +9,7 @@ them is tracked in issues #140 and #141.
 """
 
 import os
+import re
 import secrets
 import shlex
 import time
@@ -36,6 +37,17 @@ from .auto_stage import link_into_job_directory
 from .executor_scheduler_status import SchedulerStatusManager
 
 logger = logging.getLogger(__name__)
+
+
+#: A job directory's name, as a path segment: ``job_<seconds>_<8 hex>``.
+#: ``decorator`` looks for it in what a job returns, to say when a returned
+#: path is inside a directory that is deleted once the job succeeds.
+JOB_DIRECTORY_PATTERN = re.compile(r"/job_\d+_[0-9a-f]{8}(?:/|$)")
+
+
+def job_directory_name() -> str:
+    """A new job directory's name, matched by ``JOB_DIRECTORY_PATTERN``."""
+    return f"job_{int(time.time())}_{secrets.token_hex(4)}"
 
 
 class SchedulerManager:
@@ -66,7 +78,7 @@ class SchedulerManager:
         secret to exactly the people the 0700 directory is meant to exclude.
         """
         root = self.connection_manager.verified_work_root(work_dir)
-        remote_job_dir = f"{root}/job_{int(time.time())}_{secrets.token_hex(4)}"
+        remote_job_dir = f"{root}/{job_directory_name()}"
         # `mkdir -p` succeeds on a directory that already exists and is owned
         # by somebody else, and an unchecked `chmod` then fails silently. Job
         # directory names were fully predictable, so on a world-writable

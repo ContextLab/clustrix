@@ -134,6 +134,7 @@ import functools
 import inspect
 import logging
 import re
+import reprlib
 import textwrap
 import time
 import tokenize
@@ -310,6 +311,11 @@ class ParallelPlan:
     #: The same, for the writes inside ``try`` or ``with``. A collector of
     #: another type there means the split is not made at all.
     guarded_writes: Tuple[Tuple[str, str], ...] = ()
+    #: (line, call) of the first thing the code before the loop does to
+    #: files by a relative path (``os.makedirs("results")``). On ssh and
+    #: slurm that code is a job of its own, in its own directory, so the
+    #: pieces would not see it: such a function runs as one job there.
+    pre_changes_files: Optional[Tuple[int, str]] = None
 
     @property
     def parallelizable(self) -> bool:
@@ -347,10 +353,18 @@ class ParallelPlan:
                         + ", ".join(loop.iteration_local)
                     )
         if self.chosen is not None:
-            where_pre = "in the caller" if self.pre_is_cheap else "as its own job"
-            where_post = "in the caller" if self.post_is_cheap else "as its own job"
+            remote = "as its own job (on ssh and slurm; locally, in the caller)"
+            where_pre = "in the caller" if self.pre_is_cheap else remote
+            where_post = "in the caller" if self.post_is_cheap else remote
             lines.append(f"  code before the loop runs {where_pre}")
             lines.append(f"  code after the loop runs {where_post}")
+            if self.pre_changes_files is not None and not self.pre_is_cheap:
+                line, call = self.pre_changes_files
+                lines.append(
+                    f"  on ssh and slurm the whole function runs as one job: "
+                    f"line {line}, {call}, changes files by a path relative "
+                    "to the job's directory, which the pieces would not share"
+                )
         return _as_written("\n".join(lines))
 
 
@@ -847,15 +861,255 @@ def _global_rng_blockers(body: Sequence[ast.stmt]) -> List[Blocker]:
     if not calls:
         return []
     line, _, name, _ = calls[0]
-    return [
-        Blocker(
-            line,
-            f"{name}() uses a random generator shared by the whole process, "
-            "so what it returns and what it leaves behind depend on the order "
-            "of the iterations; create one per iteration instead, e.g. "
-            "rng = np.random.default_rng(seed + i)",
+    return [Blocker(line, f"{name}() {_shared_generator_advice(name)}")]
+
+
+def _shared_generator_advice(name: str) -> str:
+    """Why a call into a process-wide generator blocks a split, and what to
+    write instead -- for torch, a ``torch.Generator``, not NumPy's."""
+    if name.split(".")[0] == "torch":
+        instead = (
+            "create one per iteration and pass it as generator=, e.g. "
+            "g = torch.Generator().manual_seed(seed + i); "
+            "torch.rand(3, generator=g)"
         )
-    ]
+    else:
+        instead = (
+            "create one per iteration instead, e.g. "
+            "rng = np.random.default_rng(seed + i)"
+        )
+    return (
+        "uses a random generator shared by the whole process, so what it "
+        "returns and what it leaves behind depend on the order of the "
+        f"iterations; {instead}"
+    )
+
+
+#: How many calls deep the functions a loop calls are read (``_helper``).
+_HELPER_DEPTH = 4
+
+
+@dataclass
+class _HelperFacts:
+    """What reading a function the loop calls showed."""
+
+    #: Its parameters (positional ones in order) and the line of the first
+    #: statement that changes each one in place.
+    positional: List[str]
+    changes: Dict[str, int]
+    #: The first call into a process-wide generator it makes, directly or
+    #: through a function it calls: (where, the call as written).
+    rng: Optional[Tuple[str, str]] = None
+
+
+#: Calls that create, change or remove files, or change directory, by a
+#: path that may be relative to the working directory.
+_FILESYSTEM_CALLS = frozenset(
+    {
+        "os.makedirs",
+        "os.mkdir",
+        "os.chdir",
+        "os.symlink",
+        "os.rename",
+        "os.replace",
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "shutil.copy",
+        "shutil.copy2",
+        "shutil.copyfile",
+        "shutil.copytree",
+        "shutil.move",
+        "shutil.rmtree",
+        "np.save",
+        "np.savez",
+        "np.savetxt",
+        "numpy.save",
+        "numpy.savez",
+        "numpy.savetxt",
+    }
+)
+#: Methods that do the same on whatever they are called on (a Path, a
+#: DataFrame, a figure).
+_FILESYSTEM_METHODS = frozenset(
+    {
+        "mkdir",
+        "touch",
+        "write_text",
+        "write_bytes",
+        "to_csv",
+        "to_parquet",
+        "to_pickle",
+        "savefig",
+        "symlink_to",
+        "unlink",
+    }
+)
+
+
+def _is_absolute_path_literal(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.startswith(("/", "~"))
+    )
+
+
+def _changes_files(statements: Sequence[ast.AST]) -> Optional[Tuple[int, str]]:
+    """The first call in ``statements`` that may create, change or remove a
+    file relative to the working directory: (line, the call as written).
+
+    On ssh and slurm the code before a divided loop runs as a job of its
+    own, in its own directory, and each piece in another: ``os.makedirs(
+    "results")`` there is not seen by the pieces, which then fail with
+    FileNotFoundError. A path written as an absolute literal is shared and
+    not reported."""
+    for stmt in statements:
+        for node in _in_scope(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _dotted(node.func)
+            first = node.args[0] if node.args else None
+            writes = name in _FILESYSTEM_CALLS or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _FILESYSTEM_METHODS
+            )
+            if name == "open":
+                mode = node.args[1] if len(node.args) > 1 else None
+                for keyword in node.keywords:
+                    if keyword.arg == "mode":
+                        mode = keyword.value
+                writes = (
+                    isinstance(mode, ast.Constant)
+                    and isinstance(mode.value, str)
+                    and bool(set(mode.value) & set("wax+"))
+                ) or (mode is not None and not isinstance(mode, ast.Constant))
+            receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
+            if isinstance(receiver, ast.Call) and receiver.args:
+                first = first if first is not None else receiver.args[0]
+            if writes and not (first is not None and _is_absolute_path_literal(first)):
+                return node.lineno, ast.unparse(node)
+    return None
+
+
+def _callee(scope: Callable, node: ast.Call) -> Any:
+    """The function ``node`` calls, looked up in ``scope``, if it is a plain
+    name or ``module.name``."""
+    target = node.func
+    if isinstance(target, ast.Name):
+        found, value = _resolve(scope, target.id)
+        return value if found else None
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+        found, value = _resolve(scope, target.value.id)
+        if found and isinstance(value, types.ModuleType):
+            return vars(value).get(target.attr)
+    return None
+
+
+def _helper(
+    func: Any, depth: int = _HELPER_DEPTH, reading: Optional[Set[Any]] = None
+) -> Optional[_HelperFacts]:
+    """What ``func`` does to its arguments and to the shared generators, read
+    from its source -- or None for anything that is not a project function
+    with source (an installed library's code is left to the run-time
+    checks)."""
+    from .utils import _travels_by_value
+
+    reading = set() if reading is None else reading
+    if (
+        depth <= 0
+        or not inspect.isfunction(func)
+        or func.__code__ in reading
+        or not _travels_by_value(func)
+    ):
+        return None
+    try:
+        node = _function_source(func)
+    except Exception:
+        return None
+    reading = reading | {func.__code__}
+    arguments = node.args
+    positional = [a.arg for a in [*arguments.posonlyargs, *arguments.args]]
+    parameters = set(_parameter_names(arguments))
+    rebound = _stored(node.body)
+    facts = _HelperFacts(positional=positional, changes={})
+    where = f"{func.__qualname__}, line"
+    for stmt in _statements(node.body):
+        root = _mutation_root(stmt)
+        if root in parameters and root not in rebound:
+            facts.changes.setdefault(root, stmt.lineno)
+    calls = _global_rng_calls(node.body)
+    if calls:
+        facts.rng = (f"{where} {calls[0][0]}", calls[0][2])
+    for stmt in node.body:
+        for call in _in_scope(stmt):
+            if not isinstance(call, ast.Call):
+                continue
+            inner = _helper(_callee(func, call), depth - 1, reading)
+            if inner is None:
+                continue
+            if facts.rng is None and inner.rng is not None:
+                facts.rng = inner.rng
+            for parameter, value in _arguments_of(call, inner):
+                if (
+                    isinstance(value, ast.Name)
+                    and value.id in parameters
+                    and value.id not in rebound
+                ):
+                    facts.changes.setdefault(value.id, call.lineno)
+    return facts
+
+
+def _arguments_of(call: ast.Call, facts: _HelperFacts) -> List[Tuple[str, ast.expr]]:
+    """(parameter, argument) for each argument of ``call`` that goes to a
+    parameter the called function changes."""
+    pairs = []
+    for position, value in enumerate(call.args):
+        if isinstance(value, ast.Starred):
+            break
+        if position < len(facts.positional):
+            pairs.append((facts.positional[position], value))
+    pairs.extend((kw.arg, kw.value) for kw in call.keywords if kw.arg is not None)
+    return [(p, v) for p, v in pairs if p in facts.changes]
+
+
+def _helper_blockers(func: Callable, loop: ast.For) -> List[Blocker]:
+    """What the project functions the loop body calls show, read from their
+    source: an argument they change in place, which would make a value the
+    body only seems to read carry from one iteration to the next
+    (``train_epoch(model, opt, X, y)`` calling ``opt.step()``), and a call
+    into a process-wide generator (``torch.manual_seed`` in a helper), which
+    otherwise is found only after every piece has run."""
+    private = _stored(loop.body) | _stored([loop.target])
+    blockers: List[Blocker] = []
+    for stmt in loop.body:
+        for call in _in_scope(stmt):
+            if not isinstance(call, ast.Call):
+                continue
+            facts = _helper(_callee(func, call))
+            if facts is None:
+                continue
+            called = ast.unparse(call.func)
+            if facts.rng is not None:
+                where, name = facts.rng
+                blockers.append(
+                    Blocker(
+                        call.lineno,
+                        f"{called}() calls {name}() ({where}), which "
+                        + _shared_generator_advice(name),
+                    )
+                )
+            for parameter, value in _arguments_of(call, facts):
+                if isinstance(value, ast.Name) and value.id not in private:
+                    blockers.append(
+                        Blocker(
+                            call.lineno,
+                            f"{value.id} is passed to {called}, which changes "
+                            f"it ({parameter}, line {facts.changes[parameter]}), "
+                            "so an iteration can see what an earlier one did",
+                        )
+                    )
+    return sorted(blockers, key=lambda blocker: blocker.line)
 
 
 def _parameter_names(arguments: ast.arguments) -> List[str]:
@@ -2111,6 +2365,36 @@ def {_P}hashed({_P}key):
     return {_P}key
 
 
+def {_P}clock():
+    import time
+    return time.perf_counter()
+
+
+def {_P}mark({_P}error, {_P}at, {_P}items):
+    # Which iteration of this piece raised: (position in the piece, the
+    # item, briefly), on the exception, for ``run`` to name in its note.
+    # Never raises itself: a failed description must not hide the error.
+    import reprlib
+    if {_P}at < 0:
+        return
+    brief = reprlib.Repr()
+    brief.maxstring = brief.maxother = 80
+    try:
+        text = brief.repr({_P}items[{_P}at])
+    except Exception:
+        text = None
+    try:
+        {_P}error._clustrix_iteration = ({_P}at, text)
+    except Exception:
+        pass
+
+
+def {_P}whole({_P}func, {_P}args, {_P}kwargs):
+    # The function, undivided, with the caller's arguments: sent as code
+    # with the split, so the worker needs nothing of clustrix to run it.
+    return {_P}func(*{_P}args, **{_P}kwargs)
+
+
 def {_P}kinds({_P}env, {_P}required):
     # Why a write the split would postpone could raise, or None. Each of
     # ``required`` is (collector, kind); the write cannot raise only on an
@@ -2271,15 +2555,33 @@ def _generate(
             {_P}log = []
             {_P}marks = []
             """))
-    body_statements.append(
+    # The iteration that raises is recorded on the exception (``mark``), so
+    # the caller is told which item it was; the piece's other results are
+    # lost with it either way.
+    # The loop alone is timed: what the iterations cost, without the checks
+    # around them or the job that carried them.
+    guarded_loop = _parse_statements(f"""
+            {_P}at = -1
+            {_P}started = {_P}clock()
+            try:
+                pass
+            except Exception as {_P}error:
+                {_P}mark({_P}error, {_P}at, {_P}items)
+                raise
+            """)
+    attempt = guarded_loop[2]
+    assert isinstance(attempt, ast.Try)
+    attempt.body = [
         ast.For(
             target=copy.deepcopy(loop.target),
             iter=ast.Name(id=f"{_P}items", ctx=ast.Load()),
-            body=logged_body,
+            body=[*_parse_statements(f"{_P}at += 1"), *logged_body],
             orelse=[],
         )
-    )
+    ]
+    body_statements.extend(guarded_loop)
     body_statements.extend(_parse_statements(f"""
+            {_P}seconds = {_P}clock() - {_P}started
             {_P}after = {_P}fingerprint({_P}watched, {_P}names)
             {_P}changed = sorted(n for n in {_P}before if {_P}before[n] != {_P}after[n])
             {_P}changed.extend(
@@ -2300,7 +2602,7 @@ def _generate(
             )
             if {_P}problem is not None:
                 {_P}changed.append({_P}problem)
-            return ({_P}blob, {_P}changed, {_P}used)
+            return ({_P}blob, {_P}changed, {_P}used, {_P}seconds)
             """))
     body = _function(f"{_P}body", [f"{_P}env", f"{_P}items"], body_statements)
 
@@ -2810,6 +3112,7 @@ def plan(func: Callable) -> ParallelPlan:
         analysis, sites, assumed_code = _analyse_loop(
             stmt, before, after, set(parameters), functools.partial(_is_code, func)
         )
+        analysis.blockers.extend(_helper_blockers(func, stmt))
         result.loops.append(analysis)
         if result.chosen is not None or not analysis.parallelizable:
             continue
@@ -2845,6 +3148,7 @@ def plan(func: Callable) -> ParallelPlan:
         result.post_is_cheap = _is_cheap_block(
             after, (own | _stored(before) | _stored([stmt])) - imported
         )
+        result.pre_changes_files = _changes_files([*before, stmt.iter])
     return result
 
 
@@ -2879,6 +3183,8 @@ class SplitFunctions:
     aliases: Callable[..., List[tuple]]
     #: ``kinds(env, required)``: why a postponed write could raise, or None.
     kinds: Callable[..., Optional[str]]
+    #: ``whole(func, args, kwargs)``: the function called undivided.
+    whole: Callable[..., Any]
 
 
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
@@ -2908,6 +3214,7 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
         rest=namespace[f"{_P}rest"],
         aliases=namespace[f"{_P}aliases"],
         kinds=namespace[f"{_P}kinds"],
+        whole=namespace[f"{_P}whole"],
     )
 
 
@@ -2938,12 +3245,46 @@ def will_be_abandoned(chunk_results: Sequence[tuple]) -> bool:
     For a backend that holds something back until the outcome is known --
     what the chunks printed, say, which the unsplit loop will print again.
     """
-    return any(changed for _log, changed, _used in chunk_results)
+    return any(result[1] for result in chunk_results)
 
 
 #: ``invoke(function, *arguments)``: run one of the split's functions
 #: somewhere and return its result.
 Invoke = Callable[..., Any]
+
+
+def _failed_iteration(
+    error: BaseException, chunks: List[Sequence[Any]]
+) -> Optional[str]:
+    """Which iteration raised ``error`` -- "the iteration over 7 (number 8
+    of 20)" -- from what the piece recorded on it (``__cx_mark``), or None
+    when no iteration did.
+
+    The piece knows its own position only; the item it names is matched
+    against the pieces to find the number in the whole loop, which is left
+    out when that is ambiguous."""
+    mark = getattr(error, "_clustrix_iteration", None)
+    if not (isinstance(mark, tuple) and len(mark) == 2):
+        return None
+    at, text = mark
+    if text is None:
+        return "an iteration"
+    total = sum(len(piece) for piece in chunks)
+    brief = reprlib.Repr()
+    brief.maxstring = brief.maxother = 80
+    numbers = []
+    start = 0
+    for piece in chunks:
+        if isinstance(at, int) and 0 <= at < len(piece):
+            try:
+                if brief.repr(piece[at]) == text:
+                    numbers.append(start + at + 1)
+            except Exception:
+                pass
+        start += len(piece)
+    if len(numbers) == 1:
+        return f"the iteration over {text} (number {numbers[0]} of {total})"
+    return f"the iteration over {text}"
 
 
 def _here(function: Callable, *arguments: Any) -> Any:
@@ -2961,6 +3302,7 @@ def run(
     on_fallback: Optional[Callable[[str], None]] = None,
     should_split: Optional[Callable[[int], bool]] = None,
     on_unsplit: Optional[Callable[[int, float], None]] = None,
+    on_divided: Optional[Callable[[int, List[float]], None]] = None,
 ) -> Any:
     """Execute ``func`` through its split and return what it would have.
 
@@ -2977,7 +3319,9 @@ def run(
 
     ``invoke`` runs the code around the loop. It is used for ``pre`` unless
     the plan found that code cheap enough to run here, for ``post`` likewise,
-    and for the unsplit remainder if the split has to be abandoned.
+    and for the unsplit remainder if the split has to be abandoned. If it
+    raises :class:`CannotShip` for ``pre`` or the remainder, the whole
+    function is invoked as one unit with the caller's own arguments.
 
     The split is abandoned -- after ``pre``, before anything else the caller
     could observe -- when a check that needs real values fails: a value the
@@ -2995,6 +3339,9 @@ def run(
     a choice and not a failed check, so ``on_fallback`` hears nothing;
     ``on_unsplit(count, seconds)`` is told how long that run took by the
     wall clock, so the caller can decide differently next time.
+    ``on_divided(count, seconds)`` is told, after the pieces have run, how
+    long each piece's iterations took where they ran -- the loop alone, not
+    the checks around it or the job that carried it.
     """
     name = parallel_plan.func_name
 
@@ -3002,6 +3349,7 @@ def run(
         if on_fallback is not None:
             on_fallback(f"{name}: not split -- {reason}")
 
+    split = bind(parallel_plan, func)
     changed_kind = [
         identifier
         for identifier in parallel_plan.assumed_code
@@ -3009,23 +3357,41 @@ def run(
     ]
     if changed_kind:
         # The plan was made when this name was a module, a function or a
-        # class. It is data now, and the loop writes to it.
+        # class. It is data now, and the loop writes to it. (Not through a
+        # functools.partial: a job's payload needs the function's name.)
         tell(
             f"{changed_kind[0]} is not created in this function and the "
             "loop changes it; a change made in a worker would be lost"
         )
-        return invoke(functools.partial(func, *args, **kwargs))
+        return invoke(split.whole, func, args, kwargs)
 
-    split = bind(parallel_plan, func)
     arguments = bound_arguments(func, args, kwargs)
     here: Invoke = _here
     around_pre = here if parallel_plan.pre_is_cheap else invoke
     around_post = here if parallel_plan.post_is_cheap else invoke
 
+    def whole(reason: str) -> Any:
+        # The pieces, and the loop's environment, cannot be sent where the
+        # work runs; the arguments the caller passed may still be. That
+        # runs the code before the loop a second time, there, which is
+        # said. A value that has been to a job and back is not always one
+        # that can be sent again (an optimizer whose state holds a
+        # sentinel defined by name, for one).
+        tell(
+            f"{reason}; the whole function runs as one job instead, so the "
+            "code before the loop runs again there"
+        )
+        try:
+            return invoke(split.whole, func, args, kwargs)
+        except CannotShip as error:
+            raise (error.__cause__ or error)
+
     # Wherever ``pre`` runs away from here, it runs the loop itself if the
     # aliasing check fails: the values are there, and may not travel.
     try:
         outcome = around_pre(split.pre, arguments, around_pre is not _here)
+    except CannotShip as error:
+        return whole(str(error))
     except ImportError:
         if around_pre is invoke:
             raise
@@ -3057,7 +3423,10 @@ def run(
 
     def unsplit(reason: str) -> Any:
         tell(reason)
-        return invoke(split.rest, env, items)
+        try:
+            return invoke(split.rest, env, items)
+        except CannotShip as error:
+            return whole(str(error))
 
     if aliases:
         return unsplit(shared(aliases))
@@ -3109,11 +3478,17 @@ def run(
             # which error comes first is still only known by running the
             # loop in order -- where the rest of the work runs.
             return invoke(split.rest, env, items)
-        if hasattr(error, "add_note"):
+        where = _failed_iteration(error, chunks)
+        if where is not None and hasattr(error, "add_note"):
+            # Only for an error an iteration raised: a job that could not be
+            # set up, or one that outlasted its timeout, is not about one.
             error.add_note(
-                f"Raised in an iteration of the loop in {name}, which clustrix "
-                "had divided among processes. If an iteration can only "
-                "succeed after an earlier one has run, pass parallel=False."
+                f"Raised in {where} of the loop in {name}, which clustrix "
+                "had divided among processes; the results of the other "
+                "iterations are not returned. If an iteration can only "
+                "succeed after an earlier one has run, pass parallel=False. "
+                "To keep the other results, catch the exception inside the "
+                "loop body and collect it with them."
             )
         raise
 
@@ -3121,7 +3496,9 @@ def run(
     modified: Set[str] = set()
     named: Set[str] = set()
     start = 0
-    for piece, (blob, changed, used) in zip(chunks, results):
+    if on_divided is not None:
+        on_divided(len(items), [result[3] for result in results])
+    for piece, (blob, changed, used, _seconds) in zip(chunks, results):
         blobs.append((blob, start))
         start += len(piece)
         modified.update(changed)

@@ -952,7 +952,7 @@ def _encode_by_value(obj: Any, local_modules: List[Any]) -> bytes:
                 try:
                     return cloudpickle.dumps(obj, protocol=4)
                 except Exception as exc:
-                    where = _unpicklable_location(obj, "the submitted payload")
+                    where = _unpicklable_location(obj, "submitted payload")
                     raise RuntimeError(
                         "Cannot serialize this job: "
                         + (

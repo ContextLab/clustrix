@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 import threading
+import time
 import weakref
 from typing import (
     Any,
@@ -566,8 +567,27 @@ def _run_remotely(
     """Run ``func`` on the cluster: its loop divided among jobs, or as one."""
     if should_parallelize:
         loop_plan = _plan_for(func)
-        if loop_plan.parallelizable and not _runs_undivided(func):
-            return _run_split_remotely(
+        changes_files = (
+            loop_plan.pre_changes_files if not loop_plan.pre_is_cheap else None
+        )
+        if loop_plan.parallelizable and changes_files is not None:
+            # The code before the loop would be a job of its own, in its own
+            # directory, and each piece another: a directory it makes there
+            # is not where the pieces look (they raised FileNotFoundError).
+            # Running them in one shared directory instead would lose the
+            # inputs auto_stage links into each job's own directory.
+            logger.warning(
+                "%s runs as one job, its loop undivided: line %d, %s, changes "
+                "files by a path relative to the working directory, and the "
+                "code before a divided loop runs in a job directory of its "
+                "own that the pieces do not share. Make the directory inside "
+                "the loop (os.makedirs(..., exist_ok=True)) or use an "
+                "absolute path to divide it.",
+                getattr(func, "__name__", repr(func)),
+                *changes_files,
+            )
+        elif loop_plan.parallelizable and not _runs_undivided(func):
+            result = _run_split_remotely(
                 loop_plan,
                 executor,
                 func,
@@ -577,13 +597,60 @@ def _run_remotely(
                 executor.config.max_parallel_jobs,
                 gpu_devices,
             )
+            _warn_of_deleted_paths(func, result, executor.config)
+            return result
         if not loop_plan.parallelizable:
             logger.info(
                 "%s runs as one job.\n%s",
                 getattr(func, "__name__", repr(func)),
                 loop_plan.explain(),
             )
-    return _execute_single(executor, func, args, kwargs, job_config)
+    result = _execute_single(executor, func, args, kwargs, job_config)
+    _warn_of_deleted_paths(func, result, executor.config)
+    return result
+
+
+def _paths_in_job_directories(result: Any, limit: int = 10_000) -> List[str]:
+    """Strings and paths in ``result`` (through lists, tuples, sets and
+    dicts) that name something inside a job directory."""
+    from .executor_schedulers import JOB_DIRECTORY_PATTERN
+
+    found: List[str] = []
+    stack = [result]
+    seen = 0
+    while stack and seen < limit:
+        value = stack.pop()
+        seen += 1
+        if isinstance(value, os.PathLike):
+            value = os.fspath(value)
+        if isinstance(value, str):
+            if JOB_DIRECTORY_PATTERN.search(value):
+                found.append(value)
+        elif isinstance(value, dict):
+            stack.extend(value.keys())
+            stack.extend(value.values())
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            stack.extend(value)
+    return found
+
+
+def _warn_of_deleted_paths(func: Callable, result: Any, config: Any) -> None:
+    """Say so when a result names files in job directories that are deleted
+    because the job succeeded: the paths come back, the files do not."""
+    if not getattr(config, "cleanup_on_success", False):
+        return
+    paths = _paths_in_job_directories(result)
+    if paths:
+        logger.warning(
+            "%s returned %d path(s) inside job directories, which are "
+            "deleted when a job succeeds (cleanup_on_success=True), e.g. %s. "
+            "Files a job writes are not brought back: write them under an "
+            "absolute path of your own on the cluster, return their "
+            "contents, or set cleanup_on_success=False.",
+            getattr(func, "__name__", repr(func)),
+            len(paths),
+            paths[0],
+        )
 
 
 def _execute_single(
@@ -592,8 +659,12 @@ def _execute_single(
     args: tuple,
     kwargs: dict,
     job_config: dict,
+    func_data: Optional[dict] = None,
 ) -> Any:
     """Execute function once on cluster.
+
+    ``func_data`` is ``serialize_function(func, args, kwargs)`` when the
+    caller has made it already.
 
     The function the caller wrote is the function that gets serialized. Nothing
     is substituted for it, ever.
@@ -623,7 +694,8 @@ def _execute_single(
     rescue, so there was nothing left to keep.
     """
     # Serialize function and dependencies
-    func_data = serialize_function(func, args, kwargs)
+    if func_data is None:
+        func_data = serialize_function(func, args, kwargs)
 
     # Submit job
     job_id = executor.submit_job(func_data, job_config)
@@ -667,6 +739,20 @@ _PLANS: "weakref.WeakKeyDictionary[Any, parallelize.ParallelPlan]" = (
 _SECONDS_PER_ITERATION: "weakref.WeakKeyDictionary[Any, float]" = (
     weakref.WeakKeyDictionary()
 )
+
+#: For a loop divided into jobs on a cluster: (seconds one iteration's work
+#: took where it ran, seconds the last divided run spent on everything
+#: else -- submitting, queueing, building or finding the environment,
+#: starting interpreters, collecting results). A divided run is worth it
+#: only when the work is larger than that.
+_REMOTE_COST: "weakref.WeakKeyDictionary[Any, Tuple[float, float]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+#: A divided run on a cluster whose overhead was this many times its work,
+#: and at least ``_OVERHEAD_WORTH_A_WARNING`` seconds, is reported.
+_OVERHEAD_RATIO_WORTH_A_WARNING = 10
+_OVERHEAD_WORTH_A_WARNING = 10.0
 
 #: Functions whose loop passed the static analysis and then failed a check
 #: that needs real values, with the reason. Dividing such a loop again would
@@ -807,10 +893,91 @@ def _run_split_remotely(
         device_groups = groups
         max_jobs = len(groups)
 
+    def shipped(function: Callable, arguments: tuple) -> dict:
+        # A value that cannot be pickled -- or one that came back from the
+        # job before the loop and cannot be pickled again -- must not fail
+        # the call: the loop, or the whole function, runs another way.
+        try:
+            return serialize_function(function, arguments, {})
+        except Exception as error:
+            raise parallelize.CannotShip(
+                f"what the loop needs cannot be sent to a job "
+                f"({type(error).__name__}: {error})"
+            ) from error
+
     def invoke(function: Callable, *arguments: Any) -> Any:
-        return _execute_single(executor, function, arguments, {}, job_config)
+        return _execute_single(
+            executor,
+            function,
+            arguments,
+            {},
+            job_config,
+            func_data=shipped(function, arguments),
+        )
+
+    code = getattr(func, "__code__", None)
+    started: List[float] = []
+    #: Seconds each submission took. The first finds or builds the job's
+    #: environment, once per session and set of requirements; what it took
+    #: beyond the others is not a cost of dividing, and is left out.
+    submitting: List[float] = []
+
+    def should_split(total: int) -> bool:
+        known = _REMOTE_COST.get(code) if code is not None else None
+        # The same rule as the warning below: a run whose jobs cost little
+        # in absolute terms stays divided whatever its ratio.
+        if (
+            known is None
+            or known[1] < _OVERHEAD_WORTH_A_WARNING
+            or _OVERHEAD_RATIO_WORTH_A_WARNING * known[0] * total >= known[1]
+        ):
+            return True
+        logger.warning(
+            "%s: its loop is too short to be worth dividing into jobs (about "
+            "%.3fs of work in all, against about %.0fs a divided run of it "
+            "spent submitting and starting jobs); it runs as one job. It is "
+            "divided again once its work outgrows a tenth of that.",
+            name,
+            known[0] * total,
+            known[1],
+        )
+        return False
+
+    def on_unsplit(total: int, seconds: float) -> None:
+        # The job's wall time, its own start-up included: at most the work.
+        if code is not None and code in _REMOTE_COST:
+            _REMOTE_COST[code] = (seconds / total, _REMOTE_COST[code][1])
+
+    def on_divided(total: int, seconds: List[float]) -> None:
+        if code is None or not started:
+            return
+        wall = time.perf_counter() - started[0]
+        work = sum(seconds)
+        overhead = max(0.0, wall - max(seconds, default=0.0))
+        if len(submitting) > 1:
+            others = sorted(submitting[1:])
+            overhead = max(0.0, overhead - (submitting[0] - others[len(others) // 2]))
+        _REMOTE_COST[code] = (work / total, overhead)
+        if (
+            overhead >= _OVERHEAD_WORTH_A_WARNING
+            and overhead > _OVERHEAD_RATIO_WORTH_A_WARNING * work
+        ):
+            logger.warning(
+                "%s: its loop ran as %d job(s) and took %.1fs, of which the "
+                "iterations' own work was %.3fs; the rest was submitting, "
+                "queueing and starting the jobs. The next call runs it as one "
+                "job unless its work has grown to a tenth of that; "
+                "parallel=False says so in the code, and a lower "
+                "max_parallel_jobs makes fewer, larger jobs.",
+                name,
+                len(seconds),
+                wall,
+                work,
+            )
 
     def map_chunks(body: Callable, env: dict, chunks: List[Sequence[Any]]) -> list:
+        started[:] = [time.perf_counter()]
+        submitting.clear()
         logger.info(
             "%s: running its loop as %d job(s) of up to %d iteration(s).",
             name,
@@ -827,11 +994,11 @@ def _run_split_remotely(
                         **job_config,
                         "cuda_visible_devices": device_groups[position],
                     }
+                submitted = time.perf_counter()
                 job_ids.append(
-                    executor.submit_job(
-                        serialize_function(body, (env, chunk), {}), chunk_config
-                    )
+                    executor.submit_job(shipped(body, (env, chunk)), chunk_config)
                 )
+                submitting.append(time.perf_counter() - submitted)
             for job_id in job_ids:
                 results.append(executor.wait_for_result(job_id))
         except TimeoutError:
@@ -858,6 +1025,9 @@ def _run_split_remotely(
         jobs=max(1, max_jobs),
         invoke=invoke,
         on_fallback=_abandon(func),
+        should_split=should_split,
+        on_unsplit=on_unsplit,
+        on_divided=on_divided,
     )
 
 
@@ -1185,6 +1355,16 @@ def _run_split_locally(
 
     def on_unsplit(total: int, seconds: float) -> None:
         _SECONDS_PER_ITERATION[func.__code__] = seconds / total
+        if seconds >= MIN_SECONDS_WORTH_DIVIDING:
+            # Decided from an earlier, shorter call (a smoke test with small
+            # inputs, say): this one was worth dividing after all.
+            logger.warning(
+                "%s: its loop ran in this process, undivided, because an "
+                "earlier call measured it as too short to be worth dividing; "
+                "this call took %.1fs. The next call is divided.",
+                name,
+                seconds,
+            )
 
     def map_chunks(body: Callable, env: dict, chunks: List[Sequence[Any]]) -> list:
         printed: List[TaskOutput] = []

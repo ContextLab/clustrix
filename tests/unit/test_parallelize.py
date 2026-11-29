@@ -14,6 +14,7 @@ import copy
 import itertools
 import math
 import multiprocessing
+import sys
 from concurrent.futures import ProcessPoolExecutor
 
 import cloudpickle
@@ -325,6 +326,33 @@ def test_an_exception_in_an_iteration_propagates_with_its_type():
         split_run(divides, [1, 2, 0, 4], jobs=2)
 
 
+def fails_for_one_parameter(settings):
+    out = {}
+    for setting in settings:
+        if setting["alpha"] == 0.7:
+            raise ValueError("diverged")
+        out[setting["alpha"]] = setting["alpha"] * 2
+    return out
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_the_note_on_an_iterations_error_names_the_item_and_its_number():
+    """A simulated user's sweep failed at one setting and the error did not
+    say which. The pieces run in other processes, so what is recorded must
+    come back with the exception."""
+    settings = [{"alpha": a / 10} for a in range(12)]
+
+    with pytest.raises(ValueError, match="diverged") as raised:
+        split_run(
+            fails_for_one_parameter, settings, jobs=3, backend=in_worker_processes
+        )
+
+    notes = "\n".join(getattr(raised.value, "__notes__", []))
+    print(notes)
+    assert "Raised in the iteration over {'alpha': 0.7} (number 8 of 12)" in notes
+    assert "catch the exception inside the loop body" in notes
+
+
 # -- what only real values can show ------------------------------------------
 #
 # Each of these loops *looks* independent: nothing in the source proves
@@ -442,24 +470,50 @@ def test_items_modified_in_place_are_modified_for_the_caller_too():
     assert "items being looped over" in reasons[0]
 
 
-def draw():
+def draw_with_source():
     import random
 
     return random.random()
 
 
+# A helper whose source cannot be read -- compiled from a string, as in a
+# notebook cell run with exec, or code inspect cannot find -- so only
+# running it can show what it does.
+exec("def draw():\n    import random\n    return random.random()\n")
+
+
 def draws_through_a_helper(n):
     out = []
     for _ in range(n):
-        out.append(draw())
+        out.append(draw())  # noqa: F821 -- defined by the exec above
     return out
 
 
+def draws_through_a_helper_with_source(n):
+    out = []
+    for _ in range(n):
+        out.append(draw_with_source())
+    return out
+
+
+def test_a_helper_that_uses_the_global_generator_is_refused_from_its_source():
+    """Found by reading the helper, before anything runs: found only at run
+    time, the loop ran twice (in pieces, then in order)."""
+    how, explanation = outcome_of(draws_through_a_helper_with_source, 6)
+
+    assert how == "refused"
+    assert (
+        "draw_with_source() calls random.random() (draw_with_source, line"
+        in explanation
+    )
+
+
 def test_a_helper_that_uses_the_global_generator_is_caught_at_run_time():
-    """The loop body never mentions ``random``; only running it shows that
-    the shared generator moved. The chunks run in other processes, as they do
-    under a real backend, so this process's generator is where a direct call
-    would find it when the original loop takes over."""
+    """The loop body never mentions ``random``, and the helper's source
+    cannot be read; only running it shows that the shared generator moved.
+    The chunks run in other processes, as they do under a real backend, so
+    this process's generator is where a direct call would find it when the
+    original loop takes over."""
     import random
 
     random.seed(1234)
@@ -666,6 +720,127 @@ def test_a_module_level_torch_generator_is_caught_at_run_time(tmp_path, monkeypa
     assert "a random number generator reachable from noisy" in reasons[0]
 
 
+# -- what the functions the loop calls do to their arguments ----------------
+
+
+def train_epoch(model, opt, X, y):
+    opt.zero_grad()
+    loss = ((model(X).squeeze(-1) - y) ** 2).mean()
+    loss.backward()
+    opt.step()
+    return loss.item()
+
+
+def fit(X, y, epochs=200):
+    """A simulated ML researcher's epoch loop, as written. It was reported
+    SPLIT with model and opt "read-only"; on ssh it failed to pickle, and
+    locally it trained twice (in pieces, then in order)."""
+    import torch
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(X.shape[1], 1)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-2)
+    losses = [train_epoch(model, opt, X, y) for _ in range(epochs)]
+    return model, losses[-1]
+
+
+def record_in(seen, x):
+    seen.append(x)
+    return len(seen)
+
+
+def record_through_another(seen, x):
+    return record_in(seen, x)
+
+
+def collects_through_a_helper(xs):
+    seen = []
+    out = []
+    for x in xs:
+        out.append(record_in(seen, x))
+    return out
+
+
+def collects_two_calls_down(xs):
+    seen = []
+    out = []
+    for x in xs:
+        out.append(record_through_another(seen=seen, x=x))
+    return out
+
+
+def fills_a_fresh_buffer_through_a_helper(xs):
+    out = []
+    for x in xs:
+        buffer = []
+        record_in(buffer, x)
+        out.append(buffer)
+    return out
+
+
+def scaled(table, i):
+    return table[i] * 2
+
+
+def reads_through_a_helper(table):
+    out = []
+    for i in range(len(table)):
+        out.append(scaled(table, i))
+    return out
+
+
+def test_an_epoch_loop_whose_helper_steps_the_optimizer_is_refused():
+    how, explanation = outcome_of(fit, None, None)
+
+    print(explanation)
+    assert how == "refused"
+    assert "opt is passed to train_epoch, which changes it (opt, line" in explanation
+
+
+@pytest.mark.parametrize(
+    "func, because",
+    [
+        (collects_through_a_helper, "seen is passed to record_in, which changes it"),
+        (
+            collects_two_calls_down,
+            "seen is passed to record_through_another, which changes it",
+        ),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_a_value_a_helper_changes_is_not_read_only(func, because):
+    how, explanation = outcome_of(func, [1, 2, 3, 4])
+
+    assert how == "refused"
+    assert because in explanation
+
+
+def test_a_helper_changing_what_the_iteration_made_or_only_reading_is_divided():
+    xs = [1, 2, 3, 4]
+    assert outcome_of(fills_a_fresh_buffer_through_a_helper, xs) == (
+        "split",
+        [[1], [2], [3], [4]],
+    )
+    assert outcome_of(reads_through_a_helper, xs) == ("split", [2, 4, 6, 8])
+
+
+def seeds_numpy_in_a_project_module(alphas):
+    out = []
+    for a in alphas:
+        out.append(model.reseeds_the_global_generator(a))
+    return out
+
+
+def test_a_project_module_function_that_seeds_numpy_is_refused_from_its_source():
+    how, explanation = outcome_of(seeds_numpy_in_a_project_module, [0.0, 1.0])
+
+    assert how == "refused"
+    assert (
+        "model.reseeds_the_global_generator() calls np.random.seed() "
+        "(reseeds_the_global_generator, line" in explanation
+    )
+
+
 _FIRST_IMPORT_MODULE = """
 def imports_numpy_in_the_loop(n):
     out = []
@@ -676,11 +851,15 @@ def imports_numpy_in_the_loop(n):
     return out
 
 
-def seed_numpy():
-    import numpy
-
-    numpy.random.seed(0)
-    return float(numpy.random.rand())
+# Compiled from a string, so its source cannot be read: reading a helper's
+# source refuses the loop before it runs, and this test is about the check
+# that runs behind that one.
+exec(
+    "def seed_numpy():\\n"
+    "    import numpy\\n"
+    "    numpy.random.seed(0)\\n"
+    "    return float(numpy.random.rand())\\n"
+)
 
 
 def seeds_numpy_through_a_helper(n):
@@ -764,11 +943,13 @@ def imports_torch_in_the_loop(n):
     return out
 
 
-def seed_torch():
-    import torch
-
-    torch.manual_seed(0)
-    return float(torch.rand(1))
+# Compiled from a string, so its source cannot be read (see seed_numpy).
+exec(
+    "def seed_torch():\\n"
+    "    import torch\\n"
+    "    torch.manual_seed(0)\\n"
+    "    return float(torch.rand(1))\\n"
+)
 
 
 def seeds_torch_through_a_helper(n):
@@ -2057,8 +2238,9 @@ def takes_items_out_of_turn(n):
     return out
 
 
-def bump(state):
-    state["k"] += 1
+# Compiled from a string, so its source cannot be read: read, it refuses
+# the loop for changing ``state`` before the generator check is reached.
+exec('def bump(state):\n    state["k"] += 1\n')
 
 
 def runs_over_a_generator_that_reads_what_the_loop_changes(n):
@@ -2070,7 +2252,7 @@ def runs_over_a_generator_that_reads_what_the_loop_changes(n):
 
     out = []
     for x in produce():
-        bump(state)
+        bump(state)  # noqa: F821 -- defined by the exec above
         out.append(x)
     return out
 
