@@ -275,11 +275,15 @@ per job.
 rests on:
 
 ```bash
-python scripts/verify_cluster_usecases.py 2>&1 | tee docs/evidence/usecase-matrix.txt
+python scripts/verify_cluster_usecases.py --output docs/evidence/usecase-matrix.txt
 ```
 
-Read it before committing: it prints hostnames and usernames (never
-passwords or tokens).
+The file holds the redacted output, and is written only if no host or
+account name the run learned appears in it; read it before committing
+anyway. A failure is shown there as its exception type only. Its full
+message and traceback are in the private log the run's last line names
+(`~/.clustrix/verify-logs/`), and on screen when stderr is a terminal. Do
+not redirect stderr into the evidence file: it is not redacted the same way.
 
 What a run leaves behind: job directories under each target's remote work
 directory are removed on success; the built environments

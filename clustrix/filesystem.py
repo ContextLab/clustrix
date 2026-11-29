@@ -6,10 +6,12 @@ both locally and on remote clusters based on the ClusterConfig object.
 """
 
 import fnmatch
+import functools
 import logging
 import os
 import posixpath
 import shlex
+import socket
 import stat as stat_module
 import glob as glob_module
 from typing import Any, Dict, Iterable, Iterator, List, Optional
@@ -103,6 +105,13 @@ class DiskUsage:
         )
 
 
+@functools.lru_cache(maxsize=1)
+def _this_hosts_fqdn() -> str:
+    """``socket.getfqdn()``, asked once per process: it is a reverse-DNS
+    query, and where that times out each call takes ~30 s."""
+    return socket.getfqdn()
+
+
 class ClusterFilesystem:
     """Unified filesystem operations for local and remote clusters."""
 
@@ -138,8 +147,6 @@ class ClusterFilesystem:
             return
 
         try:
-            import socket
-
             current_hostname = socket.gethostname()
             target_host = self.config.cluster_host
 
@@ -156,15 +163,22 @@ class ClusterFilesystem:
             #   * this host IS the target host, by name; or
             #   * the remote working directory is visible here, which is what
             #     "shared filesystem" means and what the code needs to be true.
-            fqdn = socket.getfqdn()
-            same_host = target_host in (current_hostname, fqdn) or fqdn.startswith(
-                target_host.split(".")[0] + "."
-            )
-
             work_dir = os.path.expanduser(
                 getattr(self.config, "remote_work_dir", "") or ""
             )
             shared_filesystem = bool(work_dir) and os.path.isdir(work_dir)
+            if not shared_filesystem:
+                # Then the answer is "remote" whatever the names say. Asked
+                # first because the name lookup below is a reverse-DNS query,
+                # which takes ~30 s where it times out (macOS off the network,
+                # some VPNs, GitHub's macOS runners) -- it made every
+                # ClusterFilesystem cost that, half of macOS CI's time.
+                return
+
+            fqdn = _this_hosts_fqdn()
+            same_host = target_host in (current_hostname, fqdn) or fqdn.startswith(
+                target_host.split(".")[0] + "."
+            )
 
             if same_host and shared_filesystem:
                 # Recorded on this object, never written into the config.

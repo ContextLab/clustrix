@@ -30,6 +30,7 @@ Matching ignores case. :func:`install` puts the redactor in front of
 name learned and writes the evidence file only if none appears.
 """
 
+import functools
 import getpass
 import io
 import ipaddress
@@ -96,6 +97,20 @@ def error_summary(error: BaseException) -> str:
     return summary
 
 
+@functools.lru_cache(maxsize=1)
+def _this_hosts_fqdn() -> str:
+    """``socket.getfqdn()``, asked once per process: a reverse-DNS query,
+    which takes ~30 s where it times out (GitHub's macOS runners)."""
+    return socket.getfqdn()
+
+
+def _is_a_terminal(stream: TextIO) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 class DebugLog:
     """What a failure really said, kept out of the committed evidence.
 
@@ -106,7 +121,9 @@ class DebugLog:
 
     * the terminal (``sys.__stderr__``, which :func:`install` does not
       capture): the exception type and message, through the redactor, so
-      the names the run learned are still replaced on screen;
+      the names the run learned are still replaced on screen. Only when that
+      stream is a terminal: redirected, it could land in a committed file,
+      so only the log's path is written there;
     * a private file, created 0600 in a 0700 directory: the message and the
       whole traceback, chained causes included, unredacted -- it is the
       user's own record and is never committed.
@@ -127,7 +144,8 @@ class DebugLog:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # O_EXCL: never append to, or follow a link to, a file already there.
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        self._file = os.fdopen(fd, "w", encoding="utf-8")
+        # backslashreplace: an unencodable message must not fail the report.
+        self._file = os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace")
         self.count = 0
 
     def report(
@@ -139,20 +157,34 @@ class DebugLog:
     ) -> None:
         """Record ``error``, raised in ``where``, in full; show it on screen."""
         self.count += 1
-        full = "".join(traceback.format_exception(error))
-        self._file.write(f"===== {self.count}: {where}\n{full}\n")
-        self._file.flush()
+        try:
+            full = "".join(traceback.format_exception(error))
+            self._file.write(f"===== {self.count}: {where}\n{full}\n")
+            self._file.flush()
+        except Exception as failure:  # noqa: BLE001 - must not replace `error`
+            # Only the type: the failure's own text could carry the message.
+            sys.__stderr__.write(
+                f"  (the private log could not be written: "
+                f"{type(failure).__name__})\n"
+            )
         out = terminal if terminal is not None else sys.__stderr__
         if out is None:
             return
         # The FAIL line was printed to stdout just before; keep the order.
         sys.stdout.flush()
-        message = f"{type(error).__name__}: {error}"
-        shown = redact(message)
+        pointer = f"    full detail: {redact(str(self.path))} (#{self.count})\n"
+        # The message goes to a screen only. Redirected (`2>&1 | tee`), this
+        # stream can end up in a committed file, and a remote message can
+        # name what no rule redacts -- so then only the pointer is written.
+        if not _is_a_terminal(out):
+            out.write(f"  detail for {where} is in the private log:\n{pointer}")
+            out.flush()
+            return
+        shown = redact(f"{type(error).__name__}: {error}")
         out.write(
             f"  detail (not in the evidence) for {where}:\n"
             + "".join(f"    {line}\n" for line in shown.splitlines() or [""])
-            + f"    full traceback: {redact(str(self.path))} (#{self.count})\n"
+            + pointer
         )
         out.flush()
 
@@ -173,7 +205,7 @@ class Redactor:
         self._words: Dict[str, str] = {}
         #: Every raw value learned, for :meth:`leaks`.
         self.raw: set = set()
-        for name in {socket.gethostname(), platform.node(), socket.getfqdn()}:
+        for name in {socket.gethostname(), platform.node(), _this_hosts_fqdn()}:
             if name:
                 self.name(name, "local")
                 if "." in name and not _is_address(name):
