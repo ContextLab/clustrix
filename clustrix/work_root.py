@@ -190,8 +190,14 @@ def facts_script(work_dir: str, nonce: str) -> str:
         f"printf '%s uid %s\\n' {t} \"$(id -u)\"",
         f"printf '%s gid %s\\n' {t} \"$(id -g)\"",
         f"printf '%s user %s\\n' {t} \"$(id -un)\"",
-        f"printf '%s groups %s\\n' {t} \"$(id -G)\"",
-        f"printf '%s groupnames %s\\n' {t} \"$(id -Gn)\"",
+        # A list id could not complete (a gid with no name, say) would make
+        # a group this account is in look like one it is not.
+        "_cx_g=$(id -G) && _cx_n=$(id -Gn) || {",
+        '  echo "clustrix: id -G or id -Gn failed, so which groups this '
+        "account is in, which the work directory check rests on, is not "
+        f'known. {_REMEDY}" >&2; exit 1; }}',
+        f"printf '%s groups %s\\n' {t} \"$_cx_g\"",
+        f"printf '%s groupnames %s\\n' {t} \"$_cx_n\"",
         '_cx_g=$(getent group "$(id -g)" 2>/dev/null); _cx_s=$?',
         f"printf '%s getent %s\\n%s getentstatus %s\\n' {t} \"$_cx_g\" {t} " '"$_cx_s"',
         '_cx_p="$_cx_dir"',
@@ -377,6 +383,11 @@ def parse_facts(text: str, nonce: str) -> WorkRootFacts:
     name = single["user"]
     if not name or any(c.isspace() for c in name):
         raise _unparseable(f"the account name {name!r}")
+    # Not being in a group is what root delegation and a named group's
+    # trust rest on, so a group list that is missing refuses: it would make
+    # every group one the account is not in.
+    if not single["groups"].split() or not single["groupnames"].strip():
+        raise _unparseable("the account's groups (id -G / id -Gn printed none)")
     groups = frozenset(_integer(g, "a group id") for g in single["groups"].split())
     if gid not in groups:
         groups = groups | {gid}

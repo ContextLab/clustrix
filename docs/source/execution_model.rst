@@ -708,7 +708,9 @@ account's or root's; and none writable by others, where:
 
 Anything the program printed that cannot be read -- an ACE with an unknown
 letter, a missing ancestor, a malformed ``ls`` line, a line after the first
-fact that is not one -- refuses, and so does a path holding a control or
+fact that is not one, no group list from ``id -G`` or ``id -Gn`` (or
+either failing: not being in a group is what root delegation and a named
+group's trust rest on) -- refuses, and so does a path holding a control or
 line-separator character, before anything is sent and again once the host
 has resolved it. Only once
 the directory is accepted is it made 0700 (a second command), so a
@@ -764,7 +766,12 @@ to ``<name>.untrusted-<UTC time>-<random>``, a WARNING says why and that
 the renamed one may be deleted, and a new one is made 0700 and checked
 again; the build then starts afresh in it. Every environment is built
 with what is in ``tools/``, so when ``tools/`` is replaced ``envs/`` is
-moved aside too. Its parent is the work root,
+moved aside first. And ``tools/`` holds a random id made once with it
+(``.clustrix_generation``), which each environment records
+(``.clustrix_tools_generation``): an environment that holds anything but
+not this id -- built before a ``tools/`` was replaced by a process that
+died before it moved ``envs/`` aside, or by a clustrix that wrote no id --
+is moved aside and built again. Its parent is the work root,
 already proven private, so no one else can make or swap what is renamed.
 So an ``envs/`` that is 0775 with the account's private group costs one
 rebuild, and one a shared group can write is never used. A problem above

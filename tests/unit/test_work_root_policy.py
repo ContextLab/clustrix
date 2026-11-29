@@ -1143,3 +1143,52 @@ def test_for_a_build_directory_the_private_group_is_trusted_on_no_ancestor():
         "(mode drwxrwxr-x: group 1003)"
     )
     assert not refused.only_the_directory
+
+
+# --- group facts fail closed --------------------------------------------------
+
+
+@pytest.mark.parametrize("missing", ["groups", "groupnames"])
+def test_a_missing_group_list_refuses_rather_than_making_every_group_foreign(
+    missing,
+):
+    """Root delegation and a named group's trust rest on the account not
+    being in the group; with no list, every group would look foreign."""
+    with pytest.raises(WorkRootRefused) as refused:
+        _tensor(**{missing: ""})
+    print(refused.value)
+    assert "id -G / id -Gn printed none" in str(refused.value)
+
+
+def test_the_facts_script_stops_when_id_cannot_list_the_groups(tmp_path):
+    """The real script in a real sh, where ``id -Gn`` exits 1 as it does
+    for a gid with no name: no facts, a reason on stderr."""
+    failing_names = 'id() { [ "$1" = -Gn ] && return 1; command id "$@"; }\n'
+    done = subprocess.run(
+        ["sh", "-c", failing_names + facts_script(str(tmp_path / "w"), NONCE)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    print(done.stdout, done.stderr)
+    assert done.returncode == 1
+    assert f"{NONCE} groups" not in done.stdout
+    assert "id -G or id -Gn failed" in done.stderr
+
+
+def test_with_build_directory_root_delegation_still_applies_to_ancestors_only():
+    facts = _plain(
+        [
+            {"path": "/srv/w", "ls": _ls("drwx------", 1002, 1003, "/srv/w")},
+            {"path": "/srv", "ls": _ls("drwxrwxr-x", 0, 555, "/srv")},
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/srv/w",
+    )
+    assert judge(facts, build_directory=True) == []
+
+
+def test_with_build_directory_a_named_group_on_the_directory_is_a_writer():
+    refused = _build_refused(_nfs4_facts(f"{OWNER_ONLY}\n{ADMIN_ACE}"))
+    assert f"(ACE {ADMIN_ACE})" in str(refused)
+    assert refused.only_the_directory

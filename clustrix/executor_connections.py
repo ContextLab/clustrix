@@ -11,7 +11,7 @@ import secrets
 import shlex
 import threading
 import time
-from typing import Callable, Optional, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 import paramiko
 
@@ -400,10 +400,16 @@ class ConnectionManager:
         self.execute_remote_command(f"chmod 700 {shlex.quote(facts.root)}", check=True)
         return facts.root
 
-    def private_build_directory(self, directory: str) -> Tuple[str, bool]:
+    def private_build_directory(
+        self, directory: str, dependents: Sequence[str] = ()
+    ) -> Tuple[str, bool]:
         """``directory`` (``tools/``, ``envs/``, an environment), proven
         this account's alone, or a new one made in its place; and whether
         it was replaced.
+
+        ``dependents`` were built with what is in ``directory``: when it is
+        replaced, they are moved aside first, so a process that dies
+        between the two renames leaves nothing built from the old one.
 
         What is in these is executed as it stands, so one that anyone but
         its owner could write to -- or that is a link, or that another
@@ -419,6 +425,10 @@ class ConnectionManager:
         except WorkRootRefused as refused:
             if not refused.only_the_directory:
                 raise
+            for dependent in dependents:
+                self.move_aside(
+                    dependent, f"it was built with {directory}, which is replaced."
+                )
             self.move_aside(directory, str(refused))
         return self.verified_work_root(directory, build_directory=True), True
 

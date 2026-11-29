@@ -19,7 +19,11 @@ import pytest
 
 from clustrix.config import ClusterConfig
 from clustrix.executor_connections import ConnectionManager
-from clustrix.executor_schedulers import SchedulerManager
+from clustrix.executor_schedulers import (
+    ENVIRONMENT_GENERATION_NAME,
+    TOOLS_GENERATION_NAME,
+    SchedulerManager,
+)
 from clustrix.utils import JOB_RESULT_KEY_NAME
 from clustrix.work_root import WorkRootRefused
 
@@ -382,3 +386,85 @@ def test_moving_aside_a_directory_that_does_not_exist_does_nothing(
 
     assert sorted(p.name for p in work.iterdir() if "envs" in p.name) == []
     assert "was moved" not in caplog.text
+
+
+# --- tools/ generations: no environment outlives the tools/ it was built with
+
+
+def _build_dirs(scheduler, tmp_path):
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+    work = work.resolve()
+    return work, work / "tools", work / "envs", work / "envs" / "key"
+
+
+def _prove(scheduler, tools, envs, environment):
+    scheduler._prove_build_directories(str(tools), str(envs), str(environment))
+
+
+def _generation(directory, name):
+    return (directory / name).read_text().strip()
+
+
+def test_an_environment_records_the_tools_generation_and_is_kept(scheduler, tmp_path):
+    work, tools, envs, environment = _build_dirs(scheduler, tmp_path)
+    _prove(scheduler, tools, envs, environment)
+    made = _generation(tools, TOOLS_GENERATION_NAME)
+    assert len(made) == 32
+    assert _generation(environment, ENVIRONMENT_GENERATION_NAME) == made
+    (environment / "venv2_execution").mkdir()
+
+    _prove(scheduler, tools, envs, environment)
+
+    assert _generation(tools, TOOLS_GENERATION_NAME) == made, "made only once"
+    assert (environment / "venv2_execution").is_dir(), "a matching one was reused"
+    assert [p for p in envs.iterdir() if "untrusted" in p.name] == []
+
+
+@pytest.mark.parametrize("recorded", ["0" * 32, None])
+def test_an_environment_from_another_tools_generation_is_moved_aside(
+    scheduler, tmp_path, recorded, caplog
+):
+    """``tools/`` was replaced and the process died before ``envs/`` was
+    moved aside (another id), or a clustrix that wrote no id built it."""
+    work, tools, envs, environment = _build_dirs(scheduler, tmp_path)
+    _prove(scheduler, tools, envs, environment)
+    made = _generation(tools, TOOLS_GENERATION_NAME)
+    (environment / "venv2_execution").mkdir()
+    record = environment / ENVIRONMENT_GENERATION_NAME
+    if recorded is None:
+        record.unlink()
+    else:
+        record.write_text(recorded + "\n")
+
+    with caplog.at_level("WARNING", logger="clustrix.executor_connections"):
+        _prove(scheduler, tools, envs, environment)
+
+    print(caplog.text)
+    aside = [p for p in envs.iterdir() if p.name.startswith("key.untrusted-")]
+    assert len(aside) == 1 and (aside[0] / "venv2_execution").is_dir()
+    assert sorted(p.name for p in environment.iterdir()) == [
+        ENVIRONMENT_GENERATION_NAME
+    ]
+    assert _generation(environment, ENVIRONMENT_GENERATION_NAME) == made
+    assert "was not built with" in caplog.text
+
+
+def test_a_replaced_tools_moves_envs_aside_first(scheduler, tmp_path):
+    gid = _group_with_another_member()
+    work, tools, envs, environment = _build_dirs(scheduler, tmp_path)
+    envs.mkdir(mode=0o700)
+    (envs / "planted").write_text("built with the old tools")
+    tools.mkdir()
+    os.chown(tools, -1, gid)
+    tools.chmod(0o775)
+
+    _prove(scheduler, tools, envs, environment)
+
+    names = sorted(p.name for p in work.iterdir())
+    print(names)
+    assert len([n for n in names if n.startswith("tools.untrusted-")]) == 1
+    old_envs = [n for n in names if n.startswith("envs.untrusted-")]
+    assert len(old_envs) == 1
+    assert (work / old_envs[0] / "planted").exists()
+    assert not (envs / "planted").exists()
