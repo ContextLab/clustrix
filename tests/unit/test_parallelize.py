@@ -2169,3 +2169,46 @@ def test_the_error_a_postponed_write_would_have_raised_first_is_the_one_raised()
 
     with pytest.raises(ValueError):
         parallelize.run(plan, removes_then_fails_later, (12,), {}, in_process, 3)
+
+
+def _squares(n):
+    out = []
+    for i in range(n):
+        out.append(i * i)
+    return out
+
+
+def test_an_iteration_error_from_a_divided_loop_carries_the_note():
+    def failing(body, env, chunks):
+        raise KeyError("b")
+
+    plan = parallelize.plan(_squares)
+    with pytest.raises(KeyError) as raised:
+        parallelize.run(plan, _squares, (6,), {}, failing, 3)
+    print(getattr(raised.value, "__notes__", None))
+    assert "Raised in an iteration" in " ".join(raised.value.__notes__)
+
+
+def test_an_environment_build_failure_is_raised_as_is_and_not_retried_in_order():
+    """A build that outlasted venv_setup_timeout came back with "Raised in an
+    iteration of the loop ... pass parallel=False" attached, which read as
+    its cause; and away from here the loop would then have been run again in
+    order, through a second build. The backend's infrastructure errors are
+    marked ``NotFromAnIteration`` and pass straight through."""
+    from clustrix.utils import EnvironmentBuildTimeout
+
+    ran_in_order = []
+
+    def invoke(function, *arguments):
+        ran_in_order.append(function)
+        return function(*arguments)
+
+    def build_times_out(body, env, chunks):
+        raise EnvironmentBuildTimeout("took longer than venv_setup_timeout")
+
+    plan = parallelize.plan(_squares)
+    with pytest.raises(TimeoutError) as raised:
+        parallelize.run(plan, _squares, (6,), {}, build_times_out, 3, invoke=invoke)
+    print(getattr(raised.value, "__notes__", None), ran_in_order)
+    assert not getattr(raised.value, "__notes__", None)
+    assert not [f for f in ran_in_order if "rest" in getattr(f, "__name__", "")]
