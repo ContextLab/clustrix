@@ -611,6 +611,28 @@ class TestOverARealConnection:
         connected._create_remote_file(script_path, content)
         assert (ssh_server.root_path / "created.sh").read_text() == content
 
+    def test_a_secret_file_is_0600_and_never_written_through_an_existing_path(
+        self, connected, ssh_server, tmp_path
+    ):
+        """RED before the fix for the second half: ``"w"`` truncated and wrote
+        through whatever was already at the path -- a symlink another account
+        planted included."""
+        manager = connected.connection_manager
+        secret = str(ssh_server.root_path / "key")
+        manager.create_remote_file(secret, "s3cret", mode=0o600)
+        on_disk = ssh_server.root_path / "key"
+        assert on_disk.read_text() == "s3cret"
+        assert on_disk.stat().st_mode & 0o777 == 0o600
+
+        elsewhere = tmp_path / "planted-target"
+        elsewhere.write_text("")
+        (ssh_server.root_path / "planted").symlink_to(elsewhere)
+        with pytest.raises(OSError):
+            manager.create_remote_file(
+                str(ssh_server.root_path / "planted"), "s3cret", mode=0o600
+            )
+        assert elsewhere.read_text() == ""
+
     def test_downloading_a_file_that_is_not_there_fails(self, connected, tmp_path):
         target = tmp_path / "never.bin"
 

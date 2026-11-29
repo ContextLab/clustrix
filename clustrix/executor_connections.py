@@ -618,8 +618,19 @@ class ConnectionManager:
     ):
         """Create file with content on remote cluster.
 
-        ``mode`` sets the file's permissions before anything is written, so a
-        secret never exists on disk world-readable even briefly.
+        With ``mode`` (the secret files: the result key and the environment
+        file), what keeps the content from other users is, in order:
+
+        * the job directory is ``mkdir -m 700`` (``_prepare_job_dir``), so no
+          other account can open anything inside it at any mode;
+        * the file is created exclusively (SFTP ``"wx"``, ``O_EXCL``): a file
+          or symlink already at the path is an error, not something written
+          through;
+        * ``chmod`` to ``mode`` happens before any byte is written.
+
+        SFTP's open as paramiko exposes it takes no permissions, so the file
+        does exist, *empty*, at the server's umask until the ``chmod``. It
+        holds nothing then; the content is written only afterwards.
         """
         if self.ssh_client is None:
             raise RuntimeError(
@@ -627,7 +638,7 @@ class ConnectionManager:
             )
         sftp = self._open_sftp()
         try:
-            with sftp.open(remote_path, "w") as f:
+            with sftp.open(remote_path, "w" if mode is None else "wx") as f:
                 if mode is not None:
                     sftp.chmod(remote_path, mode)
                 f.write(content)
