@@ -67,6 +67,20 @@ def _still_there(kind: str, record: dict) -> bool:
     return bool(state) and not state.startswith("Z")
 
 
+def _gone_soon(kind: str, record: dict) -> bool:
+    """Whether the job leaves the scheduler within 30 s of being cancelled.
+
+    A cancelled SLURM job stays in squeue for a moment while it completes
+    (state CG); measured here, one to a few seconds.
+    """
+    deadline = time.monotonic() + 30
+    while _still_there(kind, record):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(1)
+    return True
+
+
 def _wait_for_running(handle) -> None:
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
@@ -97,10 +111,7 @@ def test_cancel_stops_the_job_on_the_cluster(kind, host_facts):
         print(f"cancel() took {took:.1f}s")
         assert took < CANCEL_SECONDS
 
-        deadline = time.monotonic() + 30
-        while _still_there(kind, record) and time.monotonic() < deadline:
-            time.sleep(1)
-        assert not _still_there(kind, record), "the job is still running"
+        assert _gone_soon(kind, record), "the job is still running"
         assert _record(handle.key)["state"] == "cancelled"
         assert handle.get_status() == "cancelled"
         assert handle.status() == "cancelled"
@@ -132,7 +143,9 @@ def nap(seconds):
 
 handle = cluster(parallel=False, async_submit=True)(nap)(300)
 print("SUBMITTED", handle.job_id, flush=True)
-# The script ends here, with the job outstanding.
+if sys.argv[2:] == ["get_result"]:
+    handle.get_result()
+# Otherwise the script ends here, with the job outstanding.
 """
 
 
@@ -177,7 +190,7 @@ def test_exit_says_what_it_waits_for_and_cancel_key_ends_it(host_facts, tmp_path
         print(shown.output)
         assert shown.exit_code == 0, shown.output
         assert "cancelled" in shown.output and record["result_key"] not in shown.output
-        assert not _still_there("slurm", record), "squeue still lists the job"
+        assert _gone_soon("slurm", record), "squeue still lists the job"
         assert _record(key)["state"] == "cancelled"
 
         # The script's wait sees the job end, and Python exits.
@@ -191,7 +204,7 @@ def test_exit_says_what_it_waits_for_and_cancel_key_ends_it(host_facts, tmp_path
             "slurm job still being submitted (`clustrix jobs` lists its key" in out
             or f"slurm job {record['job_id']}, key {key}" in out
         )
-        assert "press Ctrl-C" in out and "clustrix cancel KEY" in out
+        assert "Press Ctrl-C to cancel them" in out and "clustrix cancel KEY" in out
         # A job cancelled by someone else is not recorded as failed over it.
         assert _record(key)["state"] == "cancelled"
     finally:
@@ -207,15 +220,20 @@ def test_exit_says_what_it_waits_for_and_cancel_key_ends_it(host_facts, tmp_path
         _remote(f"rm -rf ~/{work}")
 
 
-def test_ctrl_c_at_exit_leaves_the_job_for_clustrix_cancel(host_facts, tmp_path):
-    """What the exit notice says: Ctrl-C ends the wait and the job runs on."""
+@pytest.mark.parametrize("waiting_in", ["exit", "get_result"])
+def test_ctrl_c_cancels_an_outstanding_async_job(waiting_in, host_facts, tmp_path):
+    """Ctrl-C stops the job on the cluster, as it does a waiting call's.
+
+    It used to end the wait and leave the job running (at exit), or not end
+    the wait at all until the job finished (in ``get_result``).
+    """
     import signal
 
     if not host_facts["slurm"]:
         pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
     work = f"clustrix-cancel-int-{uuid.uuid4().hex[:10]}"
     configure(**_target("slurm", work))
-    script = tmp_path / "ends_early.py"
+    script = tmp_path / "driver.py"
     script.write_text(
         textwrap.dedent(EXIT_DRIVER).format(host=HOST, port=PORT, user=USER, key=KEY)
     )
@@ -227,43 +245,38 @@ def test_ctrl_c_at_exit_leaves_the_job_for_clustrix_cancel(host_facts, tmp_path)
         "CLUSTRIX_CONFIG_DIR": str(home / ".clustrix"),
     }
     driver = subprocess.Popen(
-        [sys.executable, str(script), f"~/{work}"],
+        [sys.executable, str(script), f"~/{work}", waiting_in],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         env=env,
     )
     try:
-        assert driver.stdout is not None
-        seen = []
-        for line in driver.stdout:
-            seen.append(line)
-            if line.startswith("To stop waiting, press Ctrl-C"):
-                break
-        print("".join(seen))
         key = None
         deadline = time.monotonic() + 300
         while key is None and time.monotonic() < deadline:
+            assert driver.poll() is None, driver.communicate()[0][-3000:]
             listed = [e for e in clustrix.jobs() if e["state"] == "submitted"]
             key = listed[0]["key"] if listed else None
             time.sleep(0.5)
         assert key is not None, "the driver never submitted its job"
         record = _record(key)
+        assert _still_there("slurm", record)
+        time.sleep(2)  # into the wait
 
+        interrupted = time.monotonic()
         driver.send_signal(signal.SIGINT)
         out, _ = driver.communicate(timeout=60)
-        print("after Ctrl-C:", out[-2000:])
-        # It ended (communicate returned). Python reports a KeyboardInterrupt
-        # during its thread shutdown as ignored and exits 0 -- measured.
-        assert driver.returncode is not None and "KeyboardInterrupt" in out
-        # The job runs on, and is still recorded as submitted.
-        assert _still_there("slurm", record)
-        assert _record(key)["state"] == "submitted"
-
-        (outcome,) = clustrix.cancel(key)
-        print(outcome["outcome"])
-        assert outcome["outcome"] == "cancelled" and "result_key" not in outcome
-        assert not _still_there("slurm", record), "squeue still lists the job"
+        took = time.monotonic() - interrupted
+        print(f"after Ctrl-C ({took:.1f}s):", out[-3000:])
+        assert took < 20, "Ctrl-C did not end the wait promptly"
+        if waiting_in == "exit":
+            # Caught by the exit hook, which cancels and lets Python exit.
+            assert "Cancelled async_" in out and f", {record['job_id']}" in out
+        else:
+            assert "KeyboardInterrupt" in out
+            assert "Interrupted: cancelled job async_" in out
+        assert _gone_soon("slurm", record), "squeue still lists the job"
         assert _record(key)["state"] == "cancelled"
     finally:
         if driver.poll() is None:

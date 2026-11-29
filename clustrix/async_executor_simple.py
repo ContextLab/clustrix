@@ -7,6 +7,7 @@ import logging
 import weakref
 from typing import Any, Dict, List, Optional, Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_for_futures
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
 from .config import ClusterConfig
@@ -116,12 +117,20 @@ class AsyncJobResult:
             Job result
 
         Raises:
-            TimeoutError: If timeout exceeded
-            RuntimeError: If job failed or was cancelled. For a failure the
-                exception the job raised is ``__cause__``.
+            TimeoutError: If timeout exceeded. The job goes on.
+            RuntimeError: If the job was cancelled.
+            KeyboardInterrupt: Ctrl-C while waiting; the job is cancelled
+                first (:meth:`cancel`), as a waiting call's jobs are.
+            Exception: what the job raised, of its own type, as a call that
+                waits re-raises it (for a remote job, with the remote
+                traceback in its notes), with a note naming this job.
         """
         try:
             return self._future.result(timeout=timeout)
+        except KeyboardInterrupt:
+            if self.cancel():
+                logger.warning("Interrupted: cancelled job %s", self._named())
+            raise
         except FutureTimeoutError:
             # Convert concurrent.futures.TimeoutError to builtin TimeoutError
             raise TimeoutError(
@@ -131,9 +140,20 @@ class AsyncJobResult:
             # Not an Exception subclass, so the clause below never saw it
             # and it escaped to the caller as a bare BaseException.
             raise RuntimeError(f"Job {self.job_id} was cancelled") from None
-        except Exception as e:
-            # Handle other exceptions from the job execution
-            raise RuntimeError(f"Job {self.job_id} failed: {e}") from e
+        except Exception as error:
+            # Its own type, as a waiting call raises it. It used to be
+            # wrapped in RuntimeError, which an ``except ValueError`` around
+            # the call never caught.
+            note = f"(raised by async job {self._named()})"
+            if hasattr(error, "add_note") and note not in getattr(
+                error, "__notes__", ()
+            ):
+                error.add_note(note)  # Python 3.11+
+            raise
+
+    def _named(self) -> str:
+        remote_id = self.scheduler_job_id
+        return f"{self.job_id}, {remote_id}" if remote_id else self.job_id
 
     def cancel(self) -> bool:
         """Stop the job, on the cluster too; ``True`` when it was stopped.
@@ -207,15 +227,29 @@ def _outstanding() -> List[AsyncJobResult]:
 
 
 def _say_what_exit_waits_for() -> None:
-    """Say which jobs Python is about to wait for at exit, and how to stop.
+    """Say which jobs Python waits for at exit; Ctrl-C cancels them.
 
     The thread pool's threads are joined when the interpreter exits, so a
     script that ends with an ``async_submit=True`` job outstanding waited
-    for it in silence. This runs just before that wait.
+    for it in silence, and Ctrl-C then left the job running on the cluster.
+    This runs just before that join and does the waiting itself, so that
+    Ctrl-C cancels the jobs as it does a waiting call's.
     """
     waiting = _outstanding()
     if not waiting:
         return
+    _announce(waiting)
+    try:
+        wait_for_futures([result._future for result in waiting])
+    except KeyboardInterrupt:
+        for result in waiting:
+            if result.cancel():
+                logger.warning("Cancelled %s", result._named())
+        # The pool's threads are joined next; a cancelled job's wait ends
+        # at its next poll.
+
+
+def _announce(waiting: List[AsyncJobResult]) -> None:
     lines = []
     for result in waiting:
         remote_id = result.scheduler_job_id
@@ -232,10 +266,11 @@ def _say_what_exit_waits_for() -> None:
         lines.append(f"  {result.job_id}: {where}{key}")
     logger.warning(
         "Python is exiting and first waits for %d async @cluster job(s) to "
-        "finish:\n%s\nTo stop waiting, press Ctrl-C (or kill this process). "
-        "A job on a cluster then keeps running: `clustrix cancel KEY` stops "
-        "it, and an identical call, or clustrix.resume(KEY), collects its "
-        "result.",
+        "finish:\n%s\nPress Ctrl-C to cancel them -- each is stopped on its "
+        "cluster and recorded as cancelled -- and exit; a call running on "
+        "this machine runs to its end. Killing this process instead leaves "
+        "a cluster job running: `clustrix cancel KEY` stops it, and an "
+        "identical call, or clustrix.resume(KEY), collects its result.",
         len(waiting),
         "\n".join(lines),
     )
