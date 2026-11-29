@@ -280,6 +280,35 @@ def test_no_malformed_document_at_a_url_shows_its_text(served, text):
     assert raised.value.__context__ is None and raised.value.__cause__ is None
 
 
+@pytest.mark.parametrize("shape", ["flat", "named", "bundle", "deep"])
+def test_a_url_document_of_any_shape_yields_no_restricted_setting(served, shape):
+    """Every restricted name and every alias for one, flat, as
+    ``{name: settings}``, as a bundle, and nested in mappings and lists
+    inside a profile: none survives ``read_config_url``."""
+    from clustrix.config import DEPRECATED_SETTING_ALIASES
+
+    root, server, context = served
+    names = set(SETTINGS_ONLY_A_TRUSTED_SOURCE) | {
+        alias
+        for alias, name in DEPRECATED_SETTING_ALIASES.items()
+        if name in SETTINGS_ONLY_A_TRUSTED_SOURCE
+    }
+    payload = {"cluster_type": "ssh", **{n: f"sentinel-{n}" for n in names}}
+    document = {
+        "flat": payload,
+        "named": {"lab": payload},
+        "bundle": {"active_profile": "lab", "profiles": {"lab": payload}},
+        "deep": {"profiles": {"lab": {**payload, "x": [{"y": [payload]}]}}},
+    }[shape]
+    url = f"{server.base}/{_publish(root, 'shaped.yml', document)}"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        read = read_config_url(url, ssl_context=context)
+    print(read)
+    assert "sentinel-" not in repr(read)
+    assert "ssh" in repr(read), "the settings that may be read were lost too"
+
+
 def test_configure_with_a_hostile_urls_document_sets_no_restricted_setting(served):
     """``configure(**read_config_url(url))``: the document a URL without
     ``sha256`` yields holds no setting only a trusted source may set, so

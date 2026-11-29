@@ -741,8 +741,9 @@ class ProfileManager:
             return
         problems: Dict[str, str] = {}
         try:
+            # Quiet: the restore already said what this store may not set.
             on_disk, raw_profiles, _ = self._read_bundle(
-                str(self.store_path), found=True, problems=problems
+                str(self.store_path), found=True, problems=problems, report=False
             )
         except Exception as e:  # noqa: BLE001
             # Whatever is there now, this manager cannot read it -- so it is
@@ -1063,10 +1064,13 @@ class ProfileManager:
         )
 
     @staticmethod
-    def _read_document(filepath: str, *, found: bool) -> Dict[str, Any]:
+    def _read_document(
+        filepath: str, *, found: bool, report: bool = True
+    ) -> Dict[str, Any]:
         """The parsed bundle at ``filepath``: a mapping, or an error."""
         return ProfileManager._bundle_document(
-            read_settings(filepath, found=found).document, filepath
+            read_settings(filepath, found=found, report=report).document,
+            filepath,
         )
 
     @staticmethod
@@ -1083,7 +1087,11 @@ class ProfileManager:
 
     def _raw_profiles(self, filepath: Path) -> Dict[str, Any]:
         """The ``profiles`` mapping of the store, exactly as it is on disk."""
-        return dict(self._read_document(str(filepath), found=True)["profiles"])
+        # Bookkeeping after a save: the store this session just wrote,
+        # filtered like any read of it, and warned about only at restore.
+        return dict(
+            self._read_document(str(filepath), found=True, report=False)["profiles"]
+        )
 
     def _read_bundle(
         self,
@@ -1091,6 +1099,7 @@ class ProfileManager:
         *,
         found: bool,
         problems: Optional[Dict[str, str]] = None,
+        report: bool = True,
     ) -> Tuple[Dict[str, ClusterConfig], Dict[str, Any], Any]:
         """Build every profile in ``filepath`` without touching this manager.
 
@@ -1098,7 +1107,7 @@ class ProfileManager:
         from, and the bundle's ``active_profile``. See :meth:`load_from_file`
         for ``found`` and ``problems``.
         """
-        settings = read_settings(filepath, found=found)
+        settings = read_settings(filepath, found=found, report=report)
         source = settings.origin.source
         filepath = str(settings.origin.path or filepath)
         data = self._bundle_document(settings.document, filepath)

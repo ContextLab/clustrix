@@ -3599,33 +3599,61 @@ def _filtered_document(
     document: Any, origin: Origin, *, dotenv: bool, report: bool
 ) -> Any:
     """``document`` without a setting only a trusted source may set, when
-    ``origin`` is untrusted -- at the top level and in every mapping under a
-    key that is not a setting (a bundle's ``profiles``, an old store's
-    ``{name: settings}``). Each removal is warned about. A trusted origin's
-    document, a ``.env`` (credentials, not settings) and a non-mapping are
-    returned as they are. ``report=False`` removes without warning."""
-    if origin.trusted or dotenv or not isinstance(document, dict):
+    ``origin`` is untrusted -- in every mapping, at any depth, that is not
+    the value of a setting (a flat file, a bundle's ``profiles``, an old
+    store's ``{name: settings}``, anything nested further), each mapping's
+    deprecated names translated to their settings first
+    (:func:`_canonical_names`), so the filter only sees the names a consumer
+    reads. Each removal is warned about unless ``report`` is False. A
+    trusted origin's document and a ``.env`` (credentials, not settings)
+    are returned as they are."""
+    if origin.trusted or dotenv:
         return document
     directory = origin.path.parent if origin.path is not None else None
-    settings = {field.name for field in fields(ClusterConfig)}
-    filtered = _without_settings_only_a_trusted_source_may_set(
-        document, origin.source, directory, report
+    return _without_restricted_anywhere(document, origin.source, directory, report)
+
+
+def _without_restricted_anywhere(
+    node: Any, source: str, directory: Optional[Path], report: bool
+) -> Any:
+    """See :func:`_filtered_document`: lists and mappings walked, the value
+    of a declared setting kept whole (it is that setting's, and a
+    restricted one is removed before this looks inside)."""
+    if isinstance(node, list):
+        return [
+            _without_restricted_anywhere(item, source, directory, report)
+            for item in node
+        ]
+    if not isinstance(node, dict):
+        return node
+    kept = _without_settings_only_a_trusted_source_may_set(
+        _canonical_names(node), source, directory, report
     )
-    for key, value in filtered.items():
-        if key in settings:
+    return {
+        key: (
+            value
+            if key in DECLARED_FIELD_NAMES
+            else _without_restricted_anywhere(value, source, directory, report)
+        )
+        for key, value in kept.items()
+    }
+
+
+def _canonical_names(mapping: Mapping[str, Any]) -> Dict[str, Any]:
+    """``mapping`` with each deprecated name (``DEPRECATED_SETTING_ALIASES``)
+    replaced by the setting it names. Where both are given, the old name is
+    dropped if its setting is restricted (both go), and otherwise left for
+    the consumer to report the conflict."""
+    canonical = dict(mapping)
+    for alias, name in DEPRECATED_SETTING_ALIASES.items():
+        if alias not in canonical:
             continue
-        if isinstance(value, dict):
-            filtered[key] = {
-                name: (
-                    _without_settings_only_a_trusted_source_may_set(
-                        entry, origin.source, directory, report
-                    )
-                    if isinstance(entry, dict)
-                    else entry
-                )
-                for name, entry in value.items()
-            }
-    return filtered
+        value = canonical.pop(alias)
+        if name not in canonical:
+            canonical[name] = value
+        elif name not in SETTINGS_ONLY_A_TRUSTED_SOURCE:
+            canonical[alias] = value
+    return canonical
 
 
 def display_location(location: Any) -> str:

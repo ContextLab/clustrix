@@ -17,6 +17,12 @@ broke that:
   ``hpc.example.edu``. Only a hostname whose mapping is one-to-one (letters,
   digits, ``.`` and ``-``) has a host-named variable at all.
 
+A configuration file a repository ships can no longer name a host at all:
+``read_settings`` removes ``cluster_host`` from every untrusted origin. The
+release rule is still tested here, on an object stamped with the
+working-directory source that names the host anyway -- the gate must not
+depend on no reader ever producing one.
+
 Every password here is generated per run.
 """
 
@@ -24,7 +30,11 @@ import secrets
 
 import pytest
 
-from clustrix.config import CONFIG_SOURCE_WORKING_DIRECTORY, ClusterConfig
+from clustrix.config import (
+    CONFIG_SOURCE_WORKING_DIRECTORY,
+    ClusterConfig,
+    set_config_source,
+)
 from clustrix.credential_release import (
     HOST_NAMED_PASSWORD_VARIABLES,
     CredentialTarget,
@@ -53,10 +63,10 @@ def clean_environment(monkeypatch):
 
 
 def _release_from_a_cloned_repository(host):
-    config = ClusterConfig.from_file_content(
-        {"cluster_type": "ssh", "cluster_host": host, "username": "victim"},
-        CONFIG_SOURCE_WORKING_DIRECTORY,
-    )
+    config = ClusterConfig(cluster_type="ssh", cluster_host=host, username="victim")
+    # Stamped, not read: no reader now keeps a host an untrusted file named.
+    # ``record_host=False`` keeps the stamp to this one object.
+    set_config_source(config, CONFIG_SOURCE_WORKING_DIRECTORY, record_host=False)
     return release_credential(
         CredentialTarget.for_config(config),
         config=config,

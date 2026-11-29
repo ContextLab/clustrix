@@ -93,6 +93,9 @@ dev = [
     # tests/ uses @pytest.mark.timeout and several deadlock regression tests
     # hang forever without it.
     "pytest-timeout>=2.0",
+    # tests/unit/test_property_config_trust.py generates attacker documents
+    # (every shape a reader accepts, every alias) with hypothesis.
+    "hypothesis>=6.0",
     # tests/unit/test_docs_notebook_checker.py drives the docs example
     # checker over notebook targets, and the checker's kernel path imports
     # nbformat/nbclient directly. Without them CI fails with
