@@ -60,6 +60,12 @@ INVENTORY = {
     # judged in (dir_fd), or re-checked after the read where there is none.
     ("config.py", "_read_anchored"): CONFIGURATION,
     ("config.py", "_read_then_recheck"): CONFIGURATION,
+    # read_settings' bytes for an origin trusted without an anchor, refused
+    # if, once opened, the file is in a configuration directory after all.
+    ("config.py", "_read_unanchored"): CONFIGURATION,
+    ("config.py", "_opened_in_a_config_dir"): (
+        "opens directories only (O_DIRECTORY), to compare their identities"
+    ),
     (
         "config.py",
         "_listed_entries",
@@ -180,6 +186,10 @@ def test_only_read_settings_reaches_the_configuration_parser_and_fetcher():
         ("config.py", "_Fetch._fetch"),
         ("config.py", "_read_anchored"),
         ("config.py", "_read_then_recheck"),
+        ("config.py", "_read_unanchored"),
+    }
+    assert set(_functions_calling({"_read_unanchored"})) == {
+        ("config.py", "read_settings")
     }
     # The anchored reads are read_settings' own: nothing else reaches them.
     assert set(_functions_calling({"_read_anchored"})) == {
@@ -191,6 +201,7 @@ def test_only_read_settings_reaches_the_configuration_parser_and_fetcher():
     assert set(_functions_calling({"_read_descriptor"})) == {
         ("config.py", "_read_anchored"),
         ("config.py", "_read_then_recheck"),
+        ("config.py", "_read_unanchored"),
     }
 
 

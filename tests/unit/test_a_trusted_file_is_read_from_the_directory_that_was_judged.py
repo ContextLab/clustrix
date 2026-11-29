@@ -260,3 +260,54 @@ def test_an_unchanged_trusted_directory_reads_as_before(tmp_path):
         listed / "profiles" / "profiles.yml", found=True, report=False
     )
     assert store.origin.trusted and store.shape == "profiles"
+
+
+def test_a_named_file_beneath_the_config_dir_is_read_through_its_root(
+    tmp_path, monkeypatch
+):
+    """A file deeper beneath a listed ``$CLUSTRIX_CONFIG_DIR``, named by the
+    caller, is trusted, but read from the root's descriptor one component
+    at a time without following a symlink: a component turned into a
+    symlink to other bytes after the judgment is refused. Before, the file
+    had no anchor and was opened by its path."""
+    listed = _listed(tmp_path)
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(listed))
+    (listed / "sub").mkdir()
+    (listed / "sub" / "lab.yml").write_text(GOOD)
+    origin = config_module.classify(listed / "sub" / "lab.yml", found=False)
+    assert origin.trusted and origin.in_config_dir
+    assert origin.anchor is not None and origin.anchor.subdirectory == "sub"
+    assert _read_named(listed / "sub" / "lab.yml") == "trusted lab.example.edu"
+    evil = tmp_path / "evil"
+    evil.mkdir()
+    (evil / "lab.yml").write_text(EVIL)
+    os.rename(listed / "sub", tmp_path / "aside")
+    (listed / "sub").symlink_to(evil, target_is_directory=True)
+    with pytest.raises(OSError):
+        config_module._read_anchored(origin.anchor, origin.path, origin.location)
+
+
+def test_an_unanchored_file_moved_into_a_config_dir_once_opened_is_refused(
+    tmp_path,
+):
+    """A file trusted without an anchor (named, outside every configuration
+    directory) whose directory is, by the time it is opened, the listed
+    directory renamed into its place: the descriptor's directory has the
+    listed identity, so the read is refused. Before, it was opened by path
+    and read, trusted."""
+    listed = _listed(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "config.yml").write_text(GOOD)
+    origin = config_module.classify(elsewhere / "config.yml", found=False)
+    assert origin.trusted and origin.anchor is None and not origin.in_config_dir
+    os.rename(elsewhere, tmp_path / "aside")
+    os.rename(listed, elsewhere)
+    with pytest.raises(ValueError, match="in a configuration directory"):
+        config_module._read_unanchored(origin.path, origin.location)
+
+
+def _read_named(path: Path) -> str:
+    settings = config_module.read_settings(path, found=False, report=False)
+    trusted = "trusted" if settings.origin.trusted else "untrusted"
+    return f"{trusted} {settings.settings.get('cluster_host')}"

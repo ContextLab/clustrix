@@ -944,11 +944,15 @@ The test suite and CI:
   not at all.** With `$CLUSTRIX_CONFIG_DIR` set to a listed directory and
   the file named in a call, the same rename race let 1 to 4 reads in 3000
   through trusted, unanchored, with the replacement's host. Trust there now
-  needs the directory identity checked at read time; a file directly in a
-  listed directory, `~/.clustrix`, the configuration directory or a
-  `profiles/` of one is otherwise `redirected-config-dir`. Whether a file
-  is in a configuration directory is now judged from every listed entry,
-  by path and identity, before and after the judgment.
+  needs the directory identity checked at read time; a file in or beneath a
+  listed directory, `~/.clustrix` or the configuration directory is
+  otherwise `redirected-config-dir`, and a named file deeper beneath one is
+  read from its descriptor component by component without following a
+  symlink. Whether a file is in a configuration directory is now judged
+  from every listed entry, by identity and by casefolded, NFC-normalised
+  spelling (a nonexistent or differently cased path no longer slips
+  through), before and after the judgment; a file trusted elsewhere is
+  refused if, once opened, its directory is one of them.
 - **A backup of an old profile store is withheld like the store.** Whether
   a profile store needs records or `clustrix adopt-profiles` was decided by
   the source's label, so naming `profiles.yml.before-store-format-2.bak` to

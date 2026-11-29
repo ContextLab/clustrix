@@ -2557,7 +2557,10 @@ class Anchor:
     ``dev``/``ino`` the identity it must still have when the file is read --
     for a listed directory the identity that was listed, for ``~/.clustrix``
     the one it had when judged. ``subdirectory`` is ``"profiles"`` when the
-    file is in the root's ``profiles/``, else ``None``.
+    file is in the root's ``profiles/``, the ``/``-joined components between
+    the root and the file's directory when it is deeper (a named file the
+    read is pinned to the root for; see :func:`_anchor_beneath`), else
+    ``None``. Each component is opened without following a symlink.
     """
 
     root: str
@@ -2768,22 +2771,27 @@ def classify(
         )
         if answer is not None
     ]
+    # A file deeper beneath a trusted root is not trusted for its place
+    # (only the root and its profiles/ are), but when it is trusted because
+    # a caller named it, it is read beneath that root all the same.
+    if anchor is None:
+        try:
+            anchor = _anchor_beneath(path, roots)
+        except (OSError, ValueError):
+            anchor = None
     restricting += _restricting_directories()
     spellings = (spelled, path)
-    # A file directly in a configuration directory (or its profiles/) is
+    # A file in or beneath a configuration directory (or its profiles/) is
     # trusted through its anchor or not at all: never trusted, unanchored.
-    if anchor is None and any(
-        _directly_in(spelling, directory)
-        for spelling in spellings
-        for directory in restricting
-    ):
-        answers.append(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
-    # A file in a trusted directory is in a configuration directory.
-    in_config_dir = anchor is not None or any(
-        _beneath(spelling, directory)
+    beneath = any(
+        _directly_in(spelling, directory) or _beneath(spelling, directory)
         for spelling in spellings
         for directory in restricting
     )
+    if anchor is None and beneath:
+        answers.append(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    # A file in a trusted directory is in a configuration directory.
+    in_config_dir = anchor is not None or beneath
     if answers:
         strictest = answers[0]
         for answer in answers[1:]:
@@ -2796,6 +2804,22 @@ def classify(
         anchor,
         in_config_dir,
     )
+
+
+def _anchor_beneath(path: Path, roots: _Roots) -> Optional[Anchor]:
+    """An :class:`Anchor` pinning the read of ``path`` (resolved) to a trusted
+    root above its directory, with the components between them, or ``None``.
+    It grants nothing: :func:`classify` decides trust from the directory
+    alone, and this only makes the read go through the root's descriptor."""
+    parent = path.parent
+    for root, dev, ino in roots:
+        if (dev, ino) == (-1, -1):
+            continue
+        for ancestor in parent.parents:
+            if _same_directory(ancestor, root):
+                parts = parent.relative_to(ancestor).parts
+                return Anchor(root, dev, ino, "/".join(parts))
+    return None
 
 
 #: A directory a file in which is restricted (:func:`_restricting_directories`):
@@ -2838,13 +2862,22 @@ def _spellings(path: Path) -> List[Path]:
     return [Path(os.path.abspath(path)), Path(os.path.realpath(path))]
 
 
+def _folded(text: str) -> str:
+    """``text`` as a case-insensitive, normalisation-insensitive filesystem
+    may treat it: NFC, then casefolded."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
 def _is_directory(path: Path, directory: _Restricting) -> bool:
     """Whether the directory ``path`` is ``directory``: by either spelling of
-    either path, by identity with what is there now, or by the identity it
-    was listed with. Yes when that cannot be told."""
+    either path, casefolded and NFC-normalised (so a spelling the filesystem
+    may treat as the same counts even where no identity can be compared), by
+    identity with what is there now, or by the identity it was listed with.
+    Yes when that cannot be told."""
     root, identity = directory
     try:
-        if any(a == b for a in _spellings(path) for b in _spellings(root)):
+        mine = {_folded(str(spelling)) for spelling in _spellings(path)}
+        if mine & {_folded(str(spelling)) for spelling in _spellings(root)}:
             return True
         if not path.exists():
             return False
@@ -2858,11 +2891,20 @@ def _is_directory(path: Path, directory: _Restricting) -> bool:
 
 def _directly_in(path: Path, directory: _Restricting) -> bool:
     """Whether the file ``path`` is directly in ``directory`` or in its
-    ``profiles/`` (:func:`_is_directory`, so yes when that cannot be told)."""
+    ``profiles/``: the name compared casefolded, or the directory the same
+    as ``directory``'s ``profiles`` (:func:`_is_directory`, so yes when that
+    cannot be told)."""
     parent = path.parent
     if _is_directory(parent, directory):
         return True
-    return parent.name == "profiles" and _is_directory(parent.parent, directory)
+    try:
+        named = _folded(parent.name) == "profiles"
+    except (TypeError, ValueError):
+        return True
+    if named and _is_directory(parent.parent, directory):
+        return True
+    root, _ = directory
+    return _is_directory(parent, (root / "profiles", None))
 
 
 def _beneath(path: Path, directory: _Restricting) -> bool:
@@ -3560,6 +3602,10 @@ def read_settings(
             # from that directory, by identity, not from whatever the path
             # names by now.
             body = _read_anchored(origin.anchor, origin.path, origin.location)
+        elif origin.trusted:
+            # Trusted without an anchor: nowhere near a configuration
+            # directory when judged, and checked again once opened.
+            body = _read_unanchored(origin.path, origin.location)
         else:
             # Opened, not ``read_bytes``: a FIFO named like a configuration
             # file is read as its writer supplies it.
@@ -3623,8 +3669,8 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
     """``path``'s bytes, read beneath ``anchor``'s directory.
 
     Where ``os.open`` takes ``dir_fd``: the root is opened and its identity
-    compared with the anchor's, ``profiles/`` (when that is where the file
-    is) opened beneath it without following a symlink, and the file opened
+    compared with the anchor's, each component of ``subdirectory`` opened
+    beneath the last without following a symlink, and the file opened
     beneath that without following one -- so the bytes are those of a file
     in the directory that was judged, whatever is renamed meanwhile.
     Elsewhere :func:`_read_then_recheck`. Raises ``ValueError`` when the
@@ -3636,9 +3682,9 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
     try:
         if not _same_identity(os.fstat(directory), anchor.dev, anchor.ino):
             raise _changed_while_read(location)
-        if anchor.subdirectory is not None:
+        for component in _components(anchor):
             inner = os.open(
-                anchor.subdirectory,
+                component,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                 dir_fd=directory,
             )
@@ -3650,6 +3696,89 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
     finally:
         os.close(directory)
     return _read_descriptor(descriptor)
+
+
+def _moved_into_a_config_dir(location: str) -> ValueError:
+    return ValueError(
+        f"{location} was not read: by the time it was opened it was in a "
+        "configuration directory, where a file is trusted only when read "
+        "through that directory. Nothing from it was used."
+    )
+
+
+def _read_unanchored(path: Path, location: str) -> bytes:
+    """``path``'s bytes, for an origin trusted without an anchor: refused
+    when, once opened, the file is in or beneath a configuration directory
+    after all. Where ``os.open`` takes ``dir_fd``, the opened file is found
+    in its directory's descriptor and that descriptor's identity, and each
+    one above it (``..``), compared with every restricting directory's;
+    elsewhere, the restricting checks are run on the path again."""
+    # A FIFO named like a configuration file is read as its writer supplies it.
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        opened = os.fstat(descriptor)
+        if _opened_in_a_config_dir(path, opened):
+            raise _moved_into_a_config_dir(location)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return _read_descriptor(descriptor)
+
+
+def _opened_in_a_config_dir(path: Path, opened: os.stat_result) -> bool:
+    """Whether the file opened from ``path`` (``opened``, its ``fstat``) is in
+    or beneath a restricting directory now; yes when that cannot be told."""
+    directories = _restricting_directories()
+    if any(
+        _directly_in(spelling, directory) or _beneath(spelling, directory)
+        for spelling in _spellings(path)
+        for directory in directories
+    ):
+        return True
+    identities = set()
+    for root, identity in directories:
+        if identity is not None:
+            identities.add(identity)
+        try:
+            st = os.stat(root)
+            identities.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
+        try:
+            return not _same_identity(os.stat(path), opened.st_dev, opened.st_ino)
+        except OSError:
+            return True
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return True
+    try:
+        held = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        if not _same_identity(held, opened.st_dev, opened.st_ino):
+            return True
+        for _ in range(4096):
+            here = os.fstat(directory)
+            if (here.st_dev, here.st_ino) in identities:
+                return True
+            above = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = above
+            up = os.fstat(directory)
+            if _same_identity(up, here.st_dev, here.st_ino):
+                return False
+        return True
+    except OSError:
+        return True
+    finally:
+        os.close(directory)
+
+
+def _components(anchor: Anchor) -> List[str]:
+    """The directories between ``anchor``'s root and the file, in order."""
+    if not anchor.subdirectory:
+        return []
+    return anchor.subdirectory.split("/")
 
 
 def _read_descriptor(descriptor: int) -> bytes:
@@ -3673,8 +3802,10 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     :func:`_read_anchored` does."""
     shown = location or str(path)
     directory = Path(anchor.root)
-    if anchor.subdirectory is not None:
-        directory = directory / anchor.subdirectory
+    between = []
+    for component in _components(anchor):
+        directory = directory / component
+        between.append(directory)
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         opened = os.fstat(descriptor)
@@ -3687,6 +3818,7 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         root = os.stat(anchor.root)
         here = os.lstat(directory)
         held = os.lstat(directory / path.name)
+        components = [os.lstat(each) for each in between]
     except OSError:
         raise _changed_while_read(shown) from None
     if not (
@@ -3694,6 +3826,7 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         and _same_identity(held, opened.st_dev, opened.st_ino)
         and _same_identity(root, anchor.dev, anchor.ino)
         and stat.S_ISDIR(here.st_mode)
+        and all(stat.S_ISDIR(each.st_mode) for each in components)
     ):
         raise _changed_while_read(shown)
     return body

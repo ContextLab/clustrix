@@ -147,13 +147,18 @@ another is tracked in
    directory, checks its identity again on the open descriptor, and opens
    the file beneath it without following a symlink, so renaming the
    directory or the file between the check and the read cannot put other
-   bytes in their place. A file directly in ``~/.clustrix``, a listed
-   directory, the configuration directory or the ``profiles/`` of one is
-   trusted that way or not at all: if the directory is not the one listed
-   at that moment, even a file you name in a call is untrusted
-   (``redirected-config-dir``), and a listed entry counts as a
-   configuration directory for the stricter rules (an old profile store
-   needing adoption) whether or not it is still the directory listed.
+   bytes in their place. A file in or beneath ``~/.clustrix``, a listed
+   directory or the configuration directory is trusted that way or not at
+   all: one you name in a call deeper beneath it is read from the
+   directory's descriptor one component at a time, never following a
+   symlink, and if the directory is not the one listed at that moment even
+   a file you name is untrusted (``redirected-config-dir``). Spellings are
+   compared by identity and also casefolded and Unicode-normalised, so a
+   path that does not exist yet, or one spelled in another case, is not
+   let through. A listed entry counts as a configuration directory for the
+   stricter rules (an old profile store needing adoption) whether or not
+   it is still the directory listed, and a file trusted anywhere else is
+   refused if, once opened, its directory turns out to be one of these.
    (Where Python cannot open a file relative to a
    directory -- Windows -- both identities are checked again after the read,
    and the read is refused if either changed; that narrows the window to
