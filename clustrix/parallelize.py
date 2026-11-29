@@ -1389,11 +1389,14 @@ def {_P}rng_state():
     # NumPy is imported here when it is installed, not only looked up: a
     # loop whose first iteration imports it (directly, or through PyTorch)
     # would otherwise have no NumPy state before and one after, and be
-    # refused for moving a generator nobody had drawn from.
+    # refused for moving a generator nobody had drawn from. Through
+    # ``importlib`` for the reason given in torch_rng: an import statement
+    # here made NumPy a requirement of every divided loop on a cluster.
     numpy = sys.modules.get("numpy")
     if numpy is None:
         try:
-            import numpy
+            import importlib
+            numpy = importlib.import_module("numpy")
         except ImportError:
             numpy = None
     if numpy is not None:
@@ -1815,22 +1818,31 @@ def {_P}shared_view({_P}arrays, {_P}known):
     return None
 
 
-def {_P}torch_rng():
-    # The state of torch's process-wide CPU generator, when torch is installed.
+def {_P}torch_rng({_P}load):
+    # The state of torch's process-wide CPU generator, when torch is loaded.
     # Its CUDA generators are not read: that would initialise CUDA.
-    # Like NumPy in rng_state, torch is imported here when it is installed,
-    # not only looked up: a loop whose first iteration imports it would
-    # otherwise have no state before and one after, and be refused for
-    # moving a generator nobody had drawn from. (torch seeds that generator
-    # at random on import, so a state recorded later cannot stand in.)
-    import importlib.util
+    # torch is imported here only when the loop's own code imports it
+    # (``load``, decided from the loop body's source): a loop whose first
+    # iteration imports it would otherwise have no state before and one
+    # after, and be refused for moving a generator nobody had drawn from.
+    # (torch seeds that generator at random on import, so a state recorded
+    # later cannot stand in.) Otherwise torch is read only if it is already
+    # loaded. Importing it whenever it was installed cost every local worker
+    # of a pure-Python loop 227 MB. Torch first loaded during a chunk by
+    # code the body calls still shows as a change, so that loop runs in
+    # order: never a wrong answer.
+    # ``importlib.import_module``, not an import statement: dependency
+    # detection reads import statements from the code that travels
+    # (``utils._body_imports``), and this one put torch and its nine
+    # dependencies into the cluster environment of a pandas-only loop.
+    import importlib
     import sys
     torch = sys.modules.get("torch")
     if torch is None:
-        if importlib.util.find_spec("torch") is None:
+        if not {_P}load:
             return None
         try:
-            import torch
+            torch = importlib.import_module("torch")
         except Exception:
             return None
     try:
@@ -2014,6 +2026,21 @@ def _generate(
         id(copies[id(site.stmt)]): (number, site) for number, site in enumerate(sites)
     }
     logged_body = [_LogWrites(numbers).visit(stmt) for stmt in body_copy]
+    # Whether the loop's own code imports torch: only then does the RNG
+    # check import it before the first iteration (``torch_rng``).
+    loads_torch = any(
+        (
+            isinstance(node, ast.Import)
+            and any(alias.name.split(".")[0] == "torch" for alias in node.names)
+        )
+        or (
+            isinstance(node, ast.ImportFrom)
+            and not node.level
+            and (node.module or "").split(".")[0] == "torch"
+        )
+        for stmt in loop.body
+        for node in ast.walk(stmt)
+    )
     body_statements: List[ast.stmt] = _bind_from_env(body_names)
     body_statements.extend(_parse_statements(f"""
             {_P}outer = {_P}outside({outer_names!r}, {_P}env)
@@ -2024,7 +2051,7 @@ def _generate(
             {_P}names = ({_ITEMS!r},) + {body_names!r} + tuple(sorted({_P}outer))
             {_P}known = {{}}
             {_P}before = {_P}fingerprint({_P}watched, {_P}names, {_P}known)
-            {_P}rng_before = ({_P}rng_state(), {_P}torch_rng())
+            {_P}rng_before = ({_P}rng_state(), {_P}torch_rng({loads_torch!r}))
             {_P}log = []
             {_P}marks = []
             """))
@@ -2043,7 +2070,7 @@ def _generate(
                 n + ", which could not be checked for changes"
                 for n in sorted({_P}before) if {_P}before[n] is None
             )
-            if ({_P}rng_state(), {_P}torch_rng()) != {_P}rng_before:
+            if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
                 {_P}changed.append({_RNG!r})
             if {_P}stale({_P}log, {_P}marks, {_P}known):
                 {_P}changed.append({_STALE!r})
