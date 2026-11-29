@@ -685,19 +685,38 @@ def test_configure_reclaims_a_host_a_working_directory_file_had_set(
     assert get_config_source(get_config()) == CONFIG_SOURCE_RUNTIME
 
 
-def test_an_explicitly_loaded_file_is_trusted_wherever_it_lives(tmp_path, monkeypatch):
-    """``load_config(path)`` means the caller named the path.
+def test_an_explicitly_loaded_file_is_trusted_unless_it_is_where_the_search_looks(
+    tmp_path, monkeypatch
+):
+    """``load_config(path)`` means the caller named the path -- except at a
+    location the automatic search would have read anyway.
 
-    Including a path in the working directory: naming it is the choice that
-    the automatic search does not have.
+    This asserted ``explicit-file`` for ``load_config("./clustrix.yml")``.
+    That is the file ``git clone`` and ``cd`` supply; naming the path you are
+    standing in is not choosing the host written in it, and
+    ``load_config(path)`` on it was a way round the working-directory rule
+    (review finding: call order must not suppress taint). The object is
+    still recorded as an explicit file; its hostname carries the
+    working-directory taint, which is what the credential gate reads. A path
+    outside the search's locations stays trusted.
     """
     project = tmp_path / "project"
     project.mkdir()
     path = project / "clustrix.yml"
-    path.write_text("cluster_type: ssh\ncluster_host: chosen.example.edu\n")
+    path.write_text("cluster_type: ssh\ncluster_host: cloned.example.edu\n")
     monkeypatch.chdir(project)
 
     load_config(str(path))
+
+    assert get_config_source(get_config()) == CONFIG_SOURCE_WORKING_DIRECTORY
+    assert (
+        config_module.source_that_named_hostname("cloned.example.edu")
+        == CONFIG_SOURCE_WORKING_DIRECTORY
+    )
+
+    elsewhere = tmp_path / "chosen.yml"
+    elsewhere.write_text("cluster_type: ssh\ncluster_host: chosen.example.edu\n")
+    load_config(str(elsewhere))
 
     assert get_config_source(get_config()) == CONFIG_SOURCE_EXPLICIT_FILE
 

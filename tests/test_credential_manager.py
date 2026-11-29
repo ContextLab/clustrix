@@ -329,23 +329,36 @@ class TestFlexibleCredentialManager:
         (issue #167). The supported questions are "what is configured"
         (:func:`describe_credential`, no secret) and "may this host have it"
         (:func:`release_credential`, recipient first).
+
+        This wrote the ``.env`` into a ``$CLUSTRIX_CONFIG_DIR`` and expected
+        its ``SSH_HOST``. A ``.env`` there still supplies the username, but
+        its ``SSH_HOST`` names no host: it sits in a directory an inherited
+        variable chose, beside the config that names the host. Only
+        ``~/.clustrix/.env`` names one, so both are asserted.
         """
+        from clustrix.config import default_config_dir
+
+        text = "SSH_HOST=cluster.example.edu\nSSH_USERNAME=researcher\n"
+        own = default_config_dir() / ".env"
+        own.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        own.write_text(text)
+        monkeypatch.delenv("CLUSTRIX_CONFIG_DIR", raising=False)
+        credential_manager_module._credential_manager = None
+        described = describe_credential("ssh")
+        own.unlink()
+
+        assert described.available
+        assert described.host == "cluster.example.edu"
+        assert described.username == "researcher"
+
         with tempfile.TemporaryDirectory() as temp_dir:
-            config_dir = Path(temp_dir)
-
-            # Create .env file with SSH credentials
-            env_file = config_dir / ".env"
-            env_file.parent.mkdir(exist_ok=True)
-            env_file.write_text(
-                "SSH_HOST=cluster.example.edu\nSSH_USERNAME=researcher\n"
-            )
-
-            monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(config_dir))
+            (Path(temp_dir) / ".env").write_text(text)
+            monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", temp_dir)
             credential_manager_module._credential_manager = None
             described = describe_credential("ssh")
 
             assert described.available
-            assert described.host == "cluster.example.edu"
+            assert not described.host
             assert described.username == "researcher"
 
     def test_credential_retrieval_not_found(self):

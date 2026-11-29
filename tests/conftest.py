@@ -136,6 +136,17 @@ def reset_config():
         field_def.name: copy.deepcopy(getattr(config_object, field_def.name))
         for field_def in dataclass_fields(config_object)
     }
+    # And what is recorded on the object beside its fields: where its
+    # configuration came from (``_clustrix_config_source``) and whether a
+    # configure() named its host first. Only fields were restored, so a test
+    # that loaded a working-directory file left the singleton marked as one,
+    # and a later configure(cluster_host=...) reset that test's settings.
+    field_names = set(before)
+    beside = {
+        name: value
+        for name, value in vars(config_object).items()
+        if name not in field_names
+    }
     yield
     # Two things have to be undone, because there are two ways to change the
     # configuration: mutating the singleton's fields, and rebinding the module
@@ -145,6 +156,11 @@ def reset_config():
     # only the binding left a mutated object in place.
     config_module._config = config_object
     for name, value in before.items():
+        setattr(config_object, name, value)
+    for name in [n for n in vars(config_object) if n not in field_names]:
+        if name not in beside:
+            delattr(config_object, name)
+    for name, value in beside.items():
         setattr(config_object, name, value)
 
     # The record of which hostnames an untrusted configuration file has

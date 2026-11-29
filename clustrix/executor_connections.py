@@ -175,6 +175,26 @@ def work_root_check_script(work_dir: str) -> str:
 _READ_BYTES = 1024 * 1024
 
 
+class ConnectionRefusedAt(paramiko.ssh_exception.NoValidConnectionsError):
+    """Nothing accepted a TCP connection at ``host:port``.
+
+    Still the ``NoValidConnectionsError`` (an ``OSError``) paramiko raised,
+    so existing handlers catch it; the message says which address and what
+    to check. A wrong ``cluster_port`` used to surface first as a warning
+    about stored credentials.
+    """
+
+    def __init__(self, errors, message: str):
+        super().__init__(errors)
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+    def __reduce__(self):
+        return (self.__class__, (self.errors, self.message))
+
+
 class ConnectionManager:
     """Manages SSH connections for cluster execution."""
 
@@ -362,11 +382,12 @@ class ConnectionManager:
             client.connect(**connect_kwargs)
         except paramiko.ssh_exception.NoValidConnectionsError as exc:
             client.close()
-            raise ConnectionRefusedError(
+            raise ConnectionRefusedAt(
+                exc.errors,
                 f"Connection refused on {self.config.cluster_host}:"
                 f"{self.config.cluster_port}: nothing accepted an SSH connection "
                 f"there. Check cluster_host and cluster_port (the port is "
-                f"usually 22)."
+                f"usually 22). ({exc})",
             ) from exc
         except BaseException as exc:
             client.close()

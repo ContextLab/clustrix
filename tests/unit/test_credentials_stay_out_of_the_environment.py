@@ -41,11 +41,20 @@ ENV_FILE_NAMES = ("SSH_HOST", "SSH_PASSWORD", "AWS_SECRET_ACCESS_KEY")
 
 @pytest.fixture
 def env_file(tmp_path, monkeypatch):
-    """A real ``.env`` on disk, with those names absent from the environment."""
+    """A real ``.env`` on disk, with those names absent from the environment.
+
+    At ``~/.clustrix/.env`` (inside the isolated home), where a user's own
+    file is: it used to be in ``tmp_path``, and only that location's
+    ``SSH_HOST`` names a host now -- a ``.env`` elsewhere sits in a directory
+    an inherited ``CLUSTRIX_CONFIG_DIR`` may have chosen.
+    """
+    from clustrix.config import default_config_dir
+
     for name in ENV_FILE_NAMES:
         monkeypatch.delenv(name, raising=False)
 
-    path = tmp_path / ".env"
+    path = default_config_dir() / ".env"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.write_text(
         "SSH_HOST=cluster.example.edu\n"
         "SSH_PASSWORD=<redacted>\n"
