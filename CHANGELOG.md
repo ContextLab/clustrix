@@ -228,7 +228,12 @@ Remote jobs:
   loop has its own key, so after an interruption a re-run submits only the
   missing pieces. `@cluster(reuse_results=True)` (opt-in) reuses an
   already delivered result until the call or an `inputs=[...]` file
-  changes. Not yet: HuggingFace Jobs and resuming on another machine. The
+  changes. `clustrix.status(key)`, `clustrix.jobs(live=True)`,
+  `AsyncJobResult.status()` and `clustrix jobs [--live]` /
+  `clustrix status KEY` show what a recorded job is doing now
+  (queued/running/completed/failed/cancelled/unknown; "3 of 8 done" for a
+  divided loop). They ask the scheduler without waiting, and never download a
+  result or show its key. Not yet: HuggingFace Jobs and resuming on another machine. The
   key cannot see what the function reads that no argument or `inputs`
   entry names.
 - **Loading a configuration from an `https://` URL**:
