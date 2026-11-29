@@ -26,6 +26,8 @@ from .utils import (
     JOB_SCRIPT_NAME,
     JOB_STDERR_NAME,
     JOB_STDOUT_NAME,
+    build_directories,
+    job_wants_cpu_torch,
     create_job_script,
     process_tree_kill_command,
     refuse_uninstallable_imports,
@@ -178,12 +180,32 @@ class SchedulerManager:
         environment_key = json.dumps(sorted(requirements.items()))
         venv_info = self._environments.get(environment_key)
         if venv_info is None:
+            # tools/, envs/ and this environment by the work-root decision,
+            # held stricter because what is in them is run: one anyone but
+            # its owner could write is renamed away, never chmodded and
+            # reused, and a new one made 0700. Every environment is built
+            # with what is in tools/, so a replaced tools/ replaces envs/.
+            cpu_torch = job_wants_cpu_torch(
+                self.connection_manager.ssh_client, requirements, self.config
+            )
+            tools, envs, environment = build_directories(
+                remote_job_dir, requirements, self.config, cpu_torch
+            )
+            _, replaced = self.connection_manager.private_build_directory(tools)
+            if replaced:
+                self.connection_manager.move_aside(
+                    envs,
+                    f"{tools} was replaced, and every environment was built with it.",
+                )
+            for directory in (envs, environment):
+                self.connection_manager.private_build_directory(directory)
             logger.info("Setting up the job's Python environment on the cluster")
             venv_info = setup_two_venv_environment(
                 self.connection_manager.ssh_client,
                 remote_job_dir,
                 requirements,
                 self.config,
+                cpu_torch,
             )
             self._environments[environment_key] = venv_info
         # Per job, not per environment: two jobs that share an environment

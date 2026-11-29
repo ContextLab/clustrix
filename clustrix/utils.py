@@ -1838,7 +1838,60 @@ def _virtualenv_cache_root(work_dir: str, env_key: str) -> str:
     whole environment into them before any user code ran, and
     ``cleanup_on_success`` then deleted them.
     """
-    return f"{_work_root(work_dir)}/envs/{env_key}"
+    return f"{_envs_root(work_dir)}/{env_key}"
+
+
+def _envs_root(job_dir: str) -> str:
+    """The directory every environment pair is built in."""
+    return f"{_work_root(job_dir)}/envs"
+
+
+def _environment_root(
+    job_dir: str,
+    requirements: Dict[str, str],
+    config: ClusterConfig,
+    cpu_torch: bool = False,
+) -> str:
+    """The environment pair this interpreter and ``requirements`` build."""
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return _virtualenv_cache_root(
+        job_dir, _environment_key(python_version, requirements, config, cpu_torch)
+    )
+
+
+def job_wants_cpu_torch(
+    ssh_client, requirements: Dict[str, str], config: ClusterConfig
+) -> bool:
+    """Whether this host's environment for ``requirements`` takes CPU torch.
+
+    Part of the environment's key, so it is decided once per environment and
+    handed to both :func:`build_directories` and
+    :func:`setup_two_venv_environment`.
+    """
+    return _wants_cpu_torch(
+        ssh_client, _mirrored_requirements(requirements, config), config
+    )
+
+
+def build_directories(
+    job_dir: str,
+    requirements: Dict[str, str],
+    config: ClusterConfig,
+    cpu_torch: bool = False,
+) -> Tuple[str, str, str]:
+    """``tools/``, ``envs/`` and the environment: what the build runs from.
+
+    Outermost first. ``SchedulerManager`` has each proven private, or
+    renamed away and made anew
+    (``ConnectionManager.private_build_directory``), before the build runs,
+    which leaves them 0700; the build script's own check
+    (:func:`_private_directory_lines`) is then a backstop.
+    """
+    return (
+        _tools_root(job_dir),
+        _envs_root(job_dir),
+        _environment_root(job_dir, requirements, config, cpu_torch),
+    )
 
 
 def _uv_archive_path(job_dir: str, archive: str) -> str:
@@ -1882,6 +1935,11 @@ def _private_directory_lines(directory: str) -> List[str]:
     A link is judged by where it leads rather than refused: only someone who
     can write the parent can retarget it, and they could as well rename a
     real directory away, so refusing links would protect nothing more.
+
+    This is not where whose write is trusted is decided: before the build,
+    ``SchedulerManager`` has each of :func:`build_directories` proven
+    private or renamed away and made anew, 0700, so this check refuses
+    only a directory changed between the two.
     """
     return [
         f"_cx_dir={shlex.quote(directory)}",
@@ -2444,6 +2502,7 @@ def setup_two_venv_environment(
     work_dir: str,
     requirements: Dict[str, str],
     config: Optional[ClusterConfig] = None,
+    cpu_torch: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Build the two environments a job runs through, on the remote host.
 
@@ -2475,10 +2534,9 @@ def setup_two_venv_environment(
 
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
     mirrored = _mirrored_requirements(requirements, config)
-    cpu_torch = _wants_cpu_torch(ssh_client, mirrored, config)
-    env_root = _virtualenv_cache_root(
-        work_dir, _environment_key(python_version, requirements, config, cpu_torch)
-    )
+    if cpu_torch is None:
+        cpu_torch = _wants_cpu_torch(ssh_client, mirrored, config)
+    env_root = _environment_root(work_dir, requirements, config, cpu_torch)
     script_path = f"{work_dir}/clustrix_env_setup.sh"
     _write_remote_file(
         ssh_client,

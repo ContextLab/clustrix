@@ -21,6 +21,7 @@ from clustrix.config import ClusterConfig
 from clustrix.executor_connections import ConnectionManager
 from clustrix.executor_schedulers import SchedulerManager
 from clustrix.utils import JOB_RESULT_KEY_NAME
+from clustrix.work_root import WorkRootRefused
 
 from tests.ssh_server import LocalSSHServer
 
@@ -156,3 +157,179 @@ def test_every_later_step_uses_the_resolved_path(scheduler, tmp_path):
     job_dir, _ = scheduler._prepare_job_dir(str(work))
 
     assert job_dir.startswith(str(real_root.resolve()) + "/"), job_dir
+
+
+def test_a_0775_subtree_under_a_home_only_its_owner_can_search_is_accepted(
+    scheduler, tmp_path
+):
+    """tensor's layout: ``~`` is 0700 and umask 0002 left ``~/.clustrix``
+    0775. No one else can reach it, so its group write is no risk. Each
+    level clustrix makes is 0700, and the existing 0775 one is not touched."""
+    home = tmp_path / "served" / "home"
+    home.mkdir()
+    home.chmod(0o700)
+    dot = home / ".clustrix"
+    dot.mkdir()
+    dot.chmod(0o775)
+    work = dot / "made" / "usecases"
+
+    job_dir, _ = scheduler._prepare_job_dir(str(work))
+
+    assert os.path.isdir(job_dir)
+    assert _mode(dot) == 0o775, "an existing directory was changed"
+    assert _mode(dot / "made") == 0o700, "a level clustrix made is not 0700"
+    assert _mode(work) == 0o700
+
+
+def _group_with_another_member():
+    """A group of this account's that lists some other account as a member."""
+    import grp
+    import pwd
+
+    me = pwd.getpwuid(os.getuid()).pw_name
+    for gid in os.getgroups():
+        try:
+            members = grp.getgrgid(gid).gr_mem
+        except KeyError:
+            continue
+        if any(member != me for member in members):
+            return gid
+    pytest.skip("this account is in no group that lists another member")
+
+
+def test_a_0775_work_directory_whose_group_has_another_member_is_refused(
+    scheduler, tmp_path
+):
+    """The reason comes first, and names the directory, the mode and the group."""
+    gid = _group_with_another_member()
+    home = tmp_path / "served" / "home"
+    home.mkdir()
+    home.chmod(0o755)
+    work = home / "work"
+    work.mkdir()
+    os.chown(work, -1, gid)
+    work.chmod(0o775)
+
+    with pytest.raises(WorkRootRefused) as refused:
+        scheduler._prepare_job_dir(str(work))
+
+    message = str(refused.value)
+    print(message)
+    assert message.startswith(
+        f"clustrix: the work directory {work.resolve()} can be written to by "
+        f"other users (mode drwxrwxr-x: group {gid})."
+    )
+    assert "_cx_" not in message, "the remote script is quoted in the reason"
+    assert _mode(work) == 0o775 and not _job_dirs(work)
+
+
+def test_a_failing_remote_command_leads_with_what_it_printed(scheduler):
+    with pytest.raises(RuntimeError) as failed:
+        scheduler.connection_manager.execute_remote_command(
+            "echo first >&2; echo 'the real reason' >&2; exit 3", check=True
+        )
+    message = str(failed.value)
+    print(message)
+    assert message.startswith(
+        "Remote command failed (exit 3): first\nthe real reason\nThe command: "
+    )
+
+
+@pytest.mark.parametrize("which", ["tools", "envs"])
+def test_a_build_directory_a_shared_group_can_write_is_moved_aside(
+    scheduler, tmp_path, which, caplog
+):
+    """What is in ``tools/`` and ``envs/`` is run as it stands, so one a
+    group can write is neither refused nor chmodded and reused: it is
+    renamed away, with a WARNING, and a new one made 0700."""
+    gid = _group_with_another_member()
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+    shared = work / which
+    shared.mkdir()
+    (shared / "planted").write_text("not yours")
+    os.chown(shared, -1, gid)
+    shared.chmod(0o775)
+
+    with caplog.at_level("WARNING", logger="clustrix.executor_connections"):
+        made, replaced = scheduler.connection_manager.private_build_directory(
+            str(shared)
+        )
+
+    print(caplog.text)
+    assert made == str(shared.resolve()) and replaced
+    assert _mode(shared) == 0o700 and list(shared.iterdir()) == []
+    aside = [p for p in work.iterdir() if p.name.startswith(f"{which}.untrusted-")]
+    assert len(aside) == 1, list(work.iterdir())
+    assert (aside[0] / "planted").read_text() == "not yours"
+    assert _mode(aside[0]) == 0o775, "the one moved aside was chmodded"
+    assert f"was moved to {aside[0]}" in caplog.text
+    assert f"(mode drwxrwxr-x: group {gid})" in caplog.text
+    assert "It may be deleted." in caplog.text
+
+
+def test_a_build_directory_reached_through_a_link_is_moved_aside(scheduler, tmp_path):
+    """The build uses the path it was given, not where a link leads."""
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    (work / "tools").symlink_to(elsewhere)
+
+    made, replaced = scheduler.connection_manager.private_build_directory(
+        str(work / "tools")
+    )
+
+    assert made == str((work / "tools").resolve()) and replaced
+    assert not (work / "tools").is_symlink() and _mode(work / "tools") == 0o700
+    aside = [p for p in work.iterdir() if p.name.startswith("tools.untrusted-")]
+    assert len(aside) == 1 and aside[0].is_symlink()
+
+
+def test_a_build_directory_under_a_shared_ancestor_is_refused_not_moved(
+    scheduler, tmp_path
+):
+    """Renaming the directory away cannot fix what is above it."""
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+    (work / "envs").mkdir(mode=0o700)
+    work.chmod(0o777)
+    try:
+        with pytest.raises(WorkRootRefused) as refused:
+            scheduler.connection_manager.private_build_directory(str(work / "envs"))
+    finally:
+        work.chmod(0o700)
+
+    print(refused.value)
+    assert not refused.value.only_the_directory
+    assert sorted(p.name for p in work.iterdir() if "untrusted" in p.name) == []
+
+
+def test_a_private_build_directory_is_used_and_reported_not_replaced(
+    scheduler, tmp_path
+):
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+    (work / "tools").mkdir(mode=0o700)
+    (work / "tools" / "kept").write_text("yours")
+
+    made, replaced = scheduler.connection_manager.private_build_directory(
+        str(work / "tools")
+    )
+
+    assert made == str((work / "tools").resolve()) and not replaced
+    assert (work / "tools" / "kept").read_text() == "yours"
+    assert [p for p in work.iterdir() if "untrusted" in p.name] == []
+
+
+def test_moving_aside_a_directory_that_does_not_exist_does_nothing(
+    scheduler, tmp_path, caplog
+):
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+
+    with caplog.at_level("WARNING", logger="clustrix.executor_connections"):
+        scheduler.connection_manager.move_aside(str(work / "envs"), "a reason")
+
+    assert sorted(p.name for p in work.iterdir() if "envs" in p.name) == []
+    assert "was moved" not in caplog.text

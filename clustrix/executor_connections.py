@@ -7,14 +7,17 @@ connection and ``huggingface`` talks to an HTTP API.)
 
 import os
 import logging
+import secrets
 import shlex
 import threading
-from typing import Callable, Optional
+import time
+from typing import Callable, Optional, Tuple
 
 import paramiko
 
 from clustrix.credential_release import CredentialTarget, release_credential
 from clustrix.ssh_security import configure_host_key_policy
+from clustrix.work_root import WorkRootRefused, facts_script, judge, parse_facts
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,10 @@ KEEPALIVE_INTERVAL = 30
 #: How much of a command an error message quotes. A probe naming thousands
 #: of paths is megabytes long, and quoting it whole buried the reason.
 _QUOTED_COMMAND_CHARS = 400
+
+
+#: How many of stderr's last lines a failed command's error quotes.
+_STDERR_LINES = 20
 
 
 def _shortened(command: str) -> str:
@@ -68,107 +75,6 @@ def remote_home_directory(run: Callable[[str], str], path: str) -> str:
             "resolved. Use an absolute path."
         )
     return home.rstrip("/")
-
-
-#: Printed by the work-root check for a path carrying an ACL it could not
-#: read; :meth:`ConnectionManager.verified_work_root` logs each one.
-ACL_UNREAD_MARKER = "clustrix-acl-unread "
-
-
-def _acl_check_lines(target: str, others_may_write: str) -> list:
-    """Shell judging the ACL of the directory ``$_cx_p`` (``ls`` showed ``+``).
-
-    Refused when the ACL grants write (or, NFSv4, append or delete-child) to
-    anyone but this account or root -- unless ``others_may_write`` (the
-    sticky bit on an ancestor) already allows it. ``getfacl`` (POSIX ACLs)
-    first, then ``nfs4_getfacl``; with neither the path is printed after
-    :data:`ACL_UNREAD_MARKER` and the check goes on.
-    """
-    refuse = (
-        f'echo "clustrix: $_cx_p{target} has an ACL that lets another '
-        "account write to it ($_cx_acl), so it could be replaced. Set "
-        'remote_work_dir to a directory of your own." >&2; exit 1'
-    )
-    return [
-        '  case "$_cx_perm" in *+)',
-        f'    if [ "{others_may_write}" != yes ]; then',
-        "      if command -v getfacl >/dev/null 2>&1; then",
-        '        _cx_acl=$(getfacl -pn "$_cx_p" 2>/dev/null | awk -F: -v me="$_cx_me" '
-        "'/^#/ || /^default:/ || NF < 3 {next} "
-        '$1 == "mask" || $1 == "other" {next} '
-        '$1 == "user" && ($2 == "" || $2 == me || $2 == "0") {next} '
-        # What an entry grants after the mask: getfacl appends
-        # "#effective:r-x" where the mask removes something.
-        '{r = $3; e = index($0, "#effective:"); if (e) r = substr($0, e + 11)} '
-        'r ~ /w/ {printf "%s ", $0}\')',
-        f'        [ -n "$_cx_acl" ] && {{ {refuse}; }}',
-        "      elif command -v nfs4_getfacl >/dev/null 2>&1; then",
-        "        _cx_name=$(id -un)",
-        '        _cx_acl=$(nfs4_getfacl "$_cx_p" 2>/dev/null | awk -F: '
-        '-v me="$_cx_name" -v uid="$_cx_me" '
-        '\'$1 != "A" || $2 ~ /i/ {next} '
-        '{p = $3; sub(/@.*/, "", p)} '
-        '$3 == "OWNER@" || p == me || p == uid || p == "root" || p == "0" {next} '
-        '$4 ~ /[waD]/ {printf "%s ", $0}\')',
-        f'        [ -n "$_cx_acl" ] && {{ {refuse}; }}',
-        "      else",
-        f"        printf '%s%s\\n' '{ACL_UNREAD_MARKER}' \"$_cx_p\"",
-        "      fi",
-        "    fi ;;",
-        "  esac",
-    ]
-
-
-def work_root_check_script(work_dir: str) -> str:
-    """Shell that proves ``work_dir`` private and prints its physical path.
-
-    See :meth:`ConnectionManager.verified_work_root`, the one caller.
-    """
-    lines = [
-        f"_cx_dir={shlex.quote(work_dir)}",
-        'mkdir -p -m 700 "$_cx_dir" || exit 1',
-        '_cx_dir=$(cd -P "$_cx_dir" && pwd -P) || exit 1',
-        "_cx_me=$(id -u)",
-        '_cx_p="$_cx_dir"',
-        "while :; do",
-        # Fields by the shell, not awk: a minimal host may have no awk.
-        '  set -f; set -- $(ls -ldn "$_cx_p"); set +f',
-        "  _cx_perm=$1; _cx_owner=$3; _cx_mode=$1",
-        '  if [ "$_cx_p" = "$_cx_dir" ]; then',
-        '    if [ "$_cx_owner" != "$_cx_me" ]; then',
-        '      echo "clustrix: the work directory $_cx_p is not this '
-        "account's, so nothing in it can be trusted. Set "
-        'remote_work_dir to a directory of your own." >&2; exit 1',
-        "    fi",
-        '    case "$_cx_mode" in ?????w????*|????????w?*)',
-        '      echo "clustrix: the work directory $_cx_p can be '
-        "written to by other users ($_cx_mode). Set remote_work_dir "
-        'to a directory of your own." >&2; exit 1 ;;',
-        "    esac",
-        "    _cx_sticky=no",
-        "  else",
-        '    if [ "$_cx_owner" != "$_cx_me" ] && [ "$_cx_owner" != 0 ]; then',
-        '      echo "clustrix: $_cx_p, above the work directory '
-        "$_cx_dir, belongs to another account, which could replace "
-        'it. Set remote_work_dir to a directory of your own." >&2; exit 1',
-        "    fi",
-        "    _cx_sticky=no",
-        '    case "$_cx_mode" in ?????????[tT]*) _cx_sticky=yes ;;',
-        "      ?????w????*|????????w?*)",
-        '      echo "clustrix: $_cx_p, above the work directory '
-        "$_cx_dir, can be written to by other users ($_cx_mode) "
-        "without the sticky bit, so it could be replaced. Set "
-        'remote_work_dir to a directory of your own." >&2; exit 1 ;;',
-        "    esac",
-        "  fi",
-        *_acl_check_lines("", "$_cx_sticky"),
-        '  [ "$_cx_p" = / ] && break',
-        '  _cx_p=${_cx_p%/*}; [ -n "$_cx_p" ] || _cx_p=/',
-        "done",
-        'chmod 700 "$_cx_dir" || exit 1',
-        "printf '%s\\n' \"$_cx_dir\"",
-    ]
-    return "\n".join(lines)
 
 
 #: The most one read of a result asks for.
@@ -427,13 +333,17 @@ class ConnectionManager:
         if check:
             status = stdout.channel.recv_exit_status()
             if status != 0:
+                # What went wrong first: the command can be kilobytes of
+                # shell, and quoted ahead of stderr it buried the reason.
+                reason = "\n".join(err.strip().splitlines()[-_STDERR_LINES:])
                 raise RuntimeError(
                     f"Remote command failed (exit {status}): "
-                    f"{_shortened(command)}\n{err.strip()}"
+                    f"{reason or '(nothing on stderr)'}\n"
+                    f"The command: {_shortened(command)}"
                 )
         return out, err
 
-    def verified_work_root(self, work_dir: str) -> str:
+    def verified_work_root(self, work_dir: str, build_directory: bool = False) -> str:
         """The physical path of ``work_dir``, once it is proven private (S4).
 
         Every ``job_*`` directory, its payload and signing key, and the
@@ -442,45 +352,96 @@ class ConnectionManager:
         returns. 0.1's default was ``/tmp/clustrix``, which whoever
         submitted first on a login node owned for everybody.
 
-        One shell program (:func:`work_root_check_script`) resolves it
-        through every link (``cd -P``/``pwd -P``) and prints the result, so
-        a link retargeted after the check changes nothing that follows. The
-        resolved directory must be this account's and writable by no one
-        else; it is made 0700 only then, so a directory another account
-        owns is never chmodded. Each ancestor up to ``/`` must be owned by
-        this account or root, and may be writable by group or others only
-        with the sticky bit (``/tmp``): otherwise whoever can write it can
-        rename the work root away and put their own in its place.
+        One shell program (:func:`clustrix.work_root.facts_script`) makes
+        the directory (every level it creates 0700), resolves it through
+        every link (``cd -P``/``pwd -P``) and prints raw facts about it and
+        each ancestor up to ``/``, in one round trip;
+        :func:`clustrix.work_root.judge` decides here, by the rules its
+        docstring states: whoever can write an ancestor could rename the
+        work root away and put their own in its place. Every later step
+        uses the physical path printed, so a link retargeted after the
+        check changes nothing that follows. Only once it is accepted is the
+        work directory made 0700 (a second command), so a directory another
+        account owns is never chmodded; no ancestor is ever changed.
 
-        A directory whose ``ls`` mode carries ``+`` has an ACL, which the
-        mode bits do not show. It is read with ``getfacl`` or
-        ``nfs4_getfacl`` and refused if it lets another account write
-        (NFSv4: write, append or delete-child). Where neither tool exists
-        the ACL is not read: a WARNING names the path and the check goes
-        on. University home filesystems commonly carry ACLs, and refusing
-        every such directory unread would stop the verified SLURM backend
-        on them; the cost is that an unreadable ACL is trusted.
+        A refusal raises :class:`clustrix.work_root.WorkRootRefused`, the
+        reason first. Where ``ls`` shows an ACL (``+``) that neither
+        ``getfacl`` nor ``nfs4_getfacl`` can read, a WARNING names the path
+        and the check goes on. University home filesystems commonly carry
+        ACLs, and refusing every such directory unread would stop the
+        verified SLURM backend on them; the cost is that an unreadable ACL
+        is trusted.
+
+        ``build_directory=True`` is for ``tools/`` and ``envs/``, whose
+        contents are executed: ``judge`` is stricter there (its docstring),
+        and the directory must not resolve elsewhere, since the build uses
+        the path it was given.
         """
-        out, _ = self.execute_remote_command(
-            work_root_check_script(self.resolve_remote_path(work_dir)), check=True
-        )
-        lines = [line for line in out.splitlines() if line.strip()]
-        for line in lines:
-            if line.startswith(ACL_UNREAD_MARKER):
-                logger.warning(
-                    "%s on %s has an ACL that could not be read (no getfacl "
-                    "or nfs4_getfacl there), so whether another account can "
-                    "write to it was not checked.",
-                    line[len(ACL_UNREAD_MARKER) :],
-                    self.config.cluster_host,
-                )
-        resolved = lines[-1] if lines else ""
-        if not resolved.startswith("/") or resolved.startswith(ACL_UNREAD_MARKER):
-            raise RuntimeError(
-                f"The work directory {work_dir} could not be resolved on the "
-                f"cluster (the check printed {out!r})."
+        nonce = secrets.token_hex(8)
+        wanted = self.resolve_remote_path(work_dir)
+        out, _ = self.execute_remote_command(facts_script(wanted, nonce), check=True)
+        facts = parse_facts(out, nonce)
+        if build_directory and facts.root != wanted:
+            raise WorkRootRefused(
+                f"clustrix: {wanted} resolves to {facts.root}, and the "
+                "environment build uses the path it was given, so it is not "
+                "used through a link. Remove the link.",
+                only_the_directory=True,
             )
-        return resolved
+        for path in judge(facts, build_directory):
+            logger.warning(
+                "%s on %s has an ACL that could not be read (no getfacl "
+                "or nfs4_getfacl there), so whether another account can "
+                "write to it was not checked.",
+                path,
+                self.config.cluster_host,
+            )
+        self.execute_remote_command(f"chmod 700 {shlex.quote(facts.root)}", check=True)
+        return facts.root
+
+    def private_build_directory(self, directory: str) -> Tuple[str, bool]:
+        """``directory`` (``tools/``, ``envs/``, an environment), proven
+        this account's alone, or a new one made in its place; and whether
+        it was replaced.
+
+        What is in these is executed as it stands, so one that anyone but
+        its owner could write to -- or that is a link, or that another
+        account owns -- is neither refused nor made 0700 and reused: it is
+        moved aside (:meth:`move_aside`) and a new one is made 0700 and
+        checked again. Its parent is the work root, already proven
+        private, so no one else can make or swap what is renamed. A
+        problem above it still refuses, as does a new directory that fails
+        the check.
+        """
+        try:
+            return self.verified_work_root(directory, build_directory=True), False
+        except WorkRootRefused as refused:
+            if not refused.only_the_directory:
+                raise
+            self.move_aside(directory, str(refused))
+        return self.verified_work_root(directory, build_directory=True), True
+
+    def move_aside(self, directory: str, reason: str) -> None:
+        """Rename ``directory``, if it exists, to
+        ``<name>.untrusted-<UTC time>-<random>``, with a WARNING giving
+        ``reason`` and saying it may be deleted."""
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        aside = f"{directory}.untrusted-{stamp}-{secrets.token_hex(4)}"
+        source, target = shlex.quote(directory), shlex.quote(aside)
+        out, _ = self.execute_remote_command(
+            f"if [ -e {source} ] || [ -L {source} ]; then "
+            f"mv -- {source} {target} && echo moved; fi",
+            check=True,
+        )
+        if out.strip() == "moved":
+            logger.warning(
+                "%s on %s was moved to %s and is not used: %s It may be "
+                "deleted. A new one is being built in its place.",
+                directory,
+                self.config.cluster_host,
+                aside,
+                reason,
+            )
 
     def resolve_remote_path(self, path: str) -> str:
         """Expand a leading ``~/`` against the remote account's home directory.
