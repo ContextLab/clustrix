@@ -84,6 +84,66 @@ Scheduler output lands in the same directory:
    whole point. If you want to inspect a successful run, set
    ``cleanup_on_success=False`` before submitting.
 
+.. _troubleshooting-disk:
+
+Disk use, and cleaning up
+-------------------------
+
+Everything clustrix writes on an ``ssh`` or ``slurm`` host is under
+``remote_work_dir``. Nothing is deleted automatically except a successful
+job's own directory (``cleanup_on_success``):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 45 30
+
+   * - Path
+     - What it holds
+     - Safe to delete
+   * - ``job_<epoch>_<random>/``
+     - one job. Kept when it failed, was refused or was cancelled, and when
+       ``cleanup_on_success=False``
+     - any whose job is not running
+   * - ``envs/<key>/``
+     - one built environment per distinct set of packages, reused by every
+       job asking for the same set. A full mirror with torch is several GB
+     - any, when no job is running; the next job rebuilds it
+   * - ``tools/``
+     - the pinned uv, the Python it downloads, and uv's download cache
+       (``tools/uv-cache``), usually the largest item
+     - when no build is running; the next build downloads again
+   * - ``data/``
+     - input files staged by ``auto_stage``, read-only on purpose (below)
+     - when no job is running, with the command below
+
+See what is taking the space:
+
+.. code-block:: bash
+
+   du -sh ~/.clustrix/jobs/*        # your remote_work_dir
+
+Remove everything of one work directory (no job of yours may be running
+from it):
+
+.. code-block:: bash
+
+   chmod -R u+w ~/.clustrix/jobs/data   # staged inputs are read-only
+   rm -rf ~/.clustrix/jobs
+
+A plain ``rm -rf`` stops at ``data/`` with ``Permission denied``. That is
+deliberate: a staged copy is reused by later calls without being hashed again,
+so its files *and directories* are made read-only to make sure a job cannot
+change, delete or replace (``os.replace``, an atomic save) what the next call
+will read. Making the directories writable would let exactly that happen, so
+the store is removed with the ``chmod`` above.
+
+``tools/`` and ``envs/`` belong to one ``remote_work_dir``. Several projects
+that use the same ``remote_work_dir`` share one ``tools/`` and reuse each
+other's environments; every job still gets its own directory. They are not
+moved to one place per host because uv links an environment's files from its
+cache, which works only on one filesystem (a cache in a small home directory
+and environments on scratch would copy every file and fill the home quota).
+
 Reading a failure
 -----------------
 
@@ -150,6 +210,35 @@ PyPI and the CPython downloads. The script is ``clustrix_env_setup.sh`` in
 the job directory, and the environments are under
 ``<remote_work_dir>/envs/<key>/``; see :ref:`two-venv`. A pin that could not
 be installed is listed in ``<key>/.clustrix_skipped``.
+
+**"Building the job's Python ... environment: N packages, ... took longer than venv_setup_timeout"**
+
+The first build of an environment downloads a Python and every package; the
+message says how many packages and whether they are the whole local
+environment (``replicate_local_environment=True``, the default) or only what
+the job imports. Submit again: nothing of the stopped build is used, but every
+package that finished downloading is kept in ``tools/uv-cache`` (a package
+that was still downloading starts over). Or raise ``venv_setup_timeout``
+(default 1800 s), or install less
+(``replicate_local_environment=False``, ``excluded_packages``). With
+``INFO`` logging each step of the build is reported as it starts.
+
+The usual reason for a long build is ``torch``: on Linux, PyPI's wheel pulls
+in several GB of CUDA libraries. On an ``ssh`` host with no NVIDIA GPU
+clustrix installs the CPU-only wheel by itself. On a SLURM cluster whose
+compute nodes have no GPU, ask for it:
+
+.. code-block:: python
+
+   configure(
+       excluded_packages=["torch"],
+       cluster_packages=[{
+           "package": "torch==2.15.0",   # your local version
+           "pip_args": "--extra-index-url https://download.pytorch.org/whl/cpu",
+       }],
+   )
+
+Exclude ``torchvision`` and ``torchaudio`` the same way, if you have them.
 
 **Exit 127, no other output**
 

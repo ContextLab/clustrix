@@ -538,12 +538,43 @@ anything defined in your ``__main__``, so a returned instance failed
 A failed environment build is an error
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+Each step of a build (uv, the Python, the two environments, the package
+install, done) is logged at ``INFO`` as it starts, with the time taken so far,
+and a step that runs on for a minute is reported as still running; the first
+line says how many packages will be installed and which setting chose them.
+
 If the environment build fails, the submission raises that error with the
-build's output. If it exceeds ``venv_setup_timeout`` (300 s) the submission
-raises ``TimeoutError``, after stopping the build on the cluster. If the
+build's output. If it exceeds ``venv_setup_timeout`` the submission
+raises ``TimeoutError``, after stopping the build on the cluster; the message
+names what was being built and what to try. If the
 connection ends while the build is running the submission raises
 ``ConnectionError``, which says nothing about the build. There is no fallback to another
 environment, and no setting that runs a job outside the two clustrix builds.
+
+A build that did not finish is never used: an environment counts as built
+only once its ``.clustrix_ready`` marker is written, at the very end, and the
+next attempt recreates an unmarked one. uv's cache under
+``<remote_work_dir>/tools/uv-cache`` keeps every package that finished
+downloading, and the recreated environment is linked from it; a package that
+was still downloading starts over (uv cannot resume one), and the partial copy
+it left in the cache is removed by the next build (``uv cache prune``, which
+waits for any other build using the cache). On a test cluster a full mirror
+built cold in 317 s; cut off at 120 s, the retry took 439 s, most of it the
+large CUDA wheels that had not finished. The build is not resumed in place,
+because a package that was being unpacked when the build was stopped may be
+incomplete. Installing
+the detected packages first and the rest of the mirror later, while jobs
+run, is not done either: a job would see the environment change under it,
+and the environment's key would no longer name its contents.
+
+On an ``ssh`` host that lists no NVIDIA GPU (``nvidia-smi -L``), a mirrored
+``torch``, ``torchvision`` or ``torchaudio`` is installed from PyTorch's
+CPU-only index (``https://download.pytorch.org/whl/cpu``) at the same version,
+and the log says so: PyPI's Linux build carries several GB of CUDA libraries
+that such a host cannot use. On ``slurm`` this is not done, because the
+environment is built on the login node, which often has no GPU when the
+compute nodes do; :ref:`troubleshooting-disk` gives the recipe for a cluster
+without GPUs.
 
 What is installed
 ~~~~~~~~~~~~~~~~~

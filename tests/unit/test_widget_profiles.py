@@ -558,7 +558,7 @@ class TestApplyTouchesOnlyWhatItOwns:
     UNMANAGED = {
         "cluster_packages": ["networkx"],
         "excluded_packages": ["appnope"],
-        "venv_setup_timeout": 1800,
+        "venv_setup_timeout": 2400,  # not the default (1800), or this proves nothing
         "job_poll_interval": 5,
     }
 

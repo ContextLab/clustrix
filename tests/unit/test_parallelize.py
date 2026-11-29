@@ -631,6 +631,105 @@ def test_a_loop_that_first_imports_torch_is_divided_and_a_seed_still_caught(
     assert "random number generator" in seeds["reasons"][0]
 
 
+def _pandas_free_loop(n):
+    """A loop that uses neither NumPy nor torch."""
+    import statistics
+
+    out = {}
+    for s in range(n):
+        out[s] = statistics.mean([s, s + 1, s + 2])
+    return out
+
+
+def test_a_divided_loop_that_uses_no_torch_does_not_require_torch():
+    """A pandas-only loop sent to SLURM as a divided loop asked the cluster
+    for torch and its nine dependencies, even with
+    ``replicate_local_environment=False``: the run-time RNG check generated
+    into every chunk held ``import torch`` (and ``import numpy``), and
+    dependency detection reads import statements from the code that travels
+    (``utils._body_imports``). The build then outlasted venv_setup_timeout.
+    The check's imports are optional and must not become the job's
+    requirements; only the loop's own imports may."""
+    from clustrix import utils
+
+    split = parallelize.bind(parallelize.plan(_pandas_free_loop), _pandas_free_loop)
+    imports = utils._body_imports(split.body)
+    print("the chunk's code imports:", sorted(imports))
+    assert "torch" not in imports
+    assert "numpy" not in imports
+    required = utils.serialize_function(split.body, ({}, [0, 1]), {})
+    print("required on the cluster:", sorted(required["required_packages"]))
+    assert "torch" not in required["required_packages"]
+    assert "numpy" not in required["required_packages"]
+
+
+def test_a_loop_that_imports_torch_itself_still_requires_it():
+    from clustrix import utils
+
+    def uses_torch(n):
+        out = []
+        for i in range(n):
+            import torch
+
+            out.append(int(torch.tensor(i)))
+        return out
+
+    split = parallelize.bind(parallelize.plan(uses_torch), uses_torch)
+    assert "torch" in utils._body_imports(split.body)
+
+
+_NO_TORCH_MODULE = """
+def pure(n):
+    out = []
+    for i in range(n):
+        out.append(i * 2)
+    return out
+"""
+
+_NO_TORCH_RUNNER = """
+import json, sys
+import cloudpickle
+from clustrix import parallelize
+from no_torch import pure
+
+def in_process(body, env, chunks):
+    shipped = cloudpickle.dumps(env)
+    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
+
+plan = parallelize.plan(pure)
+result = parallelize.run(plan, pure, (6,), {}, in_process, 3)
+print(json.dumps({"split": plan.parallelizable, "result": result,
+                  "torch_loaded": "torch" in sys.modules}))
+"""
+
+
+def test_a_divided_loop_that_uses_no_torch_never_imports_it(tmp_path):
+    """Every local worker of a pure-Python divided loop imported torch for
+    the RNG check (227 MB resident each, 2.7 GB for 12 workers). torch is
+    read only when it is already loaded or the loop imports it."""
+    pytest.importorskip("torch")
+    import json
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "no_torch.py").write_text(_NO_TORCH_MODULE)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    finished = subprocess.run(
+        [sys.executable, "-c", _NO_TORCH_RUNNER],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), root])},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert finished.returncode == 0, finished.stderr
+    report = json.loads(finished.stdout.strip().splitlines()[-1])
+    print(report)
+    assert report["split"] and report["result"] == [0, 2, 4, 6, 8, 10]
+    assert report["torch_loaded"] is False
+
+
 def test_the_code_before_the_loop_runs_once_even_when_the_split_is_abandoned():
     calls = []
 
@@ -2070,3 +2169,46 @@ def test_the_error_a_postponed_write_would_have_raised_first_is_the_one_raised()
 
     with pytest.raises(ValueError):
         parallelize.run(plan, removes_then_fails_later, (12,), {}, in_process, 3)
+
+
+def _squares(n):
+    out = []
+    for i in range(n):
+        out.append(i * i)
+    return out
+
+
+def test_an_iteration_error_from_a_divided_loop_carries_the_note():
+    def failing(body, env, chunks):
+        raise KeyError("b")
+
+    plan = parallelize.plan(_squares)
+    with pytest.raises(KeyError) as raised:
+        parallelize.run(plan, _squares, (6,), {}, failing, 3)
+    print(getattr(raised.value, "__notes__", None))
+    assert "Raised in an iteration" in " ".join(raised.value.__notes__)
+
+
+def test_an_environment_build_failure_is_raised_as_is_and_not_retried_in_order():
+    """A build that outlasted venv_setup_timeout came back with "Raised in an
+    iteration of the loop ... pass parallel=False" attached, which read as
+    its cause; and away from here the loop would then have been run again in
+    order, through a second build. The backend's infrastructure errors are
+    marked ``NotFromAnIteration`` and pass straight through."""
+    from clustrix.utils import EnvironmentBuildTimeout
+
+    ran_in_order = []
+
+    def invoke(function, *arguments):
+        ran_in_order.append(function)
+        return function(*arguments)
+
+    def build_times_out(body, env, chunks):
+        raise EnvironmentBuildTimeout("took longer than venv_setup_timeout")
+
+    plan = parallelize.plan(_squares)
+    with pytest.raises(TimeoutError) as raised:
+        parallelize.run(plan, _squares, (6,), {}, build_times_out, 3, invoke=invoke)
+    print(getattr(raised.value, "__notes__", None), ran_in_order)
+    assert not getattr(raised.value, "__notes__", None)
+    assert not [f for f in ran_in_order if "rest" in getattr(f, "__name__", "")]

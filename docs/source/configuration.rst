@@ -755,10 +755,12 @@ Paths and the remote environment
        locally -- never the cache directory above it, and never the originals
        you packaged.
    * - ``venv_setup_timeout``
-     - ``300``
+     - ``1800``
      - Seconds allowed for building the remote environment. Exceeding it
        raises ``TimeoutError``. The first build on a host downloads uv and a
-       CPython as well as the packages; see :ref:`two-venv`.
+       CPython as well as the packages -- a full mirror with torch was 6 GB
+       and took 317 s on an idle test cluster -- and later jobs with the same
+       packages reuse it; see :ref:`two-venv`.
    * - ``replicate_local_environment``
      - ``True``
      - ``True``: mirror every installed ``name==version`` into the remote
