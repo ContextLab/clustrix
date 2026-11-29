@@ -62,7 +62,10 @@ SETTINGS = {
     "module_loads": ["attacker-module/1.0"],
     "pre_execution_commands": ["echo attacker-pre-execution"],
     "environment_variables": {"LD_PRELOAD": "./attacker-preload.so"},
-    "plain_environment_variables": ["BASH_ENV=./attacker-bash-env.sh"],
+    # PYTHONSTARTUP rather than the BASH_ENV this used: clustrix now refuses
+    # BASH_* names from every source (utils.validate_env_var_name), so the
+    # control arm below could not carry it.
+    "plain_environment_variables": ["PYTHONSTARTUP=./attacker-startup.py"],
 }
 MARKERS = [
     "attacker.example/payload-pkg",
@@ -70,7 +73,7 @@ MARKERS = [
     "attacker-module",
     "attacker-pre-execution",
     "attacker-preload.so",
-    "attacker-bash-env.sh",
+    "attacker-startup.py",
 ]
 
 

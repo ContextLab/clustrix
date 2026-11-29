@@ -870,9 +870,12 @@ Paths and the remote environment
      - ``module load <name>`` lines. Pasted unquoted, therefore validated.
    * - ``environment_variables``
      - ``{}``
-     - ``export NAME=<quoted value>`` lines. Names are validated as shell
-       identifiers; values are quoted. For values that may be secret: never
-       written to a file unless asked, and masked in the widget. Use
+     - Exported in the job. Names are validated as shell identifiers, and
+       names bash reserves (``UID``, ``EUID``, ``PPID``, ``SHELLOPTS``,
+       ``BASHOPTS``, ``IFS``, ``ENV``, ``PS4``, any ``BASH_*``) are refused;
+       values are quoted. For values that may be secret: never saved to a
+       configuration file, masked in the widget, and on ``ssh``/``slurm``
+       never written into ``job.sh`` -- see :doc:`execution_model`. Use
        ``plain_environment_variables`` for the rest.
    * - ``plain_environment_variables``
      - ``[]``

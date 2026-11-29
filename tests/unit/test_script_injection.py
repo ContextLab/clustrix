@@ -139,9 +139,12 @@ class TestQuotedSites:
         script = create_job_script(
             "ssh", dict(BASE_JOB_CONFIG), job_dir, config, venv_info=ENVIRONMENT
         )
-        # Only the directory-handling prologue is executed (the `cd` and the
-        # key capture); the body needs environments that do not exist here.
-        prologue = "\n".join(script.splitlines()[:4])
+        # Only the directory-handling prologue is executed (the `cd`, the
+        # environment file's trap and the key capture); the body needs
+        # environments that do not exist here.
+        lines = script.splitlines()
+        end = next(i for i, line in enumerate(lines) if "_clustrix_key" in line)
+        prologue = "\n".join(lines[: end + 1])
         assert "_clustrix_key" in prologue
         _bash(prologue, tmp_path)
 

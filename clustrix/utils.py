@@ -198,6 +198,24 @@ _SHELL_SAFE_FRAGMENT = re.compile(r"[A-Za-z0-9._:/=+,@%-]+")
 #: name itself can only be validated.
 _ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+#: Names bash reserves: read-only (assigning one is an error the rest of the
+#: script runs past), or ones that change how the job script itself is run
+#: (``BASH_ENV``, ``IFS``, ``PS4``, the ``BASH_*`` family by prefix).
+_RESERVED_SHELL_NAMES = frozenset(
+    {
+        "UID",
+        "EUID",
+        "PPID",
+        "GROUPS",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "BASHPID",
+        "IFS",
+        "ENV",
+        "PS4",
+    }
+)
+
 
 def validate_shell_fragment(config_key: str, value: Any) -> str:
     """Refuse a config value that cannot be safely pasted in unquoted.
@@ -247,6 +265,12 @@ def validate_env_var_name(name: str) -> str:
             f"clustrix config environment_variables has an invalid name "
             f"{name!r}. A shell variable name must start with a letter or "
             "underscore and contain only letters, digits and underscores."
+        )
+    if str(name) in _RESERVED_SHELL_NAMES or str(name).startswith("BASH_"):
+        raise ValueError(
+            f"clustrix config environment_variables names {name!r}, which bash "
+            "reserves: it is read-only, or it changes how the job script "
+            "itself runs. Choose another name."
         )
     return str(name)
 
@@ -2710,13 +2734,16 @@ def job_environment_variables(config) -> Dict[str, str]:
 def secret_environment_file(config) -> str:
     """The contents of the file that carries ``environment_variables`` to a job.
 
-    ``""`` when there are none. One ``export NAME='value'`` line each, the
-    name validated and the value quoted exactly as an inline export was.
+    ``""`` when there are none. One ``export NAME='value' || return 1``
+    line each, the name validated and the value quoted exactly as an inline
+    export was; ``return`` ends the sourcing at the first failure with a
+    non-zero status, which :func:`secret_environment_load_line` stops on.
     Written by the submitting side over SFTP with mode 0600, never into
     ``job.sh``: the job script is 0644 and the values may be secrets.
     """
     return "".join(
-        f"export {validate_env_var_name(name)}={shlex.quote(str(value))}\n"
+        f"export {validate_env_var_name(name)}={shlex.quote(str(value))}"
+        " || return 1\n"
         for name, value in (
             getattr(config, "environment_variables", None) or {}
         ).items()
@@ -2729,15 +2756,41 @@ def secret_environment_load_line(remote_job_dir: str) -> str:
     Sources the file, then deletes it before anything the user wrote runs,
     so the values are in the job's environment and nowhere on disk -- the
     same treatment as the result key (:func:`result_key_capture_line`).
-    A missing file stops the job rather than running it without the
-    variables it was given; failing to delete it stops the job too.
+    The file is deleted whether or not sourcing succeeded; then a failed
+    export stops the job, as does a missing file -- including on a rerun
+    of the same script (a SLURM requeue, which the job script also asks
+    SLURM not to do), since the values were deleted after the first start.
+    The script's EXIT trap deletes the file as well, for a shell that dies
+    mid-way (:func:`secret_environment_trap_line`).
     """
-    path = shlex.quote(f"{remote_job_dir}/{JOB_SECRET_ENVIRONMENT_NAME}")
+    path = shlex.quote(secret_environment_path(remote_job_dir))
     return (
         f"if [ ! -f {path} ]; then echo 'clustrix: the file carrying "
-        f"environment_variables is missing from the job directory, so the "
-        f"job was not run.' >&2; exit 1; fi; . {path}; rm -f {path} || exit 1"
+        f"environment_variables is not in the job directory (it is deleted "
+        f"once read, so a requeued or restarted job cannot be given them "
+        f"again: resubmit), so the job was not run.' >&2; exit 1; fi; "
+        f". {path}; _clustrix_env_rc=$?; rm -f {path} || exit 1; "
+        f'if [ "$_clustrix_env_rc" -ne 0 ]; then echo \'clustrix: setting '
+        f"environment_variables failed (see the error above), so the job was "
+        f"not run.' >&2; exit 1; fi"
     )
+
+
+def secret_environment_path(remote_job_dir: str) -> str:
+    """Where a job's ``environment_variables`` file is written."""
+    return f"{remote_job_dir}/{JOB_SECRET_ENVIRONMENT_NAME}"
+
+
+def secret_environment_trap_line(remote_job_dir: str) -> str:
+    """Name the environment file for the script's EXIT trap to delete.
+
+    The trap itself is the generator's (SLURM's writes the exit record
+    too); it runs ``rm -f "$_clustrix_secret_env"``. A variable rather than
+    the path inside the trap's single-quoted body, which a path containing a
+    quote would break out of.
+    """
+    path = shlex.quote(secret_environment_path(remote_job_dir))
+    return f"_clustrix_secret_env={path}"
 
 
 def environment_setup_lines(config, remote_job_dir: Optional[str] = None) -> list:
@@ -3321,9 +3374,16 @@ def _create_slurm_script(
     # presence is what says the job is over and result.pkl and its signature
     # are whole: result.pkl alone exists a moment before its signature, and
     # the words "error" or "traceback" in slurm-*.out are the user's output.
+    if getattr(config, "environment_variables", None):
+        # The values are deleted once read, so a rerun of this script could
+        # not be given them; it would fail at the start. Ask SLURM not to.
+        script_lines.append("#SBATCH --no-requeue")
+
     exit_record = shlex.quote(f"{remote_job_dir}/{JOB_EXIT_NAME}")
+    script_lines.append(secret_environment_trap_line(remote_job_dir))
     script_lines.append(
         f"_clustrix_exit_record={exit_record}; trap '_clustrix_end=$?; "
+        'rm -f "$_clustrix_secret_env"; '
         'echo "$_clustrix_end" > "$_clustrix_exit_record.tmp" && '
         'mv -f "$_clustrix_exit_record.tmp" "$_clustrix_exit_record"\' EXIT'
     )
@@ -3350,6 +3410,8 @@ def _create_ssh_script(
     script_lines = [
         "#!/bin/bash",
         f"cd {shlex.quote(remote_job_dir)}",
+        secret_environment_trap_line(remote_job_dir),
+        """trap 'rm -f "$_clustrix_secret_env"' EXIT""",
         "",
     ]
 

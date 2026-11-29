@@ -510,7 +510,10 @@ class TestPlainEnvironmentVariables:
             "export EMPTY=''",
             secret_environment_load_line("/jobs/j1"),
         ]
-        assert secret_environment_file(config) == ("export SHARED=hidden\nexport B=2\n")
+        # Each line ends the sourcing at its own failure.
+        assert secret_environment_file(config) == (
+            "export SHARED=hidden || return 1\nexport B=2 || return 1\n"
+        )
 
     @pytest.mark.parametrize("line", ["NOEQUALS", "1BAD=x", "A B=x", "=x", 7])
     def test_an_entry_that_is_not_name_equals_value_is_refused(self, line):
