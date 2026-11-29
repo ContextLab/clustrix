@@ -236,28 +236,66 @@ def test_a_failing_remote_command_leads_with_what_it_printed(scheduler):
 
 
 @pytest.mark.parametrize("which", ["tools", "envs"])
-def test_a_build_directory_a_shared_group_can_write_is_refused_before_the_build(
-    scheduler, tmp_path, which
+def test_a_build_directory_a_shared_group_can_write_is_moved_aside(
+    scheduler, tmp_path, which, caplog
 ):
-    """``tools/`` and ``envs/`` are judged by the work-root decision before
-    the environment build runs, so the refusal names the directory and
-    nothing is built."""
+    """What is in ``tools/`` and ``envs/`` is run as it stands, so one a
+    group can write is neither refused nor chmodded and reused: it is
+    renamed away, with a WARNING, and a new one made 0700."""
     gid = _group_with_another_member()
     work = tmp_path / "served" / "work"
-    job_dir, _ = scheduler._prepare_job_dir(str(work))
+    scheduler._prepare_job_dir(str(work))
     shared = work / which
     shared.mkdir()
+    (shared / "planted").write_text("not yours")
     os.chown(shared, -1, gid)
     shared.chmod(0o775)
 
-    with pytest.raises(WorkRootRefused) as refused:
-        scheduler._setup_job_environment(job_dir, {"requirements": {}})
+    with caplog.at_level("WARNING", logger="clustrix.executor_connections"):
+        made = scheduler.connection_manager.private_build_directory(str(shared))
 
-    message = str(refused.value)
-    print(message)
-    assert message.startswith(
-        f"clustrix: the work directory {shared.resolve()} can be written to by "
-        f"other users (mode drwxrwxr-x: group {gid})."
-    )
-    assert not os.path.exists(os.path.join(job_dir, "clustrix_env_setup.sh"))
-    assert _mode(shared) == 0o775
+    print(caplog.text)
+    assert made == str(shared.resolve())
+    assert _mode(shared) == 0o700 and list(shared.iterdir()) == []
+    aside = [p for p in work.iterdir() if p.name.startswith(f"{which}.untrusted-")]
+    assert len(aside) == 1, list(work.iterdir())
+    assert (aside[0] / "planted").read_text() == "not yours"
+    assert _mode(aside[0]) == 0o775, "the one moved aside was chmodded"
+    assert f"was moved to {aside[0]}" in caplog.text
+    assert f"(mode drwxrwxr-x: group {gid})" in caplog.text
+    assert "It may be deleted." in caplog.text
+
+
+def test_a_build_directory_reached_through_a_link_is_moved_aside(scheduler, tmp_path):
+    """The build uses the path it was given, not where a link leads."""
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    (work / "tools").symlink_to(elsewhere)
+
+    made = scheduler.connection_manager.private_build_directory(str(work / "tools"))
+
+    assert made == str((work / "tools").resolve())
+    assert not (work / "tools").is_symlink() and _mode(work / "tools") == 0o700
+    aside = [p for p in work.iterdir() if p.name.startswith("tools.untrusted-")]
+    assert len(aside) == 1 and aside[0].is_symlink()
+
+
+def test_a_build_directory_under_a_shared_ancestor_is_refused_not_moved(
+    scheduler, tmp_path
+):
+    """Renaming the directory away cannot fix what is above it."""
+    work = tmp_path / "served" / "work"
+    scheduler._prepare_job_dir(str(work))
+    (work / "envs").mkdir(mode=0o700)
+    work.chmod(0o777)
+    try:
+        with pytest.raises(WorkRootRefused) as refused:
+            scheduler.connection_manager.private_build_directory(str(work / "envs"))
+    finally:
+        work.chmod(0o700)
+
+    print(refused.value)
+    assert not refused.value.only_the_directory
+    assert sorted(p.name for p in work.iterdir() if "untrusted" in p.name) == []

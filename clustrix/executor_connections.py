@@ -10,6 +10,7 @@ import logging
 import secrets
 import shlex
 import threading
+import time
 from typing import Callable, Optional
 
 import paramiko
@@ -384,7 +385,8 @@ class ConnectionManager:
             raise WorkRootRefused(
                 f"clustrix: {wanted} resolves to {facts.root}, and the "
                 "environment build uses the path it was given, so it is not "
-                "used through a link. Remove the link."
+                "used through a link. Remove the link.",
+                only_the_directory=True,
             )
         for path in judge(facts, build_directory):
             logger.warning(
@@ -396,6 +398,39 @@ class ConnectionManager:
             )
         self.execute_remote_command(f"chmod 700 {shlex.quote(facts.root)}", check=True)
         return facts.root
+
+    def private_build_directory(self, directory: str) -> str:
+        """``directory`` (``tools/``, ``envs/``, an environment), proven
+        this account's alone, or a new one made in its place.
+
+        What is in these is executed as it stands, so one that anyone but
+        its owner could write to -- or that is a link, or that another
+        account owns -- is neither refused nor made 0700 and reused: it is
+        renamed to ``<name>.untrusted-<UTC time>``, with a WARNING, and a
+        new one is made 0700 and checked again. Its parent is the work
+        root, already proven private, so no one else can make or swap
+        what is renamed. A problem above it still refuses, as does a new
+        directory that fails the check.
+        """
+        try:
+            return self.verified_work_root(directory, build_directory=True)
+        except WorkRootRefused as refused:
+            if not refused.only_the_directory:
+                raise
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            aside = f"{directory}.untrusted-{stamp}-{secrets.token_hex(4)}"
+            self.execute_remote_command(
+                f"mv -- {shlex.quote(directory)} {shlex.quote(aside)}", check=True
+            )
+            logger.warning(
+                "%s on %s was moved to %s and is not used: %s It may be "
+                "deleted. A new one is being built in its place.",
+                directory,
+                self.config.cluster_host,
+                aside,
+                refused,
+            )
+        return self.verified_work_root(directory, build_directory=True)
 
     def resolve_remote_path(self, path: str) -> str:
         """Expand a leading ``~/`` against the remote account's home directory.

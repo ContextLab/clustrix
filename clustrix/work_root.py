@@ -83,14 +83,30 @@ _DARWIN_ENTRY = re.compile(
 #: What every refusal ends with.
 _REMEDY = "Set remote_work_dir to a directory of your own."
 
-_SINGLE_FACTS = ("root", "uid", "gid", "user", "groups", "groupnames", "getent")
-#: Printed by :func:`facts_script` but not required: when it is absent,
-#: :attr:`Account.sole_primary` is False.
-_OPTIONAL_FACTS = ("primary",)
+_SINGLE_FACTS = (
+    "root",
+    "uid",
+    "gid",
+    "user",
+    "groups",
+    "groupnames",
+    "getent",
+    "getentstatus",
+)
 
 
 class WorkRootRefused(RuntimeError):
-    """The work directory, or an ancestor of it, could be replaced by another account."""
+    """The work directory, or an ancestor of it, could be replaced by another account.
+
+    ``only_the_directory`` is True when every reason is the directory
+    itself (not an ancestor): renaming it away and making a new one removes
+    them. :meth:`ConnectionManager.private_build_directory` does that for
+    ``tools/`` and ``envs/``.
+    """
+
+    def __init__(self, message: str, only_the_directory: bool = False):
+        super().__init__(message)
+        self.only_the_directory = only_the_directory
 
 
 @dataclass(frozen=True)
@@ -104,13 +120,9 @@ class Account:
     #: names may contain spaces, so membership is tested on the whole string
     #: (see :func:`_named_member`).
     group_names: str
-    #: The primary group is the account's own: its name is the account's and
-    #: ``getent group`` lists no member.
+    #: The primary group is the account's own: ``getent group`` exited 0,
+    #: naming it as the account, and listed no member.
     private_group: bool
-    #: ``getent passwd`` listed this account, and no other, with this primary
-    #: gid. Asked only of a build directory (``judge(..., build_directory=
-    #: True)``); where ``getent`` does not enumerate accounts it is False.
-    sole_primary: bool = False
 
 
 @dataclass(frozen=True)
@@ -180,11 +192,8 @@ def facts_script(work_dir: str, nonce: str) -> str:
         f"printf '%s user %s\\n' {t} \"$(id -un)\"",
         f"printf '%s groups %s\\n' {t} \"$(id -G)\"",
         f"printf '%s groupnames %s\\n' {t} \"$(id -Gn)\"",
-        f"printf '%s getent %s\\n' {t} " '"$(getent group "$(id -g)" 2>/dev/null)"',
-        # Every account getent enumerates whose primary group is this one's.
-        f"printf '%s primary %s\\n' {t} "
-        '"$(getent passwd 2>/dev/null | awk -F: -v g="$(id -g)" '
-        '\'$4 == g {printf "%s ", $1}\')"',
+        '_cx_g=$(getent group "$(id -g)" 2>/dev/null); _cx_s=$?',
+        f"printf '%s getent %s\\n%s getentstatus %s\\n' {t} \"$_cx_g\" {t} " '"$_cx_s"',
         '_cx_p="$_cx_dir"',
         "while :; do",
         f"  printf '%s dir %s\\n' {t} \"$_cx_p\"",
@@ -342,7 +351,7 @@ def parse_facts(text: str, nonce: str) -> WorkRootFacts:
             if not re.fullmatch(r"\d+", status) or not who:
                 raise _unparseable(f"the group lookup {line!r}")
             (resolved if status == "0" else unresolved).add(who.lower())
-        elif key in _SINGLE_FACTS + _OPTIONAL_FACTS:
+        elif key in _SINGLE_FACTS:
             if key in single:
                 raise _unparseable(f"{key} twice")
             single[key] = value
@@ -372,8 +381,10 @@ def parse_facts(text: str, nonce: str) -> WorkRootFacts:
     if gid not in groups:
         groups = groups | {gid}
     entry = single["getent"].split(":")
+    # A failed lookup proves nothing; a member listed refuses.
     private = (
-        len(entry) == 4
+        single["getentstatus"] == "0"
+        and len(entry) == 4
         and entry[0] == name
         and entry[2] == str(gid)
         and entry[3].strip() == ""
@@ -385,7 +396,6 @@ def parse_facts(text: str, nonce: str) -> WorkRootFacts:
         groups=groups,
         group_names=_without_domains(single["groupnames"]),
         private_group=private,
-        sole_primary=single.get("primary", "").split() == [name],
     )
 
     directories = []
@@ -589,9 +599,21 @@ class _Writer:
 
 
 def _nfs4_writers(
-    directory: Directory, aces: List[_Ace], facts: WorkRootFacts
+    directory: Directory,
+    aces: List[_Ace],
+    facts: WorkRootFacts,
+    account: Account,
+    is_work_dir: bool,
 ) -> List[_Writer]:
-    account = facts.account
+    """Writers by the NFSv4 ACL.
+
+    A named group the account is not in is trusted only on an ancestor
+    that root or this account owns, and never for root: delegation, as
+    for the mode bits (:func:`_owning_group_trusted`). Only the owner or a
+    holder of ``C`` (write-acl), which the owner or root granted, can have
+    put that ACE there. On the work directory it is a writer.
+    """
+    delegated = not is_work_dir and account.uid != 0
     found = []
     me = {account.name, str(account.uid), "root", "0"}
     for ace in aces:
@@ -622,6 +644,8 @@ def _nfs4_writers(
                 )
             elif _named_member(name, account):
                 found.append(_Writer(f"ACE {text}, a group you are in", True))
+            elif not delegated:
+                found.append(_Writer(f"ACE {text}", True))
         elif bare not in me:
             found.append(_Writer(f"ACE {text}", False))
     return found
@@ -750,22 +774,24 @@ def judge(facts: WorkRootFacts, build_directory: bool = False) -> List[str]:
     Returns the paths whose ACL could not be read (they are trusted, and the
     caller warns).
 
-    ``build_directory`` is for ``tools/`` and ``envs/``, whose contents are
-    executed as they stand: there the private group must also be no other
-    account's primary group (:attr:`Account.sole_primary`), and an ACL on
-    the directory itself that could not be read refuses instead of warning.
+    ``build_directory`` is for ``tools/``, ``envs/`` and an environment in
+    it, whose contents are executed as they stand: on the directory itself
+    no group's write is trusted, not even the private group's, and an ACL
+    that could not be read refuses instead of warning. (Its ancestors are
+    judged as usual.) When only the directory itself is refused, the
+    exception says so (``only_the_directory``), and the caller may rename
+    it away and make a new one.
 
     The rules, for the work directory and each ancestor:
 
     * The work directory is this account's; each ancestor is this
       account's or root's.
     * No one untrusted can write it. Group write is trusted when the group
-      is the account's private group (its primary group, named as the
-      account, with no member listed by ``getent``), or, on a directory
-      whose owner is uid 0, when the group is not gid 0, the account is
-      not in it (root delegated it) and the account is not root. Other
-      write is trusted only on an
-      ancestor with the sticky bit.
+      is the account's private group (its primary group: ``getent group``
+      exited 0, named it as the account and listed no member), or, on a
+      directory whose owner is uid 0, when the group is not gid 0, the
+      account is not in it (root delegated it) and the account is not
+      root. Other write is trusted only on an ancestor with the sticky bit.
     * A POSIX ACL (``+``) is read with ``getfacl``: a named user other than
       this account or root refuses, a named group unless it is the private
       group. On any NFS, or with no named or mask entry, the ACL counts as
@@ -784,10 +810,12 @@ def judge(facts: WorkRootFacts, build_directory: bool = False) -> List[str]:
     * On NFS, a readable NFSv4 ACL decides instead of the mode bits. An
       Allow ACE (not inherit-only) granting any of :data:`NFS4_WRITE`
       refuses unless it is OWNER@; GROUP@ judged as the owning group above;
-      a named group (``g``) the account is not in, that is not in
-      :data:`BROAD_PRINCIPALS`, unmapped or a SID, and that ``getent``
-      resolves wherever it resolves any group the ACLs name; or this
-      account or root named. EVERYONE@ and every other ``...@`` principal
+      the private group named; on an ancestor (never the work directory)
+      and when the account is not root, a named group (``g``) the account
+      is not in, that is not in :data:`BROAD_PRINCIPALS`, unmapped or a
+      SID, and that ``getent`` resolves wherever it resolves any group the
+      ACLs name -- delegation by the ancestor's owner, who is root or this
+      account; or this account or root named. EVERYONE@ and every other ``...@`` principal
       always refuse.
     * Traversal barrier: below an ancestor that only its owner can search
       (mode and a read ACL), group write on the ancestors in between harms
@@ -795,15 +823,19 @@ def judge(facts: WorkRootFacts, build_directory: bool = False) -> List[str]:
       directory is judged whatever is above it: what is in it is run. A
       directory whose ACL went unread is never a barrier.
     """
-    account = facts.account
-    if build_directory and not account.sole_primary:
-        account = replace(account, private_group=False)
-        facts = replace(facts, account=account)
     unread: List[str] = []
     problems: List[str] = []
+    #: Problems found on ancestors; the work directory is judged last.
+    above = 0
     barrier: Optional[str] = None
     for directory in reversed(facts.directories):
         is_work_dir = directory.path == facts.root
+        if is_work_dir:
+            above = len(problems)
+        account = facts.account
+        if build_directory and is_work_dir:
+            # No group's write is trusted on tools/ or envs/ itself.
+            account = replace(account, private_group=False)
         where = (
             f"the work directory {directory.path}"
             if is_work_dir
@@ -822,7 +854,7 @@ def judge(facts: WorkRootFacts, build_directory: bool = False) -> List[str]:
         aces = _nfs4_aces(directory.nfs4_acl) if directory.nfs else None
         acl_unread = False
         if aces is not None:
-            writers = _nfs4_writers(directory, aces, facts)
+            writers = _nfs4_writers(directory, aces, facts, account, is_work_dir)
         else:
             writers, acl_unread = _mode_writers(directory, is_work_dir, account)
             if acl_unread and is_work_dir and build_directory:
@@ -856,6 +888,7 @@ def judge(facts: WorkRootFacts, build_directory: bool = False) -> List[str]:
     if problems:
         # The deepest first: the directory the user named, or nearest it.
         raise WorkRootRefused(
-            "clustrix: " + " Also: ".join(reversed(problems)) + f" {_REMEDY}"
+            "clustrix: " + " Also: ".join(reversed(problems)) + f" {_REMEDY}",
+            only_the_directory=above == 0,
         )
     return unread

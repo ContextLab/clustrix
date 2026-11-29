@@ -1814,16 +1814,32 @@ def _envs_root(job_dir: str) -> str:
     return f"{_work_root(job_dir)}/envs"
 
 
-def build_directories(job_dir: str) -> Tuple[str, str]:
-    """``tools/`` and ``envs/``: what the environment build runs from.
+def _environment_root(
+    job_dir: str, requirements: Dict[str, str], config: ClusterConfig
+) -> str:
+    """The environment pair this interpreter and ``requirements`` build."""
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return _virtualenv_cache_root(
+        job_dir, _environment_key(python_version, requirements, config)
+    )
 
-    ``SchedulerManager`` proves each private with the work-root decision
-    (``ConnectionManager.verified_work_root``) before the build runs, which
-    leaves them 0700; the build script's own check
-    (:func:`_private_directory_lines`) then holds them to "this account's,
-    writable by no one else", which is stricter.
+
+def build_directories(
+    job_dir: str, requirements: Dict[str, str], config: ClusterConfig
+) -> Tuple[str, str, str]:
+    """``tools/``, ``envs/`` and the environment: what the build runs from.
+
+    Outermost first. ``SchedulerManager`` has each proven private, or
+    renamed away and made anew
+    (``ConnectionManager.private_build_directory``), before the build runs,
+    which leaves them 0700; the build script's own check
+    (:func:`_private_directory_lines`) is then a backstop.
     """
-    return _tools_root(job_dir), _envs_root(job_dir)
+    return (
+        _tools_root(job_dir),
+        _envs_root(job_dir),
+        _environment_root(job_dir, requirements, config),
+    )
 
 
 def _uv_archive_path(job_dir: str, archive: str) -> str:
@@ -1869,9 +1885,9 @@ def _private_directory_lines(directory: str) -> List[str]:
     real directory away, so refusing links would protect nothing more.
 
     This is not where whose write is trusted is decided: before the build,
-    ``SchedulerManager`` judges each of :func:`build_directories` with the
-    work-root decision and makes the accepted ones 0700, so this check
-    refuses only a directory changed between the two.
+    ``SchedulerManager`` has each of :func:`build_directories` proven
+    private or renamed away and made anew, 0700, so this check refuses
+    only a directory changed between the two.
     """
     return [
         f"_cx_dir={shlex.quote(directory)}",
@@ -2295,9 +2311,7 @@ def setup_two_venv_environment(
         config = get_config()
 
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    env_root = _virtualenv_cache_root(
-        work_dir, _environment_key(python_version, requirements, config)
-    )
+    env_root = _environment_root(work_dir, requirements, config)
     script_path = f"{work_dir}/clustrix_env_setup.sh"
     _write_remote_file(
         ssh_client,

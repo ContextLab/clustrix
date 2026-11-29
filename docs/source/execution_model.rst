@@ -616,8 +616,9 @@ in it. The work directory must be this account's; each ancestor this
 account's or root's; and none writable by others, where:
 
 * **Group write** is harmless when the group is this account's private
-  group (its primary group, named as the account, with no member listed by
-  ``getent group``), or, on a directory whose owner is uid 0, when the
+  group (its primary group: ``getent group`` exited 0, naming it as the
+  account, and listed no member; a failed lookup proves nothing, and a
+  listed member refuses), or, on an ancestor whose owner is uid 0, when the
   group is not gid 0, this account is not in it and this account is not
   root: root delegated that directory to it. Group write by any other
   group this account is in is refused.
@@ -646,9 +647,13 @@ account's or root's; and none writable by others, where:
   inherit-only) granting
   write, append, delete-child, delete, write-ACL or write-owner (``w``,
   ``a``, ``D``, ``d``, ``C``, ``o``) is refused unless it is ``OWNER@``;
-  ``GROUP@`` passing the group rule; a named group (``g`` flag) this account
-  is not in, compared with ``id -Gn`` without regard to case; or this
-  account or root named. ``EVERYONE@`` and every other ``...@`` principal
+  ``GROUP@`` passing the group rule; the private group named; on an
+  *ancestor* (never the work directory) and when this account is not root,
+  a named group (``g`` flag) this account is not in, compared with ``id
+  -Gn`` without regard to case -- delegation by that ancestor's owner, root
+  or this account, who alone (or whoever they gave write-ACL) could have
+  added the ACE; or this account or root named. On the work directory
+  such a group is a writer. ``EVERYONE@`` and every other ``...@`` principal
   are refused, and so are named groups that hold everyone whether or not
   ``id -Gn`` lists them (``Authenticated Users``, ``Domain Users``,
   ``Everyone``, ``Users``, ``Domain Computers``, ``Interactive``,
@@ -712,36 +717,32 @@ its mode is changed, ``auto_stage`` checks that this account owns it
 (``[ -O ... ]``); one that belongs to another account is refused with
 ``clustrix: the input store <path> belongs to another account, remove it``.
 
-The ``tools/`` and ``envs/`` directories under ``remote_work_dir`` are
-judged by this same check, each as a work directory of its own, before the
-environment build runs, and more strictly, because what is in them is run
-as it stands:
+The ``tools/`` and ``envs/`` directories under ``remote_work_dir``, and the
+environment under ``envs/`` a job is about to use, are judged by this same
+check before the environment build runs, each as a work directory of its
+own, and more strictly, because what is in them is run as it stands. On
+the directory itself no group's write is trusted, not even the private
+group's, and no other write; an ACL that cannot be read counts against it;
+and it must not be a link, because the build uses the path it was given.
+Its ancestors are judged as usual.
 
-* Group write on the directory itself is accepted only for this account's
-  private group, proven three ways: its primary group, named as the
-  account; ``getent group`` lists no member; and ``getent passwd`` lists
-  this account and no other with it as primary group. Where ``getent
-  passwd`` does not enumerate accounts (common with LDAP), or there is no
-  ``getent`` (macOS), the third cannot be shown and a group-writable
-  directory is refused. Other write is always refused.
-* An ACL on the directory itself that cannot be read refuses rather than
-  warns.
-* The directory must not be a link: the build uses the path it was given,
-  so one that resolves elsewhere is refused.
-
-So an ``envs/`` that is 0775, its group the account's own with no
-member and no other account's primary group, in a 0700 home, is
-accepted; a 0775 ``envs/`` whose group has another member, or is another
-account's primary group, is refused. A refused directory is neither
-chmodded nor used, and nothing is built; remove it and submit again.
-Accepted, each is made 0700. The build script then checks again that each
-is this account's and writable by neither group nor others; after the chmod
-that holds, so it refuses only a directory changed between the two.
+Such a directory is not refused, nor made 0700 and reused. It is renamed
+to ``<name>.untrusted-<UTC time>-<random>``, a WARNING says why and that
+the renamed one may be deleted, and a new one is made 0700 and checked
+again; the build then starts afresh in it. Its parent is the work root,
+already proven private, so no one else can make or swap what is renamed.
+So an ``envs/`` that is 0775 with the account's private group costs one
+rebuild, and one a shared group can write is never used. A problem above
+the directory is not fixed by renaming it, and refuses, as does a new
+directory that fails the check (an ACL inherited from the parent that
+cannot be read, for one). The build script then checks again that each is
+this account's and writable by neither group nor others, which after the
+chmod holds, so it refuses only a directory changed between the two.
 
 Root delegation (a root-owned ancestor whose group is not gid 0 and not one
-of this account's) is never trusted when the account is root, for the work
-root or these directories; and it never applies to a work directory itself,
-which must be this account's.
+of this account's, or an NFSv4 named-group ACE on an ancestor) is never
+trusted when the account is root, and never applies to a work directory
+itself.
 
 
 The job script

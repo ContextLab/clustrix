@@ -179,14 +179,14 @@ class SchedulerManager:
         environment_key = json.dumps(sorted(requirements.items()))
         venv_info = self._environments.get(environment_key)
         if venv_info is None:
-            # tools/ and envs/ by the work-root decision, held stricter
-            # because what is in them is run (judge's build_directory). A
-            # directory refused is neither chmodded nor used. Accepted,
-            # each is made 0700, so the build script's mode check passes.
-            for directory in build_directories(remote_job_dir):
-                self.connection_manager.verified_work_root(
-                    directory, build_directory=True
-                )
+            # tools/, envs/ and this environment by the work-root decision,
+            # held stricter because what is in them is run: one anyone but
+            # its owner could write is renamed away, never chmodded and
+            # reused, and a new one made 0700.
+            for directory in build_directories(
+                remote_job_dir, requirements, self.config
+            ):
+                self.connection_manager.private_build_directory(directory)
             logger.info("Setting up the job's Python environment on the cluster")
             venv_info = setup_two_venv_environment(
                 self.connection_manager.ssh_client,

@@ -12,9 +12,6 @@ Where a fact was not captured it is said so beside it: the work directory
 itself (made by clustrix, so 0700), ``/`` and Discovery's ``id -G``.
 """
 
-import os
-import pwd
-import shutil
 import subprocess
 
 import pytest
@@ -80,6 +77,8 @@ DISCOVERY_ACCOUNT = {
     # Not captured: getent's member list for rc-users. Empty here; the group
     # is not named f002d6b, so it is not private whatever getent lists.
     "getent": "",
+    # Not captured: getent exits 2 when it prints nothing (no such group).
+    "getentstatus": "2",
 }
 
 UNSUPPORTED = ("", 1)  # nfs4_getfacl: "Operation to request attribute not supported"
@@ -232,6 +231,8 @@ TENSOR_ACCOUNT = {
     "groups": "1003",
     "groupnames": "f002d6b",
     "getent": "f002d6b:x:1003:",
+    # Not captured: getent printed the group, so it exited 0.
+    "getentstatus": "0",
 }
 
 
@@ -916,36 +917,39 @@ def test_this_account_named_exactly_is_trusted_and_makes_a_barrier():
 
 
 # --- tools/ and envs/: what is in them is run ---------------------------------
-# tensor01's envs/: 0775, its private group, under a 0700 home. "primary" is
-# what ``getent passwd`` gave for the primary gid; not captured on tensor.
 
 
-def test_a_private_group_build_directory_no_one_else_has_as_primary_is_accepted():
-    assert judge(_tensor(primary="f002d6b "), build_directory=True) == []
+def _build_refused(facts):
+    with pytest.raises(WorkRootRefused) as refused:
+        judge(facts, build_directory=True)
+    print(refused.value)
+    return refused.value
 
 
-def test_a_build_directory_whose_group_is_another_accounts_primary_is_refused():
-    """No listed member, but bob's primary group: bob can write it."""
-    facts = _tensor(primary="f002d6b bob ")
-    assert judge(facts) == [], "the job root keeps the listed-member rule"
-    message = _refused(facts, build_directory=True)
-    assert message.startswith(
+def test_a_private_group_build_directory_is_moved_aside_not_reused():
+    """tensor01's envs/: 0775, its private group, in a 0700 home. Fine for
+    the job root; on a build directory no group's write is trusted, and only
+    the directory itself is at fault, so it may be renamed away."""
+    facts = _tensor()
+    assert judge(facts) == []
+    refused = _build_refused(facts)
+    assert str(refused).startswith(
         "clustrix: the work directory /home/f002d6b/.clustrix/usecases can be "
         "written to by other users (mode drwxrwxr-x: group 1003)."
     )
+    assert refused.only_the_directory
 
 
-@pytest.mark.parametrize("primary", [None, "", "bob "])
-def test_a_build_directory_whose_private_group_is_unproven_is_refused(primary):
-    """Not printed, getent passwd not enumerating, or not listing this account:
-    nothing shows the group is no one else's, so its write is not trusted."""
-    acct = {} if primary is None else {"primary": primary}
-    _refused(_tensor(**acct), build_directory=True)
+def test_a_0700_build_directory_under_a_private_group_ancestor_is_accepted():
+    """The ancestors (0775 ~/.clustrix, private group) are judged as usual."""
+    assert judge(_tensor(work_mode="drwx------."), build_directory=True) == []
 
 
-def test_a_0700_build_directory_needs_no_private_group():
-    facts = _tensor(work_mode="drwx------.", primary="")
-    assert judge(facts, build_directory=True) == []
+def test_a_build_directory_refused_for_an_ancestor_is_not_moved_aside():
+    facts = _tensor(
+        home_mode="drwxr-xr-x", clustrix_mode="drwxrwxrwx.", work_mode="drwx------."
+    )
+    assert not _build_refused(facts).only_the_directory
 
 
 def test_a_build_directory_whose_acl_went_unread_is_refused_not_warned():
@@ -959,14 +963,44 @@ def test_a_build_directory_whose_acl_went_unread_is_refused_not_warned():
             {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
         ],
         root="/h/w",
-        primary="f002d6b ",
     )
     assert judge(facts) == ["/h", "/h/w"], "the job root only warns"
-    message = _refused(facts, build_directory=True)
-    assert message.startswith(
+    refused = _build_refused(facts)
+    assert str(refused).startswith(
         "clustrix: the work directory /h/w has an ACL that could not be read, "
         "and what is in it is run as it stands."
     )
+    assert refused.only_the_directory
+
+
+def test_a_build_directory_another_account_owns_may_be_moved_aside():
+    facts = _tensor(work_mode="drwx------.")
+    # The work directory, not its ancestors, belongs to another account.
+    text = _output(
+        TENSOR_ACCOUNT,
+        [
+            {
+                "path": d.path,
+                "ls": _ls(
+                    d.mode + d.acl_marker,
+                    1009 if d.path == facts.root else d.uid,
+                    d.gid,
+                    d.path,
+                ),
+                "statfs": "xfs",
+            }
+            for d in facts.directories
+        ],
+    )
+    refused = _build_refused(parse_facts(text, NONCE))
+    assert "is not this account's" in str(refused)
+    assert refused.only_the_directory
+
+
+def test_a_private_group_is_not_proven_when_getent_failed():
+    """The member listing is printed but the lookup failed: nothing proven."""
+    message = _refused(_tensor(getentstatus="2"))
+    assert "drwxrwxr-x" in message and "group 1003" in message
 
 
 def test_root_delegation_is_never_trusted_for_the_root_account():
@@ -1011,38 +1045,79 @@ def test_a_root_owned_work_directory_is_never_root_delegated():
         getent="root:x:0:",
     )
     for build_directory in (False, True):
-        assert _refused(facts, build_directory=build_directory).startswith(
+        with pytest.raises(WorkRootRefused) as refused:
+            judge(facts, build_directory)
+        assert str(refused.value).startswith(
             "clustrix: the work directory /srv/w can be written to by other "
             "users (mode drwxrwxr-x: group 555)."
         )
 
 
-def test_facts_script_prints_the_accounts_with_this_primary_group(tmp_path):
-    """The real script, run here, names what ``getent passwd`` lists with
-    this primary gid; with no getent (macOS) it names none, which proves
-    nothing, so ``sole_primary`` is False."""
-    done = subprocess.run(
-        ["sh", "-c", facts_script(str(tmp_path / "w"), NONCE)],
-        stdout=subprocess.PIPE,
-        text=True,
-        check=True,
+# --- NFSv4 named groups: delegation, only on an ancestor ----------------------
+ADMIN_ACE = "A:g:rc-DartFSadmin@KIEWIT.DARTMOUTH.EDU:rwaDdxtTnNcCoy"
+OWNER_ONLY = "A::OWNER@:rwaDdxtTnNcCoy"
+
+
+def _nfs4_facts(work_acl, above_acl=OWNER_ONLY, above_owner=1002, **acct):
+    nfs = {"statfs": "nfs", "df": "srv:/h nfs4 1 1 1 1% /h"}
+    owner = acct.get("uid", "1002")
+    return _plain(
+        [
+            {
+                "path": "/h/w",
+                "ls": _ls("drwx------", owner, 1003, "/h/w"),
+                "nfs4": (work_acl, 0),
+                **nfs,
+            },
+            {
+                "path": "/h",
+                "ls": _ls("drwxr-xr-x", above_owner, 1003, "/h"),
+                "nfs4": (above_acl, 0),
+                **nfs,
+            },
+            {"path": "/", "ls": _ls("drwxr-xr-x", 0, 0, "/")},
+        ],
+        root="/h/w",
+        **acct,
     )
-    line = [x for x in done.stdout.split("\n") if x.startswith(f"{NONCE} primary")]
-    print(line)
-    assert len(line) == 1
-    named = line[0].split()[2:]
-    getent = shutil.which("getent")
-    if getent is None:
-        expected = []
-    else:
-        listing = subprocess.run(
-            [getent, "passwd"], stdout=subprocess.PIPE, text=True
-        ).stdout
-        expected = [
-            e.split(":")[0]
-            for e in listing.split("\n")
-            if e.count(":") >= 6 and e.split(":")[3] == str(os.getgid())
-        ]
-    assert named == expected
-    me = pwd.getpwuid(os.getuid()).pw_name
-    assert parse_facts(done.stdout, NONCE).account.sole_primary == (named == [me])
+
+
+def test_a_named_group_ace_on_the_work_directory_is_a_writer():
+    """Discovery's admin ACE, if it were on the work directory itself: what
+    is in it is run, so no delegation is assumed there."""
+    message = _refused(_nfs4_facts(f"{OWNER_ONLY}\n{ADMIN_ACE}"))
+    assert message.startswith(
+        f"clustrix: the work directory /h/w can be written to by other users "
+        f"(ACE {ADMIN_ACE})."
+    )
+
+
+@pytest.mark.parametrize("owner", [1002, 0])
+def test_a_named_group_ace_on_an_ancestor_root_or_you_own_is_delegation(owner):
+    """As on Discovery: rc-DartFSadmin on the home (this account's) and on
+    /dartfs-hpc/rc (root's)."""
+    facts = _nfs4_facts(OWNER_ONLY, f"{OWNER_ONLY}\n{ADMIN_ACE}", owner)
+    assert judge(facts) == []
+    assert judge(facts, build_directory=True) == []
+
+
+def test_a_named_group_ace_is_never_delegation_for_root():
+    facts = _nfs4_facts(
+        OWNER_ONLY,
+        f"{OWNER_ONLY}\n{ADMIN_ACE}",
+        0,
+        uid="0",
+        gid="0",
+        user="root",
+        groups="0",
+        groupnames="root",
+        getent="root:x:0:",
+    )
+    assert "/h, above the work directory /h/w" in _refused(facts)
+
+
+@pytest.mark.parametrize("ace", ["A:g:f002d6b:rwaDdxtTnNcCoy", "A::GROUP@:rwaDx"])
+def test_the_private_group_is_trusted_on_the_job_root_not_a_build_directory(ace):
+    facts = _nfs4_facts(f"{OWNER_ONLY}\n{ace}")
+    assert judge(facts) == []
+    assert _build_refused(facts).only_the_directory
