@@ -1339,6 +1339,30 @@ def _parse_statements(source: str) -> List[ast.stmt]:
     return ast.parse(textwrap.dedent(source)).body
 
 
+def _clone(tree: Any, copies: Optional[Dict[int, Any]] = None) -> Any:
+    """A copy of a syntax tree: its fields and positions, nothing else.
+
+    Not ``copy.deepcopy``, which also copies every attribute other code has
+    hung on a node. ``ast.parse`` hands every tree the same ``Load()`` and
+    ``Store()`` objects, and IPython's traceback display (``executing``)
+    sets ``.parent`` on every node it walks, those shared ones included: in
+    a notebook, after one traceback, each deepcopy of a statement copied a
+    whole foreign module, and dividing a loop took a hundred times longer.
+    ``copies``, when given, maps ``id(original)`` to its copy for each node.
+    """
+    if isinstance(tree, list):
+        return [_clone(item, copies) for item in tree]
+    if not isinstance(tree, ast.AST):
+        return tree  # str, int, None, bytes...: immutable leaves
+    node = type(tree)()
+    for name in (*tree._fields, *tree._attributes):
+        if hasattr(tree, name):
+            setattr(node, name, _clone(getattr(tree, name), copies))
+    if copies is not None:
+        copies[id(tree)] = node
+    return node
+
+
 def _bind_from_env(names: Sequence[str]) -> List[ast.stmt]:
     """``if 'x' in env: x = env['x']`` for each name.
 
@@ -1994,7 +2018,7 @@ def _generate(
     for name in parameters:
         pre_body.extend(_parse_statements(f"{name} = {_P}args[{name!r}]"))
     transformer = _ReturnsAsTuples()
-    pre_body.extend(transformer.visit(copy.deepcopy(stmt)) for stmt in before)
+    pre_body.extend(transformer.visit(_clone(stmt)) for stmt in before)
     written = tuple(sorted(accumulators))
     guarded_writes = tuple(
         sorted(
@@ -2035,7 +2059,7 @@ def _generate(
     # Rewritten on a copy: the original statements are still being analysed
     # as the surroundings of any later loop.
     copies: Dict[int, Any] = {}
-    body_copy = copy.deepcopy(loop.body, copies)
+    body_copy = _clone(loop.body, copies)
     numbers = {
         id(copies[id(site.stmt)]): (number, site) for number, site in enumerate(sites)
     }
@@ -2073,7 +2097,7 @@ def _generate(
             """))
     body_statements.append(
         ast.For(
-            target=copy.deepcopy(loop.target),
+            target=_clone(loop.target),
             iter=ast.Name(id=f"{_P}items", ctx=ast.Load()),
             body=logged_body,
             orelse=[],
@@ -2132,7 +2156,7 @@ def _generate(
                 orelse=[],
             )
         )
-    post_statements.extend(copy.deepcopy(stmt) for stmt in after)
+    post_statements.extend(_clone(stmt) for stmt in after)
     post = _function(
         f"{_P}post", [f"{_P}env", f"{_P}blobs", f"{_P}items"], post_statements
     )
@@ -2141,13 +2165,13 @@ def _generate(
     rest_statements: List[ast.stmt] = _bind_from_env(env_names)
     rest_statements.append(
         ast.For(
-            target=copy.deepcopy(loop.target),
+            target=_clone(loop.target),
             iter=ast.Name(id=f"{_P}items", ctx=ast.Load()),
-            body=copy.deepcopy(loop.body),
+            body=_clone(loop.body),
             orelse=[],
         )
     )
-    rest_statements.extend(copy.deepcopy(stmt) for stmt in after)
+    rest_statements.extend(_clone(stmt) for stmt in after)
     rest = _function(f"{_P}rest", [f"{_P}env", f"{_P}items"], rest_statements)
 
     module = ast.Module(
@@ -2232,7 +2256,7 @@ def _comprehension_as_loop(stmt: ast.stmt, number: int) -> Optional[List[ast.stm
             return node
 
     def renamed(node: ast.AST) -> Any:
-        return Rename().visit(copy.deepcopy(node))
+        return Rename().visit(_clone(node))
 
     collected = f"{_P}comp{number}"
     acc = ast.Name(id=collected, ctx=ast.Load())
@@ -2444,7 +2468,7 @@ def _compiles_to(node: ast.FunctionDef, func: Callable) -> bool:
     code = func.__code__
     if "__class__" in code.co_freevars:
         return False  # super(): only meaningful inside its class
-    alone = copy.deepcopy(node)
+    alone = _clone(node)
     alone.decorator_list = []
     statements: List[ast.stmt] = [alone]
     if code.co_freevars:

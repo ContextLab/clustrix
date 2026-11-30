@@ -653,6 +653,14 @@ Remote jobs:
 
 ### Fixed
 
+- **Dividing a loop no longer slows a hundredfold after a notebook
+  traceback.** IPython's traceback display sets a ``parent`` attribute on
+  every syntax node it reads, including the ``Load``/``Store`` objects that
+  ``ast.parse`` shares among all trees, and each copy clustrix made of a
+  statement then copied a whole foreign module (CI, Python 3.10: one test
+  went from 4 s to 270 s and the job hit its time limit). Statements are now
+  copied by their syntax fields only.
+
 - **An environment variable value with a NUL character is refused by
   name**, before the job is written (the value is not shown). It was quoted
   into the export line, and the job's shell stopped on a quoting syntax
