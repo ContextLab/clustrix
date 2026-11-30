@@ -297,10 +297,9 @@ class NotFromAnIteration(Exception):
     An environment that could not be built, a connection that ended: no
     iteration raised it, so :func:`run` does not add its note about
     iterations that depend on earlier ones (that note once followed an
-    environment-build timeout and read as its cause). Also mixed into
-    ``loop_workers.WorkerDied``: a worker that ended without answering is
-    reported, never answered by running the loop again in this process,
-    which whatever ended the worker could end too.
+    environment-build timeout and read as its cause). ``run`` passes it
+    through as it passes through every error that does not carry an
+    iteration's mark (:func:`_raised_by_an_iteration`).
     """
 
 
@@ -5067,6 +5066,32 @@ def _shown_item(item: Any) -> str:
     return f"{described} of {length} {unit}{'' if length == 1 else 's'}"
 
 
+def _raised_by_an_iteration(error: BaseException) -> bool:
+    """Whether ``error`` was raised by the loop's code in an iteration.
+
+    The generated body marks an error (``__cx_mark``) only inside its
+    guarded loop, after an iteration began. The mark reaches this process
+    only on the exception object itself: relayed by a local worker, or
+    unpickled from a job's error file once its HMAC tag was verified. An
+    error made here -- a result that failed verification, a host key that
+    did not match, a lost connection, a job that failed or was cancelled, a
+    worker that died -- never carries one, nor does an error raised
+    ``from`` the loop's (its mark is on ``__cause__``). Read from the
+    instance's own ``__dict__``, so no code of the error's class runs."""
+    try:
+        own = vars(error)
+    except TypeError:
+        return False
+    mark = own.get("_clustrix_iteration")
+    return (
+        type(mark) is tuple
+        and len(mark) == 3
+        and type(mark[0]) is int
+        and mark[0] >= 0
+        and type(mark[1]) is int
+    )
+
+
 def _first_piece_iteration(
     error: BaseException, chunks: List[Sequence[Any]], digest_of: Callable[[Any], str]
 ) -> Optional[str]:
@@ -5404,10 +5429,16 @@ def run(
         return unsplit(str(error))
     except NotFromAnIteration:
         # Running the loop in order would meet the same failure again (a
-        # second environment build, after the first timed out), or end
-        # this process as it ended a worker.
+        # second environment build, after the first timed out).
         raise
     except Exception as error:
+        if not _raised_by_an_iteration(error):
+            # Not the loop's own error: a result that failed verification, a
+            # host key that did not match, a connection or a job that ended,
+            # a worker that died. Raised as it is, with no second run --
+            # which could go to the same host, or end this process as it
+            # ended a worker.
+            raise
         collected = tuple(parallel_plan.chosen.accumulators)  # type: ignore[union-attr]
         handed_in = {f"argument {key}": value for key, value in arguments.items()}
         may_raise = parallel_plan.postpones_what_may_raise or bool(
@@ -5433,12 +5464,11 @@ def run(
             # which error comes first is still only known by running the
             # loop in order -- where the rest of the work runs.
             return invoke(split.rest, env, in_order)
-        # A job that could not be set up, or one that outlasted its
-        # timeout, is ``NotFromAnIteration`` and passed through above. Only
-        # the first piece starts from what a direct call starts from; an
-        # error from any later one, or one that cannot be placed (its mark
-        # lost on the way back, an item equal to one in a later piece), may
-        # be one a direct call never meets -- an earlier iteration changed
+        # Only an iteration's error comes this far (see above). Only the
+        # first piece starts from what a direct call starts from; an error
+        # from any later one, or one that cannot be placed (an item equal to
+        # one in a later piece, a digest that differs between processes),
+        # may be one a direct call never meets -- an earlier iteration changed
         # something no check sees. The loop runs in order, and what it does
         # is the answer. What the pieces printed is not shown: the backend
         # shows it only with the error it came with.

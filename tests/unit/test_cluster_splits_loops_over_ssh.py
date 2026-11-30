@@ -154,6 +154,63 @@ def test_the_first_pieces_error_carries_the_note_naming_its_iteration(ssh):
     assert "Raised in iteration 2 of 6 (item 1)" in notes, notes
 
 
+def test_a_later_piece_whose_result_fails_verification_raises_and_submits_nothing_more(
+    ssh,
+):
+    """A later piece's job replaces its own result tag with a link to
+    /dev/null before stage 3 writes it, as anyone who can write the job
+    directory could: its result arrives with an empty tag. That is no error
+    of an iteration's, so it is raised as it is, once -- not answered by
+    running the loop again in another job, on the same host."""
+    from clustrix.utils import PayloadAuthenticationError
+
+    configure(max_parallel_jobs=3)
+
+    @cluster(cores=1)
+    def tampers_in_the_last_piece(values):
+        out = []
+        for value in values:
+            if value >= 4:
+                import os
+
+                if not os.path.islink("result.pkl.hmac"):
+                    os.symlink("/dev/null", "result.pkl.hmac")
+            out.append(value)
+        return out
+
+    before = len(ssh.commands)
+    with pytest.raises(PayloadAuthenticationError):
+        tampers_in_the_last_piece(list(range(6)))
+
+    # Three pieces of two items: one job each, and no fourth.
+    assert jobs_submitted(ssh, before) == 3
+
+
+def test_a_later_piece_whose_job_dies_raises_and_submits_nothing_more(ssh):
+    """The last piece's process exits mid-loop, leaving no result: the job
+    failed, which no iteration raised. That failure is raised as it is, and
+    the loop is not run again in another job."""
+    configure(max_parallel_jobs=3)
+
+    @cluster(cores=1)
+    def dies_in_the_last_piece(values):
+        out = []
+        for value in values:
+            if value == 4:
+                import os
+
+                os._exit(3)
+            out.append(value)
+        return out
+
+    before = len(ssh.commands)
+    with pytest.raises(Exception) as raised:
+        dies_in_the_last_piece(list(range(6)))
+
+    assert "_clustrix_iteration" not in vars(raised.value), raised.value
+    assert jobs_submitted(ssh, before) == 3
+
+
 def test_a_later_piece_raising_where_a_direct_call_does_not_returns_the_direct_answer(
     ssh,
 ):

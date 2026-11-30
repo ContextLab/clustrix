@@ -854,6 +854,13 @@ raised (``remaining.remove(x)``), so that whichever error comes first in
 order is the one raised. On a cluster the caller's objects are never
 touched, with or without a split.
 
+Only an error the loop's own code raised in an iteration is answered by
+running the loop again. Anything else from a piece -- a result whose
+signature does not verify, a host key that does not match, a lost
+connection, a job that failed, was cancelled or ran out of memory, a local
+worker that died -- is raised as it is, and no second run or job is
+started.
+
 What the pieces printed is shown only with the error it came with; when the
 loop runs again in order, that run prints. What the pieces wrote elsewhere
 (a file, a service) has happened, once for the divided attempt and again

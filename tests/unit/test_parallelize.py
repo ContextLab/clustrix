@@ -327,6 +327,47 @@ def test_an_exception_in_an_iteration_propagates_with_its_type():
         split_run(divides, [1, 2, 0, 4], jobs=2)
 
 
+def test_only_an_error_an_iteration_raised_is_taken_for_the_loop_s_own():
+    """Only an error the generated body marked in an iteration may make
+    ``run`` run the loop again in order; anything made outside the loop --
+    a failed verification, a lost connection -- is raised as it is."""
+    raised_by_an_iteration = parallelize._raised_by_an_iteration
+
+    marked = ValueError("from the loop")
+    marked._clustrix_iteration = (2, 5, "digest")
+    assert raised_by_an_iteration(marked)
+
+    # Through a pickle, as a worker or a verified job hands it back.
+    assert raised_by_an_iteration(cloudpickle.loads(cloudpickle.dumps(marked)))
+
+    assert not raised_by_an_iteration(ConnectionError("lost"))
+    try:
+        raise RuntimeError("the job failed") from marked
+    except RuntimeError as wrapper:
+        assert not raised_by_an_iteration(wrapper)
+
+    before_the_loop = ValueError("before")
+    before_the_loop._clustrix_iteration = (-1, 5, None)
+    assert not raised_by_an_iteration(before_the_loop)
+
+    malformed = ValueError("set by hand")
+    malformed._clustrix_iteration = "iteration 3"
+    assert not raised_by_an_iteration(malformed)
+
+
+def test_an_error_made_outside_the_loop_is_raised_without_a_second_run():
+    """A backend's own failure from a later piece -- here a connection that
+    ended after the first piece came back -- passes through. Run again in
+    order, ``squares`` would have returned its list instead."""
+
+    def connection_lost_after_the_first_piece(body, env, chunks):
+        in_process(body, env, chunks[:1])
+        raise ConnectionResetError("the connection to the host ended")
+
+    with pytest.raises(ConnectionResetError, match="connection to the host ended"):
+        split_run(squares, 8, jobs=2, backend=connection_lost_after_the_first_piece)
+
+
 def fails_for_one_parameter(settings):
     out = {}
     for setting in settings:
@@ -3013,17 +3054,20 @@ def _squares(n):
     return out
 
 
-def test_an_error_no_piece_marked_runs_the_loop_in_order():
-    """An error with no piece's mark cannot be placed in the first piece, so
-    it is no evidence of what a direct call raises: the loop runs in order,
-    and its answer is the call's. (This asserted a note, "Raised in an
-    iteration", on an error a direct call of ``_squares`` never raises.)"""
+def test_an_error_no_piece_marked_is_raised_as_it_is():
+    """An error with no piece's mark was not raised by the loop's code in an
+    iteration: the backend made it. It is raised as it is, with no note and
+    no run in order. (This asserted the run in order, which for a failed
+    verification or a host-key error meant a second job on the same host;
+    before that, a note "Raised in an iteration" on it.)"""
 
     def failing(body, env, chunks):
         raise KeyError("b")
 
     plan = parallelize.plan(_squares)
-    assert parallelize.run(plan, _squares, (6,), {}, failing, 3) == _squares(6)
+    with pytest.raises(KeyError, match="b") as raised:
+        parallelize.run(plan, _squares, (6,), {}, failing, 3)
+    assert not getattr(raised.value, "__notes__", [])
 
 
 def test_an_environment_build_failure_is_raised_as_is_and_not_retried_in_order():

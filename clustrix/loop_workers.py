@@ -82,8 +82,6 @@ from typing import IO, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import cloudpickle
 
-from .parallelize import NotFromAnIteration
-
 #: Each message on the pipe is this header (payload length) and the payload.
 _HEADER = struct.Struct("<Q")
 
@@ -110,12 +108,8 @@ class _OutOfDate(Exception):
     """A worker declined a task: a module it imported was edited since."""
 
 
-class WorkerDied(NotFromAnIteration, RuntimeError):
-    """A worker process ended without answering -- killed, or crashed.
-
-    Raised as it is, never answered by running the loop again in order
-    here: what ended the worker (an ``os._exit``, a segfault, the OOM
-    killer) could end this process too."""
+class WorkerDied(RuntimeError):
+    """A worker process ended without answering -- killed, or crashed."""
 
 
 class NotPicklable(TypeError):

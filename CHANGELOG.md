@@ -677,11 +677,13 @@ Remote jobs:
 - **An error only a later piece meets is not raised.** A piece after the
   first starts without what the iterations before it changed, so it could
   raise where a direct call returns. Only the first piece's error is now
-  raised (with the note naming its iteration); any other runs the loop again
-  in order, and what that does is the answer. Notes such as "iteration 3 or
-  7 (which one could not be told)" are gone with it. A worker that died
-  (`WorkerDied`) is still raised as it is: running the loop again in the
-  caller's process could end it the same way.
+  raised (with the note naming its iteration); any other error an iteration
+  raised runs the loop again in order, and what that does is the answer.
+  Notes such as "iteration 3 or 7 (which one could not be told)" are gone
+  with it. Only an error the loop's own code raised in an iteration is
+  answered so: a result that fails its HMAC check, a host key that does not
+  match, a lost connection, a failed or cancelled job or a worker that died
+  is raised as it is, with no second job.
 
 - **Dividing a loop no longer slows a hundredfold after a notebook
   traceback.** IPython's traceback display sets a ``parent`` attribute on
