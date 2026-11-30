@@ -279,7 +279,13 @@ def test_setup_lines_refuse_every_name_that_is_not_an_identifier(names):
     if all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names):
         lines = environment_setup_lines(config, "/jobs/one")
         assert len(lines) == 1 and JOB_SECRET_ENVIRONMENT_NAME in lines[0]
-        assert len(secret_environment_file(config).splitlines()) == len(names)
+        # Lines as the shell reads them: "\n" only. str.splitlines also
+        # breaks at U+0085, U+2028 and others, which sh does not, so a quoted
+        # value holding one (Hypothesis drew {"A": "\x85"}) was miscounted.
+        text = secret_environment_file(config)
+        exports = text.split("\n")
+        assert exports[-1] == "" and len(exports) - 1 == len(names), text
+        assert all(line.startswith("export ") for line in exports[:-1]), text
     else:
         with pytest.raises(ValueError):
             environment_setup_lines(config, "/jobs/one")
