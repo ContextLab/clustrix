@@ -101,7 +101,7 @@ def report(call, env=None):
     sites = tuple(
         site for site in loop_calls.sites(loop.body) if site.path[0] != ("name", "out")
     )
-    calls = loop_calls.classify(
+    calls = loop_calls.classify_calls(
         sites,
         report,
         {"xs": [1, 2], **(env or {})},
@@ -203,7 +203,7 @@ def test_a_library_function_the_table_does_not_list_is_unknown():
 def test_a_function_held_by_a_variable_of_the_loop_is_unresolved():
     source = "for f in fs:\n    out.append(f(1))\n"
     loop = ast.parse(source).body[0]
-    calls = loop_calls.classify(
+    calls = loop_calls.classify_calls(
         loop_calls.sites(loop.body)[1:],
         report,
         {"fs": [abs]},
@@ -306,7 +306,7 @@ def body_report(body, env=None):
     """The report for ``for x in xs:`` followed by ``body`` (indented)."""
     source = "for x in xs:\n" + textwrap.indent(textwrap.dedent(body), "    ")
     loop = ast.parse(source).body[0]
-    calls = loop_calls.classify(
+    calls = loop_calls.classify_calls(
         loop_calls.sites(loop.body),
         report,
         {"xs": [1, 2], **(env or {})},
@@ -754,7 +754,7 @@ def report_over(body, items, env=None):
     """The report for ``for x in items: <body>``, given the items."""
     source = "for x in items:\n" + textwrap.indent(textwrap.dedent(body), "    ")
     loop = ast.parse(source).body[0]
-    calls = loop_calls.classify(
+    calls = loop_calls.classify_calls(
         loop_calls.sites(loop.body),
         report,
         {"items": items, **(env or {})},
@@ -854,7 +854,7 @@ def test_an_operator_on_a_library_object_made_in_the_loop_needs_an_entry():
     assert any("__contains__ on what it makes" in e for e in calls.unknown)
     assert calls.why_not_divided() is not None
 
-    trusted = loop_calls.classify(
+    trusted = loop_calls.classify_calls(
         *_loop_arguments("g = networkx.Graph()\ny = x in g\n", {"networkx": networkx}),
         trust=("networkx",),
         items=[1, 2],

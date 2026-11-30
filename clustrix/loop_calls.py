@@ -1504,7 +1504,7 @@ class _Reader:
             self.site(site, scope, depth - 1)
 
 
-def classify(
+def classify_calls(
     loop_sites: Tuple[Site, ...],
     func: Callable,
     env: Dict[str, Any],

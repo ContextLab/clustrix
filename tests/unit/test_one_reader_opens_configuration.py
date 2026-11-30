@@ -114,6 +114,7 @@ INVENTORY = {
     ("job_records.py", "_read_private_json"): "a private job-records JSON file",
     ("job_records.py", "_read_if_unchanged"): "a job-records file, unless swapped",
     ("hf_jobs.py", "HFJobsManager._decode_between"): "an HMAC-verified result",
+    ("loop_calls.py", "_table"): "clustrix's own library_calls.json, beside it",
     ("loop_workers.py", "_survives_pickling"): "a pickle round trip in memory",
     ("loop_workers.py", "_Worker.run"): "a chunk result from a worker",
     ("loop_workers.py", "worker_main"): "the parent's pickled task on a pipe",

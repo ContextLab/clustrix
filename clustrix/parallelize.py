@@ -4665,7 +4665,7 @@ def run(
     the checks around it or the job that carried it.
 
     Before anything is divided, every call the loop makes is classified
-    (``loop_calls.classify``). One that changes state of the process no
+    (``loop_calls.classify_calls``). One that changes state of the process no
     check reads (pyplot's current figure, a logger's level), or a library
     call clustrix does not list, runs the loop in order; ``trust`` names
     packages (``"mylib"``, ``"mylib.sub"``) whose unlisted calls the caller
@@ -4781,7 +4781,7 @@ def run(
             on_unsplit(len(items), time.perf_counter() - started)
         return result
 
-    calls = loop_calls.classify(
+    calls = loop_calls.classify_calls(
         parallel_plan.call_sites,
         func,
         env,
