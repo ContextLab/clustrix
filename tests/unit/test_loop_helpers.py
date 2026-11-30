@@ -753,3 +753,49 @@ def test_a_computed_lookup_enters_every_global_of_a_project_module_it_holds():
     exec("def by_name(name):\n    return getattr(model, name)\n", space)  # nosec B102
 
     assert id(hidden_model.RNG) in found_ids({"f": space["by_name"]})
+
+
+# -- the generated code's bookkeeping: note, hashed, speak, state, unkept -----
+
+
+def test_a_noted_write_whose_value_changes_before_the_piece_ends_is_stale():
+    """``out.extend(row)`` then ``row.append(3)``: replayed after the loop,
+    the write would take row's later items."""
+    row, log, marks = [1, 2], [], []
+    helper("note")(log, marks, {}, (0, "extend", (row,), {}))
+    assert helper("stale")(log, marks, {}) is False
+
+    row.append(3)
+
+    assert helper("stale")(log, marks, {}) is True
+
+
+def test_a_key_is_hashed_where_the_loop_writes_it_and_handed_back():
+    """In the loop's own ``try``, ``acc[k] = v`` raises for an unhashable key
+    there, not when the write is replayed after the loop."""
+    assert helper("hashed")(5) == 5
+    with pytest.raises(TypeError, match="unhashable type: 'list'"):
+        helper("hashed")([1])
+
+
+def test_speaking_again_restores_the_warnings_machinery():
+    import warnings
+
+    filters, show = warnings.filters, warnings.showwarning
+
+    helper("speak")(helper("silence")())
+
+    assert warnings.filters is filters
+    assert warnings.showwarning is show
+
+
+def test_one_object_twice_is_digested_apart_from_two_equal_objects():
+    """Whether two slots hold the same object is state: ``a.append(1)`` later
+    changes both or one."""
+    a = [1]
+
+    assert state([a, a]) != state([a, list(a)])
+
+
+def test_values_with_no_pieces_are_checked_and_pass():
+    assert helper("unkept")([("v", [1])]) is None

@@ -16,12 +16,20 @@ tests/unit/test_property_parallelize.py, tests/property/test_differential_loops.
    run against the new tests (scratch script, not kept); 186 are killed by
    tests added for them (test_loop_calls.py and test_parallelize.py, the
    "found by mutmut" sections), the timeouts and the suspicious one
-   included. 34 survive, every one below.
+   included. 26 survive, every one below, all equivalent.
 
-   Not run here: mutmut's own clean run of the final selection failed once
-   (test_a_module_level_torch_generator_is_caught_at_run_time: "its source
-   is not available") although the same selection passes in the same
-   directory under plain pytest (656 passed, 1 skipped); not diagnosed.
+   mutmut's clean run once failed
+   test_a_module_level_torch_generator_is_caught_at_run_time with "its
+   source is not available (could not get source code)". mutmut calls
+   pytest.main several times in one process; the test wrote
+   torch_generator_model.py to its tmp_path and imported it, and the next
+   session's import returned the module cached in sys.modules, whose
+   directory pytest had since deleted. Reproduced with two pytest.main
+   calls and the first basetemp removed between them. clustrix was right
+   to decline (the source no longer exists); the test was not isolated.
+   It, test_source_edited_after_import_is_not_what_gets_split and the two
+   package tests in test_local_module_serialization.py now drop the
+   cached module before importing their own.
 
 2. scripts/mutate_loop_helpers.py on the generated __cx_* helpers
    (parallelize._HELPERS_SOURCE): 1444 mutants, a sample of 500 (--seed 1).
@@ -46,16 +54,11 @@ loop_calls._generated 25       (module or "") -> (module or "XXXX"): neither sta
 loop_calls.super_call 1        cls None or defining None -> and: the two are set together (_Scope from function()). Equivalent.
 loop_calls.super_call 19-25    object.__init__/__new__/__init_subclass__ early return removed or misspelled: all three are listed safe, so the full lookup reports nothing either. Equivalent.
 loop_calls.super_call 26       owner None or property -> and: attribute() then reports the same unresolved entry (None and a property are not callable). Equivalent.
-loop_calls.super_call 33       entry -> None: entry reaches only the unresolved message of a project function that cannot be read. Open (message text).
 loop_calls.construct 11        defining not None and not type -> or: defining is never None (type defines __call__); type.__call__ is listed safe. Equivalent.
 loop_calls.construct 14, 67    _is_project(defining) -> _is_project(None), which is True: a library definer is then named by attribute() from module and qualname, the same name. Equivalent.
 loop_calls.construct 18,29,30  name "__call__" -> None / misspelled: the name only reaches _generated, which a metaclass __call__ never is. Equivalent.
-loop_calls.construct 19, 20    entry / where -> None when reading a project metaclass __call__: function() does not use where; entry only in unresolved messages. Open (message text).
 loop_calls.construct 32        where -> None for a library metaclass __call__: kept only in sources when the tier is safe; no listed metaclass __call__ is unsafe. Equivalent today.
-loop_calls.attribute 19, 21    the untyped operator's location -> None: the label of entries found later through a dataclass's generated method. Open (message text).
-loop_calls.attribute 29, 63    entry -> None for a default_factory / a partial's target: only in unresolved messages. Open (message text).
 loop_calls.attribute 78        where -> None for a C method of a library base: kept in sources only, the tier being safe for every such method reached. Equivalent today.
-loop_calls._has_contents 2     a full cell taken for empty: closure contents only add candidate classes for untyped operators; a class reachable only through a cell could not be set up (the reader reported that closure's source unavailable). Open.
 parallelize._slice_as_expression 7  keywords=[] dropped: ast.Call compiles without it on 3.12. Equivalent here; not checked on 3.10/3.11.
 parallelize._head 18           getattr default [] -> None, followed by "or []". Equivalent.
 parallelize._callee_name 4     the "(...)" fallback: unreachable from its one caller (a write is recognised only by a dotted name or a method). Equivalent.
