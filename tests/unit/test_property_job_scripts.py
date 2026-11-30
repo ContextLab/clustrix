@@ -34,6 +34,7 @@ from hypothesis import strategies as st
 
 from clustrix.config import ClusterConfig
 from clustrix.utils import (
+    _RESERVED_SHELL_NAMES,
     JOB_RESULT_KEY_NAME,
     JOB_SECRET_ENVIRONMENT_NAME,
     create_job_script,
@@ -255,14 +256,62 @@ def test_a_module_name_is_loaded_exactly_or_refused(data, sandbox):
     assert recorded == expected
 
 
-@given(name=st.text(max_size=12))
+def _usable_name(name):
+    """The documented rule: a shell identifier that bash neither reserves
+    nor overwrites (``validate_env_var_name``)."""
+    return bool(
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+        and name not in _RESERVED_SHELL_NAMES
+        and not name.startswith("BASH_")
+    )
+
+
+@given(
+    name=st.one_of(
+        st.text(max_size=12),
+        st.sampled_from(sorted(_RESERVED_SHELL_NAMES)),
+        st.just("BASH_ENV"),
+    )
+)
 def test_an_environment_variable_name_is_an_identifier_or_refused(name):
     try:
         accepted = validate_env_var_name(name)
     except ValueError:
-        assert not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+        assert not _usable_name(name)
         return
-    assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", accepted)
+    assert _usable_name(accepted) and accepted == name
+
+
+def _assert_sh_sources_exactly(text, names):
+    """Source ``text`` in ``sh`` with an empty environment and compare what
+    it exported, NUL-separated so any value survives, with ``names``.
+
+    From a file, as the job does: bash 3.2 (macOS /bin/sh) sometimes reads
+    nothing from ``. /dev/stdin`` on a pipe, which made this flaky."""
+    import tempfile
+
+    if not os.path.exists("/bin/sh"):
+        pytest.skip("needs a POSIX /bin/sh to source the environment file")
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "env")
+        with open(path, "wb") as handle:
+            handle.write(text.encode("utf-8", "surrogateescape"))
+        shown = subprocess.run(
+            ["/bin/sh", "-c", '. "$0" || exit 9; exec env -0', path],
+            env={},
+            capture_output=True,
+            check=False,
+        )
+    assert shown.returncode == 0, (text, shown.stderr)
+    exported = dict(
+        item.split("=", 1)
+        for item in shown.stdout.decode("utf-8", "surrogateescape").split("\0")
+        if item
+    )
+    for noise in ("PWD", "SHLVL", "_", "OLDPWD"):  # what sh sets itself
+        if noise not in names:
+            exported.pop(noise, None)
+    assert exported == {k: str(v) for k, v in names.items()}, text
 
 
 @given(
@@ -276,19 +325,35 @@ def test_setup_lines_refuse_every_name_that_is_not_an_identifier(names):
     lines hold only the one line that sources and deletes it."""
     config = ClusterConfig()
     config.environment_variables = names
-    if all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names):
+    usable = all(_usable_name(n) for n in names)
+    if usable and not any("\0" in v for v in names.values()):
         lines = environment_setup_lines(config, "/jobs/one")
         assert len(lines) == 1 and JOB_SECRET_ENVIRONMENT_NAME in lines[0]
-        # Lines as the shell reads them: "\n" only. str.splitlines also
-        # breaks at U+0085, U+2028 and others, which sh does not, so a quoted
-        # value holding one (Hypothesis drew {"A": "\x85"}) was miscounted.
-        text = secret_environment_file(config)
-        exports = text.split("\n")
-        assert exports[-1] == "" and len(exports) - 1 == len(names), text
-        assert all(line.startswith("export ") for line in exports[:-1]), text
+        # What the job's shell ends up with, not a count of lines: a value
+        # holding a newline is one quoted export over two lines (Hypothesis
+        # drew {"A": "\n"}), and one holding U+0085 is one line that
+        # str.splitlines would break. Every name must come back from a real
+        # sh with exactly its value, and nothing else must be set.
+        _assert_sh_sources_exactly(secret_environment_file(config), names)
     else:
         with pytest.raises(ValueError):
             environment_setup_lines(config, "/jobs/one")
+
+
+@pytest.mark.parametrize("setting", ["environment_variables", "plain"])
+def test_a_nul_in_a_value_is_refused_by_name_without_showing_the_value(setting):
+    """RED before the fix: ``{"A": "x\\0"}`` was written into the export
+    line, and the job's shell stopped on a quoting syntax error."""
+    config = ClusterConfig()
+    if setting == "plain":
+        config.plain_environment_variables = ["TOKEN_LIKE=s3cr3t\0tail"]
+    else:
+        config.environment_variables = {"TOKEN_LIKE": "s3cr3t\0tail"}
+    with pytest.raises(ValueError) as refused:
+        environment_setup_lines(config, "/jobs/one")
+    print(refused.value)
+    assert "TOKEN_LIKE" in str(refused.value) and "NUL" in str(refused.value)
+    assert "s3cr3t" not in str(refused.value)
 
 
 SAFE_VALUE = re.compile(r"[A-Za-z0-9._:/=+,@%-]+")

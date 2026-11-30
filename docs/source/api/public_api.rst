@@ -104,16 +104,16 @@ An ``ssh``, ``slurm`` or ``huggingface`` call keeps a record of its job in
 ``~/.clustrix/jobs/<key>.json`` (mode 0600), written before the job is
 submitted. A later identical call takes back a job whose result was never
 delivered instead of running it again. These functions read the records.
-None of them returns or prints a record's result key, and :func:`jobs`
-with ``live=True`` and :func:`status` only ask the scheduler how a job
-stands: they never wait for it or download its result. :func:`cancel`
-stops a recorded job. :func:`status` and :func:`cancel` also take the
+None of them returns or prints a record's result key, and :func:`clustrix.jobs`
+with ``live=True`` and :func:`clustrix.status` only ask the scheduler how a job
+stands: they never wait for it or download its result. :func:`clustrix.cancel`
+stops a recorded job. :func:`clustrix.status` and :func:`clustrix.cancel` also take the
 first twelve characters of a key, as ``clustrix jobs`` shows it (at
 least eight).
 
 A record is checked or cancelled only when it is for the configured target
 (backend, host, port, user and ``remote_work_dir``). Any other record is
-reported ``not checked`` (and :func:`cancel` raises), and its host is not
+reported ``not checked`` (and :func:`clustrix.cancel` raises), and its host is not
 connected to. A host that cannot be reached gives ``unknown`` and the
 reason.
 

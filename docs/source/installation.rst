@@ -5,16 +5,15 @@ Installation
 
 .. warning::
 
-   **The version on PyPI is behind this documentation.** When this page was
-   written, ``pip install clustrix`` installed **0.1.1**. That release has
-   none of the loop division, input staging, host key verification or result
-   authentication described here. Until a newer release is published, install
-   from the repository::
+   **This documentation describes clustrix 0.2.0.** Releases 0.1.1 and
+   earlier have none of the loop division, input staging, host key
+   verification or result authentication described here. Check what you
+   have with ``python -c "import clustrix; print(clustrix.__version__)"``; if
+   it prints a version older than 0.2.0, install from the repository::
 
        pip install "git+https://github.com/ContextLab/clustrix.git@master"
 
-   Check what you have with ``python -c "import clustrix;
-   print(clustrix.__version__)"`` and see the
+   See the
    `changelog <https://github.com/ContextLab/clustrix/blob/master/CHANGELOG.md>`_.
 
 Clustrix is a pure-Python package. The base install pulls in everything the

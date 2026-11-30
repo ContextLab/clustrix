@@ -240,6 +240,9 @@ _RESERVED_SHELL_NAMES = frozenset(
         "IFS",
         "ENV",
         "PS4",
+        # Set by the shell to the last argument of every command, so a
+        # value exported under it never reaches the job.
+        "_",
     }
 )
 
@@ -296,8 +299,8 @@ def validate_env_var_name(name: str) -> str:
     if str(name) in _RESERVED_SHELL_NAMES or str(name).startswith("BASH_"):
         raise ValueError(
             f"clustrix config environment_variables names {name!r}, which bash "
-            "reserves: it is read-only, or it changes how the job script "
-            "itself runs. Choose another name."
+            "reserves: it is read-only, the shell overwrites it, or it changes "
+            "how the job script itself runs. Choose another name."
         )
     return str(name)
 
@@ -2848,6 +2851,23 @@ def module_load_lines(config) -> list:
     return lines
 
 
+def quoted_env_value(name: str, value: object) -> str:
+    """``value`` quoted for ``export NAME=``; a NUL in it is refused.
+
+    No environment can hold a NUL byte, and ``shlex.quote`` passes one
+    through, so the shell that read the line stopped with a syntax error
+    ("unexpected EOF while looking for matching ``'``") instead of the job
+    starting. The value is not shown: it may be a secret.
+    """
+    text = str(value)
+    if "\0" in text:
+        raise ValueError(
+            f"clustrix config environment variable {name!r} has a NUL "
+            "character in its value, which no environment can hold. Remove it."
+        )
+    return shlex.quote(text)
+
+
 def job_environment_variables(config) -> Dict[str, str]:
     """Every variable a job is given, from both settings that name them.
 
@@ -2876,7 +2896,7 @@ def secret_environment_file(config) -> str:
     ``job.sh``: the job script is 0644 and the values may be secrets.
     """
     return "".join(
-        f"export {validate_env_var_name(name)}={shlex.quote(str(value))}"
+        f"export {validate_env_var_name(name)}={quoted_env_value(name, value)}"
         " || return 1\n"
         for name, value in (
             getattr(config, "environment_variables", None) or {}
@@ -2959,7 +2979,7 @@ def environment_setup_lines(config, remote_job_dir: Optional[str] = None) -> lis
     for var, value in job_environment_variables(config).items():
         if var not in secret:
             lines.append(
-                f"export {validate_env_var_name(var)}={shlex.quote(str(value))}"
+                f"export {validate_env_var_name(var)}={quoted_env_value(var, value)}"
             )
     if secret:
         secret_environment_file(config)  # a bad name is refused by name first

@@ -447,7 +447,7 @@ class ClusterConfig:
 
         Nothing about where the settings came from is written: a
         configuration holds nothing an untrusted source set (see
-        :func:`read_settings`), so there is nothing to record.
+        ``read_settings()``), so there is nothing to record.
 
         A destination directory that does not exist is created, 0700 at
         every level clustrix makes -- the same rule, and the same function,
@@ -462,9 +462,9 @@ class ClusterConfig:
     def load_from_file(cls, config_path: str) -> "ClusterConfig":
         """Load configuration from a file and return a new instance.
 
-        Read by :func:`read_settings` as a path the caller named, like
+        Read by ``read_settings()`` as a path the caller named, like
         :func:`~clustrix.config.load_config`: what only a trusted source may
-        set is removed when the file's location is not one (:func:`classify`).
+        set is removed when the file's location is not one (``classify()``).
         """
         settings = read_settings(config_path, found=False)
         return cls.from_file_content(
@@ -475,7 +475,7 @@ class ClusterConfig:
     def from_file_content(
         cls, mapping: Mapping[str, Any], *, origin: str
     ) -> "ClusterConfig":
-        """Build a config out of a settings mapping :func:`read_settings` read.
+        """Build a config out of a settings mapping ``read_settings()`` read.
 
         The mapping is already filtered: what an untrusted origin may not set
         was removed when it was read, so nothing here depends on where it came
@@ -1502,8 +1502,8 @@ def write_config_file_securely(config_path_obj: Path, config_data: dict) -> None
 # Where a configuration came from
 # ---------------------------------------------------------------------------
 #
-# Every configuration file is read by :func:`read_settings`, which asks
-# :func:`classify` where its bytes come from and gives the answer as one of
+# Every configuration file is read by ``read_settings()``, which asks
+# ``classify()`` where its bytes come from and gives the answer as one of
 # these sources. From an untrusted one, every setting in
 # :data:`SETTINGS_ONLY_A_TRUSTED_SOURCE` -- ``cluster_host`` included -- is
 # removed, with a warning, before any configuration is built. So no
@@ -1596,7 +1596,7 @@ def warn_about_configuration(message: str) -> None:
 
 #: Top-level key an earlier development version wrote into a saved
 #: configuration file, recording the source the configuration carried when
-#: it was written. This clustrix writes none; :func:`read_settings` applies
+#: it was written. This clustrix writes none; ``read_settings()`` applies
 #: one it finds (:func:`effective_trust`) and passes none on.
 CONFIG_SOURCES_KEY = "config_sources"
 
@@ -1754,7 +1754,7 @@ _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
 )
 
 
-#: Every setting :func:`read_settings` removes from an untrusted source.
+#: Every setting ``read_settings()`` removes from an untrusted source.
 SETTINGS_ONLY_A_TRUSTED_SOURCE = (
     "cluster_host",
     *(name for names, _ in _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET for name in names),
@@ -1793,7 +1793,7 @@ def _without_settings_only_a_trusted_source_may_set(
 ) -> Dict[str, Any]:
     """``mapping`` without the settings :func:`_restricted_groups` names,
     each one that held a value other than its default warned about. For
-    :func:`read_settings`.
+    ``read_settings()``.
 
     Every one is removed; only a value the file actually chose is named. A
     store clustrix saved holds every field, defaults included, so warning
@@ -2087,7 +2087,7 @@ def load_config(
     it). Without ``sha256`` it is read as ``CONFIG_SOURCE_URL``, an
     *untrusted* source: the settings only a trusted source may set are
     removed with a warning, and no credential is offered to the host it
-    names. With ``sha256``, see :func:`read_settings`: content
+    names. With ``sha256``, see ``read_settings()``: content
     whose digest the calling code pinned counts as chosen by that code. See
     :ref:`configuration from a URL <config-from-a-url>`.
 
@@ -2114,7 +2114,7 @@ def load_config(
     choice the automatic search does not have -- except a path at a standard
     location an untrusted source occupies (``./clustrix.yml``, a redirected
     ``$CLUSTRIX_CONFIG_DIR``), which is read exactly as the automatic
-    search reads it (:func:`classify`), ``sha256=`` or not. A
+    search reads it (``classify()``), ``sha256=`` or not. A
     provenance record in the file itself can only lower that, never raise it.
 
     Args:
@@ -2490,7 +2490,7 @@ def read_config_url(
     have that digest (:func:`check_sha256`). A path ending in ``.json`` is
     parsed as JSON, anything else as YAML without anchors or aliases.
 
-    The document :func:`read_settings` returns for ``url``, which this is
+    The document ``read_settings()`` returns for ``url``, which this is
     a name for.
     """
     return read_settings(
@@ -2501,7 +2501,7 @@ def read_config_url(
 def _load_config_locked(settings: "Settings") -> str:
     """Body of :func:`load_config`; callers must hold ``_DEFAULT_CONFIG_LOCK``.
 
-    Makes what :func:`read_settings` read the live configuration and returns
+    Makes what ``read_settings()`` read the live configuration and returns
     its source. The search of the standard locations comes through here too
     -- one locked body for both doors, which is what makes an explicit load
     queue behind an in-flight search instead of racing it.
@@ -2572,13 +2572,13 @@ class Anchor:
 
 @dataclass(frozen=True)
 class Origin:
-    """Where configuration bytes come from, decided once by :func:`classify`.
+    """Where configuration bytes come from, decided once by ``classify()``.
 
     ``location`` is what the caller handed over, for messages; ``path`` the
     file it resolves to (``None`` for a URL), which is the one path checked,
     read, hashed and opened; ``source`` a ``CONFIG_SOURCE_*`` value.
     ``anchor``: the trusted directory holding ``path`` when it is one
-    (:func:`read_settings` then reads the file beneath that directory, by
+    (``read_settings()`` then reads the file beneath that directory, by
     identity). ``in_config_dir``: ``path`` is inside ``~/.clustrix``, the
     configuration directory or a listed one, where a profile store that
     predates :data:`STORE_FORMAT_KEY` needs records or adoption under any
@@ -2641,7 +2641,7 @@ def _untrusted_by_location(
 ) -> Optional[str]:
     """The untrusted source ``path``'s location gives it, or ``None``.
 
-    ``path`` is one spelling of the location; :func:`classify` asks about
+    ``path`` is one spelling of the location; ``classify()`` asks about
     both the absolute one and the resolved one. Every rule that applies
     counts, folded to the strictest (:func:`stricter_source`):
 
@@ -2657,7 +2657,7 @@ def _untrusted_by_location(
       keeps the first rule's ``working-directory``.
 
     A comparison that raises is ``redirected-config-dir``, the strictest.
-    ``roots`` is the one reading of the trusted roots :func:`classify`
+    ``roots`` is the one reading of the trusted roots ``classify()``
     judges everything by. ``parent_trusted``, when given, is its judgment of
     ``path``'s directory (whether it has an anchor), which is then not made
     again: a directory compared twice can compare differently while it is
@@ -2922,7 +2922,7 @@ _SETTINGS_RECORD_KEYS = (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
 
 @dataclass(frozen=True)
 class Settings:
-    """What :func:`read_settings` read, in its canonical form.
+    """What ``read_settings()`` read, in its canonical form.
 
     ``shape`` is one of:
 
@@ -3546,7 +3546,7 @@ def read_settings(
 
     A configuration file, a profile bundle or store, a URL or a ``.env``:
     every reader hands the *location* here, never a source. The source is
-    :func:`classify`'s, decided once; the bytes are read once, from
+    ``classify()``'s, decided once; the bytes are read once, from
     ``Origin.path``, checked against ``sha256`` when given, and parsed by
     name.
 
@@ -4114,7 +4114,7 @@ def trusted_config_dirs() -> List[str]:
     directory, however it is spelled, reaches what was listed.) Such an
     entry, and one in the older format without an identity, is ignored with
     a warning saying how to list it again. Anything else that is not an
-    absolute path is ignored silently. :func:`read_settings` checks the
+    absolute path is ignored silently. ``read_settings()`` checks the
     identity again on the descriptor it reads through.
     """
     return [path for path, _, _ in _trusted_config_dir_entries()]
@@ -5087,7 +5087,7 @@ def _load_default_config() -> None:
     if they were. ``./clustrix.yml`` is there because of where the process
     happens to be running -- ``git clone`` followed by ``cd`` is all it takes
     for a repository to supply one -- so each carries its location's source,
-    adopting one is announced, and :func:`read_settings` removes from it
+    adopting one is announced, and ``read_settings()`` removes from it
     every setting only a trusted source may set, the host included.
     """
     candidates = _default_config_candidates()

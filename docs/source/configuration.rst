@@ -166,7 +166,10 @@ another is tracked in
    ACL, and the three are read directly, whether or not ``listxattr`` names
    them. On macOS an inheritable or inherited ``allow`` entry
    (``file_inherit``, ``directory_inherit``, ``inherited``) counts like any
-   other.
+   other. On a university cluster's NFS home and in a Docker container's
+   overlay home, ``~/.clustrix`` was trusted, a listed directory beside it
+   was refused, and on NFS a group-writable ``~/.clustrix`` whose group
+   every cluster user is in was refused (``docs/evidence/config-directory-trust.txt``).
 
    *What this protects against.* No other unprivileged account on the
    machine can put or change a file in a trusted configuration directory,
@@ -1001,9 +1004,11 @@ Paths and the remote environment
    * - ``environment_variables``
      - ``{}``
      - Exported in the job. Names are validated as shell identifiers, and
-       names bash reserves (``UID``, ``EUID``, ``PPID``, ``SHELLOPTS``,
-       ``BASHOPTS``, ``IFS``, ``ENV``, ``PS4``, any ``BASH_*``) are refused;
-       values are quoted. For values that may be secret: never saved to a
+       names bash reserves or overwrites (``UID``, ``EUID``, ``PPID``,
+       ``GROUPS``, ``SHELLOPTS``, ``BASHOPTS``, ``BASHPID``, ``IFS``,
+       ``ENV``, ``PS4``, ``_``, any ``BASH_*``) are refused; values are
+       quoted, and one holding a NUL character is refused by name (no
+       environment can hold it). For values that may be secret: never saved to a
        configuration file, masked in the widget, and on ``ssh``/``slurm``
        never written into ``job.sh`` -- see :doc:`execution_model`. Use
        ``plain_environment_variables`` for the rest.

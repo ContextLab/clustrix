@@ -18,9 +18,10 @@ pip install "git+https://github.com/ContextLab/clustrix.git@master"
 pip install "clustrix[widget] @ git+https://github.com/ContextLab/clustrix.git@master"   # plus the Jupyter widget
 ```
 
-The release on PyPI (`pip install clustrix`) was 0.1.1 when this was written
-and does not contain what this file describes. Check with
-`python -c "import clustrix; print(clustrix.__version__)"`.
+This file describes clustrix 0.2.0. Releases 0.1.1 and earlier do not
+contain what it describes: check with
+`python -c "import clustrix; print(clustrix.__version__)"`, and install from
+the repository as above if that prints a version older than 0.2.0.
 
 Python 3.10 to 3.13. An `ssh` or `slurm` host needs no Python: it must be
 Linux or macOS on x86_64 or arm64, with `bash` and `tar`.

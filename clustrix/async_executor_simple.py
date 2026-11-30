@@ -49,7 +49,7 @@ class AsyncJobResult:
         """The backend's id for the job (SLURM job id, ssh job id, HF job id).
 
         ``None`` until the job is submitted, and for a call run on this
-        machine. :attr:`job_id` is this handle's own name (``async_...``),
+        machine. ``job_id`` is this handle's own name (``async_...``),
         which ``get_active_jobs`` and ``wait_for_all`` are keyed by.
         """
         return self._progress.get("job_id")
