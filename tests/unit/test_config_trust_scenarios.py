@@ -102,6 +102,10 @@ def _run(home: Path, cwd: Path, code: str, env=None):
     environment = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
+        # Path.home() on Windows (USERPROFILE), and SYSTEMROOT, without
+        # which Windows Python cannot import asyncio (WinError 10106).
+        "USERPROFILE": str(home),
+        **{k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ},
         "PYTHONPATH": str(ROOT),
         **(env or {}),
     }

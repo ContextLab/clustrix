@@ -3738,7 +3738,7 @@ def _read_unanchored(path: Path, location: str) -> bytes:
     one above it (``..``), compared with every restricting directory's;
     elsewhere, the restricting checks are run on the path again."""
     # A FIFO named like a configuration file is read as its writer supplies it.
-    descriptor = os.open(path, os.O_RDONLY)
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     try:
         opened = os.fstat(descriptor)
         if _opened_in_a_config_dir(path, opened):
@@ -3811,6 +3811,30 @@ def _read_descriptor(descriptor: int) -> bytes:
         os.close(descriptor)
 
 
+def _is_reparse_point(st: os.stat_result) -> bool:
+    """A Windows junction, symlink or other reparse point (``lstat``)."""
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & flag)
+
+
+def _redirected_directory(directory: Any, location: str) -> ValueError:
+    return ValueError(
+        f"{location} was not read: {_shown_path(directory)} is a junction or "
+        "other reparse point, not a directory of its own. Nothing from it "
+        "was used. Replace it with a real directory."
+    )
+
+
+def _refuse_a_redirected_directory(directory: Path, location: str) -> None:
+    """Raise unless ``directory`` (not followed) is a real directory."""
+    try:
+        st = os.lstat(directory)
+    except OSError:
+        raise _changed_while_read(location) from None
+    if _is_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+        raise _redirected_directory(directory, location)
+
+
 def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     """Where ``os.open`` takes no ``dir_fd`` (Windows): ``path`` read by
     name, then refused unless, after the read, the file at ``path`` is still
@@ -3821,9 +3845,19 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     directory = Path(anchor.root)
     if anchor.subdirectory is not None:
         directory = directory / anchor.subdirectory
+    # O_NOFOLLOW does not cover a junction: each directory the read relies
+    # on must be a real one, and profiles/ must be in the root itself.
+    for each in (Path(anchor.root), directory):
+        _refuse_a_redirected_directory(each, shown)
+    real_root = Path(os.path.realpath(anchor.root))
+    expected = real_root / anchor.subdirectory if anchor.subdirectory else real_root
+    if os.path.normcase(os.path.realpath(directory)) != os.path.normcase(expected):
+        raise _redirected_directory(directory, shown)
     # The root's identity is the anchor's, checked again after the read.
     home = _is_home_identity(os.stat(anchor.root))
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
     try:
         opened = os.fstat(descriptor)
         _refuse_unless_yours_alone(opened, descriptor, path, shown, home)
@@ -3843,6 +3877,8 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         and _same_identity(held, opened.st_dev, opened.st_ino)
         and _same_identity(root, anchor.dev, anchor.ino)
         and stat.S_ISDIR(here.st_mode)
+        and not _is_reparse_point(here)
+        and not _is_reparse_point(os.lstat(anchor.root))
     ):
         raise _changed_while_read(shown)
     _refuse_unless_yours_alone_at(anchor.root, shown, home)
@@ -4125,13 +4161,15 @@ def _judge_directory(path: Any) -> Tuple[str, str, Optional[os.stat_result]]:
     descriptor, its tier (:func:`_is_home_identity`) read from the same
     ``fstat``. ``stat`` is ``None`` when it cannot be opened as a
     directory. Where ``os.open`` cannot open a directory (Windows), the
-    ``lstat``, and no permissions are judged."""
+    ``lstat``, judged by :func:`_unowned_platform`."""
     if not hasattr(os, "O_DIRECTORY"):
         try:
             st = os.lstat(path)
         except OSError:
             return "", "", None
-        return "", "", (st if stat.S_ISDIR(st.st_mode) else None)
+        if not stat.S_ISDIR(st.st_mode):
+            return "", "", None
+        return (*_not_yours_alone(st, None, _is_home_identity(st)), st)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
@@ -4217,9 +4255,10 @@ def _not_yours_alone(
     kind clustrix does not read, or a filesystem whose permissions are not
     its mode bits). ``~/.clustrix`` (``home``) is held to the standard
     ``~/.ssh`` is: those are accepted. On a platform without POSIX
-    ownership (Windows) nothing is said."""
+    ownership (Windows) nothing is evaluated: ``~/.clustrix`` is accepted
+    and a listed directory refused (:func:`_unowned_platform`)."""
     if not hasattr(os, "getuid"):
-        return "", ""
+        return _unowned_platform(home)
     if st.st_uid != os.getuid():
         return f"it is owned by another user (uid {st.st_uid}), not by you", _OWNER
     if st.st_mode & stat.S_IWOTH:
@@ -4242,7 +4281,10 @@ def _not_yours_alone(
 def _not_yours_alone_at(path: Any, home: bool) -> Tuple[str, str]:
     """:func:`_not_yours_alone` for ``path``, through a descriptor opened
     for the purpose (non-blocking, so a FIFO does not wait for a writer);
-    one that cannot be opened or inspected is not yours alone either."""
+    one that cannot be opened or inspected is not yours alone either. On
+    Windows, where a directory cannot be opened so, nothing is opened."""
+    if not hasattr(os, "getuid"):
+        return _unowned_platform(home)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError as error:
@@ -4253,6 +4295,15 @@ def _not_yours_alone_at(path: Any, home: bool) -> Tuple[str, str]:
         return f"it cannot be inspected ({error.strerror})", _MODE
     finally:
         os.close(fd)
+
+
+def _unowned_platform(home: bool) -> Tuple[str, str]:
+    """A platform without POSIX ownership (Windows): nothing is evaluated.
+    ``~/.clustrix`` is accepted, as ``~/.ssh`` is there; a listed directory
+    is refused, since nothing says who else can write to it."""
+    if home:
+        return "", ""
+    return "its permissions are not evaluated on Windows", _UNEVALUATED
 
 
 def _is_home_identity(st: os.stat_result) -> bool:

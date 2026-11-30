@@ -10,6 +10,7 @@ These drive the real handlers on the real widgets.
 """
 
 import os
+import sys
 
 import pytest
 
@@ -290,6 +291,11 @@ class TestSaveAndLoad:
         # not be listed.
         shared = tmp_path / "shared"
         shared.mkdir()
+        if sys.platform == "win32":
+            pytest.skip(
+                "a listed directory is refused on Windows, "
+                "where its permissions are not evaluated"
+            )
         trust_config_dir(shared)
         target = shared / "profiles.yml"
         widget.widgets["config_filename"].value = str(target)
@@ -348,6 +354,11 @@ class TestSaveAndLoad:
         # not be listed.
         shared = tmp_path / "shared"
         shared.mkdir()
+        if sys.platform == "win32":
+            pytest.skip(
+                "a listed directory is refused on Windows, "
+                "where its permissions are not evaluated"
+            )
         trust_config_dir(shared)
         target = shared / "profiles.yml"
         widget.widgets["config_filename"].value = str(target)

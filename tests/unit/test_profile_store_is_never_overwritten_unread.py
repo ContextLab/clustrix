@@ -24,6 +24,11 @@ def _saved_store(directory):
 
     The directory is the user's own, so it is listed as trusted.
     """
+    if sys.platform == "win32":
+        pytest.skip(
+            "a listed directory is refused on Windows, "
+            "where its permissions are not evaluated"
+        )
     trust_config_dir(directory)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

@@ -70,13 +70,18 @@ def test_a_group_writable_directory_is_listed_only_for_a_private_group(tmp_path)
 
 
 def test_a_directory_another_user_owns_is_not_listed():
-    """``/tmp`` (resolved) is root's: a real directory owned by another user
-    that the test does not have to create."""
-    tmp = Path(os.path.realpath("/tmp"))
-    if tmp.stat().st_uid == os.getuid():
-        pytest.skip("this account owns /tmp")
+    """``/usr`` (resolved) is root's: a real directory owned by another user
+    that the test does not have to create. Not ``/tmp``: on CI ``$HOME`` is
+    under it, and listing a directory that contains ``$HOME`` is refused
+    for that reason first."""
+    other = Path(os.path.realpath("/usr"))
+    home = Path(os.path.realpath(Path.home()))
+    if os.getuid() == 0:
+        pytest.skip("root owns /usr")
+    assert other.stat().st_uid != os.getuid(), other
+    assert other != home and other not in home.parents, (other, home)
     with pytest.raises(ValueError, match="owned by another user"):
-        config_module.trust_config_dir(tmp)
+        config_module.trust_config_dir(other)
 
 
 def test_a_private_directory_is_listed_and_trusted(tmp_path):
@@ -604,7 +609,15 @@ def test_an_acl_attribute_clustrix_does_not_read_is_named():
 # skip.
 
 
+def _only_on(platform: bool, what: str) -> None:
+    """Skip on another platform, on CI as anywhere: the test is not for it."""
+    if not platform:
+        pytest.skip(f"only on {what}")
+
+
 def _require(condition: bool, what: str) -> None:
+    """On the test's own platform: a missing tool fails on CI, where the
+    workflows install it, and skips elsewhere."""
     if condition:
         return
     if os.environ.get("CI") == "true":
@@ -621,7 +634,7 @@ def _run(*command: str) -> None:
 def _linux_mount(kind: str, mountpoint: Path, scratch: Path):
     """A real ``vfat`` (loop image) or ``overlay`` filesystem mounted at
     ``mountpoint`` (created), owned by this account."""
-    _require(sys.platform.startswith("linux"), "Linux")
+    _only_on(sys.platform.startswith("linux"), "Linux")
     sudo_works = (
         shutil.which("sudo") is not None
         and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
@@ -634,7 +647,8 @@ def _linux_mount(kind: str, mountpoint: Path, scratch: Path):
         image = scratch / "fat.img"
         with open(image, "wb") as handle:
             handle.truncate(16 << 20)
-        _run("mkfs.vfat", "-q", str(image))
+        # mkfs.fat 4.2 has no -q.
+        subprocess.run(["mkfs.vfat", str(image)], check=True, stdout=subprocess.DEVNULL)
         options = f"loop,uid={os.getuid()},gid={os.getgid()},umask=077"
         _run("sudo", "-n", "mount", "-o", options, str(image), str(mountpoint))
     else:
@@ -666,7 +680,7 @@ def _linux_mount(kind: str, mountpoint: Path, scratch: Path):
 def _disk_image(scratch: Path, filesystem: str, owners: str, mountpoint: Path):
     """A real ``hdiutil`` disk image of ``filesystem`` attached (never shown
     in the Finder) at ``mountpoint`` with ownership ``owners`` on or off."""
-    _require(sys.platform == "darwin", "macOS")
+    _only_on(sys.platform == "darwin", "macOS")
     _require(shutil.which("hdiutil") is not None, "hdiutil")
     scratch.mkdir()
     mountpoint.mkdir(exist_ok=True)
@@ -752,7 +766,7 @@ def test_a_linux_acl_grant_on_clustrix_home_is_refused():
 def test_the_local_linux_filesystem_here_is_evaluated(tmp_path):
     """The real ``fstatfs`` and ``listxattr`` on the test's own directory
     (ext4 or tmpfs on CI): no grant, and nothing left unevaluated."""
-    _require(sys.platform.startswith("linux"), "Linux")
+    _only_on(sys.platform.startswith("linux"), "Linux")
     fd = os.open(tmp_path, os.O_RDONLY)
     try:
         print(os.listxattr(fd), config_module._linux_filesystem_problem(fd))
@@ -852,7 +866,7 @@ def test_a_listed_directory_is_judged_on_the_descriptor_it_was_identified_by(
 def test_a_macos_filesystem_off_the_allowlist_is_not_evaluated(tmp_path):
     """Real ``fstatfs``: devfs (``/dev``) is local and honours ownership,
     and still refuses, by type. The test's own APFS directory passes."""
-    _require(sys.platform == "darwin", "macOS")
+    _only_on(sys.platform == "darwin", "macOS")
     fd = os.open("/dev", os.O_RDONLY)
     try:
         problem = config_module._darwin_mount_problem(fd)
