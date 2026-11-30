@@ -256,8 +256,8 @@ matches nothing on the list exits 1:
 
    $ clustrix trust-config-dir --remove /home/researcher/elsewhere
    Error: /home/researcher/elsewhere is not listed in /home/researcher/.clustrix/trusted_config_dirs.json; listed: /home/researcher/lab-config
- See
-:doc:`configuration`.
+
+See :doc:`configuration`.
 
 ``clustrix status``
 -------------------
