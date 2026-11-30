@@ -161,9 +161,27 @@ another is tracked in
    user other than you, the owning group, a named group or others -- the
    private group excuses nothing here) and ``system.nfs4_acl`` (an
    ``ALLOW`` entry with a write bit for anyone but ``OWNER@``), removed with
-   ``setfacl -b``. An ACL that cannot be read is refused. ACLs on other
+   ``setfacl -b``. On macOS an inheritable or inherited ``allow`` entry
+   (``file_inherit``, ``directory_inherit``, ``inherited``) counts like any
+   other. An ACL that cannot be read is refused, and so is anything
+   clustrix does not evaluate: on Linux any other ``system.*`` attribute
+   (``system.richacl``, ``system.cifs_acl``, ``system.nfs4_acl_xdr``, ...),
+   ``system.posix_acl_default`` being judged like the access ACL; and a
+   directory or file on a filesystem whose permissions the mode bits do not
+   fully describe -- CIFS/SMB, NFS, GPFS, or ZFS with NFSv4 ACLs (read from
+   ``/proc/self/mountinfo``; a filesystem that cannot be identified is
+   refused too). Keep a listed directory on a local disk. ACLs on other
    platforms, and the ACLs of directories *above* the listed one, are not
    evaluated; on Windows none of this is checked.
+
+   The list itself, ``~/.clustrix/trusted_config_dirs.json``, grants only
+   while it and ``~/.clustrix`` are yours alone by the same rule: it is
+   read through ``~/.clustrix``'s descriptor without following a symlink,
+   and otherwise no listed directory is trusted, with a warning naming the
+   fix. (Files in the listed directories are still not trusted as ordinary
+   files elsewhere.) A fix is printed as a command only when the path can be
+   shown as it is; a name with a control character is shown escaped, with
+   the advice to rename or remove it.
 
    A listed directory counts only while its path
    still reaches that same directory, by identity: a directory listed inside

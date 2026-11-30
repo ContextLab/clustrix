@@ -73,6 +73,13 @@ INVENTORY = {
         "config.py",
         "_listed_entries",
     ): "~/.clustrix/trusted_config_dirs.json, the trust list",
+    ("config.py", "_trust_list_bytes"): (
+        "the trust list, opened beneath ~/.clustrix's descriptor (O_NOFOLLOW) "
+        "and read only when both are yours alone"
+    ),
+    ("config.py", "_linux_filesystem_problem"): (
+        "/proc/self/mountinfo, for the filesystem type of a configuration file"
+    ),
     ("config.py", "write_text_securely"): "writes a file (os.open/os.fdopen for 0600)",
     ("cli_credentials.py", "_write_credentials_to_env_file"): (
         "the .env text it rewrites, lines kept; values are never parsed here"
@@ -209,6 +216,12 @@ def test_only_read_settings_reaches_the_configuration_parser_and_fetcher():
         ("config.py", "_read_anchored"),
         ("config.py", "_read_then_recheck"),
         ("config.py", "_read_unanchored"),
+        # The trust list (JSON, not configuration), whose bytes only
+        # _listed_entries parses.
+        ("config.py", "_trust_list_bytes"),
+    }
+    assert set(_functions_calling({"_trust_list_bytes"})) == {
+        ("config.py", "_listed_entries")
     }
 
 

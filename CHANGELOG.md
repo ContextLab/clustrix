@@ -966,7 +966,17 @@ The test suite and CI:
   private group must also be no other account's primary group (as
   `pwd.getpwall` lists them), and access control lists count: macOS
   extended ACLs (`acl_get_fd_np`), Linux `system.posix_acl_access` and
-  `system.nfs4_acl`; one that cannot be read is refused.
+  `system.nfs4_acl`; one that cannot be read is refused. What is not
+  evaluated does not grant:
+  - A macOS rule written `allow,file_inherit` (or `inherited`,
+    `directory_inherit`) was skipped; now only `deny` is skipped, and an
+    unknown tag refuses.
+  - On Linux any `system.*` attribute without a reader refuses, as does a
+    filesystem whose mode bits do not tell the whole story (CIFS/SMB, NFS,
+    GPFS, ZFS with NFSv4 ACLs, from `/proc/self/mountinfo`).
+  - The trust list grants only while it and `~/.clustrix` are yours alone.
+    It is opened beneath `~/.clustrix`'s descriptor with `O_NOFOLLOW`.
+  - A fix is printed as a command only for a printable path.
 - **A `.env`'s trust is the trust of the read that returned its secrets.**
   `DotEnvCredentialSource` classified the file a second time, apart from
   the read; it now uses that read's `Origin`, and a test checks that

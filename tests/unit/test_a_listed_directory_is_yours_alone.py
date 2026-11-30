@@ -269,6 +269,150 @@ def test_an_acl_for_yourself_or_a_deny_is_not_an_exposure(tmp_path):
     assert settings.origin.trusted
 
 
+@needs_macos_acls
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "everyone allow add_file,file_inherit",
+        "everyone allow add_file,directory_inherit",
+        "everyone allow add_file,file_inherit,directory_inherit,only_inherit",
+    ],
+)
+def test_an_inheritable_acl_grant_is_judged_like_any_other(tmp_path, entry):
+    """``acl_to_text`` writes these rules as ``allow,file_inherit`` and so on;
+    the reader once compared the whole field with ``allow`` and passed them."""
+    directory = _directory(tmp_path, 0o755)
+    _chmod_acl(directory, entry)
+    listing = subprocess.run(
+        ["ls", "-led", str(directory)], capture_output=True, text=True
+    ).stdout
+    print(listing)
+    with pytest.raises(ValueError, match="access control list"):
+        config_module.trust_config_dir(directory)
+
+
+@needs_macos_acls
+def test_an_inherited_acl_grant_is_refused(tmp_path):
+    """A directory made inside one with an inheritable grant carries it as
+    ``allow,inherited,...``: the directory's own ACL says nothing of it."""
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    _chmod_acl(parent, "everyone allow add_file,write,file_inherit,directory_inherit")
+    child = parent / "lab-config"
+    child.mkdir()
+    (child / "config.yml").write_text(GOOD)
+    listing = subprocess.run(["ls", "-led", str(child)], capture_output=True, text=True)
+    print(listing.stdout)
+    assert "inherited" in listing.stdout
+    with pytest.raises(ValueError, match="access control list"):
+        config_module.trust_config_dir(child)
+
+
+def test_the_macos_acl_text_reader_reads_the_rule_tag_alone():
+    head = "!#acl 1\n"
+    who = "group:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12"
+    problem = config_module._darwin_acl_text_problem
+    for rule in ("allow", "allow,inherited", "allow,file_inherit,only_inherit"):
+        assert "lets group everyone write" in problem(f"{head}{who}:{rule}:write\n")
+    assert problem(f"{head}{who}:deny,inherited,file_inherit:write\n") == ""
+    assert problem(f"{head}{who}:allow,inherited:read,search\n") == ""
+    assert "cannot be read" in problem(f"{head}{who}:audit:write\n")
+
+
+# -- the trust list itself ----------------------------------------------------
+
+
+def _list_then(tmp_path: Path) -> Path:
+    directory = _directory(tmp_path, 0o755)
+    config_module.trust_config_dir(directory)
+    assert config_module.trusted_config_dirs() == [str(directory.resolve())]
+    return directory
+
+
+def _grants_nothing(directory: Path, said: str) -> None:
+    print(said)
+    assert "trusted_config_dirs.json was not read" in said
+    assert config_module.trusted_config_dirs() == []
+    settings = config_module.read_settings(
+        directory / "config.yml", found=True, report=False
+    )
+    print(settings.origin)
+    assert not settings.origin.trusted and settings.origin.anchor is None
+
+
+def test_a_trust_list_in_a_clustrix_directory_others_can_write_grants_nothing(
+    tmp_path,
+):
+    directory = _list_then(tmp_path)
+    home = Path.home() / ".clustrix"
+    home.chmod(0o777)
+    try:
+        with pytest.warns(UserWarning, match="not yours alone") as warned:
+            config_module.trusted_config_dirs()
+        said = " ".join(str(w.message) for w in warned)
+        assert "run: chmod go-w ~/.clustrix" in said
+        _grants_nothing(directory, said)
+    finally:
+        home.chmod(0o700)
+
+
+def test_a_trust_list_others_can_write_grants_nothing(tmp_path):
+    directory = _list_then(tmp_path)
+    listed = config_module.trusted_config_dirs_path()
+    listed.chmod(0o666)
+    with pytest.warns(UserWarning, match="not yours alone") as warned:
+        config_module.trusted_config_dirs()
+    said = " ".join(str(w.message) for w in warned)
+    assert "every user can write to it" in said and "chmod go-w" in said
+    _grants_nothing(directory, said)
+
+
+def test_a_trust_list_that_is_a_symlink_grants_nothing(tmp_path):
+    """The list is opened beneath ``~/.clustrix`` with ``O_NOFOLLOW``: a
+    symlink, wherever it points, is not the list."""
+    directory = _list_then(tmp_path)
+    listed = config_module.trusted_config_dirs_path()
+    elsewhere = tmp_path / "list-copy.json"
+    elsewhere.write_bytes(listed.read_bytes())
+    elsewhere.chmod(0o600)
+    listed.unlink()
+    listed.symlink_to(elsewhere)
+    with pytest.warns(UserWarning, match="not yours alone") as warned:
+        config_module.trusted_config_dirs()
+    _grants_nothing(directory, " ".join(str(w.message) for w in warned))
+
+
+def test_an_unread_trust_list_still_restricts(tmp_path):
+    """Restricting reads the list as it is: a file in a listed directory is
+    not trusted as an ordinary named file because the list was not read."""
+    directory = _list_then(tmp_path)
+    config_module.trusted_config_dirs_path().chmod(0o666)
+    with pytest.warns(UserWarning):
+        origin = config_module.classify(directory / "config.yml", found=False)
+    print(origin)
+    assert origin.source == "redirected-config-dir" and not origin.trusted
+
+
+# -- what is printed from a name ------------------------------------------------
+
+
+def test_no_command_is_printed_for_a_name_a_terminal_would_act_on(tmp_path):
+    directory = _directory(tmp_path, 0o755)
+    hostile = directory / "evil\x1b[2J\nrun: rm -rf ~.yml"
+    hostile.write_text(GOOD)
+    hostile.chmod(0o666)
+    with pytest.warns(UserWarning, match="not yours alone") as warned:
+        config_module.trust_config_dir(directory)
+    said = " ".join(str(w.message) for w in warned)
+    print(said)
+    assert "\x1b" not in said and "\n" not in said
+    assert "rename or remove" in said
+    assert "chmod go-w" not in said
+    remedy = config_module._remedy("mode", hostile)
+    assert remedy.startswith("rename or remove ") and "\x1b" not in remedy
+    assert repr(str(hostile)) in remedy
+
+
 def _setfacl() -> str:
     """``setfacl``'s path. On Linux CI it must be there (the workflows
     install the ``acl`` package): a skip there would hide that the kernel's
@@ -356,3 +500,68 @@ def test_the_nfs4_acl_reader():
         assert who in problem, (who, problem)
     truncated = acl(_nfs4_ace(0, 0x2, "EVERYONE@"))[:-6]
     assert "cannot be read" in config_module._nfs4_acl_problem(truncated)
+
+
+# -- Linux: attributes and filesystems clustrix does not evaluate -------------
+
+
+def test_an_acl_attribute_clustrix_does_not_read_is_named():
+    names = [
+        "user.comment",
+        "security.selinux",
+        "system.posix_acl_access",
+        "system.posix_acl_default",
+        "system.nfs4_acl",
+        "system.richacl",
+        "system.cifs_acl",
+        "system.nfs4_acl_xdr",
+    ]
+    assert config_module._unevaluated_acl_attributes(names) == [
+        "system.richacl",
+        "system.cifs_acl",
+        "system.nfs4_acl_xdr",
+    ]
+
+
+MOUNTINFO = (
+    "26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n"
+    "40 26 0:45 / /home/lab\\040share rw shared:20 - nfs4 srv:/home rw,vers=4.2\n"
+    "41 26 0:46 / /mnt/smb rw - cifs //srv/data rw,vers=3.1.1\n"
+    "42 26 0:47 / /tank rw - zfs tank rw,xattr,nfs4acl\n"
+    "43 26 0:48 / /pool rw - zfs pool rw,xattr,posixacl\n"
+    "44 26 0:49 / /gpfs rw - gpfs gpfs0 rw\n"
+)
+
+
+def test_mountinfo_is_read_as_proc5_describes_it():
+    mounts = config_module._parse_mountinfo(MOUNTINFO)
+    print(mounts)
+    assert mounts[0] == ("259:2", "/", "ext4", ["rw"])
+    assert mounts[1][:3] == ("0:45", "/home/lab share", "nfs4")
+    judged = {
+        point: config_module._unevaluated_filesystem(fstype, options)
+        for _, point, fstype, options in mounts
+    }
+    assert judged == {
+        "/": False,
+        "/home/lab share": True,
+        "/mnt/smb": True,
+        "/tank": True,
+        "/pool": False,
+        "/gpfs": True,
+    }
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mountinfo")
+def test_a_file_on_a_local_linux_filesystem_is_judged_by_its_attributes(tmp_path):
+    """The real ``/proc/self/mountinfo`` and ``listxattr``: the test's own
+    file is found on its filesystem and nothing unevaluated is on it."""
+    path = tmp_path / "config.yml"
+    path.write_text(GOOD)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        print(os.listxattr(fd))
+        assert config_module._linux_filesystem_problem(fd) == ""
+        assert config_module._linux_acl_problem(fd) == ""
+    finally:
+        os.close(fd)
