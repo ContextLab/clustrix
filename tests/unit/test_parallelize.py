@@ -859,6 +859,10 @@ def test_a_module_level_torch_generator_is_caught_at_run_time(tmp_path, monkeypa
     pytest.importorskip("torch")
     (tmp_path / "torch_generator_model.py").write_text(_TORCH_GENERATOR_MODULE)
     monkeypatch.syspath_prepend(str(tmp_path))
+    # A module of this name imported by an earlier session in this process
+    # (pytest.main run twice, as mutmut does) is from a directory since
+    # deleted: its source cannot be read. Import this one.
+    monkeypatch.delitem(sys.modules, "torch_generator_model", raising=False)
     import torch_generator_model
 
     func = torch_generator_model.through_a_module_level_torch_generator
@@ -2246,6 +2250,10 @@ def test_source_edited_after_import_is_not_what_gets_split(tmp_path, monkeypatch
     module_file = tmp_path / "edited_after_import.py"
     module_file.write_text(source)
     monkeypatch.syspath_prepend(str(tmp_path))
+    # A module of this name imported by an earlier session in this process
+    # (pytest.main run twice, as mutmut does) is from a directory since
+    # deleted: its source cannot be read. Import this one.
+    monkeypatch.delitem(sys.modules, "edited_after_import", raising=False)
     module = importlib.import_module("edited_after_import")
     assert parallelize.plan(module.f).parallelizable
 

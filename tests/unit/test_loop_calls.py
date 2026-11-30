@@ -1248,6 +1248,120 @@ def test_a_library_function_super_finds_is_named_with_the_line_that_calls_it():
     )
 
 
+exec("def no_source(*args):\n    return []\n", _EXECUTED)  # nosec B102
+exec(  # nosec B102
+    "def __call__(cls, *args):\n    return type.__call__(cls, *args)\n", _EXECUTED
+)
+
+
+class HasNoSource:
+    m = _EXECUTED["no_source"]
+
+
+class ReachesItBySuper(HasNoSource):
+    def go(self):
+        return super().m()
+
+
+class MetaWithoutSource(type):
+    __call__ = _EXECUTED["__call__"]
+
+
+class MadeByIt(metaclass=MetaWithoutSource):
+    pass
+
+
+@dataclasses.dataclass
+class FactoryWithoutSource:
+    items: list = dataclasses.field(default_factory=_EXECUTED["no_source"])
+
+
+class PartialWithoutSource:
+    p = functools.partial(_EXECUTED["no_source"])
+
+
+BY_SUPER = ReachesItBySuper()
+
+
+@pytest.mark.parametrize(
+    "call, entry",
+    [
+        ("BY_SUPER.go()", "line {go}: super().m()"),
+        ("MadeByIt()", "line 3: MadeByIt()"),
+        ("FactoryWithoutSource()", "line 3: FactoryWithoutSource()"),
+        ("PartialWithoutSource.p()", "line 3: PartialWithoutSource.p()"),
+    ],
+)
+def test_a_function_without_source_is_named_by_the_call_that_reached_it(call, entry):
+    """Through ``super()``, a metaclass's ``__call__``, a dataclass's
+    default factory and a partial a class holds."""
+    shown = entry.format(go=line_of(ReachesItBySuper.go))
+
+    assert report(call) == loop_calls.Calls(
+        unresolved=[f"{shown} (its source is not available)"]
+    )
+
+
+class MetaStoresALibraryFunction(type):
+    __call__ = logging.Logger.setLevel
+
+
+class MadeByALibraryFunction(metaclass=MetaStoresALibraryFunction):
+    pass
+
+
+def test_a_library_function_a_project_metaclass_calls_is_named_at_the_call():
+    assert report("MadeByALibraryFunction()") == loop_calls.Calls(
+        stateful=["line 3: logging.Logger.setLevel()"]
+    )
+
+
+def test_an_operator_a_generated_method_applies_is_named_where_it_is_called():
+    """``PAIR.__eq__(x)`` compares fields with the item: the item's
+    ``__eq__``, unlisted for ``email.message.Message``, is named with the
+    line of the call."""
+    import email.message
+
+    calls = report_over(
+        "y = PAIR.__eq__(x)\n",
+        [email.message.Message(), email.message.Message()],
+        {"PAIR": PlainData(1)},
+    )
+
+    assert calls == loop_calls.Calls(
+        unknown=[
+            "line 2: email.message.Message(): __eq__ on what it makes (met at the items)"
+        ]
+    )
+
+
+def closes_over_a_class_found_nowhere_else():
+    class AddsAndLogs:
+        def __add__(self, other):
+            raises_the_level(1)
+            return self
+
+    kind = AddsAndLogs
+
+    def adds(a, b):
+        # Not ``assert``: pytest rewrites asserts in this module, and the
+        # reader refuses code that is not what its source compiles to.
+        if kind is None:
+            raise TypeError
+        return a + b
+
+    return adds
+
+
+ADDS = closes_over_a_class_found_nowhere_else()
+
+
+def test_a_class_held_only_in_a_closure_is_a_candidate_for_its_operators():
+    """``a + b`` on parameters: the operand may be any project class the
+    code can reach, a closure's cell included."""
+    assert report("ADDS(x, x)") == loop_calls.Calls(stateful=[LEVEL_SET])
+
+
 @pytest.mark.parametrize(
     "operators, unknown",
     [({"lib": ["missing"]}, "['missing']"), ({"lib": ["_about"]}, "['_about']")],

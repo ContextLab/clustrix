@@ -18,6 +18,7 @@ import sys
 import numpy as np
 import pytest
 
+import _hidden_rng_model as hidden_model
 from clustrix import parallelize
 
 
@@ -521,3 +522,234 @@ def test_a_log_that_cannot_be_pickled_says_what_it_held():
 
     assert (blob, used) == (None, [])
     assert problem.startswith("a value it collects, which cannot be copied")
+
+
+def test_a_logged_object_in_a_list_beside_numbers_comes_back_as_itself():
+    inner = [1]
+    env = {"l": [0, inner]}
+
+    blob, used, problem = helper("dump")([inner], {id(inner)}, env, [], None)
+
+    assert (used, problem) == (["l"], None)
+    assert helper("load")([(blob, 0)], env, [])[0] is inner
+
+
+def test_output_written_before_the_witness_is_kept_and_its_own_is_dropped():
+    """What was printed before is flushed first: the witness flushing the
+    stream would otherwise send it to the null device."""
+    source = parallelize._HELPERS_SOURCE
+    program = (
+        "import sys\n"
+        f"exec(compile({source!r}, '<helpers>', 'exec'))\n"
+        "print('before', end='')\n"
+        f"quiet = {parallelize._P}silence()\n"
+        "sys.__stdout__.write('witness')\n"
+        "sys.__stdout__.flush()\n"
+        f"{parallelize._P}speak(quiet)\n"
+        "print('after', end='')\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, check=True
+    )
+
+    assert done.stdout == "beforeafter"
+
+
+def test_a_logged_object_inside_a_dict_value_comes_back_as_itself():
+    inner = [1]
+    env = {"d": {"n": 0, "k": inner}}
+
+    blob, used, problem = helper("dump")([inner], {id(inner)}, env, [], None)
+
+    assert (used, problem) == (["d"], None)
+    assert helper("load")([(blob, 0)], env, [])[0] is inner
+
+
+def test_a_closure_made_by_the_loop_body_is_named_and_not_sent():
+    """The split module's own functions are the loop body's: one with a
+    closure, kept in the log, would carry that iteration's variables."""
+    here = helper("dump").__code__.co_filename
+    space = {}
+    exec(
+        compile(
+            "def make():\n    x = 1\n    def kept():\n        return x\n"
+            "    return kept\n",
+            here,
+            "exec",
+        ),
+        space,
+    )
+
+    blob, _, problem = helper("dump")([space["make"]()], set(), {}, [], None)
+
+    assert blob is None
+    assert problem == (
+        "the variables of a function defined in the loop body (kept), which is "
+        "kept after its iteration"
+    )
+
+
+class Exposes:
+    """An object NumPy makes arrays over (``__array_interface__``): each
+    such array's base is the object itself, not an array."""
+
+    def __init__(self, array):
+        self.array = array
+        self.__array_interface__ = array.__array_interface__
+
+
+def test_two_arrays_over_the_same_buffer_object_are_found_to_share_memory():
+    exposed = Exposes(np.zeros(4))
+    first, second = np.asarray(exposed), np.asarray(exposed)
+
+    assert helper("shared_view")({id(first): first, id(second): second}, {}) == (
+        "two arrays it collects that share memory, which would come back as "
+        "separate copies"
+    )
+
+
+# -- __cx_aliases and __cx_walk: what the body reads that reaches a collector --
+
+
+def aliases(env, written, read):
+    return helper("aliases")(env, written, read)
+
+
+class KeepsAList:
+    shared = []
+
+
+def make_a_closure_over(value):
+    def reads():
+        return value
+
+    return reads
+
+
+def test_a_class_the_collector_holds_is_not_entered_from_the_collector_side():
+    """Appending to ``out`` cannot change ``KeepsAList.shared``."""
+    assert aliases({"out": [KeepsAList], "r": KeepsAList.shared}, ["out"], ["r"]) == []
+
+
+def test_the_walk_follows_a_closure_cell_and_an_array_s_base():
+    out = [[1]]
+    holder = np.empty(2, dtype=object)
+    holder[0] = out[0]
+    view = holder[1:]  # does not hold out[0]; its base does
+
+    env = {"out": out, "f": make_a_closure_over(out[0]), "v": view}
+
+    # One reader at a time: the search does not enter an object twice.
+    assert aliases(env, ["out"], ["f"]) == [("f", "out")]
+    assert aliases(env, ["out"], ["v"]) == [("v", "out")]
+
+
+def test_arrays_in_separate_memory_are_not_aliases():
+    assert aliases({"out": [np.zeros(3)], "r": np.ones(3)}, ["out"], ["r"]) == []
+
+
+def test_arrays_over_adjacent_bytes_are_not_aliases_and_overlapping_ones_are():
+    """Byte ranges are half-open: ``[0, 4)`` and ``[4, 8)`` share nothing.
+    Over a ``bytes`` object, which the walk does not enter."""
+    data = bytes(8)
+    collected = np.frombuffer(data, dtype=np.uint8, count=4)
+    after = np.frombuffer(data, dtype=np.uint8, offset=4)
+    overlapping = np.frombuffer(data, dtype=np.uint8, offset=3)
+
+    assert aliases({"out": [collected], "r": after}, ["out"], ["r"]) == []
+    assert aliases({"out": [collected], "r": overlapping}, ["out"], ["r"]) == [
+        ("r", "out")
+    ]
+
+
+# -- __cx_lazy, __cx_pure_map, __cx_opened, __cx_listed ------------------------
+
+
+def lazy(items, source=None):
+    return helper("lazy")(items, {}, (), source)
+
+
+def test_a_pure_map_over_a_generator_is_not_listed():
+    produced = (i for i in range(3))
+
+    assert "a generator" in lazy(map(np.arange(3).item, produced))
+
+
+def test_chain_from_iterable_yields_the_inner_containers_elements_as_items():
+    """``chain.from_iterable([[g]])`` yields ``g`` itself: it is an item, not
+    a source to pull from."""
+    import itertools
+
+    produced = (i for i in range(3))
+
+    assert lazy(itertools.chain.from_iterable([[produced]])) is None
+
+
+def test_a_map_whose_function_is_not_callable_is_not_pure():
+    assert helper("pure_map")(map((1, 2), [])) is False
+
+
+class CountsIterCalls:
+    def __init__(self):
+        self.iter_calls = 0
+
+    def __iter__(self):
+        self.iter_calls += 1
+        return iter([1])
+
+    def __next__(self):
+        return 1
+
+
+def test_an_iterator_is_used_as_it_is_and_not_asked_for_another():
+    items = CountsIterCalls()
+
+    assert helper("opened")(items) is items
+    assert items.iter_calls == 0
+
+
+def test_a_listed_series_holding_a_foreign_object_is_refused_by_name():
+    pandas = pytest.importorskip("pandas")
+    series = pandas.Series([1, 2])
+    series.__dict__["extra"] = Plain()
+
+    assert lazy(iter(series), series).endswith(
+        "(pandas.Series holds a test_loop_helpers.Plain)"
+    )
+
+
+# -- __cx_generators with ``shared``: what the loop's code can reach ----------
+
+
+TABLE = [0]
+
+
+def reads_the_table():
+    return TABLE, first()
+
+
+reads_the_table.extra = {"calls": 0}
+
+
+def test_the_shared_state_holds_data_globals_and_attributes_not_functions():
+    shared = {}
+    helper("generators")(("TABLE",), {"f": reads_the_table}, None, shared)
+
+    assert shared == {
+        "the global TABLE of test_loop_helpers": TABLE,
+        "the attributes of reads_the_table": {"extra": {"calls": 0}},
+    }
+
+
+def test_without_shared_the_search_keeps_nothing_and_does_not_fail():
+    assert helper("generators")((), {"f": reads_the_table}, None, None) == {}
+
+
+def test_a_computed_lookup_enters_every_global_of_a_project_module_it_holds():
+    """``getattr(model, name)`` may read any of the module's globals. In a
+    namespace of its own: in this module, another function's code names
+    ``hidden_model.RNG`` and would lead there anyway."""
+    space = {"model": hidden_model}
+    exec("def by_name(name):\n    return getattr(model, name)\n", space)  # nosec B102
+
+    assert id(hidden_model.RNG) in found_ids({"f": space["by_name"]})
