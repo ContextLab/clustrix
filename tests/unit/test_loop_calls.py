@@ -133,7 +133,9 @@ def test_the_table_lists_no_name_in_two_tiers():
         ("numpy.save", "effects"),
         ("os.path.join", "safe"),
         ("os.remove", "effects"),
-        ("logging.Logger.info", "safe"),
+        # Was "safe": measured, a divided loop's records went to the
+        # workers' handlers and never reached the caller's (logs tier).
+        ("logging.Logger.info", "logs"),
         ("logging.Logger.setLevel", "stateful"),
         ("matplotlib.pyplot.plot", "stateful"),
         ("matplotlib.pyplot.savefig", "effects"),
@@ -640,7 +642,7 @@ def test_a_handed_value_that_is_never_called_or_is_safe_passes(call):
         ("logging.config.dictConfig", "stateful"),
         ("logging.basicConfig", "stateful"),
         ("logging.info", "stateful"),
-        ("logging.Logger.info", "safe"),
+        ("logging.Logger.info", "logs"),
         ("logging.getLogger", "safe"),
         ("transformers.pipeline", "effects"),
         ("transformers.AutoConfig", None),

@@ -2928,3 +2928,79 @@ def test_explain_names_the_library_class_found_in_what_the_loop_reaches():
     assert "email.message.Message(): __add__ on what it makes" in text
     assert "(met at line " in text
     assert "its calls: nothing found" in explain(adds_to_what_a_list_holds)
+
+
+# -- log records from a divided loop -----------------------------------------
+#
+# Measured: a module-level logger with a handler added in the caller got no
+# record from a divided loop; each piece logged to its worker's logger,
+# which has no such handler, and the records were lost without a word.
+
+
+class _KeepsRecords(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+SHARED_LOGGER = logging.getLogger("clustrix_test_shared_logger")
+
+
+def logs_through_a_module_logger(values, seconds):
+    out = []
+    for value in values:
+        time.sleep(seconds)
+        SHARED_LOGGER.warning("value %d", value)
+        out.append((value, os.getpid()))
+    return out
+
+
+def logs_through_its_own_logger(values, seconds):
+    log = logging.getLogger("clustrix_test_shared_logger")
+    out = []
+    for value in values:
+        time.sleep(seconds)
+        log.warning("value %d", value)
+        out.append((value, os.getpid()))
+    return out
+
+
+@pytest.fixture
+def kept_records():
+    handler = _KeepsRecords()
+    SHARED_LOGGER.addHandler(handler)
+    try:
+        yield handler.messages
+    finally:
+        SHARED_LOGGER.removeHandler(handler)
+
+
+def test_a_loop_logging_through_a_module_logger_runs_in_order(kept_records, caplog):
+    """Its records reach the caller's handlers only if it runs here."""
+    values = list(range(8))
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(logs_through_a_module_logger)(values, 0.05)
+    print(caplog.text)
+
+    assert values_of(result) == values
+    assert kept_records == [f"value {v}" for v in values]
+    assert "hands a record to the handlers of the process it runs in" in caplog.text
+
+
+def test_a_loop_logging_through_a_logger_bound_before_it_is_divided(
+    kept_records, caplog
+):
+    """``log`` is the function's own variable: its calls are logged, and
+    made here after the loop, in order, so the records reach the handlers."""
+    values = list(range(8))
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(logs_through_its_own_logger)(values, 0.05)
+    print(caplog.text)
+
+    assert values_of(result) == values
+    assert os.getpid() not in pids_of(result)
+    assert kept_records == [f"value {v}" for v in values]
+    assert "not split" not in caplog.text

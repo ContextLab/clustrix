@@ -640,7 +640,7 @@ What the loop's calls decide
 
 Before anything is divided, clustrix reads every call the loop makes --
 into your project's functions, methods and classes, as below -- and looks
-each library call up in ``clustrix/library_calls.json``. Two kinds keep
+each library call up in ``clustrix/library_calls.json``. Three kinds keep
 the loop in order:
 
 * a call that changes state of the process no check reads:
@@ -648,9 +648,17 @@ the loop in order:
   current figure, and the caller's ``savefig`` would save an empty plot),
   the module-level ``logging.info(...)``-style functions (which configure
   the root logger when it has no handler) and logging configuration
-  (``setLevel``, ``addHandler``, ``basicConfig``) -- a logger's own
-  ``logger.info(...)`` is not among them -- ``os.chdir``, ``np.seterr``,
-  ``warnings.filterwarnings``, seeding a generator, ``torch.set_*``;
+  (``setLevel``, ``addHandler``, ``basicConfig``), ``os.chdir``,
+  ``np.seterr``, ``warnings.filterwarnings``, seeding a generator,
+  ``torch.set_*``;
+* a record handed to a logger the loop does not own (``LOG.info(...)``,
+  ``LOG`` a module-level logger, or one a helper uses): in a piece it goes
+  to the worker's handlers, which are not yours, so a handler you added in
+  this process (a file, a list a test reads, a notebook's) would not get
+  it. That was measured: such a handler received nothing from a divided
+  loop. A logger bound to a variable of the function before the loop
+  (``log = logging.getLogger(__name__)``) is not called in the pieces: its
+  calls are made here after the loop, in order, and the loop is divided;
 * a library call the table does not list, whose effects cannot be told.
 
 The calls of the code *before* the loop are read too: it runs once, in the

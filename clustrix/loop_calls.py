@@ -25,6 +25,11 @@ the name decides:
 * **varies** -- returns something else in another process or at another
   moment whatever earlier iterations did: a process id, a clock, ``id()``,
   a fresh UUID, the working directory;
+* **logs** -- hands a record to the logging handlers of the process it
+  runs in (``Logger.info``): in a worker those are not the caller's, and a
+  record a direct call would have handed the caller's handlers is lost
+  (measured: a module-level logger with a handler in the caller received
+  nothing from a divided local loop);
 * **unknown** -- a library call the table does not list.
 
 A name under ``constructors`` is safe to call (the class's constructor)
@@ -99,7 +104,7 @@ from typing import (
 #: How many calls deep the project's functions are read.
 _DEPTH = 4
 
-TIERS = ("safe", "stateful", "effects", "varies")
+TIERS = ("safe", "stateful", "effects", "varies", "logs")
 _MISSING = object()
 
 _Key = Union[int, str]
@@ -272,6 +277,7 @@ class Calls:
     varies: List[str] = field(default_factory=list)
     unknown: List[str] = field(default_factory=list)
     unresolved: List[str] = field(default_factory=list)
+    logs: List[str] = field(default_factory=list)
 
     def why_not_divided(self) -> Optional[str]:
         """Why the loop must run in order, or None when it may be divided:
@@ -291,6 +297,15 @@ class Calls:
                 "changes or reaches cannot be told; if it changes nothing but its "
                 "arguments and reaches nothing outside the process, say so with "
                 f"@cluster(trust=[{package!r}])"
+            )
+        if self.logs:
+            return (
+                f"{self.logs[0]} hands a record to the handlers of the process "
+                "it runs in: in a piece, a worker's, which do not have this "
+                "process's, so the record would not reach them. A logger bound "
+                "to a variable of the function before the loop (log = "
+                "logging.getLogger(__name__)) is called here instead, after "
+                "the loop, in order"
             )
         return None
 
@@ -900,6 +915,7 @@ class _Reader:
             "stateful": self.calls.stateful,
             "effects": self.calls.effects,
             "varies": self.calls.varies,
+            "logs": self.calls.logs,
             "unresolved": self.calls.unresolved,
             None: self.calls.unknown,
         }.get(tier)
