@@ -37,7 +37,6 @@ reason it is equivalent.
 
 import argparse
 import ast
-import copy
 import json
 import os
 import random
@@ -178,12 +177,15 @@ def original_source():
 def mutants(source):
     """[(index, line, description, mutated source)] for every mutant that
     compiles and differs from the original."""
+    sys.path.insert(0, str(ROOT))
+    from clustrix import parallelize
+
     base = ast.parse(source)
     baseline = ast.dump(base)
     count = len(_sites(base))
     out = []
     for index in range(count):
-        tree = copy.deepcopy(base)
+        tree = parallelize._clone(base)
         node, (kind, extra) = _sites(tree)[index]
         what = _apply(node, kind, extra)
         if what is None:

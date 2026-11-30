@@ -4266,3 +4266,45 @@ def test_an_item_shown_as_written_is_at_most_the_limit_long():
 
     assert parallelize._shown_item(at_limit) == f"item {at_limit}"
     assert parallelize._shown_item(over) == "an int"
+
+
+def _doubled(xs):
+    acc = []
+    for x in xs:
+        acc.append(x * 2)
+    return acc
+
+
+def test_a_tree_another_library_annotated_is_divided_without_copying_its_notes():
+    """IPython's traceback display (``executing``) sets ``.parent`` on every
+    node of a module it reads, the ``Load()``/``Store()`` objects that
+    ``ast.parse`` shares among all trees included. A ``deepcopy`` of any
+    statement then copied that whole module: in a notebook, after one
+    traceback, dividing a loop took a hundred times longer (CI, Python 3.10:
+    4 s became 270 s)."""
+    import ast
+
+    import executing
+
+    shared = ast.parse("x = y").body[0]
+    try:
+        executing.Source.for_filename(parallelize.__file__)
+        assert "parent" in vars(shared.value.ctx), "executing no longer tags it"
+
+        copies = {}
+        clone = parallelize._clone(shared, copies)
+        nodes = list(ast.walk(shared))
+        assert len(copies) == len(
+            nodes
+        ), f"copying a {len(nodes)}-node statement copied {len(copies)} nodes"
+        assert ast.dump(clone, include_attributes=True) == ast.dump(
+            shared, include_attributes=True
+        )
+        for node in ast.walk(clone):
+            assert not set(vars(node)) - {*node._fields, *node._attributes}, node
+
+        assert split_run(_doubled, [1, 2, 3, 4], jobs=2) == [2, 4, 6, 8]
+    finally:
+        # The tags stay on objects every later parse shares; take them off.
+        for node in (shared.value.ctx, shared.targets[0].ctx, ast.Del()):
+            vars(node).pop("parent", None)
