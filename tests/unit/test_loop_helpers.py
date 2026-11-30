@@ -799,3 +799,82 @@ def test_one_object_twice_is_digested_apart_from_two_equal_objects():
 
 def test_values_with_no_pieces_are_checked_and_pass():
     assert helper("unkept")([("v", [1])]) is None
+
+
+def test_torch_s_generator_is_read_when_torch_is_loaded_without_being_asked_to_load():
+    torch = pytest.importorskip("torch")
+
+    assert helper("torch_rng")(False) == torch.random.get_rng_state().numpy().tobytes()
+
+
+def test_torch_is_imported_for_its_generator_only_when_the_loop_imports_it():
+    pytest.importorskip("torch")
+    source = parallelize._HELPERS_SOURCE
+    program = (
+        "import sys\n"
+        f"exec(compile({source!r}, '<helpers>', 'exec'))\n"
+        f"print({parallelize._P}torch_rng(False), 'torch' in sys.modules)\n"
+        f"print(type({parallelize._P}torch_rng(True)).__name__)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, check=True
+    )
+
+    assert done.stdout.split("\n")[:2] == ["None False", "bytes"]
+
+
+@pytest.mark.parametrize("before, after", [(None, {}), ({}, None)])
+def test_generators_that_could_not_all_be_found_are_reported(before, after):
+    assert helper("moved")(before, after, ()) == [
+        "the random generators the code it calls can reach, which could not all "
+        "be found (more than 5000000 objects to search)"
+    ]
+
+
+def test_silencing_and_speaking_again_leaves_no_descriptor_open():
+    import os
+
+    open_before = len(os.listdir("/dev/fd"))
+
+    helper("speak")(helper("silence")())
+
+    assert len(os.listdir("/dev/fd")) == open_before
+
+
+def test_no_witness_when_two_items_of_the_table_match_the_next_first_item():
+    items = [7, 8]
+    key = (len(items), helper("item_digest")(items[0]))
+    table = [(*key, 7), (*key, 7)]
+
+    assert helper("witness_items")(table, items) is None
+    assert helper("witness_items")(table[:1], items) == [7]
+
+
+def test_a_value_s_fingerprint_follows_its_pickle():
+    fingerprint = helper("fingerprint")
+
+    assert (
+        fingerprint({"x": [1]}, ["x"])["x"][0] != fingerprint({"x": [2]}, ["x"])["x"][0]
+    )
+
+
+def test_classes_of_main_and_of_built_in_modules_are_told_apart(monkeypatch):
+    """Under ``python -m pytest``, ``__main__`` is a file of an installed
+    package; a class the user defined there is still theirs."""
+    import importlib
+    import itertools
+
+    monkeypatch.setitem(
+        sys.modules, "__main__", importlib.import_module("pytest.__main__")
+    )
+    _, library_class = helper("libraries")()
+    mine = type("Mine", (), {"__module__": "__main__"})
+
+    assert library_class(mine) is False
+    assert library_class(itertools.chain) is True
+
+
+def test_the_state_budget_counts_objects_not_atoms():
+    assert state([[] for _ in range(9)], __cx_limit=10) is not None
+    assert state([[] for _ in range(10)], __cx_limit=10) is None
+    assert state(list(range(50)), __cx_limit=10) is not None
