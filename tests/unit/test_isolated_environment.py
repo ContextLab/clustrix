@@ -659,6 +659,11 @@ def test_the_build_after_a_stopped_one_clears_what_it_left_and_is_used(
 
     connection, config, job = account
     _time_out_after_three_seconds(config, tmp_path)
+    # The cut-off has to land in the 30 s post-install step, after both
+    # environments exist. Three seconds is not always enough to get there
+    # when the suite runs eight-wide (venv2 was not yet made once), and 15 s
+    # still stops the build 15 s short of finishing.
+    config.venv_setup_timeout = 15
     with pytest.raises(TimeoutError):
         setup_two_venv_environment(
             connection.ssh_client, str(job), dict(SERIALIZERS), config
