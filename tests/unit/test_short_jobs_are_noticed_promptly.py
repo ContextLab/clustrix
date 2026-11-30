@@ -48,6 +48,11 @@ def test_the_shipped_interval_is_still_thirty_seconds():
 
 
 def test_a_quick_job_returns_well_inside_one_poll_interval(ssh_backend):
+    # A long interval, so that a wait that sleeps one whole interval before
+    # looking (the bug) takes over 300 s, far from the 60 s a trivial job is
+    # allowed on a loaded machine (it took 21-25 s at load average 55).
+    configure(job_poll_interval=300)
+
     @cluster(cores=1, parallel=False)
     def quick():
         return "done"
@@ -56,8 +61,8 @@ def test_a_quick_job_returns_well_inside_one_poll_interval(ssh_backend):
     assert quick() == "done"
     elapsed = time.monotonic() - started
 
-    assert elapsed < 20, (
-        f"a trivial job took {elapsed:.0f}s with job_poll_interval=30: the "
+    assert elapsed < 60, (
+        f"a trivial job took {elapsed:.0f}s with job_poll_interval=300: the "
         "wait is sleeping a whole interval before looking"
     )
 
