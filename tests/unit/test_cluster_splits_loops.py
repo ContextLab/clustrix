@@ -14,6 +14,7 @@ import contextlib
 import functools
 import inspect
 import io
+import json
 import logging
 import os
 import pathlib
@@ -2769,3 +2770,109 @@ def test_a_loop_that_changes_the_working_directory_runs_in_order(tmp_path, caplo
     assert result[1] == expected[1] == ended == os.path.realpath(directories[-1])
     assert pids_of(result[0]) == {os.getpid()}
     assert "os.chdir() changes state of the process" in caplog.text
+
+
+_INSTALLED_LIBRARY = '''
+"""An installed library whose operator changes its own module state."""
+ADDED = []
+
+
+class Thing:
+    def __add__(self, other):
+        ADDED.append(other)
+        return other
+'''
+
+_PROJECT_USING_IT = """
+import time
+
+import cxoplib
+
+PROTOTYPES = [cxoplib.Thing()]
+
+
+def prototype():
+    return PROTOTYPES[0]
+
+
+def adds(xs):
+    out = []
+    for x in xs:
+        time.sleep(0.1)
+        thing = prototype()
+        out.append(thing + x)
+    return out, len(cxoplib.ADDED)
+"""
+
+_RUN_BOTH = """
+import json
+import logging
+import sys
+
+logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+from clustrix import cluster, configure
+
+configure(cluster_type="local")
+import cxproject
+
+direct = cxproject.adds(list(range(8)))
+import cxoplib
+
+cxoplib.ADDED.clear()
+divided = cluster(cores=4)(cxproject.adds)(list(range(8)))
+print(json.dumps({"direct": direct, "divided": divided}))
+"""
+
+
+@needs_two_cpus
+def test_an_operator_of_an_installed_library_reached_through_a_container(tmp_path):
+    """``cxoplib`` is installed (a dist-info in the user site, which clustrix
+    counts as installed); its ``Thing.__add__`` appends to a list in its own
+    module, which no digest enters. The loop gets its Thing from a list a
+    project helper reads, so the ``+`` is on a value of untold type.
+    Divided, each worker appended to its own list and the caller's stayed
+    empty: (…, 0) instead of (…, 8)."""
+    userbase = tmp_path / "userbase"
+    probe = subprocess.run(
+        [sys.executable, "-c", "import site; print(site.getusersitepackages())"],
+        env={**os.environ, "PYTHONUSERBASE": str(userbase)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    site_packages = pathlib.Path(probe.stdout.strip())
+    site_packages.mkdir(parents=True)
+    (site_packages / "cxoplib.py").write_text(_INSTALLED_LIBRARY)
+    info = site_packages / "cxoplib-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: cxoplib\nVersion: 1.0\n"
+    )
+    (info / "top_level.txt").write_text("cxoplib\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "cxproject.py").write_text(_PROJECT_USING_IT)
+    (project / "run_both.py").write_text(_RUN_BOTH)
+    repository = pathlib.Path(clustrix.__file__).resolve().parent.parent
+    env = {
+        **os.environ,
+        "PYTHONUSERBASE": str(userbase),
+        "PYTHONPATH": os.pathsep.join(
+            [str(project), str(site_packages), str(repository)]
+        ),
+    }
+    run = subprocess.run(
+        [sys.executable, str(project / "run_both.py")],
+        cwd=project,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    print(run.stderr)
+    assert run.returncode == 0, run.stderr
+    outcome = json.loads(run.stdout.strip().splitlines()[-1])
+    print(outcome)
+    assert outcome["direct"] == [list(range(8)), 8]
+    assert outcome["divided"] == outcome["direct"]
+    assert "cxoplib" in run.stderr and "not split" in run.stderr

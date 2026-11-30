@@ -306,7 +306,8 @@ class Site:
     arguments: Tuple[Tuple[_Key, _Path], ...] = ()
     #: For an operator: the methods of ``path``'s value's class it calls
     #: (``"__add__"``), ``".name"`` / ``"=name"`` / ``"~name"`` for getting,
-    #: setting or deleting the attribute ``name`` through its class.
+    #: setting or deleting the attribute ``name`` through its class; ``""``
+    #: for a plain read of a name, which calls nothing.
     operator: Tuple[str, ...] = ()
 
 
@@ -484,6 +485,11 @@ def _operator_sites(stmt: ast.stmt) -> List[Site]:
             on(node.value, line, *operator)
             if not isinstance(node.slice, ast.Constant):
                 on_elements(line, "__hash__", "__eq__", "__index__")
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if id(node) not in called:
+                # A read: "" calls nothing, but the value's class (and what
+                # it holds) is a source of values of untold type.
+                found.append(Site(line, (("name", node.id),), (), ("",)))
         elif isinstance(node, ast.Attribute):
             if isinstance(node.ctx, ast.Load):
                 if id(node) not in called:
@@ -563,7 +569,6 @@ def sites(statements: List[ast.stmt]) -> Tuple[Site, ...]:
     operator as a call of its operand's class (``operator``)."""
     found = []
     for stmt in statements:
-        found.extend(_operator_sites(stmt))
         for node in ast.walk(stmt):
             if isinstance(node, ast.Call) and not isinstance(node.func, ast.Lambda):
                 arguments: List[Tuple[_Key, _Path]] = []
@@ -575,6 +580,8 @@ def sites(statements: List[ast.stmt]) -> Tuple[Site, ...]:
                 for keyword in node.keywords:
                     arguments.append((keyword.arg or "**", _argument(keyword.value)))
                 found.append(Site(node.lineno, _path(node.func), tuple(arguments)))
+    for stmt in statements:
+        found.extend(_operator_sites(stmt))
     return tuple(found)
 
 
@@ -1017,19 +1024,26 @@ class _Reader:
         if typed:
             found, value = _peek(path, scope)
             if found:
+                # What the value is, and what a container it is holds, may
+                # be handed on as a value of untold type.
                 self.value_of_class(type(value), where)
+                for held in _types_inside(value):
+                    self.value_of_class(held, where)
                 kind = value if isinstance(value, type) else type(value)
                 if isinstance(value, type):
                     # An operator on a class itself runs its metaclass's.
                     kind = type(value)
-                self.methods_of(kind, site.operator, where, depth, library=True)
+                self.methods_of(
+                    kind, tuple(o for o in site.operator if o), where, depth, True
+                )
                 return
         if first[0] == "name" and first[1] == scope.receiver and scope.cls is not None:
             if len(path) == 1:
                 self.methods_of(scope.cls, site.operator, where, depth, library=True)
                 return
         for operator in site.operator:
-            self.untyped.setdefault(operator, where)
+            if operator:
+                self.untyped.setdefault(operator, where)
 
     def methods_of(
         self,
@@ -1045,7 +1059,7 @@ class _Reader:
         if _is_project(kind):
             self.classes.add(kind)
         for operator in operators:
-            if (kind, operator) in self.done:
+            if not operator or (kind, operator) in self.done:
                 continue
             self.done.add((kind, operator))
             entry = f"{where}{_type_name(kind)}.{operator.lstrip('.=~')}()"
