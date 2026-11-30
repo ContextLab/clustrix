@@ -874,6 +874,147 @@ def test_classes_of_main_and_of_built_in_modules_are_told_apart(monkeypatch):
     assert library_class(itertools.chain) is True
 
 
+def test_a_frame_s_column_named_random_state_is_not_taken_for_a_seed():
+    """Only a seeded producer (a shuffling splitter) is asked for its
+    ``random_state``; ``df.random_state`` here is a column."""
+    pandas = pytest.importorskip("pandas")
+    frame = pandas.DataFrame({"random_state": [1.5, 2.5], "b": [1, 2]})
+
+    assert lazy(frame.iterrows()) is None
+
+
+def test_columns_named_random_state_do_not_refuse_items_or_a_groupby():
+    pandas = pytest.importorskip("pandas")
+    frame = pandas.DataFrame({"random_state": [1.5, 2.5], "b": [1, 2]})
+    groups = frame.groupby("b")
+
+    assert lazy(frame.items()) is None
+    assert lazy(iter(groups), groups) is None
+
+
+def test_a_shuffle_split_reads_its_inputs_at_the_first_item_so_the_body_may_read_them():
+    model_selection = pytest.importorskip("sklearn.model_selection")
+    X = np.zeros((6, 2))
+    splits = model_selection.ShuffleSplit(3, random_state=0).split(X)
+
+    assert helper("lazy")(splits, {"X": X}, ["X"], None) is None
+
+
+def test_a_flat_iterator_over_an_array_is_listable():
+    assert lazy(np.zeros(3).flat) is None
+
+
+@pytest.mark.parametrize(
+    "make, shown",
+    [
+        (lambda df: (df.iterrows(), None), "DataFrame.iterrows(), a generator"),
+        (lambda df: (df.items(), None), "DataFrame.items(), a generator"),
+        (lambda df: (iter(df), df), "a DataFrame"),
+    ],
+)
+def test_a_frame_the_body_reads_keeps_its_items_from_being_listed(make, shown):
+    pandas = pytest.importorskip("pandas")
+    frame = pandas.DataFrame({"a": [1, 2]})
+    items, source = make(frame)
+
+    assert helper("lazy")(items, {"df": frame}, ["df"], source) == (
+        f"the loop body can reach what {shown} produces its items from (df), so "
+        "a change it made could reach a later item"
+    )
+
+
+def test_an_object_in_a_logged_frame_s_object_column_comes_back_as_itself():
+    pandas = pytest.importorskip("pandas")
+    inner = [1]
+    frame = pandas.DataFrame({"o": [inner, 2]})
+    env = {"k": inner}
+
+    blob, used, problem = helper("dump")(
+        [frame], {id(inner): (0, inner)}, env, [], None
+    )
+
+    assert (used, problem) == (["k"], None)
+    assert helper("load")([(blob, 0)], env, [])[0]["o"][0] is inner
+
+
+def test_a_logged_array_the_loop_was_handed_itself_is_not_a_view():
+    handed = np.zeros(3)
+
+    assert helper("shared_view")({id(handed): handed}, {"x": (0, handed)}) is None
+
+
+def test_a_handed_object_a_record_holds_stands_for_itself_in_its_seal():
+    """The chunk's own change to what it was handed is seen by the
+    fingerprints; the seal is about the record's other values."""
+    handed = [1]
+    known = {id(handed): (0, handed)}
+    log, marks = [], []
+    helper("note")(log, marks, known, (0, "append", (handed,), {}))
+
+    handed.append(2)
+
+    assert helper("stale")(log, marks, known) is False
+
+
+class TupleWithAnAttribute(tuple):
+    pass
+
+
+def test_a_tuple_subclass_handed_to_a_logged_method_is_not_taken_as_fixed():
+    value = TupleWithAnAttribute((1,))
+    value.extra = []
+    log, marks = [], []
+
+    helper("note_handed")(log, marks, {}, (0, "update", (value,), {}))
+
+    assert marks == [parallelize._HANDED_MARK]
+
+
+class ListWithItsOwnGetitem(list):
+    def __getitem__(self, index):
+        return list.__getitem__(self, index)
+
+
+def test_an_object_with_a_c_iter_is_not_asked_for_its_iterator_ahead_of_the_loop():
+    items = ListWithItsOwnGetitem([1])
+
+    assert helper("opened")(items) is items
+
+
+def test_a_value_that_cannot_be_pickled_has_no_fingerprint():
+    import threading
+
+    assert helper("fingerprint")({"x": threading.Lock()}, ["x"]) == {"x": None}
+
+
+def test_a_module_s_buffers_are_part_of_its_state():
+    """``BatchNorm``'s running mean moves in training mode."""
+    torch = pytest.importorskip("torch")
+    norm = torch.nn.BatchNorm1d(2)
+    before = state(norm)
+
+    with torch.no_grad():
+        norm.running_mean += 1
+
+    assert state(norm) != before
+
+
+class AKey:
+    pass
+
+
+def test_a_collected_object_used_as_a_dict_key_is_reached_through_the_dict():
+    key = AKey()
+
+    assert aliases({"out": [key], "r": {key: 1}}, ["out"], ["r"]) == [("r", "out")]
+
+
+def test_a_reader_that_holds_a_collected_array_is_named_once():
+    array = np.zeros(3)
+
+    assert aliases({"out": [array], "r": array}, ["out"], ["r"]) == [("r", "out")]
+
+
 def test_the_state_budget_counts_objects_not_atoms():
     assert state([[] for _ in range(9)], __cx_limit=10) is not None
     assert state([[] for _ in range(10)], __cx_limit=10) is None

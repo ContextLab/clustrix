@@ -36,7 +36,12 @@ tests/unit/test_property_parallelize.py, tests/property/test_differential_loops.
    173 survived the first selection (without test_loop_helpers.py); after
    the tests in tests/unit/test_loop_helpers.py and the "found by
    scripts/mutate_loop_helpers.py" section of test_parallelize.py, 58
-   survive, every one below. The other 944 mutants were not run.
+   survive. Tests for the 22 marked open then killed all but two (867,
+   the walk limit; 1433, equivalent); 38 remain, every one below.
+
+   The other 949 mutants (of 1448 on the current source): run with the
+   same selection; see "Helper survivors of the remaining run" below for
+   how far that run got and each survivor's outcome.
 
    Found on the way, and fixed: __cx_state took any heap type for a class
    statement, so a project subclass of collections.deque or random.Random
@@ -70,25 +75,19 @@ Helper survivors (harness index on the current source, helper line, mutation -> 
 -------------------------------------------------------------------------------------
 46   418  drop "return None" at a function's end: it returns None anyway. Equivalent.
 60   614  drop "return False" (__cx_pure_map): falls off the end, None, read only as falsy. Equivalent.
-267  614  return False -> True (__cx_pure_map, not a method of a namedtuple): open; the end-to-end map tests see another check first.
 193  62   own not None and file -> or: getattr(None, "__file__", None) is None. Equivalent.
 226  272  __cx_unkept grads default False -> True: every caller passes it. Equivalent.
 325  1079 __cx_generators shared default None -> 0: every caller passes it. Equivalent.
 278  686  drop seen.add in __cx_lazy: only revisits objects (the walk is bounded). Equivalent but slower.
 365  1521 drop devnull.flush(): nothing is written to it. Equivalent.
-609  1495 drop stream.flush() before silencing: flushes what was printed before; the tests print with newlines. Open.
 614  1530 caught.__exit__(None, None, None) -> (0, ...): warnings.catch_warnings ignores the arguments. Equivalent.
-387  1679 drop "return items" when items is an iterator (__cx_opened): open.
 432  265  drop "return None" (TooBig in __cx_state): falls through to the same None. Equivalent.
 472  533  drop "continue" for a None source (__cx_lazy): None passes every later test. Equivalent.
 515  747  stop value None -> 0: the dict is used for its keys. Equivalent.
 521  795  atomic or seen -> and (__cx_index): revisits and indexes atoms; the first entry stays. Equivalent but slower.
 522  796  drop the "continue" after it: as above. Equivalent but slower.
 553  983  Tokens.start = 0 -> 1: overwritten before use. Equivalent.
-557  1014 root(): array if base is None else base, negated: open (views of views of views).
 565  1072 drop return "unreadable": torch's CPU get_rng_state does not raise. Equivalent here.
-569  1147 data(): and -> or: decides what is kept as shared for a message. Open (message).
-570  1150 shared not None and data -> or: as above. Open (message).
 604  1459 drop "base = pickle.Pickler": only when cloudpickle is missing, a dependency. Equivalent here.
 623  1572 drop the tuple/frozenset recursion in __cx_seal's fixed(): such a record is then pickled instead of digested directly; same seal outcome. Equivalent but slower.
 644  86   getattr default None -> 0 compared by isinstance/in. Equivalent.
@@ -99,30 +98,61 @@ Helper survivors (harness index on the current source, helper line, mutation -> 
 697  445  drop "continue" as the last statement of the loop. Equivalent.
 708  523  the listable table's flags (seeded / immutable / reads_at_start), several False -> True on classes the flag never applies to (no random_state, never a generator key). Equivalent.
 811  891  drop "return None" for an atom in persistent_id: falls through to None. Equivalent.
-867  1258 drop "return None" past the walk limit in __cx_generators... open (no test reaches the limit there).
+867  1258 __cx_generators past its walk limit: return None -> 0: needs more than 5,000,000 reachable objects; too costly for a unit test. Open.
 943  439  tensor branch and -> or: torch is installed. Equivalent here.
-989  801  dict value atomic filter negated (__cx_index): open (a logged object inside a dict value of the environment).
 1111 634  range(0) -> range(1) in the list of iterator types: the same type. Equivalent.
 1128 817  attribute name str and not atomic -> or: indexes atoms too. Equivalent but slower.
-1144 916  closure from this module == here -> !=: open; loops that keep body closures are refused statically first.
 1184 1683 getattr default None -> 0, then isinstance. Equivalent.
-1199 392  __cx_walk through a class: and -> or: open.
-1207 492  next(..., None) -> 0, compared with "is not None": a 0 owner would be reported; open.
-1382 492  start < e -> start <= e (byte ranges touching): open.
-1211 565  "%" -> "/" in a refusal message: open (message).
 1260 1441 .get default None -> 0 when comparing digests: a missing key compares unequal either way. Equivalent.
 1264 1478 seal pickle protocol 4 -> 5: the same protocol before and after. Equivalent.
 1326 1400 os.urandom(16) -> 17: a random salt. Equivalent.
-1289 734  drop following a pure map's tuple referents: open.
-1342 702  a dict's keys marked as sources: open.
-1320 1319 a function's own attributes held, negated: open (message of what is shared).
 1328 249  slot filter and -> or: a "__dict__" slot is digested twice, deterministically. Equivalent.
-1338 414  __cx_walk: follow an array's base, negated: open.
-1380 414  same, "is not" -> "is": open.
-1377 400  __cx_walk: drop a closure cell: open.
-1390 1291 names = True -> False after a computed lookup: open.
 1401 210  default_factory default None -> 0: a constant either way. Equivalent.
 1414 1327 third tuple element None -> 0 (falsy either way). Equivalent.
-1423 1300 the loop body's own globals skipped, is -> is not: open (message of what is shared).
-1433 1332 __flags__ & 512 -> 513: no class has the 1 bit without 512 that the tests reach. Open.
+1433 1332 __flags__ & 512 -> 513: of the 6081 classes loaded with numpy, torch, pandas and sklearn only os.ScandirIterator has bit 0, a library class, never entered. Equivalent.
 1444 1341 third tuple element None -> 0 for array elements. Equivalent.
+
+Helper survivors of the remaining run (index, helper line, mutation -> reason)
+-------------------------------------------------------------------------------
+The run is under way (529 of 949 when this was written, on the source before the producer-sources fix); survivors up to #754 are triaged here.
+Killed by tests added for them: 160 165 172 173 216 229 321 322 360 361 367 372 391 406 408 418 421 422 492 534 559 607 622 633 636 663 692 705 708 719 722 723 725 727 737.
+721, 724  523  "immutable" True on a generator entry (iterrows, items): read only for classes on the iterated object's MRO, never a generator's. Equivalent.
+730, 733, 736, 739, 745, 748  523  "immutable" True on the other generator entries (the sklearn splits, RangeIndex.__iter__, ExtensionArray.__iter__): as 721. Equivalent.
+738, 744, 747  523  "seeded" True on TimeSeriesSplit._split, RangeIndex.__iter__, ExtensionArray.__iter__: their owners have no random_state, read as 0. Equivalent.
+741, 743  523  pandas.Index "seeded"/"reads_at_start" True: an immutable entry is skipped before either flag is read. Equivalent.
+746  523  RangeIndex.__iter__ "reads_at_start" True: what it holds (a range, the RangeIndex) cannot change. Equivalent.
+754  537  drop the "continue" for a None object in __cx_listed: None is neither a generator nor has a listed __iter__; it falls through to the same continue. Equivalent.
+726  523  flatiter "seeded" True: a flatiter has no random_state, so the seed read is 0, an int. Equivalent.
+728  523  flatiter "reads_at_start" True: survives because the reach check never held a flatiter's array anyway -- the wrong answer reported to the coordinator (a.flat over an array a helper changes). Open until that fix.
+9    70   os.__file__ test negated: dirname(os.__file__) is already a root through sysconfig's stdlib. Equivalent here.
+12   92   drop the per-process cache on sys: recomputed each call. Equivalent but slower.
+190  49   drop "return found[1]" for the cache hit: recomputed. Equivalent but slower.
+400  48   pid == -> !=: the cache is skipped in this process (recomputed) and used in a fork, whose paths are the same. Equivalent but slower.
+191  55   drop site.getsitepackages(): in a venv the same directory is sysconfig's purelib. Equivalent here.
+192  56   drop site.getusersitepackages(): no user site in this environment. Equivalent here.
+196  69   drop <prefix>/lib/pythonX.Y: the same as sysconfig's stdlib for an interpreter that is not relocated. Equivalent here (the relocated case is a job's managed CPython).
+197  71   drop dirname(os.__file__): as 9. Equivalent here.
+402  70   getattr default None -> 0, read as a truth value. Equivalent.
+169  1579 drop log.append in __cx_note_handed: the handed mark makes the piece run in order, so the log is not used. Equivalent.
+179  1667 drop the final "return None". Equivalent.
+434  269  drop "return None" in __cx_state's except: falls off the end, None. Equivalent.
+268  617  __cx_lazy source default None -> 0: its one caller passes it. Equivalent.
+324  1074 drop numpy().tobytes(): the fallback bytes(state.tolist()) is the same bytes for a uint8 tensor. Equivalent.
+339  1187 drop "return False" (looks_up_by_name): None, read as false. Equivalent.
+425  198  drop the return for a function or class in __cx_state: it then also digests what the object holds, which can only report more changes (refuse more). Safe direction; left.
+455, 456, 469, 520  __cx_walk / __cx_aliases / __cx_index limits of 5,000,000 objects (> -> >=, raise dropped, the overflow answer dropped, < -> <=): need more than 5,000,000 objects; too costly for a unit test. Open.
+462  471  drop "return []" with no targets: the walk then finds nothing. Equivalent but slower.
+495  585  __cx_listed (None, ()) -> (0, ()): its caller compares with "" and tests truth. Equivalent.
+501  629  __cx_lazy None -> 0 for a non-iterator: its caller tests truth. Equivalent.
+510  685  drop "continue" for a seen pair in __cx_lazy: revisits only. Equivalent but slower.
+527  847  drop the pickle.Pickler fallback: cloudpickle is a dependency. Equivalent here.
+540  919  drop the last "return None" of persistent_id. Equivalent.
+566  1076 drop the bytes(state.tolist()) fallback: numpy() does not raise here. Equivalent here.
+585  1237 project_module returns a library module: entered with names=True, a library module's globals are not reached. Equivalent.
+590, 591  __cx_generators walk limit (> -> >=, return dropped): more than 5,000,000 objects. Open (cost).
+615, 616  caught.__exit__ arguments None -> 0: catch_warnings ignores them. Equivalent.
+621  1555 drop "return None" after a failed copy of the witness item: falls off, None. Equivalent.
+640  62   getattr default None -> 0, read as a truth value. Equivalent.
+646  89   getattr default None -> 0, read through bool(). Equivalent.
+649  126  digest pickler protocol 4 -> 5: the same protocol before and after. Equivalent.
+688  376  __cx_walk limit 5000000 -> 5000001: more than 5,000,000 objects. Open (cost).
