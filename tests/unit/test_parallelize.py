@@ -3802,3 +3802,459 @@ def test_leave_one_out_reads_x_at_its_first_fold_so_the_body_may_reach_it():
         scores_leave_one_out(X, selection.LeaveOneOut()),
         [],
     )
+
+
+# -- found by mutmut on parallelize.py -----------------------------------------
+#
+# Each test below failed on a mutant of ``parallelize`` that every other test
+# passed.
+
+
+def line_of(func, offset=0):
+    """The line ``offset`` lines below ``func``'s ``def``."""
+    import inspect
+
+    return inspect.getsourcelines(func)[1] + offset
+
+
+def keeps_a_starred_match(xs):
+    out = []
+    for x in xs:
+        match x:
+            case [first, *rest]:
+                out.append(first)
+    return out, rest
+
+
+def keeps_a_mapping_rest(xs):
+    out = []
+    for x in xs:
+        match x:
+            case {"k": v, **others}:
+                out.append(v)
+    return out, others
+
+
+def keeps_a_capture(xs):
+    out = []
+    for x in xs:
+        match x:
+            case [_, _] as pair:
+                out.append(pair)
+    return out, pair
+
+
+def keeps_a_name_inside_a_capture(xs):
+    out = []
+    for x in xs:
+        match x:
+            case [*inner] as whole:
+                out.append(whole)
+    return out, inner
+
+
+def keeps_a_name_inside_a_mapping(xs):
+    out = []
+    for x in xs:
+        match x:
+            case {"k": [*inner], **others}:
+                out.append(others)
+    return out, inner
+
+
+def keeps_a_walrus_from_a_comprehension(xs):
+    out = []
+    for x in xs:
+        out.append([last := v * 2 for v in range(x)])
+    return out, last
+
+
+def keeps_an_imported_package(xs):
+    out = []
+    for x in xs:
+        import os.path
+
+        out.append(os.path.join("a", str(x)))
+    return out, os
+
+
+@pytest.mark.parametrize(
+    "func, name",
+    [
+        (keeps_a_starred_match, "rest"),
+        (keeps_a_mapping_rest, "others"),
+        (keeps_a_capture, "pair"),
+        (keeps_a_name_inside_a_capture, "inner"),
+        (keeps_a_name_inside_a_mapping, "inner"),
+        (keeps_a_walrus_from_a_comprehension, "last"),
+        (keeps_an_imported_package, "os"),
+    ],
+)
+def test_a_name_a_pattern_walrus_or_import_binds_in_the_loop_is_seen(func, name):
+    """``match`` captures, a walrus inside a comprehension and ``import a.b``
+    bind a name in the loop's scope; read after the loop, it is the last
+    iteration's."""
+    plan = parallelize.plan(func)
+    print(plan.explain())
+
+    assert not plan.parallelizable
+    assert any(
+        blocker.reason.startswith(f"{name} is assigned in the loop and used after it")
+        for blocker in plan.loops[0].blockers
+    )
+
+
+def pops_in_an_if(xs, seen):
+    out = []
+    for x in xs:
+        if seen.pop():
+            out.append(x)
+    return out
+
+
+def pops_in_a_while(xs, seen):
+    out = []
+    for x in xs:
+        while seen.pop():
+            out.append(x)
+    return out
+
+
+def pops_in_a_for(xs, seen):
+    out = []
+    for x in xs:
+        for y in seen.pop():
+            out.append(y)
+    return out
+
+
+def pops_in_a_match(xs, seen):
+    out = []
+    for x in xs:
+        match seen.pop():
+            case 1:
+                out.append(x)
+    return out
+
+
+def pops_in_a_with(xs, seen):
+    out = []
+    for x in xs:
+        with seen.pop():
+            out.append(x)
+    return out
+
+
+@pytest.mark.parametrize(
+    "func",
+    [pops_in_an_if, pops_in_a_while, pops_in_a_for, pops_in_a_match, pops_in_a_with],
+)
+def test_a_change_in_a_compound_statement_s_own_expression_is_seen(func):
+    """The test of an ``if``/``while``, a ``for``'s iterable, a ``match``'s
+    subject, a ``with``'s items: each runs every iteration."""
+    plan = parallelize.plan(func)
+    print(plan.explain())
+
+    assert not plan.parallelizable
+    assert plan.loops[0].blockers[0].reason.startswith("the loop changes seen")
+
+
+def reads_two_later_names_through_a_closure(xs):
+    def report():
+        # The lambda is read last (the walk is a stack): what it reads adds
+        # to what the rest does.
+        latest = lambda: total  # noqa: E731
+        print(count)
+        return latest()
+
+    count = 0
+    total = 0
+    for x in xs:
+        total += x
+        count += 1
+    return report()
+
+
+def reads_a_later_name_from_a_method(xs):
+    class Report:
+        def value(self):
+            return total
+
+    total = 0
+    for x in xs:
+        total += x
+    return Report().value()
+
+
+@pytest.mark.parametrize(
+    "func, names",
+    [
+        (reads_two_later_names_through_a_closure, ["count", "total"]),
+        (reads_a_later_name_from_a_method, ["total"]),
+    ],
+)
+def test_every_name_a_function_defined_before_the_loop_closes_over_is_found(
+    func, names
+):
+    """Through a lambda inside it, after a statement that reads another,
+    and through a method of a class."""
+    plan = parallelize.plan(func)
+    print(plan.explain())
+
+    found = [
+        blocker.reason.split(" reads ")[1].split(",")[0]
+        for blocker in plan.loops[0].blockers
+        if "a function defined before the loop reads" in blocker.reason
+    ]
+    assert found == names
+
+
+def comprehension_variable_named_like_the_loop_s(xs):
+    def three():
+        return [i for i in range(3)]
+
+    out = []
+    for i in xs:
+        out.append(i)
+    return out, three()
+
+
+def test_a_comprehension_s_own_variable_is_not_a_name_it_closes_over():
+    assert split_run(comprehension_variable_named_like_the_loop_s, [4, 5, 6]) == (
+        [4, 5, 6],
+        [0, 1, 2],
+    )
+
+
+def returns_on_both_branches_after_the_loop(xs):
+    total = 0
+    for x in xs:
+        total += x
+    if total:
+        return total
+    else:
+        return -1
+
+
+def test_code_after_the_loop_that_returns_on_every_branch_is_analysed():
+    assert split_run(returns_on_both_branches_after_the_loop, [1, 2, 3]) == 6
+    assert split_run(returns_on_both_branches_after_the_loop, [0, 0]) == -1
+
+
+def writes_into_slices_of_a_key(xs):
+    d = {}
+    for i in xs:
+        d[i, 1:3] = i
+        d[i, ::2] = -i
+    return d
+
+
+def writes_into_slices_of_an_array(n):
+    import numpy as np
+
+    grid = np.zeros((n, 6))
+    for i in range(n):
+        try:
+            grid[i, 1:5:2] = i
+        except ValueError:
+            pass
+    return grid
+
+
+def test_a_write_through_a_tuple_of_slices_is_replayed_with_those_slices():
+    import numpy as np
+
+    assert split_run(writes_into_slices_of_a_key, [1, 2, 3]) == (
+        writes_into_slices_of_a_key([1, 2, 3])
+    )
+    assert np.array_equal(
+        split_run(writes_into_slices_of_an_array, 5), writes_into_slices_of_an_array(5)
+    )
+
+
+def writes_by_absolute_paths_before_the_loop(xs):
+    """Only planned, never called."""
+    open("/dev/null", "w").close()
+    open("~/clustrix-never-written", "a").close()
+    out = []
+    for x in xs:
+        out.append(x)
+    return out
+
+
+def makes_a_relative_directory_before_the_loop(xs):
+    from pathlib import Path
+
+    Path("d" + str(len(xs))).mkdir()
+    out = []
+    for x in xs:
+        out.append(x)
+    return out
+
+
+def test_a_write_by_an_absolute_or_home_path_before_the_loop_is_shared():
+    assert (
+        parallelize.plan(writes_by_absolute_paths_before_the_loop).pre_changes_files
+        is None
+    )
+
+
+def two_loops_the_first_divided(xs, scale, shift):
+    out = []
+    for x in xs:
+        y = x * scale + shift
+        out.append(y)
+    more = []
+    for x in xs:
+        more.append(x)
+    return out, more
+
+
+def calls_a_module_not_loaded(xs):
+    out = []
+    for x in xs:
+        import mutmut_never_loaded_d41
+
+        out.append(mutmut_never_loaded_d41.f(x))
+    return out
+
+
+def has_no_loop(x):
+    return x + 1
+
+
+def test_explain_says_exactly_what_was_decided():
+    """Every line of the account, for: two loops (one chosen, read-only and
+    private names, expensive code after it); a relative path written before
+    the loop; a module not loaded; no loop at all."""
+    first = line_of(two_loops_the_first_divided)
+    assert parallelize.explain(two_loops_the_first_divided) == (
+        "two_loops_the_first_divided:\n"
+        f"  line {first + 2}: `for x in xs` -- SPLIT\n"
+        "      collected in order: out\n"
+        "      read-only (checked at run time): scale, shift\n"
+        "      private to each iteration: x, y\n"
+        f"  line {first + 6}: `for x in xs` -- could be split (an earlier loop was chosen)\n"
+        "      collected in order: more\n"
+        "      private to each iteration: x\n"
+        "  code before the loop runs in the caller\n"
+        "  code after the loop runs as its own job (on ssh and slurm; locally, "
+        "in the caller)\n"
+        "  its calls: nothing found that keeps the loop in order"
+    )
+    mkdir = line_of(makes_a_relative_directory_before_the_loop)
+    assert parallelize.plan(makes_a_relative_directory_before_the_loop).explain() == (
+        "makes_a_relative_directory_before_the_loop:\n"
+        f"  line {mkdir + 5}: `for x in xs` -- SPLIT\n"
+        "      collected in order: out\n"
+        "      private to each iteration: x\n"
+        "  code before the loop runs as its own job (on ssh and slurm; locally, "
+        "in the caller)\n"
+        "  code after the loop runs in the caller\n"
+        "  on ssh and slurm the whole function runs as one job: "
+        f"line {mkdir + 3}, (...).mkdir(), changes files by a path relative to "
+        "the job's directory, which the pieces would not share"
+    )
+    unloaded = line_of(calls_a_module_not_loaded)
+    assert parallelize.explain(calls_a_module_not_loaded).endswith(
+        "  its calls: nothing found that keeps the loop in order; not told here: "
+        f"line {unloaded + 5}: mutmut_never_loaded_d41.f()"
+    )
+    assert parallelize.explain(has_no_loop) == (
+        "has_no_loop:\n  no loop at the top level of the function to split"
+    )
+    refused = line_of(keeps_a_starred_match, 2)
+    assert parallelize.explain(keeps_a_starred_match) == (
+        "keeps_a_starred_match:\n"
+        f"  line {refused}: `for x in xs` -- not split\n"
+        f"      line {refused}: rest is assigned in the loop and used after it, "
+        "which depends on which iteration ran last"
+    )
+
+
+def test_explain_takes_a_function_another_decorator_wrapped():
+    """``functools.wraps`` sets ``__wrapped__`` but no ``_cluster_config``."""
+    import functools
+
+    @functools.wraps(two_loops_the_first_divided)
+    def wrapper(*args):
+        return two_loops_the_first_divided(*args)
+
+    assert parallelize.explain(wrapper).startswith(
+        "two_loops_the_first_divided:\n  not analysed: it is wrapped by another "
+        "decorator"
+    )
+
+
+@pytest.mark.parametrize(
+    "name, instead",
+    [
+        (
+            "torch.rand",
+            "create one per iteration and pass it as generator=, e.g. "
+            "g = torch.Generator().manual_seed(seed + i); torch.rand(3, generator=g)",
+        ),
+        (
+            "numpy.random.rand",
+            "create one per iteration instead, e.g. "
+            "rng = np.random.default_rng(seed + i)",
+        ),
+    ],
+)
+def test_the_advice_for_a_shared_generator_names_the_right_library(name, instead):
+    assert parallelize._shared_generator_advice(name) == (
+        "uses a random generator shared by the whole process, so what it returns "
+        "and what it leaves behind depend on the order of the iterations; " + instead
+    )
+
+
+def failure_marked(at, length, digest):
+    error = ValueError("boom")
+    error._clustrix_iteration = (at, length, digest)
+    return error
+
+
+def digest_that_fails(item):
+    raise TypeError("cannot digest")
+
+
+@pytest.mark.parametrize(
+    "mark, chunks, digest_of, said, kept",
+    [
+        # A position that is not a number, or past the piece: no iteration.
+        ((None, 3, "d"), [[1, 2, 3]], repr, "an iteration", None),
+        ((3, 3, "d"), [[1, 2, 3], [4, 5, 6]], repr, "an iteration", None),
+        # One piece of that length: named, though the digest disagrees.
+        ((1, 3, "no"), [[1, 2, 3], [4, 5]], repr, "iteration 2 of 5 (item 2)", 2),
+        # Two or three agree by position only: no item is kept.
+        (
+            (1, 3, "d"),
+            [[1, 2, 3], [4, 5, 6]],
+            digest_that_fails,
+            "iteration 2 or 5 of 6 (which one could not be told)",
+            None,
+        ),
+        (
+            (0, 2, None),
+            [[1, 2], [3, 4], [5, 6]],
+            repr,
+            "iteration 1, 3 or 5 of 6 (which one could not be told)",
+            None,
+        ),
+    ],
+)
+def test_the_failed_iteration_is_named_only_as_far_as_it_can_be_told(
+    mark, chunks, digest_of, said, kept
+):
+    error = failure_marked(*mark)
+
+    assert parallelize._failed_iteration(error, chunks, digest_of) == said
+    assert getattr(error, "_clustrix_failed_item", None) == kept
+
+
+def test_an_item_shown_as_written_is_at_most_the_limit_long():
+    at_limit = 10 ** (parallelize._SHOWN_ITEM_LENGTH - 1)
+    over = 10**parallelize._SHOWN_ITEM_LENGTH
+
+    assert parallelize._shown_item(at_limit) == f"item {at_limit}"
+    assert parallelize._shown_item(over) == "an int"

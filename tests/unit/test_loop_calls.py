@@ -8,6 +8,7 @@ the report so a failure shows what was found.
 import ast
 import collections
 import dataclasses
+import enum
 import functools
 import inspect
 import itertools
@@ -15,7 +16,11 @@ import json
 import logging
 import operator
 import os
+import random
+import re
+import tempfile
 import textwrap
+import threading
 import typing
 from pathlib import Path
 
@@ -943,3 +948,350 @@ def test_every_library_listed_by_groups_gives_its_reason():
         entry = table["operators"][library]
         print(library, entry)
         assert entry["reason"] and entry["groups"]
+
+
+# -- found by mutmut on loop_calls.py ------------------------------------------
+#
+# Each test below failed on a mutant of ``loop_calls`` that every other test
+# passed: the route it names was not exercised, or only its outcome and not
+# the entry it writes was checked.
+
+
+class OwnMethod:
+    def f(self, x):
+        return x
+
+
+OWN = OwnMethod()
+# The object's own attribute, not the class's pure method, is what is called.
+OWN.f = raises_the_level
+
+
+class LoggerSubclass(logging.Logger):
+    pass
+
+
+SUB_LOGGER = LoggerSubclass("test_loop_calls.sub")
+LEVEL_SET = f"line {line_of(raises_the_level)}: logging.Logger.setLevel()"
+
+
+def test_an_attribute_the_object_holds_itself_is_read_not_its_class_s_method():
+    assert report("OWN.f(x)") == loop_calls.Calls(stateful=[LEVEL_SET])
+
+
+def test_a_library_method_reached_through_a_project_subclass_is_named_by_its_definer():
+    """``Sub.setLevel(obj, 5)``: looked up on the class, not on ``type``."""
+    calls = report("LoggerSubclass.setLevel(SUB_LOGGER, 5)")
+
+    assert calls == loop_calls.Calls(stateful=["line 3: logging.Logger.setLevel()"])
+
+
+_EXECUTED: dict = {}
+exec("def __init__(self, x):\n    self.x = x\n", _EXECUTED)  # nosec B102
+exec("def __new__(cls, x):\n    return object.__new__(cls)\n", _EXECUTED)  # nosec B102
+
+
+class InitWithoutSource:
+    __init__ = _EXECUTED["__init__"]
+
+
+class NewWithoutSource:
+    __new__ = _EXECUTED["__new__"]
+
+
+@pytest.mark.parametrize("cls", ["InitWithoutSource", "NewWithoutSource"])
+def test_a_method_without_source_on_a_plain_class_is_not_taken_for_a_generated_one(
+    cls,
+):
+    """Only a dataclass's own methods and a namedtuple's ``__new__`` are
+    known to store fields; an exec'd ``__init__``/``__new__`` elsewhere is
+    unresolved."""
+    assert report(f"{cls}(x)") == loop_calls.Calls(
+        unresolved=[f"line 3: {cls}() (its source is not available)"]
+    )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FrozenSlots:
+    x: int
+
+
+FROZEN = FrozenSlots(1)
+
+
+def test_a_function_dataclasses_defines_without_a_wrapper_is_classified():
+    """A frozen slots dataclass's ``__getstate__`` is dataclasses' own
+    function, with no ``__wrapped__``."""
+    assert report("FrozenSlots.__getstate__(FROZEN)") == loop_calls.Calls()
+
+
+@dataclasses.dataclass
+class MakesADirectory:
+    where: str = dataclasses.field(default_factory=tempfile.mkdtemp)
+
+
+class HoldsALibraryFunction:
+    render = staticmethod(tempfile.mkdtemp)
+    bound = functools.partial(tempfile.mkdtemp)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "MakesADirectory()",
+        "HoldsALibraryFunction.render()",
+        "HoldsALibraryFunction.bound()",
+    ],
+)
+def test_a_library_function_a_project_class_holds_is_named_with_its_line(call):
+    assert report(call) == loop_calls.Calls(effects=["line 3: tempfile.mkdtemp()"])
+
+
+class ExtendsADataclass(MakesADirectory):
+    def __init__(self):
+        super().__init__()
+
+
+def test_super_init_of_a_dataclass_classifies_its_default_factories():
+    """``super().__init__()`` reaches the ``__init__`` dataclasses wrote,
+    which calls each field's ``default_factory``."""
+    line = line_of(ExtendsADataclass.__init__, 1)
+
+    assert report("ExtendsADataclass()") == loop_calls.Calls(
+        effects=[f"line {line}: tempfile.mkdtemp()"]
+    )
+
+
+class Starts(threading.Thread):
+    pass
+
+
+class StartsToo(Starts):
+    pass
+
+
+@pytest.mark.parametrize("call", ["Starts()", "StartsToo()"])
+def test_each_library_base_of_a_project_class_is_classified_and_no_project_one(call):
+    assert report(call) == loop_calls.Calls(
+        effects=["line 3: threading.Thread.__init__()", "line 3: threading.Thread()"]
+    )
+
+
+class LevelHolder:
+    level = functools.partial(raises_the_level)
+
+
+class CallsTheLevel:
+    def __call__(self, x):
+        return raises_the_level(x)
+
+
+class CallableHolder:
+    level = CallsTheLevel()
+
+
+LEVEL_HOLDER = LevelHolder()
+CALLABLE_HOLDER = CallableHolder()
+
+
+@pytest.mark.parametrize("call", ["LEVEL_HOLDER.level(x)", "CALLABLE_HOLDER.level(x)"])
+def test_a_partial_or_callable_object_a_class_holds_is_followed(call):
+    assert report(call) == loop_calls.Calls(stateful=[LEVEL_SET])
+
+
+class DrawsFromItsBase(random.Random):
+    def draw(self):
+        return super().random()
+
+
+DRAWS = DrawsFromItsBase(0)
+
+
+def test_a_c_method_of_a_library_base_reached_by_super_is_classified():
+    """``random.Random.random`` is written in C: not a function to read,
+    named by the class that defines it."""
+    assert report("DRAWS.draw()") == loop_calls.Calls()
+
+
+class NotCallable:
+    f = 3
+
+
+def test_calling_a_class_attribute_that_is_not_callable_is_unresolved():
+    assert report("NotCallable.f(x)") == loop_calls.Calls(
+        unresolved=["line 3: NotCallable.f()"]
+    )
+
+
+class SteppingBase:
+    def run(self):
+        return self.step()
+
+    def flush_level(self):
+        return raises_the_level(1)
+
+
+class Steps(SteppingBase):
+    def step(self):
+        return raises_the_level(2)
+
+    def go(self):
+        return super().run()
+
+    def odd(self):
+        return super().helper.flush_level()
+
+    def missing(self):
+        return super().nothing_here()
+
+
+class RunsFirst:
+    def run(self):
+        return raises_the_level(3)
+
+
+class RunsSecond(RunsFirst):
+    def run(self):
+        return super().run()
+
+
+class RunsThird(RunsSecond):
+    def go(self):
+        return super().run()
+
+
+STEPS = Steps()
+RUNS = RunsThird()
+
+
+@pytest.mark.parametrize("call", ["STEPS.go()", "RUNS.go()"])
+def test_a_method_super_finds_is_read_as_the_object_s_class_and_its_definer(call):
+    """``Steps.go`` -> ``SteppingBase.run`` -> ``self.step``, which is
+    ``Steps``'; ``RunsThird.go`` -> ``RunsSecond.run`` -> ``super().run``,
+    which needs to know ``RunsSecond`` defined it."""
+    assert report(call) == loop_calls.Calls(stateful=[LEVEL_SET])
+
+
+@pytest.mark.parametrize(
+    "method, shown",
+    [("odd", "super().helper.flush_level()"), ("missing", "super().nothing_here()")],
+)
+def test_super_followed_by_more_than_a_method_or_by_nothing_is_unresolved(
+    method, shown
+):
+    """``super().helper.flush_level()`` is not ``SteppingBase.flush_level``."""
+    line = line_of(getattr(Steps, method))
+
+    assert report(f"STEPS.{method}()") == loop_calls.Calls(
+        unresolved=[f"line {line}: {shown}"]
+    )
+
+
+def closes_over_a_name_never_bound():
+    def inner(x):
+        return later(x)  # noqa: F821
+
+    return inner
+    later = None  # noqa: F841  (never runs: the cell stays empty)
+
+
+def closes_over_the_level():
+    level = raises_the_level
+
+    def inner(x):
+        return level(x)
+
+    return inner
+
+
+EMPTY_CELL = closes_over_a_name_never_bound()
+FULL_CELL = closes_over_the_level()
+
+
+def test_a_closure_s_empty_cell_is_skipped_and_its_full_one_read():
+    line = line_of(closes_over_a_name_never_bound, 2)
+
+    assert report("EMPTY_CELL(x)") == loop_calls.Calls(
+        unresolved=[f"line {line}: later()"]
+    )
+    assert report("FULL_CELL(x)") == loop_calls.Calls(stateful=[LEVEL_SET])
+
+
+class Shade(enum.Enum):
+    DARK = 1
+
+
+def test_calling_a_class_whose_metaclass_is_a_library_s_is_classified():
+    """``Shade(1)`` runs ``enum.EnumType.__call__``, listed safe."""
+    assert report("Shade(x)") == loop_calls.Calls()
+
+
+def test_a_project_metaclass_s_call_is_read_knowing_where_it_is_defined():
+    """``CountingMeta.__call__`` calls ``super().__call__``, which resolves
+    only when its reader knows ``CountingMeta`` defines it."""
+    assert report("MadeByAMetaclass()") == loop_calls.Calls(stateful=[LEVEL_SET])
+
+
+class SetsItsOwnLevel(logging.Logger):
+    def lower(self):
+        return super().setLevel(5)
+
+
+OWN_LEVEL = SetsItsOwnLevel("test_loop_calls.own_level")
+
+
+def test_a_library_function_super_finds_is_named_with_the_line_that_calls_it():
+    line = line_of(SetsItsOwnLevel.lower)
+
+    assert report("OWN_LEVEL.lower()") == loop_calls.Calls(
+        stateful=[f"line {line}: logging.Logger.setLevel()"]
+    )
+
+
+@pytest.mark.parametrize(
+    "operators, unknown",
+    [({"lib": ["missing"]}, "['missing']"), ({"lib": ["_about"]}, "['_about']")],
+)
+def test_a_library_naming_a_group_the_table_does_not_define_is_refused(
+    operators, unknown
+):
+    data = {
+        "operator_groups": {"_about": "what the groups are", "math": ["__add__"]},
+        "operators": {"_about": "ignored", "fine": ["math"], **operators},
+    }
+
+    with pytest.raises(
+        ValueError, match=re.escape(f"library_calls.json: lib names {unknown}")
+    ):
+        loop_calls._operator_entries(data)
+    del data["operators"]["lib"]
+    assert loop_calls._operator_entries(data) == {"fine": frozenset({"__add__"})}
+
+
+def test_a_loaded_submodule_its_package_does_not_hold_is_still_found(
+    tmp_path, monkeypatch
+):
+    """``from pkg import sub`` binds ``sys.modules["pkg.sub"]`` when ``pkg``
+    has no attribute ``sub``."""
+    import importlib
+    import sys
+
+    package = tmp_path / "mutmut_pkg_7f3"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "sub.py").write_text(
+        "import logging\n"
+        "LOG = logging.getLogger('mutmut_pkg_7f3')\n"
+        "def f(x):\n"
+        "    LOG.setLevel(x)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module("mutmut_pkg_7f3.sub")
+    try:
+        delattr(sys.modules["mutmut_pkg_7f3"], "sub")
+        calls = body_report("from mutmut_pkg_7f3 import sub\nsub.f(x)\n")
+    finally:
+        sys.modules.pop("mutmut_pkg_7f3.sub", None)
+        sys.modules.pop("mutmut_pkg_7f3", None)
+
+    assert calls.unresolved == [] and calls != loop_calls.Calls(), calls

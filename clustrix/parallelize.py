@@ -2288,6 +2288,16 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
     atoms = (int, float, complex, str, bytes, bool, type(None))
     memo = {{}}
     budget = [{_P}limit]
+    c_methods = (types.MethodDescriptorType, types.WrapperDescriptorType)
+
+    def written_in_c(klass):
+        # Not a heap type (``dict``), or one a C module builds from a spec
+        # (``collections.deque``, ``_random.Random``: heap types since
+        # 3.12), whose methods are C descriptors. A class statement's
+        # methods are functions.
+        return not (klass.__flags__ & 512) or any(
+            type(member) in c_methods for member in vars(klass).values()
+        )
 
     class TooBig(Exception):
         pass
@@ -2360,7 +2370,7 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
                         h.update(slot.encode())
                         h.update(one(getattr(v, slot)).encode())
             for base in kind.__mro__[1:]:
-                if base is not object and not (base.__flags__ & 512):
+                if base is not object and written_in_c(base):
                     # Built on a C type (a Random, a dict subclass): that
                     # part of its state is only in its pickle.
                     h.update(dumps(v))

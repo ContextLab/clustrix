@@ -11,6 +11,7 @@ that part survived every other test.
 
 import ast
 import collections
+import random as stdlib_random
 import subprocess
 import sys
 
@@ -83,6 +84,47 @@ def test_a_list_subclass_digests_its_attributes():
     assert state(value) != before
 
 
+def test_an_object_of_a_library_class_digests_by_its_pickle():
+    import fractions
+
+    assert state(fractions.Fraction(1, 2)) != state(fractions.Fraction(1, 3))
+
+
+class OneSlot:
+    __slots__ = ("value",)
+
+
+class OnACType(collections.deque):
+    """A project class whose only base is written in C: its contents are
+    only in its pickle."""
+
+
+class OwnRandom(stdlib_random.Random):
+    pass
+
+
+def test_a_slot_and_the_state_of_a_c_base_are_digested():
+    """``deque`` and ``_random.Random`` are heap types from Python 3.12, as
+    a class statement's are: told apart by their C methods. Before, a
+    project ``deque`` or ``Random`` subclass digested the same after it
+    changed."""
+    held = OneSlot()
+    held.value = 1
+    before = state(held)
+    held.value = 2
+    assert state(held) != before
+
+    queue = OnACType([1])
+    before = state(queue)
+    queue.append(2)
+    assert state(queue) != before
+
+    drawn = OwnRandom(1)
+    before = state(drawn)
+    drawn.random()
+    assert state(drawn) != before
+
+
 def test_a_tensor_digests_its_values_dtype_shape_and_requires_grad():
     torch = pytest.importorskip("torch")
     t = torch.zeros(4)
@@ -144,6 +186,16 @@ def test_the_numpy_generator_digest_reads_its_key():
     two = helper("rng_state")()
 
     assert one != two
+
+
+def test_the_numpy_generator_digest_reads_its_position():
+    """One draw moves the position and leaves the key as it was."""
+    np.random.seed(1)
+    np.random.random()
+    before = helper("rng_state")()
+    np.random.random()
+
+    assert helper("rng_state")() != before
 
 
 def test_the_rng_digest_imports_numpy_when_nothing_has():
@@ -410,3 +462,62 @@ def test_generator_digests_see_a_subclass_counter_a_spawn_and_never_match_unread
         generators({"u": broken})[id(broken)][1]
         != generators({"u": broken})[id(broken)][1]
     )
+
+
+# -- __cx_dump and __cx_load: an object the loop was handed, sent as its path --
+
+
+class Slotted:
+    __slots__ = ("inner",)
+
+
+class Plain:
+    pass
+
+
+def test_a_logged_object_reached_by_a_slot_or_an_attribute_comes_back_as_itself():
+    """Dumped as ``("e", "a"), ("a", "inner")``, loaded by following that
+    path here: through a slot on one object, through ``__dict__`` on the
+    other."""
+    slotted, plain = Slotted(), Plain()
+    slotted.inner, plain.inner = [1], [2]
+    env = {"a": slotted, "b": plain}
+    known = {id(slotted.inner), id(plain.inner)}
+
+    blob, used, problem = helper("dump")(
+        [("append", slotted.inner), ("append", plain.inner)], known, env, [], None
+    )
+    loaded = helper("load")([(blob, 0)], env, [])
+
+    assert (used, problem) == (["a", "b"], None)
+    assert loaded[0][1] is slotted.inner and loaded[1][1] is plain.inner
+
+
+def test_loading_a_path_whose_attribute_is_gone_says_so():
+    plain = Plain()
+    plain.inner = [2]
+    blob, _, _ = helper("dump")(
+        [plain.inner], {id(plain.inner)}, {"b": plain}, [], None
+    )
+
+    with pytest.raises(LookupError, match="could not find 'inner' on a Plain"):
+        helper("load")([(blob, 0)], {"b": Plain()}, [])
+
+
+def test_a_logged_object_inside_a_tuple_comes_back_as_itself():
+    inner = [1]
+    env = {"t": (0, inner)}
+
+    blob, used, problem = helper("dump")([inner], {id(inner)}, env, [], None)
+
+    assert (used, problem) == (["t"], None)
+    assert helper("load")([(blob, 0)], env, [])[0] is inner
+
+
+def test_a_log_that_cannot_be_pickled_says_what_it_held():
+    import threading
+
+    blob, used, problem = helper("dump")([threading.Lock()], set(), {}, [], None)
+
+    assert (blob, used) == (None, [])
+    assert problem.startswith("a value it collects, which cannot be copied")

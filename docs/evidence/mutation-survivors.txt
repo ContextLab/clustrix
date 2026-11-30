@@ -1,0 +1,125 @@
+Mutation testing of loop division: the mutants no test kills, and why each is left
+===================================================================================
+
+Run on fix/loop-correctness, 2026-11-29..30, macOS, Python 3.12.14.
+
+Test selection (both tools): tests/unit/test_parallelize.py,
+tests/unit/test_loop_calls.py, tests/unit/test_loop_helpers.py,
+tests/unit/test_cluster_splits_loops.py, tests/property/test_loop_corpus.py,
+tests/unit/test_property_parallelize.py, tests/property/test_differential_loops.py.
+
+1. mutmut 3.9 on clustrix/parallelize.py and clustrix/loop_calls.py
+   (only_mutate; mutmut skips module-level strings, so not the helpers).
+   All 5810 mutants run (no sampling): 5590 killed, 186 survived, 31 "no
+   tests" (functions run at import, before mutmut's trace starts), 2
+   timeouts, 1 suspicious. Each of the 220 was then applied on its own and
+   run against the new tests (scratch script, not kept); 186 are killed by
+   tests added for them (test_loop_calls.py and test_parallelize.py, the
+   "found by mutmut" sections), the timeouts and the suspicious one
+   included. 34 survive, every one below.
+
+   Not run here: mutmut's own clean run of the final selection failed once
+   (test_a_module_level_torch_generator_is_caught_at_run_time: "its source
+   is not available") although the same selection passes in the same
+   directory under plain pytest (656 passed, 1 skipped); not diagnosed.
+
+2. scripts/mutate_loop_helpers.py on the generated __cx_* helpers
+   (parallelize._HELPERS_SOURCE): 1444 mutants, a sample of 500 (--seed 1).
+   173 survived the first selection (without test_loop_helpers.py); after
+   the tests in tests/unit/test_loop_helpers.py and the "found by
+   scripts/mutate_loop_helpers.py" section of test_parallelize.py, 58
+   survive, every one below. The other 944 mutants were not run.
+
+   Found on the way, and fixed: __cx_state took any heap type for a class
+   statement, so a project subclass of collections.deque or random.Random
+   (heap types from Python 3.12) digested the same after it changed
+   (written_in_c; test_a_slot_and_the_state_of_a_c_base_are_digested).
+
+Equivalent means no input can tell the mutant from the original; "open"
+means a test could tell them apart and none does yet.
+
+mutmut survivors (function, mutation -> reason)
+-----------------------------------------------
+loop_calls._imported_value 5   (False,None)->(True,None) for an unloaded module: a found None is unresolved with the same entry. Equivalent.
+loop_calls._after 4            "defining in mro" -> always: defining is always in the object's MRO (the method was found there). Equivalent.
+loop_calls._generated 25       (module or "") -> (module or "XXXX"): neither starts with "namedtuple_". Equivalent.
+loop_calls.super_call 1        cls None or defining None -> and: the two are set together (_Scope from function()). Equivalent.
+loop_calls.super_call 19-25    object.__init__/__new__/__init_subclass__ early return removed or misspelled: all three are listed safe, so the full lookup reports nothing either. Equivalent.
+loop_calls.super_call 26       owner None or property -> and: attribute() then reports the same unresolved entry (None and a property are not callable). Equivalent.
+loop_calls.super_call 33       entry -> None: entry reaches only the unresolved message of a project function that cannot be read. Open (message text).
+loop_calls.construct 11        defining not None and not type -> or: defining is never None (type defines __call__); type.__call__ is listed safe. Equivalent.
+loop_calls.construct 14, 67    _is_project(defining) -> _is_project(None), which is True: a library definer is then named by attribute() from module and qualname, the same name. Equivalent.
+loop_calls.construct 18,29,30  name "__call__" -> None / misspelled: the name only reaches _generated, which a metaclass __call__ never is. Equivalent.
+loop_calls.construct 19, 20    entry / where -> None when reading a project metaclass __call__: function() does not use where; entry only in unresolved messages. Open (message text).
+loop_calls.construct 32        where -> None for a library metaclass __call__: kept only in sources when the tier is safe; no listed metaclass __call__ is unsafe. Equivalent today.
+loop_calls.attribute 19, 21    the untyped operator's location -> None: the label of entries found later through a dataclass's generated method. Open (message text).
+loop_calls.attribute 29, 63    entry -> None for a default_factory / a partial's target: only in unresolved messages. Open (message text).
+loop_calls.attribute 78        where -> None for a C method of a library base: kept in sources only, the tier being safe for every such method reached. Equivalent today.
+loop_calls._has_contents 2     a full cell taken for empty: closure contents only add candidate classes for untyped operators; a class reachable only through a cell could not be set up (the reader reported that closure's source unavailable). Open.
+parallelize._slice_as_expression 7  keywords=[] dropped: ast.Call compiles without it on 3.12. Equivalent here; not checked on 3.10/3.11.
+parallelize._head 18           getattr default [] -> None, followed by "or []". Equivalent.
+parallelize._callee_name 4     the "(...)" fallback: unreachable from its one caller (a write is recognised only by a dotted name or a method). Equivalent.
+parallelize.explain 63         trust dropped for the calls before the loop: trust only silences unlisted names, which never reach stateful, the only list why_not_divided_after reads. Equivalent.
+parallelize._shown_item 21     "aeiou" -> "XXaeiouXX": the lower-cased first letter is never "X". Equivalent.
+parallelize._failed_iteration 34  same = False -> None: both falsy. Equivalent.
+
+Helper survivors (harness index on the current source, helper line, mutation -> reason)
+-------------------------------------------------------------------------------------
+46   418  drop "return None" at a function's end: it returns None anyway. Equivalent.
+60   614  drop "return False" (__cx_pure_map): falls off the end, None, read only as falsy. Equivalent.
+267  614  return False -> True (__cx_pure_map, not a method of a namedtuple): open; the end-to-end map tests see another check first.
+193  62   own not None and file -> or: getattr(None, "__file__", None) is None. Equivalent.
+226  272  __cx_unkept grads default False -> True: every caller passes it. Equivalent.
+325  1079 __cx_generators shared default None -> 0: every caller passes it. Equivalent.
+278  686  drop seen.add in __cx_lazy: only revisits objects (the walk is bounded). Equivalent but slower.
+365  1521 drop devnull.flush(): nothing is written to it. Equivalent.
+609  1495 drop stream.flush() before silencing: flushes what was printed before; the tests print with newlines. Open.
+614  1530 caught.__exit__(None, None, None) -> (0, ...): warnings.catch_warnings ignores the arguments. Equivalent.
+387  1679 drop "return items" when items is an iterator (__cx_opened): open.
+432  265  drop "return None" (TooBig in __cx_state): falls through to the same None. Equivalent.
+472  533  drop "continue" for a None source (__cx_lazy): None passes every later test. Equivalent.
+515  747  stop value None -> 0: the dict is used for its keys. Equivalent.
+521  795  atomic or seen -> and (__cx_index): revisits and indexes atoms; the first entry stays. Equivalent but slower.
+522  796  drop the "continue" after it: as above. Equivalent but slower.
+553  983  Tokens.start = 0 -> 1: overwritten before use. Equivalent.
+557  1014 root(): array if base is None else base, negated: open (views of views of views).
+565  1072 drop return "unreadable": torch's CPU get_rng_state does not raise. Equivalent here.
+569  1147 data(): and -> or: decides what is kept as shared for a message. Open (message).
+570  1150 shared not None and data -> or: as above. Open (message).
+604  1459 drop "base = pickle.Pickler": only when cloudpickle is missing, a dependency. Equivalent here.
+623  1572 drop the tuple/frozenset recursion in __cx_seal's fixed(): such a record is then pickled instead of digested directly; same seal outcome. Equivalent but slower.
+644  86   getattr default None -> 0 compared by isinstance/in. Equivalent.
+653  168  type(None) -> type(0) in atoms: int already listed; None then goes through the pickle path, same digest. Equivalent.
+934  359  same in another atomic set. Equivalent.
+659  229  container own-dict test and -> or: one(None) for a plain container is a constant. Equivalent.
+684  339  drop "numpy = None" in the ImportError branch: numpy is installed. Equivalent here.
+697  445  drop "continue" as the last statement of the loop. Equivalent.
+708  523  the listable table's flags (seeded / immutable / reads_at_start), several False -> True on classes the flag never applies to (no random_state, never a generator key). Equivalent.
+811  891  drop "return None" for an atom in persistent_id: falls through to None. Equivalent.
+867  1258 drop "return None" past the walk limit in __cx_generators... open (no test reaches the limit there).
+943  439  tensor branch and -> or: torch is installed. Equivalent here.
+989  801  dict value atomic filter negated (__cx_index): open (a logged object inside a dict value of the environment).
+1111 634  range(0) -> range(1) in the list of iterator types: the same type. Equivalent.
+1128 817  attribute name str and not atomic -> or: indexes atoms too. Equivalent but slower.
+1144 916  closure from this module == here -> !=: open; loops that keep body closures are refused statically first.
+1184 1683 getattr default None -> 0, then isinstance. Equivalent.
+1199 392  __cx_walk through a class: and -> or: open.
+1207 492  next(..., None) -> 0, compared with "is not None": a 0 owner would be reported; open.
+1382 492  start < e -> start <= e (byte ranges touching): open.
+1211 565  "%" -> "/" in a refusal message: open (message).
+1260 1441 .get default None -> 0 when comparing digests: a missing key compares unequal either way. Equivalent.
+1264 1478 seal pickle protocol 4 -> 5: the same protocol before and after. Equivalent.
+1326 1400 os.urandom(16) -> 17: a random salt. Equivalent.
+1289 734  drop following a pure map's tuple referents: open.
+1342 702  a dict's keys marked as sources: open.
+1320 1319 a function's own attributes held, negated: open (message of what is shared).
+1328 249  slot filter and -> or: a "__dict__" slot is digested twice, deterministically. Equivalent.
+1338 414  __cx_walk: follow an array's base, negated: open.
+1380 414  same, "is not" -> "is": open.
+1377 400  __cx_walk: drop a closure cell: open.
+1390 1291 names = True -> False after a computed lookup: open.
+1401 210  default_factory default None -> 0: a constant either way. Equivalent.
+1414 1327 third tuple element None -> 0 (falsy either way). Equivalent.
+1423 1300 the loop body's own globals skipped, is -> is not: open (message of what is shared).
+1433 1332 __flags__ & 512 -> 513: no class has the 1 bit without 512 that the tests reach. Open.
+1444 1341 third tuple element None -> 0 for array elements. Equivalent.
