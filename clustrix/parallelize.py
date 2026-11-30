@@ -108,9 +108,10 @@ direct call raises.
 What no check can see: state that lives outside the values the loop was
 handed. A callee that updates a module-level cache, a library's internal
 counter, a file, a database or a GPU's random state passes all of the above;
-so does process-wide configuration set before the loop (the ``decimal``
-context, the working directory, an environment variable changed in the
-function), which a worker process does not have; so does an object whose
+so does process-wide configuration set before the loop other than by a
+call ``library_calls.json`` lists as stateful (an environment variable
+assigned in the function, a setting changed by an unlisted library), which
+a worker process does not have; so does an object whose
 pickle leaves its state out, since pickling is how a change is noticed.
 Identity is kept for objects found through lists, tuples, dict values and
 attributes (``__slots__`` included), not for the elements of a set or the

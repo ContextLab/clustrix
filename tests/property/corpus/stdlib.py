@@ -1936,4 +1936,68 @@ ARGS = lambda: ([(i * 7) % 11 for i in range(14)],)
 observe = lambda: list(HISTORY)
 """,
     ),
+    # The module-level logging functions (logging.info, ...), as many
+    # tutorials call them. Added by the corpus's maintainer, not the
+    # agents who wrote the rest, to measure how often they keep a loop in
+    # order: logging.info calls basicConfig when the root logger has no
+    # handler, which is why the table lists it as stateful.
+    Loop(
+        name="stdlib_root_logging_info_after_basicconfig",
+        divisible=True,
+        why="each line is logged and squared on its own; basicConfig is set once",
+        source=r"""
+import logging
+import sys
+
+logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
+
+def f(values):
+    squares = []
+    for v in values:
+        logging.info("squaring %d", v)
+        squares.append(v * v)
+    return squares
+
+ARGS = lambda: (list(range(12)),)
+observe = lambda: None
+""",
+    ),
+    Loop(
+        name="stdlib_root_logging_debug_without_config",
+        divisible=True,
+        why="debug lines go nowhere; each total depends on its row alone",
+        source=r"""
+import logging
+
+def f(rows):
+    totals = []
+    for row in rows:
+        logging.debug("row %s", row)
+        totals.append(sum(row))
+    return totals
+
+ARGS = lambda: ([[i, i + 1, i + 2] for i in range(10)],)
+observe = lambda: None
+""",
+    ),
+    Loop(
+        name="stdlib_root_logging_warning_on_bad_value",
+        divisible=True,
+        why="each value is checked and converted on its own",
+        source=r"""
+import logging
+
+def f(texts):
+    numbers = []
+    for text in texts:
+        if not text.strip().isdigit():
+            logging.warning("skipping %r", text)
+            continue
+        numbers.append(int(text))
+    return numbers
+
+ARGS = lambda: (["1", "x", "3", " 4", "five", "6", "7", "", "9", "10"],)
+observe = lambda: None
+""",
+    ),
 ]

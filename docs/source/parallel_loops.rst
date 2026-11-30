@@ -233,6 +233,13 @@ trigger it.
      - ``counts is changed inside try or with by something that can raise,
        and whether it raises decides what the loop does next; a split would
        make the change after the loop``
+   * - A file opened for appending in the loop: ``open(p, "a")``,
+       ``path.open("a")``, ``df.to_csv(p, mode="a")`` (any ``mode=`` that
+       appends). Divided, the pieces would append in the order they ran,
+       not the loop's. A file of its own per item (``open(f"{i}.txt",
+       "w")``) is divided
+     - ``row.to_csv(...) opens a file for appending; divided, the pieces
+       would append to it in the order they ran, not the loop's``
    * - Assigning to an attribute of a function, class or module
        (``f.count = ...``)
      - ``f is not created in this function and the loop changes it; ...``
@@ -639,9 +646,29 @@ the loop in order:
 * a call that changes state of the process no check reads:
   ``matplotlib.pyplot`` (each piece would draw into its own process's
   current figure, and the caller's ``savefig`` would save an empty plot),
-  ``logging`` calls and configuration, ``os.chdir``, ``np.seterr``,
+  the module-level ``logging.info(...)``-style functions (which configure
+  the root logger when it has no handler) and logging configuration
+  (``setLevel``, ``addHandler``, ``basicConfig``) -- a logger's own
+  ``logger.info(...)`` is not among them -- ``os.chdir``, ``np.seterr``,
   ``warnings.filterwarnings``, seeding a generator, ``torch.set_*``;
 * a library call the table does not list, whose effects cannot be told.
+
+The calls of the code *before* the loop are read too: it runs once, in the
+caller, so a setting it makes there (``pd.set_option(...)``,
+``np.set_printoptions(...)``, ``np.seterr(...)``) is not one the pieces, in
+other processes, have, and the loop runs in order (``pandas.set_option(),
+before the loop, changes state of the process that the pieces would not
+have``). Seeding a process-wide generator there is the exception: what a
+piece draws from one is refused or caught whatever it was seeded with.
+
+A collector's method call whose result is unused (``rng.shuffle(deck)``,
+``model.fit(X)``) is made after the loop, in order, like
+``out.append(v)``. When it is handed a value the loop reads again
+somewhere else, that is right only if the call leaves the value as it
+was: a built-in container's methods and a logger's do, checked by the
+collector's type before dividing; for any other method each piece checks,
+as it logs the call, that what it was handed cannot change (a number, a
+string, a tuple of those), and the loop runs in order if not.
 
 An operator counts as a call of its operand's class: ``a + b``, ``a < b``,
 ``x in c``, ``c[k] = v``, ``for _ in c``, ``with c:``, a property read, and
@@ -754,9 +781,11 @@ lives anywhere else:
   code compiled from a string, code of an installed package),
 * files and databases,
 * a GPU's random state,
-* process-wide settings made before the loop -- ``decimal.getcontext().prec``,
-  the working directory, an environment variable set inside the function --
-  which a worker process does not have,
+* process-wide settings made before the loop other than by a call the
+  table lists as stateful (which keeps the loop in order, above) --
+  ``decimal.getcontext().prec = 3`` is such a call, but an environment
+  variable assigned, or a setting changed by an unlisted or trusted
+  library, is not seen -- which a worker process does not have,
 * a module attribute assigned at run time (``settings.SCALE = 10`` after
   ``import settings``): a worker imports the module afresh and sees the value
   in the file. Pass such values as arguments. Local workers are kept between
