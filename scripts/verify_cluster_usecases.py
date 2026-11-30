@@ -163,9 +163,7 @@ def redacted_config() -> str:
     """
     live = asdict(get_config())
     defaults = asdict(ClusterConfig())
-    changed = {
-        k: v for k, v in live.items() if v != defaults.get(k) and k not in {"venv_info"}
-    }
+    changed = {k: v for k, v in live.items() if v != defaults.get(k)}
     lines = ["configure("]
     for key in sorted(changed):
         if key in SECRET_FIELDS:

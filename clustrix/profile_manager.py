@@ -1,14 +1,14 @@
 """Profile management system for cluster configurations."""
 
 import contextlib
-import json
+import logging
 import os
+import shlex
 import stat
 import ssl
 import time
 import urllib.parse
 import warnings
-import yaml
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Any, Tuple
 
@@ -23,75 +23,28 @@ except ImportError:  # everywhere but Windows
 from dataclasses import asdict
 
 from .config import (
-    CONFIG_SOURCE_EXPLICIT_FILE,
-    CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
-    CONFIG_SOURCE_UNRECORDED_PROVENANCE,
-    CONFIG_SOURCES,
-    UNTRUSTED_CONFIG_SOURCES,
     ClusterConfig,
+    Settings,
     config_document,
-    config_source_for_discovered_path,
     get_config_dir,
-    get_config_source,
-    check_sha256,
-    config_document_from_url,
+    read_settings,
     display_url,
-    is_config_url,
-    normalize_hostname,
-    set_config_source,
+    shown_key,
+    store_document,
     strip_secret_fields,
     without_defaults,
     write_config_file_securely,
     write_text_securely,
 )
 
+logger = logging.getLogger(__name__)
+
 #: Profile settings never forwarded to ``configure()`` when a profile is
 #: applied, by the widget's Apply or by ``%clustrix config <profile>``. Both
 #: weaken a check -- host-key verification, and which container image is
-#: handed the HuggingFace token -- and clustrix honours them only from a
-#: configuration source it trusts. ``configure()`` *is* such a source, so
-#: passing a profile's value through it would turn "a file said so" into
-#: "the user said so". They stay in the profile; setting them is done in code.
+#: handed the HuggingFace token -- so selecting a profile does not set them.
+#: They stay in the profile; setting them is done in code.
 NOT_APPLIED_FROM_A_PROFILE = frozenset({"ssh_host_key_policy", "hf_image"})
-
-
-def carry_profile_provenance(
-    config: ClusterConfig, profile: object, *, reset_weakening: bool = True
-) -> ClusterConfig:
-    """Mark ``config``, rebuilt from ``profile``'s values, as coming from where it did.
-
-    A rebuild -- ``ClusterConfig(**...)``, ``configure(**...)`` -- is
-    ``runtime``, the trusted end of the scale, and that promoted every
-    setting a repository's profile made: ``hf_image`` and ``auto_add`` on the
-    widget's test buttons, ``cluster_packages`` once applied. The hostname
-    record covers only a profile that names a host, and a HuggingFace profile
-    names none. So an untrusted profile's source is stamped on the rebuild.
-
-    **Unless the user typed their own host over the profile's.** The host is
-    what receives a credential, and a host the user typed is theirs; the
-    widget has always let typing it over a found profile make the result
-    usable. What such a rebuild may not keep is a profile setting that
-    weakens a check (:data:`NOT_APPLIED_FROM_A_PROFILE`), because it would
-    then be honoured as the user's: those are reset to their defaults on it.
-    Pass ``reset_weakening=False`` for the live configuration, whose values
-    of those settings are already the user's own -- Apply never forwards
-    the profile's.
-
-    ``record_host=False``: the profile's own load already recorded its host.
-    """
-    source = get_config_source(profile)
-    if source not in UNTRUSTED_CONFIG_SOURCES:
-        return config
-    same_host = normalize_hostname(
-        getattr(config, "cluster_host", None)
-    ) == normalize_hostname(getattr(profile, "cluster_host", None))
-    if same_host:
-        set_config_source(config, source, record_host=False)
-    elif reset_weakening:
-        defaults = ClusterConfig()
-        for field in NOT_APPLIED_FROM_A_PROFILE:
-            setattr(config, field, getattr(defaults, field))
-    return config
 
 
 #: The widest a clustrix-owned directory may be: the owner, nobody else.
@@ -242,174 +195,143 @@ def _clustrix_owned(directory: Path):
             return
 
 
-#: Top-level key in the profile store recording, per profile, the
-#: configuration source the profile carried when it was written.
-#:
-#: Provenance used to stop at the process boundary. ``_persist()`` fires from
-#: seven mutators, and ``save_to_file`` wrote only the declared *fields* --
-#: which the source deliberately is not, because a field is something a
-#: hostile file could set. So a profile read out of a repository's
-#: ``profiles.yml`` (``redirected-config-dir``, refused, hostname tainted) was
-#: copied by the next mutator into ``<config_dir>/profiles/profiles.yml``, and
-#: the next process's ``_restore`` re-derived the source from where the file
-#: now *was* -- ``user-config-dir``, trusted -- and released the credential.
-#: The credential gate was not bypassed: it was asked a question whose answer
-#: had already been destroyed.
-PROFILE_SOURCES_KEY = "profile_sources"
+#: Top-level key an earlier development version wrote into the profile
+#: store, recording per profile the configuration source it carried.
+#: Read by :func:`clustrix.config.read_settings` and
+#: :func:`adopt_profile_store`; never written by a save.
 
 
-def _restored_profile_source(file_source: str, recorded: Any) -> str:
-    """The source a restored profile gets: ``file_source``, or worse.
+#: The command that confirms withheld profiles. Named by every message about
+#: them, so it is written down once.
+ADOPT_COMMAND = "clustrix adopt-profiles"
 
-    A persisted source may only ever *downgrade*. That asymmetry is the whole
-    security property, and it is what makes writing the source down safe at
-    all: if a file could raise its own trust by saying so, this key would be
-    the laundering route it is meant to close -- exactly why
-    ``_clustrix_config_source`` is set with ``setattr`` rather than declared
-    as a dataclass field.
 
-    So:
+def _move_aside_once(path: Path, suffix: str) -> None:
+    """Keep the store as it is now beside it, once: ``<name><suffix>``.
 
-    * an untrusted recorded source is believed, whatever the file's own
-      provenance says. A profile that came from a working directory stays
-      from a working directory after it is copied into ``~/.clustrix``.
-    * a *trusted* recorded source is ignored, and the file's own provenance
-      stands. A bundle a repository ships cannot promote its profiles by
-      writing ``explicit-file`` next to them.
-    * anything clustrix does not recognise -- a truncated file, a hand-edited
-      one, an attacker's invention -- is treated as a redirect rather than
-      raised on. Refusing to restore would cost the user every profile they
-      have; refusing to *trust* costs one credential release the message
-      explains.
-    * **nothing recorded at all is not an answer, and must not be resolved
-      into one.** See below.
-
-    Persisting the source rather than refusing to persist an untrusted
-    profile at all is the deliberate choice. A user may legitimately want to
-    keep a project-local profile -- the hostname, the partition, the working
-    directory are all still useful -- and dropping it on save would delete
-    something they can see in the widget without their asking. Keeping it and
-    keeping *why it is refused* preserves the profile and the refusal
-    together, which is the honest pair.
-
-    **Absence fails closed.** Every store written before
-    :data:`PROFILE_SOURCES_KEY` existed records nothing, and resolving that
-    silence to ``file_source`` meant the store a pre-fix clustrix had
-    *already* laundered came back ``user-config-dir``, trusted, credential
-    released -- so the fix protected nobody who was already affected. It also
-    put two opposite defaults in one subsystem:
-    :func:`clustrix.config.get_config_source` reads a missing record as
-    *untrusted*, and this read it as trusted.
-
-    A store version key was the other candidate and does no work here. An
-    unversioned store would have to fail closed anyway -- absence of the
-    version key is exactly as forgeable as absence of the source -- so the
-    key would only restate what absence already says, in a second mechanism
-    that can disagree with the first. Re-deriving provenance from where the
-    file now sits, the third candidate, *is* the defect written down.
-
-    What the silence resolves to depends on one thing: whether anybody named
-    this file.
-
-    * ``file_source`` is already untrusted -- the store was discovered in a
-      working directory or a redirected config directory. That is not
-      silence, it is knowledge about the file, and it is the answer.
-    * ``explicit-file`` -- a caller passed this path. That is the user saying
-      "these profiles are mine" about a file they identified, which is the
-      same act ``load_from_file``'s default already treats as authorisation
-      for a bundle carrying no sources at all. It is also the only way back:
-      see :data:`clustrix.config.CONFIG_SOURCE_UNRECORDED_PROVENANCE`.
-    * otherwise -- ``user-config-dir``, the store ``_restore`` found by
-      itself. Trusted, but *discovered*: nobody named it, and route 8's whole
-      point is that a profile arrives in that directory by being copied
-      there. Unknown, and it says so.
-
-    A recorded ``unrecorded-provenance`` re-enters the same branch rather
-    than being believed as an untrusted verdict, so re-persisting a legacy
-    store does not turn "we do not know" into "we know it is bad" -- which
-    would be permanent, since a recorded untrusted source may not be
-    upgraded.
+    Moved, not copied (``os.replace`` keeps the inode, so the bytes are
+    neither read nor rewritten), and made owner-only. The caller writes the
+    new store straight after, under the store's lock, having read what it
+    needs first. An existing backup is kept -- it is the oldest, most
+    original one -- and the store is then simply replaced.
     """
-    if recorded is None or recorded == CONFIG_SOURCE_UNRECORDED_PROVENANCE:
-        if file_source in UNTRUSTED_CONFIG_SOURCES:
-            return file_source
-        if file_source == CONFIG_SOURCE_EXPLICIT_FILE:
-            return file_source
-        return CONFIG_SOURCE_UNRECORDED_PROVENANCE
-    if not isinstance(recorded, str) or recorded not in CONFIG_SOURCES:
-        return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    if recorded in UNTRUSTED_CONFIG_SOURCES:
-        return recorded
-    return file_source
+    backup = path.with_name(path.name + suffix)
+    if not backup.exists():
+        os.replace(path, backup)
+        os.chmod(backup, 0o600)
+
+
+#: Locked for the length of one read-merge-write. A file of its own,
+#: because the store is replaced on every save and a lock held on the
+#: old inode excludes nobody.
+LOCK_FILENAME = ".profiles.lock"
+
+
+@contextlib.contextmanager
+def _locked_store(config_dir: Path) -> Iterator[None]:
+    """Hold the store in ``config_dir`` for one read-merge-write, against
+    other sessions.
+
+    An advisory ``flock`` on an empty file beside the store; on Windows,
+    which has no ``fcntl``, ``msvcrt.locking`` on the file's first byte.
+    The file stays; the lock is released when the handle closes, so a
+    crashed session leaves nothing held.
+
+    Windows used to take no lock at all ("only as atomic as the interval
+    between its read and its write"), and that interval lost work: four
+    processes creating five profiles each on GitHub's Windows runner
+    left ten of the twenty missing.
+    """
+    lock_path = config_dir / LOCK_FILENAME
+    # Appending nothing creates the file 0600 if it is missing and never
+    # replaces one that is there -- replacing it would hand a second
+    # session a different inode to lock.
+    write_text_securely(lock_path, "", append=True)
+    with open(lock_path, "r") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+            return
+        # LK_LOCK retries for about ten seconds and then raises; a save
+        # waiting on another session's save waits for as long as it takes.
+        # Locking past the end of a file is allowed, so the file stays
+        # empty.
+        handle.seek(0)
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError:
+                continue
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _withheld_refusal(name: str) -> ValueError:
+    return ValueError(
+        f"Profile '{name}' is saved but withheld: an earlier development "
+        f"version of clustrix wrote it with no record of where it came from. "
+        f"If you recognise it, run {ADOPT_COMMAND}; remove_profile('{name}') "
+        f"discards it."
+    )
 
 
 def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
-    """Say, once, that the profiles in a store are yours. Returns their names.
+    """Say, once, that the withheld profiles in a store are yours.
 
-    The way back from the ``unrecorded-provenance`` source. A store written
-    before clustrix recorded provenance says nothing about where its profiles
-    came from, and silence fails closed: such a profile loads as untrusted.
-    This is the user supplying the answer
-    that is missing, for a file they name, after looking at what is in it.
+    ``clustrix adopt-profiles`` runs this. A store an earlier development
+    version of clustrix wrote may hold profiles with no record of where they
+    came from -- an entry recorded ``unrecorded-provenance``, or any entry of
+    a store in your configuration directory that predates
+    :data:`clustrix.config.STORE_FORMAT_KEY`. Nothing says who put them
+    there, and a profile a repository supplied was copied into that store by
+    the very mutators users press, so they load without the settings only a
+    trusted source may set (host, account, key, commands, directories) until
+    you confirm them here. Check that you recognise every profile first.
 
-    It works on the **file**, not on a loaded ``ProfileManager``, and that is
-    the point rather than a convenience. Restoring a store marks its
-    hostnames untrusted process-wide, and that record deliberately has no way
-    back through any function call -- a widget's Apply button is a
-    ``configure()`` call, so a rule that let one clear it would reopen the
-    laundering route. Rewriting the file records the answer before anything
-    reads it, so the next process starts from a store that knows.
+    The store is rewritten in this clustrix's format with those entries as
+    written -- read from disk here, under the store's lock: ``read_settings``
+    hands them over in ``Settings.held_back`` and nothing anywhere keeps
+    them in memory -- and no record, after the file as it was is kept
+    beside it (``profiles.yml.before-adoption.bak``). An entry a record
+    says came from an untrusted source is not withheld (the most
+    restrictive record wins, :func:`clustrix.config.effective_trust`): it
+    lost what it may not set when it was read, and adopting cannot give it
+    back.
 
-    It is not a way to grant trust, only to stop withholding it. An entry
-    that already records a source is left exactly as it is, so a profile a
-    repository shipped -- ``working-directory``, ``redirected-config-dir`` --
-    stays refused however often this is run, and a store adopted from a
-    redirected configuration directory still loads untrusted, because the
-    directory it sits in is what decides that. The most this can say is
-    ``explicit-file``, which is what naming a path to
-    ``ProfileManager.load_from_file`` already means.
-
-    Args:
-        store_path: the store to adopt. Defaults to the one
-            ``ProfileManager`` uses, under the clustrix configuration
-            directory.
-
-    Returns:
-        The profiles whose provenance this recorded, in file order. An empty
-        list means every profile already had an answer and nothing changed.
+    Returns the profiles confirmed, in file order; an empty list means the
+    store withheld nothing and was left as it is.
     """
     if store_path is None:
         path = get_config_dir() / "profiles" / ProfileManager.STORE_FILENAME
     else:
         path = Path(store_path).expanduser()
-
     if not path.exists():
         raise FileNotFoundError(f"No profile store at {path}")
 
-    with open(path, encoding="utf-8") as handle:
-        if path.suffix.lower() == ".json":
-            data = json.load(handle)
-        else:
-            data = yaml.safe_load(handle)
-
-    profiles = data.get("profiles") if isinstance(data, dict) else None
-    if not isinstance(profiles, dict):
-        raise ValueError(f"{path} does not contain a profile bundle")
-
-    recorded = data.get(PROFILE_SOURCES_KEY)
-    if not isinstance(recorded, dict):
-        recorded = {}
-
-    adopted = []
-    for name in profiles:
-        existing = recorded.get(name)
-        if existing is None or existing == CONFIG_SOURCE_UNRECORDED_PROVENANCE:
-            recorded[name] = CONFIG_SOURCE_EXPLICIT_FILE
-            adopted.append(name)
-
-    data[PROFILE_SOURCES_KEY] = recorded
-    write_config_file_securely(path, data)
-    return adopted
+    with _locked_store(path.parent):
+        settings = read_settings(path, found=True, report=False)
+        if settings.shape != "profiles":
+            raise ValueError(f"{path} does not contain a profile bundle")
+        held = dict(settings.held_back)
+        if not held:
+            return []
+        unusable = [str(name) for name, entry in settings.profiles if entry is None]
+        if unusable:
+            raise ValueError(
+                f"{path} holds profiles that cannot be read "
+                f"({', '.join(shown_key(n) for n in unusable)}); fix or remove them, then run "
+                f"{ADOPT_COMMAND} again"
+            )
+        active = (settings.records or {}).get("active_profile")
+        _move_aside_once(path, ".before-adoption.bak")
+        write_config_file_securely(
+            path, store_document(active, {**dict(settings.profiles), **held}, {})
+        )
+    return list(held)
 
 
 class ProfileManager:
@@ -547,11 +469,18 @@ class ProfileManager:
             return
         problems: Dict[str, str] = {}
         try:
-            loaded, raw_profiles, active = self._read_bundle(
-                str(self.store_path),
-                config_source_for_discovered_path(self.store_path),
-                problems,
+            loaded, raw_profiles, active, settings = self._read_bundle(
+                str(self.store_path), found=True, problems=problems
             )
+            withheld = [name for name, _ in settings.held_back]
+            if not loaded:
+                # Every saved profile is withheld: the templates stand, and
+                # none may take a withheld profile's name.
+                loaded = {
+                    name: config
+                    for name, config in self.profiles.items()
+                    if name not in withheld
+                }
             self._adopt(loaded, active)
             self._mark_synced(raw_profiles)
         except Exception as e:  # noqa: BLE001
@@ -567,13 +496,81 @@ class ProfileManager:
             # The readable profiles are loaded; the others exist only in the
             # file, so the file is still not safe to write over.
             self._store_holds_unread_data = True
-            details = "; ".join(f"{name}: {why}" for name, why in problems.items())
+            details = "; ".join(
+                f"{shown_key(name)}: {why}" for name, why in problems.items()
+            )
             warnings.warn(
                 f"{len(problems)} saved profile(s) in {self.store_path} could "
                 f"not be read and were skipped ({details}). The file has not "
                 "been changed, and it will be moved aside to a .bak file "
                 "next to it before any profile is saved."
             )
+        if withheld:
+            self._warn_withheld(withheld, self.store_path, "")
+        self._convert_store(settings)
+
+    @staticmethod
+    def _warn_withheld(names: List[str], path: Path, option: str) -> None:
+        warnings.warn(
+            f"{len(names)} profile(s) in {path} "
+            f"({', '.join(shown_key(n) for n in names)}) were "
+            f"saved by an earlier development version of clustrix with no "
+            f"record of where they came from, so they are not loaded: nothing "
+            f"says who put them there. They stay in the file. If you "
+            f"recognise every one, run: {ADOPT_COMMAND}{option}"
+        )
+
+    def _withheld_on_disk(self) -> Dict[str, Dict[str, Any]]:
+        """The store's withheld entries, read from disk now; never kept.
+
+        A store that could not be read is set aside before the next save
+        (:meth:`_set_unread_store_aside`), withheld entries and all, so it
+        has none to keep or to refuse names for.
+        """
+        if self._store_holds_unread_data or not self.store_path.exists():
+            return {}
+        settings = read_settings(str(self.store_path), found=True, report=False)
+        return dict(settings.held_back)
+
+    def _refuse_withheld_name(self, *names: Any) -> None:
+        """A withheld profile's name is taken: a profile saved under it
+        would replace an entry nobody has looked at."""
+        withheld = self._withheld_on_disk()
+        for name in names:
+            if name in withheld:
+                raise _withheld_refusal(name)
+
+    def _convert_store(self, settings: Any) -> None:
+        """Rewrite, once, a trusted store an earlier development version
+        wrote, in this clustrix's format.
+
+        Only when every profile in it loaded and nothing in it is unread,
+        since anything else would be lost; the store as it was is then kept
+        beside it (``profiles.yml.before-store-format-2.bak``). A store with
+        an entry that could not be read is left as it is -- it is its own
+        backup -- and moved aside, whole, before the next save
+        (:meth:`_set_unread_store_aside`). What is written
+        is what was read: the filtered profiles -- a record that said an
+        untrusted source supplied one was applied at the read -- and each
+        withheld entry as written, still marked (read again from disk by
+        :meth:`save_to_file`), so the rewrite confirms nothing
+        (:func:`adopt_profile_store` does). A store in an untrusted
+        location is not rewritten: it is not clustrix's to change.
+        """
+        if settings.current_format or not settings.origin.trusted:
+            return
+        try:
+            with self._store_lock():
+                if self._store_holds_unread_data:
+                    return
+                withheld = self._withheld_on_disk()
+                _move_aside_once(self.store_path, ".before-store-format-2.bak")
+                self._write(self.store_path, withheld)
+                self._mark_synced(self._raw_profiles(self.store_path))
+        except OSError as e:
+            # The profiles are loaded and filtered; only the rewrite is
+            # missing, so it is tried again next time.
+            logger.warning("Could not rewrite %s: %s", self.store_path, e)
 
     def _set_unread_store_aside(self) -> None:
         """Move a store ``_restore`` could not fully read out of the way.
@@ -615,51 +612,11 @@ class ProfileManager:
             name: self._persisted_form(config) for name, config in self.profiles.items()
         }
 
-    #: Locked for the length of one read-merge-write. A file of its own,
-    #: because the store is replaced on every save and a lock held on the
-    #: old inode excludes nobody.
-    LOCK_FILENAME = ".profiles.lock"
+    LOCK_FILENAME = LOCK_FILENAME
 
-    @contextlib.contextmanager
-    def _store_lock(self) -> Iterator[None]:
-        """Hold the store for one read-merge-write, against other sessions.
-
-        An advisory ``flock`` on an empty file beside the store; on Windows,
-        which has no ``fcntl``, ``msvcrt.locking`` on the file's first byte.
-        The file stays; the lock is released when the handle closes, so a
-        crashed session leaves nothing held.
-
-        Windows used to take no lock at all ("only as atomic as the interval
-        between its read and its write"), and that interval lost work: four
-        processes creating five profiles each on GitHub's Windows runner
-        left ten of the twenty missing.
-        """
-        lock_path = self.config_dir / self.LOCK_FILENAME
-        # Appending nothing creates the file 0600 if it is missing and never
-        # replaces one that is there -- replacing it would hand a second
-        # session a different inode to lock.
-        write_text_securely(lock_path, "", append=True)
-        with open(lock_path, "r") as handle:
-            if fcntl is not None:
-                fcntl.flock(handle, fcntl.LOCK_EX)
-                yield
-                return
-            # LK_LOCK retries for about ten seconds and then raises; a save
-            # waiting on another session's save waits for as long as it takes.
-            # Locking past the end of a file is allowed, so the file stays
-            # empty.
-            handle.seek(0)
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                    break
-                except OSError:
-                    continue
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    def _store_lock(self) -> Any:
+        """Hold the store for one read-merge-write (:func:`_locked_store`)."""
+        return _locked_store(self.config_dir)
 
     def _merge_from_disk(self) -> None:
         """Fold in what another session saved since this one last looked.
@@ -678,10 +635,9 @@ class ProfileManager:
             return
         problems: Dict[str, str] = {}
         try:
-            on_disk, raw_profiles, _ = self._read_bundle(
-                str(self.store_path),
-                config_source_for_discovered_path(self.store_path),
-                problems,
+            # Quiet: the restore already said what this store may not set.
+            on_disk, raw_profiles, _, _ = self._read_bundle(
+                str(self.store_path), found=True, problems=problems, report=False
             )
         except Exception as e:  # noqa: BLE001
             # Whatever is there now, this manager cannot read it -- so it is
@@ -709,14 +665,20 @@ class ProfileManager:
         if merged:
             self._adopt(merged, self.active_profile)
 
-    def _persist(self) -> None:
-        """Write profiles out so the next session starts where this one left off."""
+    def _persist(self, discard: Tuple[str, ...] = ()) -> None:
+        """Write profiles out so the next session starts where this one left off.
+
+        ``discard`` names withheld entries to leave out of the store.
+        """
         try:
             with self._store_lock():
                 self._merge_from_disk()
                 if self._store_holds_unread_data and self.store_path.exists():
                     self._set_unread_store_aside()
-                self.save_to_file(str(self.store_path))
+                withheld = self._withheld_on_disk()
+                for name in discard:
+                    withheld.pop(name, None)
+                self._write(self.store_path, withheld)
                 self._mark_synced(self._raw_profiles(self.store_path))
         except Exception as e:  # noqa: BLE001
             warnings.warn(f"Could not save profiles to {self.store_path}: {e}")
@@ -741,6 +703,7 @@ class ProfileManager:
         self._check_new_profile(name, config)
         if name in self.profiles:
             raise ValueError(f"Profile '{name}' already exists")
+        self._refuse_withheld_name(name)
 
         self.profiles[name] = config
         self.active_profile = name
@@ -757,17 +720,18 @@ class ProfileManager:
             base_name = f"{original_name} (copy)"
             counter = 1
             new_name = base_name
-            while new_name in self.profiles:
+            withheld = self._withheld_on_disk()
+            while new_name in self.profiles or new_name in withheld:
                 new_name = f"{base_name} {counter}"
                 counter += 1
 
         self._check_new_profile(new_name)
         if new_name in self.profiles:
             raise ValueError(f"Profile '{new_name}' already exists")
+        self._refuse_withheld_name(new_name)
 
         # Create a copy of the config
         original_config = self.profiles[original_name]
-        # Create new config with same values
         new_config = ClusterConfig(**asdict(original_config))
 
         self.profiles[new_name] = new_config
@@ -776,7 +740,14 @@ class ProfileManager:
         return new_name
 
     def remove_profile(self, name: str) -> None:
-        """Remove a profile. Cannot remove if it's the only profile."""
+        """Remove a profile. Cannot remove if it's the only profile.
+
+        A withheld profile (one ``clustrix adopt-profiles`` has not
+        confirmed) is discarded from the store, unread.
+        """
+        if name not in self.profiles and name in self._withheld_on_disk():
+            self._persist(discard=(name,))
+            return
         if len(self.profiles) <= 1:
             raise ValueError("Cannot remove the last remaining profile")
 
@@ -807,6 +778,8 @@ class ProfileManager:
     def save_profile(self, name: str, config: ClusterConfig) -> None:
         """Save/update a profile configuration."""
         self._check_new_profile(name, config)
+        if name not in self.profiles:
+            self._refuse_withheld_name(name)
         self.profiles[name] = config
         if self.active_profile is None:
             self.active_profile = name
@@ -816,11 +789,13 @@ class ProfileManager:
     def rename_profile(self, old_name: str, new_name: str) -> None:
         """Rename an existing profile."""
         if old_name not in self.profiles:
+            self._refuse_withheld_name(old_name)
             raise ValueError(f"Profile '{old_name}' does not exist")
 
         self._check_new_profile(new_name)
         if new_name in self.profiles:
             raise ValueError(f"Profile '{new_name}' already exists")
+        self._refuse_withheld_name(new_name)
 
         config = self.profiles.pop(old_name)
         self.profiles[new_name] = config
@@ -895,6 +870,10 @@ class ProfileManager:
     def save_to_file(self, filepath: str) -> None:
         """Save all profiles to a configuration file, owner-readable only.
 
+        Written over the store itself, the store's withheld profiles are
+        kept, as they are on disk and still marked; to any other file, only
+        the profiles this manager holds.
+
         Two properties this deliberately shares with
         :meth:`clustrix.config.ClusterConfig.save_to_file`, because it used
         to have neither:
@@ -934,31 +913,38 @@ class ProfileManager:
         something the user typed without telling them would be its own
         surprise.
         """
-        data: Dict[str, Any] = {
-            "active_profile": self.active_profile,
-            "profiles": {},
-            PROFILE_SOURCES_KEY: {},
+        path = Path(filepath)
+        self._write(path, self._withheld_on_disk() if path == self.store_path else {})
+
+    def _write(self, path: Path, withheld: Dict[str, Dict[str, Any]]) -> None:
+        """:meth:`save_to_file`, with ``withheld`` -- the store's withheld
+        entries, read from disk by the caller -- written back as they are."""
+        # No record of where a profile came from: none is needed, because
+        # nothing a source clustrix does not trust set is ever in a profile
+        # -- it was removed when the file was read. Withheld profiles are
+        # not in memory at all; their entries go back as they are on disk.
+        profiles = {
+            name: strip_secret_fields(asdict(config))
+            for name, config in self.profiles.items()
         }
-
-        for name, config in self.profiles.items():
-            data["profiles"][name] = strip_secret_fields(asdict(config))
-            # Written *outside* the profile mapping, because everything
-            # inside it is a declared field and gets passed to
-            # ``ClusterConfig(**config_dict)``. See PROFILE_SOURCES_KEY for
-            # why this has to be written at all, and
-            # ``_restored_profile_source`` for why writing it cannot be used
-            # to claim trust.
-            data[PROFILE_SOURCES_KEY][name] = get_config_source(config)
-
-        self._announce_dropped_secrets(data["profiles"])
-
-        write_config_file_securely(Path(filepath), data)
+        self._announce_dropped_secrets(profiles)
+        withheld = {
+            name: strip_secret_fields(entry) for name, entry in withheld.items()
+        }
+        taken = sorted(set(withheld) & set(profiles))
+        if taken:
+            # Every mutator refuses these names; only a concurrent writer
+            # could get here, and neither entry is dropped for the other.
+            raise _withheld_refusal(taken[0])
+        write_config_file_securely(
+            path, store_document(self.active_profile, profiles, withheld)
+        )
 
     def load_from_file(
         self,
         filepath: str,
-        source: str = CONFIG_SOURCE_EXPLICIT_FILE,
         *,
+        found: bool = False,
         problems: Optional[Dict[str, str]] = None,
     ) -> None:
         """Replace the current profiles with those in `filepath`.
@@ -968,12 +954,10 @@ class ProfileManager:
         the manager holding a partial set with the built-in templates gone and
         active_profile naming something that no longer existed.
 
-        ``source`` is where the file came from, for the credential layer's
-        benefit: ``explicit-file`` by default, because a caller passing a
-        path has named it, and every profile in the bundle is stamped with it
-        rather than with ``__post_init__``'s ``runtime``. ``_restore`` passes
-        the provenance of the directory it found the store in, since nobody
-        named that one.
+        Where the file came from is ``clustrix.config.classify``'s answer,
+        through ``read_settings``: ``found`` is False for a path a caller
+        named and True for a file clustrix found itself -- the store
+        ``_restore`` reads, or one the widget's Load offers.
 
         ``problems``, when given, turns a profile that cannot be built from
         a failure of the whole load into an entry in that mapping (name to
@@ -981,8 +965,24 @@ class ProfileManager:
         profile written by a newer clustrix does not hide the others; a
         caller who does not pass it keeps the all-or-nothing behaviour.
         """
-        loaded, _, active = self._read_bundle(filepath, source, problems)
+        loaded, _, active, settings = self._read_bundle(
+            filepath, found=found, problems=problems
+        )
+        withheld = [name for name, _ in settings.held_back]
+        where = str(settings.origin.path or filepath)
+        adopt = f"{ADOPT_COMMAND} --store {shlex.quote(where)}"
+        if not loaded:
+            # Every profile in it is withheld: replacing this manager's
+            # profiles with none would leave nothing to show or select.
+            raise ValueError(
+                f"{where} holds only profiles saved by an earlier development "
+                f"version of clustrix with no record of where they came from "
+                f"({', '.join(shown_key(n) for n in withheld)}), so none was loaded. If you "
+                f"recognise every one, run: {adopt}"
+            )
         self._adopt(loaded, active)
+        if withheld:
+            self._warn_withheld(withheld, Path(where), f" --store {shlex.quote(where)}")
 
     def _adopt(self, loaded: Dict[str, ClusterConfig], active: Any) -> None:
         """Make ``loaded`` the profile set. Swapped in whole, never piecemeal."""
@@ -990,22 +990,23 @@ class ProfileManager:
         # An active profile naming something absent would make
         # get_active_profile() return None for the rest of the session.
         self.active_profile = (
-            active if active in self.profiles else next(iter(self.profiles))
+            active if active in self.profiles else next(iter(self.profiles), None)
         )
 
     @staticmethod
-    def _read_document(filepath: str) -> Dict[str, Any]:
+    def _read_document(
+        filepath: str, *, found: bool, report: bool = True
+    ) -> Dict[str, Any]:
         """The parsed bundle at ``filepath``: a mapping, or an error."""
-        filepath_obj = Path(filepath)
-        if not filepath_obj.exists():
-            raise FileNotFoundError(f"Configuration file not found: {filepath}")
+        return ProfileManager._bundle_document(
+            read_settings(filepath, found=found, report=report).document,
+            filepath,
+        )
 
-        with open(filepath_obj, encoding="utf-8") as f:
-            if filepath_obj.suffix.lower() == ".json":
-                data = json.load(f)
-            else:
-                data = yaml.safe_load(f)
-
+    @staticmethod
+    def _bundle_document(data: Any, filepath: str) -> Dict[str, Any]:
+        """``data`` checked to be a bundle: a mapping with a ``profiles``
+        mapping, or an error naming ``filepath``."""
         if not isinstance(data, dict):
             raise ValueError(f"{filepath} does not contain a profile bundle")
         profiles_section = data.get("profiles") or {}
@@ -1016,25 +1017,30 @@ class ProfileManager:
 
     def _raw_profiles(self, filepath: Path) -> Dict[str, Any]:
         """The ``profiles`` mapping of the store, exactly as it is on disk."""
-        return dict(self._read_document(str(filepath))["profiles"])
+        # Bookkeeping after a save: the store this session just wrote,
+        # filtered like any read of it, and warned about only at restore.
+        return dict(
+            self._read_document(str(filepath), found=True, report=False)["profiles"]
+        )
 
     def _read_bundle(
         self,
         filepath: str,
-        source: str,
+        *,
+        found: bool,
         problems: Optional[Dict[str, str]] = None,
-    ) -> Tuple[Dict[str, ClusterConfig], Dict[str, Any], Any]:
+        report: bool = True,
+    ) -> Tuple[Dict[str, ClusterConfig], Dict[str, Any], Any, Settings]:
         """Build every profile in ``filepath`` without touching this manager.
 
-        Returns the profiles, the raw ``profiles`` mapping they were built
-        from, and the bundle's ``active_profile``. See :meth:`load_from_file`
-        for ``source`` and ``problems``.
+        Returns the profiles, the canonical ``profiles`` mapping they were
+        built from, the bundle's ``active_profile`` and what
+        ``read_settings`` read. See :meth:`load_from_file` for ``found`` and
+        ``problems``.
         """
-        data = self._read_document(filepath)
-
-        recorded_sources = data.get(PROFILE_SOURCES_KEY)
-        if not isinstance(recorded_sources, dict):
-            recorded_sources = {}
+        settings = read_settings(filepath, found=found, report=report)
+        filepath = str(settings.origin.path or filepath)
+        data = self._bundle_document(settings.document, filepath)
 
         loaded: Dict[str, ClusterConfig] = {}
         profiles_section = data["profiles"]
@@ -1052,75 +1058,18 @@ class ProfileManager:
                     )
                 if not isinstance(config_dict, dict):
                     raise ValueError(f"Profile {name!r} in {filepath} is not a mapping")
-                # ``from_file_content`` takes the source as an argument, so
-                # this loader cannot forget to say where the bytes came from
-                # -- which is exactly what it used to do. It also makes the
-                # permanent claim on the hostname: this loader opened the
-                # file, unlike ``__post_init__``, which infers a source and
-                # may therefore only mark one object. A later rebuild
-                # (Apply's ``configure(**asdict(cfg))``,
-                # ``dataclasses.replace``) cannot launder it back to
-                # ``runtime``.
                 loaded[name] = ClusterConfig.from_file_content(
-                    config_dict, source, origin=f"Profile {name!r} in {filepath}"
+                    config_dict, origin=f"Profile {name!r} in {filepath}"
                 )
             except (TypeError, ValueError) as e:
                 if problems is None:
                     raise
                 problems[str(name)] = str(e)
 
-        # The store's own per-profile record is applied on top of ``source``,
-        # and may only *lower* it -- see ``_restored_profile_source``.
-        # Without it, provenance died at the process boundary and a profile a
-        # repository shipped came back trusted merely because a mutator had
-        # since copied it into the user's own configuration directory.
-        unrecorded = []
-        for name, config in loaded.items():
-            restored = _restored_profile_source(source, recorded_sources.get(name))
-            if restored == CONFIG_SOURCE_UNRECORDED_PROVENANCE and config.cluster_host:
-                # Only the ones that name a host. Provenance decides who may
-                # receive a credential, so a profile naming nobody has
-                # nothing at stake, and listing the built-in templates --
-                # which a pre-fix ``_persist`` also copied into the store --
-                # would bury the one entry the user has to look at.
-                unrecorded.append(name)
-            # ``record_host`` is left at its default even for
-            # ``unrecorded-provenance``, and that is the load-bearing part of
-            # closing route 9a rather than merely labelling it. Marking the
-            # *object* untrusted stops a direct use of the profile and
-            # nothing else: the ordinary way to use a profile is to apply it,
-            # and the widget's Apply is ``configure(**...)`` from the
-            # profile's own fields, which builds a fresh object whose own
-            # source is ``runtime``. Measured: with the hostname left
-            # unrecorded, a pre-fix store still authenticated the sentinel to
-            # the host a repository's bundle named. The hostname is what
-            # receives the credential, so the hostname is what has to carry
-            # the doubt.
-            #
-            # The cost is that the doubt then outlives every rebuild in the
-            # process, which is why it has to be undoable at all: that is
-            # ``adopt_profile_store``, which works on the file and so does
-            # not have to argue with a record that has no way back.
-            set_config_source(config, restored)
-
-        if unrecorded:
-            warnings.warn(
-                f"{len(unrecorded)} profile(s) in {filepath} predate clustrix "
-                f"recording where each profile came from ("
-                f"{', '.join(sorted(unrecorded))}), so clustrix does not know "
-                f"whether you created them or something else wrote them "
-                f"there. They still load and every other way of connecting "
-                f"still works; what is refused is releasing a stored "
-                f"credential that names no host to their cluster_host. Check "
-                f"that you recognise all of them, then run "
-                f"clustrix.adopt_profile_store() once and start a new "
-                f"process."
-            )
-
-        if not loaded:
+        if not loaded and not settings.held_back:
             raise ValueError(f"{filepath} contains no profiles")
 
-        return loaded, dict(profiles_section), data.get("active_profile")
+        return loaded, dict(profiles_section), data.get("active_profile"), settings
 
     def export_profile(self, profile_name: str, filepath: str) -> None:
         """Export a single profile to a file, owner-readable only.
@@ -1130,11 +1079,7 @@ class ProfileManager:
         committed to a repository, which is the last place a password
         should be.
 
-        Both rules come from :func:`clustrix.config.config_document`, which
-        is also where the provenance record comes from -- an export lands
-        wherever the caller says, ``~/.clustrix/config.yml`` included, and a
-        profile a repository supplied must not become the user's own by
-        being copied there. :meth:`import_profile` reads the record back.
+        Both rules come from :func:`clustrix.config.config_document`.
         """
         if profile_name not in self.profiles:
             raise ValueError(f"Profile '{profile_name}' does not exist")
@@ -1153,61 +1098,39 @@ class ProfileManager:
     ) -> str:
         """Import a single profile from a file or an ``https://`` URL.
 
-        A URL is fetched and given its source by
-        ``clustrix.config.config_document_from_url`` (``sha256`` and
-        ``ssl_context`` are passed to it). Without ``sha256`` the profile is
-        ``CONFIG_SOURCE_URL``, untrusted: the settings only a trusted source
-        may set are removed with a warning, and the store records the source
-        so that it stays untrusted after a restart. With it, the bytes must
+        A URL or a file is read by ``clustrix.config.read_settings``
+        (``sha256`` and ``ssl_context`` are passed to it). Without ``sha256``
+        a URL is untrusted: the settings only a trusted source may set, the
+        host included, are removed with a warning. With it, the bytes must
         have that digest and the profile is the caller's, as from
         ``configure()``. For a file, ``sha256`` is checked the same way.
 
         The name defaults to the file's (or the URL path's) stem. A profile
-        of that name is replaced by the import only when it came from the
-        same source, holds every setting the file makes, and holds nothing
-        else but defaults -- so importing the same file again, as re-running
+        of that name is replaced by the import only when it holds every
+        setting the file makes, and nothing else but defaults -- so importing the same file again, as re-running
         a notebook does, does not add a copy each time, and an import never
         overwrites a setting somebody made. Otherwise a free name is made by
         adding `` (1)``, `` (2)``...
         """
-        config_dict: Any
-        if is_config_url(filepath):
-            config_dict, source = config_document_from_url(
-                filepath, sha256=sha256, ssl_context=ssl_context
-            )
+        # Never a constant here, or ``import_profile("clustrix.yml")`` is
+        # trusted: the source is the classifier's, through the one reader.
+        settings = read_settings(
+            filepath,
+            found=False,
+            sha256=sha256,
+            ssl_context=ssl_context,
+            allow_url=True,
+        )
+        config_dict: Any = settings.document
+        read_from = settings.origin.path
+        if read_from is None:
             stem = Path(urllib.parse.urlsplit(filepath).path).stem
             origin = display_url(filepath)
         else:
-            filepath_obj = Path(filepath)
-            if not filepath_obj.exists():
-                raise FileNotFoundError(f"Configuration file '{filepath}' not found")
-            if sha256 is not None:
-                check_sha256(filepath_obj.read_bytes(), sha256, filepath)
-            with open(filepath_obj, "r", encoding="utf-8") as f:
-                if filepath_obj.suffix.lower() == ".json":
-                    config_dict = json.load(f)
-                else:  # Assume YAML
-                    config_dict = yaml.safe_load(f)
-            # The caller named this path, so it is ``explicit-file`` -- but
-            # it is still a file, so the source is passed rather than left
-            # to ``__post_init__``'s ``runtime`` default.
-            source = CONFIG_SOURCE_EXPLICIT_FILE
-            stem = filepath_obj.stem
+            stem = read_from.stem
             origin = filepath
 
-        # Where the existing profiles came from, read *before* the import:
-        # it records the hostname it names as the import's, and from then on
-        # get_config_source() of an existing profile naming the same host
-        # answers with the import's source -- which would make a trusted
-        # profile look like one the import may replace.
-        sources_before = {
-            name: get_config_source(profile) for name, profile in self.profiles.items()
-        }
-        # A record the file carries may lower the source: from_file_content
-        # handles CONFIG_SOURCES_KEY itself.
-        config = ClusterConfig.from_file_content(config_dict, source, origin=origin)
-        # The source stamped on the object, not the hostname-adjusted answer.
-        incoming = getattr(config, "_clustrix_config_source", None)
+        config = ClusterConfig.from_file_content(config_dict, origin=origin)
 
         if profile_name is None:
             profile_name = stem or "Imported"
@@ -1215,9 +1138,12 @@ class ProfileManager:
 
         original_name = profile_name
         counter = 1
-        while profile_name in self.profiles and not (
-            sources_before[profile_name] == incoming
-            and self._holds_the_same(self.profiles[profile_name], config, config_dict)
+        withheld = self._withheld_on_disk()
+        while profile_name in withheld or (
+            profile_name in self.profiles
+            and not self._holds_the_same(
+                self.profiles[profile_name], config, config_dict
+            )
         ):
             profile_name = f"{original_name} ({counter})"
             counter += 1

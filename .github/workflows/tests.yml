@@ -60,6 +60,18 @@ jobs:
         python -m pip install --upgrade pip
         pip install -e ".[dev,test,widget]"
 
+    # setfacl (acl) and mkfs.vfat (dosfstools), for the tests of a
+    # configuration directory on real ACLs and on a filesystem clustrix
+    # does not evaluate; they fail rather than skip on CI without them.
+    - name: Install acl and dosfstools
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        sudo apt-get install -y --no-install-recommends acl dosfstools || {
+          sudo timeout 120 apt-get update -o Acquire::Retries=3 || true
+          sudo apt-get install -y --no-install-recommends acl dosfstools
+        }
+        command -v setfacl && command -v mkfs.vfat
+
     # Linting is version-independent, so run it once on the primary target
     # rather than on every matrix combination.
     - name: Lint with black

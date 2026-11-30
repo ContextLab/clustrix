@@ -29,6 +29,7 @@ from clustrix.config import (  # noqa: E402
     default_cores_were_given,
     get_config,
     split_config_kwargs,
+    trust_config_dir,
 )
 from clustrix.modern_notebook_widget import (  # noqa: E402
     WIDGET_MANAGED_FIELDS,
@@ -57,6 +58,10 @@ def isolated_profile_store(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "clustrix-config"))
+    # The user's own redirected directory, so listed as theirs: an unlisted
+    # one is a repository's until shown otherwise (test_trusted_config_dirs).
+    (tmp_path / "clustrix-config").mkdir(mode=0o700)
+    trust_config_dir(tmp_path / "clustrix-config")
 
 
 class TestApplyReachesTheLiveConfiguration:

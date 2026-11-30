@@ -21,6 +21,7 @@ from clustrix.config import (  # noqa: E402
     ClusterConfig,
     configure,
     default_cores_were_given,
+    trust_config_dir,
 )
 from clustrix.modern_notebook_widget import ModernClustrixWidget  # noqa: E402
 from clustrix.profile_manager import ProfileManager  # noqa: E402
@@ -284,7 +285,13 @@ class TestSaveAndLoad:
         assert "exported" in widget.widgets["status_pill"].value
 
     def test_an_exported_file_reloads_into_a_fresh_widget(self, widget, tmp_path):
-        target = tmp_path / "profiles.yml"
+        # The user's own directory, listed as `clustrix trust-config-dir`
+        # would list it. Not tmp_path itself: it contains $HOME, which may
+        # not be listed.
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        trust_config_dir(shared)
+        target = shared / "profiles.yml"
         widget.widgets["config_filename"].value = str(target)
         widget.widgets["profile_dropdown"].value = "A"
         widget.widgets["host"].value = "roundtrip.edu"
@@ -336,7 +343,13 @@ class TestSaveAndLoad:
     ):
         """Import replaces every profile; a draft of a profile that no longer
         exists, laid over a new one of the same name, would be a third thing."""
-        target = tmp_path / "profiles.yml"
+        # The user's own directory, listed as `clustrix trust-config-dir`
+        # would list it. Not tmp_path itself: it contains $HOME, which may
+        # not be listed.
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        trust_config_dir(shared)
+        target = shared / "profiles.yml"
         widget.widgets["config_filename"].value = str(target)
         widget._on_save_config(widget.widgets["save_btn"])
         widget.widgets["profile_dropdown"].value = "A"

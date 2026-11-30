@@ -449,15 +449,20 @@ class TestApplyingASavedProfile:
         assert loaded.user_ns["ran_in"] == os.getpid()
 
     def test_an_unknown_profile_is_refused_and_the_real_ones_are_listed(self, loaded):
+        """It raises, as ``load`` of a missing file does.
+
+        This asserted a printed refusal returning ``None``; the rest of the
+        cell then ran on the old configuration. Changed on purpose (both
+        forms name something that is not there, and only one stopped).
+        """
         before = _fields(get_config())
 
-        with capture_output() as captured:
-            returned = loaded.run_line_magic("clustrix", "config No such profile")
+        with pytest.raises(ValueError) as refused:
+            loaded.run_line_magic("clustrix", "config No such profile")
 
-        assert returned is None
-        assert "No profile named 'No such profile'" in captured.stdout
+        assert "No profile named 'No such profile'" in str(refused.value)
         for name in ProfileManager().get_profile_names():
-            assert name in captured.stdout
+            assert name in str(refused.value)
         assert _fields(get_config()) == before
         assert ProfileManager().active_profile == "Local (all CPUs)"
 

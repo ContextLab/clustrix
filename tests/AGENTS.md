@@ -30,7 +30,8 @@ tests/
 - Coverage floor `fail_under = 66` (measured 68%); raise it only as coverage actually rises (#115).
 - `tests/conftest.py` provides shared fixtures; `tests/ssh_server.py` is an in-process SSH server for tests that need a real protocol exchange. Its `max_sessions` refuses channel opens past that many per connection as sshd's `MaxSessions` does; `exec_reply_delay` holds each request reply, making the reply-before-command ordering testable.
 - A test that runs a job over `tests/ssh_server.py` builds the job's environment for real (uv, a managed CPython, PyPI), so those tests need the network and fail without it. The session fixture `cluster_tools` (`tests/conftest.py`) runs the uv and CPython downloads once and links that `tools/` directory into each test's `remote_work_dir`; pass the work directory through it. `tests/unit/test_isolated_environment.py` is the module that runs the bootstrap from an empty directory.
-- A job script is generated only for a config whose `venv_info` is set; a test that calls `create_job_script` directly sets `venv1_path` / `venv2_path` there.
+- A job script is generated only with a `venv_info` argument (the environment it runs in; never a configuration field); a test that calls `create_job_script` directly passes one with `venv1_path` / `venv2_path`.
+- Config trust: `tests/unit/test_config_trust_scenarios.py` runs each untrusted-file scenario as a real process and checks a second, fresh process. A unique sentinel per restricted setting is the oracle, and the oracle never reads clustrix's own provenance labels. A scenario still waiting on a migration step of the config-trust plan is `xfail(strict=True)` naming that step; remove the mark in the commit that fixes it.
 - Root `test_x.py` + `test_x_real.py` pairs are historical: neither uses mocks any more. Add a new case to whichever already covers the behaviour; do not start a third file.
 
 ## ANTI-PATTERNS

@@ -232,8 +232,18 @@ class TestScriptGeneration:
         assert "module load python/3.9" in script
         assert "module load cuda/11.2" in script
 
-        # Check environment variables
-        assert "export TEST_VAR=value" in script
+        # Check environment variables. This asserted the inline
+        # ``export TEST_VAR=value``: environment_variables may hold secrets
+        # and job.sh is a readable file on the cluster, so they now travel
+        # in a 0600 file the script sources and deletes.
+        from clustrix.utils import (
+            JOB_SECRET_ENVIRONMENT_NAME,
+            secret_environment_file,
+        )
+
+        assert "TEST_VAR" not in script
+        assert f"/scratch/test/jobs/job_123/{JOB_SECRET_ENVIRONMENT_NAME}" in script
+        assert "export TEST_VAR=value" in secret_environment_file(config)
 
         # Check pre-execution commands
         assert "export CUSTOM_PATH=/opt/custom" in script

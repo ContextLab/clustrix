@@ -109,17 +109,18 @@ def test_every_mapping_field_is_withheld():
     mappings = {f.name for f in fields(ClusterConfig) if _is_opaque_mapping(f.type)}
 
     assert mappings == UNCLASSIFIABLE_FIELDS
-    assert mappings == {"environment_variables", "gpu_requirements", "venv_info"}
+    # ``venv_info`` was the third until it was removed: nothing read it.
+    assert mappings == {"environment_variables", "gpu_requirements"}
 
 
-@pytest.mark.parametrize("field_name", ["gpu_requirements", "venv_info"])
+@pytest.mark.parametrize("field_name", ["gpu_requirements"])
 def test_a_secret_nested_one_level_down_does_not_reach_disk(field_name, tmp_path):
     """The reproduction. ``strip_secret_fields`` does not descend.
 
-    ``gpu_requirements`` and ``venv_info`` are opaque dictionaries exactly
-    like ``environment_variables``, and were not withheld, so a credential
-    inside either went to disk verbatim under a top-level key the allowlist
-    approves of.
+    ``gpu_requirements`` (and ``venv_info``, since removed) are opaque
+    dictionaries exactly like ``environment_variables``, and were not
+    withheld, so a credential inside one went to disk verbatim under a
+    top-level key the allowlist approves of.
 
     Recursion was the other candidate fix and is the wrong one: it would
     classify the nested keys by name, which is the approach issue #167

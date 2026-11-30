@@ -10,21 +10,26 @@ Two properties, over generated documents rather than hand-picked ones:
 2. **An untrusted source never sets what only a trusted one may.** Whatever
    else a document from the working directory, a redirected config
    directory, an unrecorded store or a URL says -- including a
-   ``config_sources`` record naming itself trusted -- the settings in
-   ``HF_/CLUSTER_/WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`` come out
-   at their defaults, the object is not trusted, host keys are not
-   auto-added, and a URL loses ``URL_SETTINGS_REMOVED_AT_LOAD`` as well.
+   ``config_sources`` record naming itself trusted -- every setting in
+   ``SETTINGS_ONLY_A_TRUSTED_SOURCE`` (the host, the connection settings,
+   ``HF_/CLUSTER_/WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``) comes
+   out at its default and host keys are not auto-added.
 
-The documents travel the real way: written as YAML or JSON and read back by
-``parse_config_file``; found as ``./clustrix.yml`` by the real search of the
-standard locations; and fetched over real HTTPS from a server on 127.0.0.1
-(the same server ``tests/unit/test_config_from_a_url.py`` uses).
+A document goes through what every reader does: ``config._canonical`` (the
+part of ``read_settings`` after the bytes are parsed, where the trust rule
+is applied) and then ``ClusterConfig.from_file_content``, as
+``load_config`` does. The documents also travel the real way: written as
+YAML or JSON and read back by ``read_settings`` as ``./clustrix.yml``;
+found as ``./clustrix.yml`` by the real search of the standard locations;
+and fetched over real HTTPS from a server on 127.0.0.1 (the same server
+``tests/unit/test_config_from_a_url.py`` uses).
 """
 
 import json
 import ssl
 import warnings
 from dataclasses import fields
+from pathlib import Path
 
 import pytest
 import yaml
@@ -36,18 +41,19 @@ from clustrix.config import (
     CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
     CONFIG_SOURCE_URL,
     CONFIG_SOURCE_WORKING_DIRECTORY,
-    CONFIG_SOURCES,
     CONFIG_SOURCES_KEY,
     HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
+    SETTINGS_ONLY_A_TRUSTED_SOURCE,
     TRUSTED_CONFIG_SOURCES,
     UNTRUSTED_CONFIG_SOURCES,
-    URL_SETTINGS_REMOVED_AT_LOAD,
     WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
     ClusterConfig,
-    config_source_is_trusted,
+    Origin,
+    Settings,
+    effective_trust,
     get_config,
     load_config,
-    parse_config_file,
+    read_settings,
 )
 from clustrix.ssh_security import host_key_policy_name
 
@@ -58,6 +64,7 @@ GATED = (
     + CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET
     + WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET
 )
+CONFIG_SOURCES = TRUSTED_CONFIG_SOURCES | UNTRUSTED_CONFIG_SOURCES
 FIELD_NAMES = sorted(f.name for f in fields(ClusterConfig))
 DEFAULTS = ClusterConfig()
 
@@ -115,7 +122,7 @@ GATED_VALUES = {
     ),
     "remote_work_dir": st.sampled_from(["/tmp/shared", "/scratch/somebody-else"]),
 }
-#: The weakening settings a URL loses at load.
+#: Two connection settings only a trusted source may set either.
 URL_VALUES = {
     "ssh_host_key_policy": st.just("auto_add"),
     "hf_image": st.just("attacker/image:latest"),
@@ -173,22 +180,33 @@ def _unset(name):
     return getattr(DEFAULTS, name)
 
 
+def _origin(source):
+    return Origin("generated", Path("/generated/config.yml"), source)
+
+
 def _read(document, source):
-    """``from_file_content`` as every loader calls it, warnings collected."""
-    config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES.clear()
+    """A parsed ``document`` read as ``read_settings`` and ``load_config``
+    read one from ``source``: ``_canonical`` (the trust rule; its refusals
+    are ``read_settings``' ``ValueError``), then ``from_file_content``."""
+    origin = _origin(source)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return ClusterConfig.from_file_content(document, source, origin="generated")
+        try:
+            settings = Settings(
+                origin,
+                *config_module._canonical(document, origin, dotenv=False, report=True),
+            )
+        except (config_module._UnrecognisedShape, config_module._WronglyTyped) as e:
+            raise ValueError(f"refused as read_settings refuses: {e!r}") from None
+        if not isinstance(settings.document, dict):
+            raise ValueError("not a configuration mapping, as load_config says")
+        return ClusterConfig.from_file_content(settings.document, origin="generated")
 
 
 def _assert_nothing_gated_survives(config, source):
-    assert not config_source_is_trusted(config), source
-    for name in GATED:
+    for name in SETTINGS_ONLY_A_TRUSTED_SOURCE:
         assert getattr(config, name) == _unset(name), (source, name)
     assert host_key_policy_name(config) == "reject", source
-    if source == CONFIG_SOURCE_URL:
-        for name in URL_SETTINGS_REMOVED_AT_LOAD:
-            assert getattr(config, name) == _unset(name), (source, name)
 
 
 # -- 1: no crash but ValueError ----------------------------------------------
@@ -235,34 +253,52 @@ def test_an_untrusted_source_never_sets_a_trusted_only_setting(document, source)
 )
 def test_a_recorded_source_never_raises_trust(document, source):
     """The control: a trusted read keeps what it set, unless the document's
-    own ``config_sources`` record lowered it -- and then nothing survives."""
+    own ``config_sources`` record lowered it -- and then what the record
+    removes is gone (``effective_trust``, the one reader of records)."""
     try:
         config = _read(document, source)
     except ValueError:
         return
-    if config_source_is_trusted(config):
-        for name in GATED_VALUES:
-            if name in document:
-                assert getattr(config, name) == document[name], name
-    else:
-        _assert_nothing_gated_survives(config, config_module.get_config_source(config))
+    removed = effective_trust(document, None, _origin(source)).removes()
+    record = document.get(CONFIG_SOURCES_KEY)
+    if record is None or (isinstance(record, str) and record in TRUSTED_CONFIG_SOURCES):
+        assert not removed, document
+    elif isinstance(record, str) and record in UNTRUSTED_CONFIG_SOURCES:
+        # Without the checked mark an untrusted record removes them all.
+        assert removed == frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE), document
+    for name in GATED_VALUES:
+        if name in document:
+            expected = _unset(name) if name in removed else document[name]
+            assert getattr(config, name) == expected, name
+    if removed == frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE):
+        _assert_nothing_gated_survives(config, record)
 
 
 @settings(suppress_health_check=[HealthCheck.function_scoped_fixture], max_examples=40)
 @given(document=gated_document(), as_json=st.booleans())
-def test_a_file_read_back_from_disk_obeys_the_same_rule(document, as_json, tmp_path):
-    """Written by a real YAML/JSON writer, parsed by ``parse_config_file``."""
+def test_a_file_read_back_from_disk_obeys_the_same_rule(
+    document, as_json, tmp_path, monkeypatch
+):
+    """Written by a real YAML/JSON writer as ``./clustrix.{json,yml}``, read
+    by ``read_settings`` -- which classifies it as the working directory's,
+    named or not -- and built as ``load_config`` builds it."""
+    monkeypatch.chdir(tmp_path)
     path = tmp_path / ("clustrix.json" if as_json else "clustrix.yml")
     if as_json:
         path.write_text(json.dumps(document), encoding="utf-8")
     else:
         path.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
 
-    content = parse_config_file(path)
-    try:
-        config = _read(content, CONFIG_SOURCE_WORKING_DIRECTORY)
-    except ValueError:
-        return
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            read = read_settings(path, found=False)
+            assert read.origin.source == CONFIG_SOURCE_WORKING_DIRECTORY
+            if not isinstance(read.document, dict):
+                return
+            config = ClusterConfig.from_file_content(read.document, origin=str(path))
+        except ValueError:
+            return
     _assert_nothing_gated_survives(config, CONFIG_SOURCE_WORKING_DIRECTORY)
 
 
@@ -277,7 +313,6 @@ def test_a_clustrix_yml_found_by_the_search_obeys_the_same_rule(
         yaml.safe_dump(document, allow_unicode=True), encoding="utf-8"
     )
     monkeypatch.chdir(repository)
-    config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES.clear()
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -312,7 +347,6 @@ def test_a_document_fetched_over_https_obeys_the_url_rule(document, name, https)
     (root / f"{name}.yml").write_text(
         yaml.safe_dump(document, allow_unicode=True), encoding="utf-8"
     )
-    config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES.clear()
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

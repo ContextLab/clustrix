@@ -35,10 +35,12 @@ from hypothesis import strategies as st
 from clustrix.config import ClusterConfig
 from clustrix.utils import (
     JOB_RESULT_KEY_NAME,
+    JOB_SECRET_ENVIRONMENT_NAME,
     create_job_script,
     environment_setup_lines,
     loads_remote_payload,
     module_load_lines,
+    secret_environment_file,
     serialize_function,
     validate_env_var_name,
     validate_shell_fragment,
@@ -191,6 +193,14 @@ def test_a_job_script_runs_as_asked_or_is_refused(
     key_file = directory / JOB_RESULT_KEY_NAME
     key_file.write_text(KEY)
     key_file.chmod(0o600)
+    # environment_variables travel as the submitter sends them
+    # (SchedulerManager): a 0600 file beside the key, never in job.sh.
+    secret_file = directory / JOB_SECRET_ENVIRONMENT_NAME
+    if variables:
+        secret_file.write_text(secret_environment_file(config))
+        secret_file.chmod(0o600)
+        for variable in variables:
+            assert f"{variable}=" not in script, "a secret is exported in job.sh"
 
     event(f"{scheduler} script run")
     # Started from the sandbox root, not the job directory: the script has to
@@ -204,6 +214,7 @@ def test_a_job_script_runs_as_asked_or_is_refused(
     assert (
         not key_file.exists()
     ), "the key file was left where the function could read it"
+    assert not secret_file.exists(), "the environment file was left behind"
     payload = (directory / "result.pkl").read_bytes()
     verify_signed_payload(
         payload, (directory / "result.pkl.hmac").read_text(), KEY, "generated job"
@@ -260,15 +271,24 @@ def test_an_environment_variable_name_is_an_identifier_or_refused(name):
     )
 )
 def test_setup_lines_refuse_every_name_that_is_not_an_identifier(names):
-    """The name in ``export NAME=`` cannot be quoted, so it is validated."""
+    """The name in ``export NAME=`` cannot be quoted, so it is validated.
+    The exports go into the 0600 environment file, one per name; the setup
+    lines hold only the one line that sources and deletes it."""
     config = ClusterConfig()
     config.environment_variables = names
     if all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) for n in names):
-        lines = environment_setup_lines(config)
-        assert len(lines) == len(names)
+        lines = environment_setup_lines(config, "/jobs/one")
+        assert len(lines) == 1 and JOB_SECRET_ENVIRONMENT_NAME in lines[0]
+        # Lines as the shell reads them: "\n" only. str.splitlines also
+        # breaks at U+0085, U+2028 and others, which sh does not, so a quoted
+        # value holding one (Hypothesis drew {"A": "\x85"}) was miscounted.
+        text = secret_environment_file(config)
+        exports = text.split("\n")
+        assert exports[-1] == "" and len(exports) - 1 == len(names), text
+        assert all(line.startswith("export ") for line in exports[:-1]), text
     else:
         with pytest.raises(ValueError):
-            environment_setup_lines(config)
+            environment_setup_lines(config, "/jobs/one")
 
 
 SAFE_VALUE = re.compile(r"[A-Za-z0-9._:/=+,@%-]+")

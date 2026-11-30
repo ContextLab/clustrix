@@ -314,7 +314,7 @@ print(get_config().cluster_type, get_config().default_cores)
 From the shell, saved to `~/.clustrix/config.yml` for every later process:
 
 ```console
-$ clustrix config --cluster-type slurm --cluster-host login.cluster.example.edu --username researcher --cores 2
+$ clustrix config --cluster-type slurm --cluster-host login.cluster.example.edu --username researcher --key-file ~/.ssh/id_ed25519 --cores 2
 Configuration updated successfully!
 Configuration saved to /home/researcher/.clustrix/config.yml
 $ clustrix status
@@ -338,16 +338,17 @@ Host keys are verified. A host that is not in `known_hosts` is refused with
 its fingerprint and the command that adds it:
 
 ```text
-Host key verification failed for '[login.cluster.example.edu]:22': this host is not in your known_hosts file(s), so clustrix refused the connection rather than risk a machine-in-the-middle attack.
-  Offered key: ssh-ed25519 SHA256:t71ZfprzQXrLFRY47Bhv+RehzAB+NGmKLeKfi1cK//c
+Host key verification failed for 'login.cluster.example.edu': this host is not in your known_hosts file(s), so clustrix refused the connection rather than risk a machine-in-the-middle attack.
+  Offered key: ssh-ed25519 SHA256:nLQunshUKOZ2kusu6pk9hFdkoD0rUrhWiWqAeTzS5Ys
 
 To fix this:
-  1. If you recognize and trust this host, add its key with:
-       ssh-keyscan -p 22 login.cluster.example.edu >> ~/.ssh/known_hosts
+  1. If the fingerprint above matches the one the host's administrators publish, record exactly this key: the notebook widget's 'Trust this host', clustrix.ssh_security.trust_offered_host_key(error) on this exception, or from a shell:
+       mkdir -p -m 700 /home/researcher/.ssh && printf '%s\n' 'login.cluster.example.edu ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDJjjfVeF0tBhpbntUBSQq6vC7bZJ3Z9FWM7Qg/KXGiJ' >> /home/researcher/.ssh/known_hosts && chmod 600 /home/researcher/.ssh/known_hosts
      then retry.
 ```
 
-Connecting once with `ssh` and accepting the key does the same thing. In the
+The command appends exactly the offered key and creates `~/.ssh` if it is
+missing. Connecting once with `ssh` and accepting the key does the same thing. In the
 notebook widget, press **Trust this host** after checking the fingerprint.
 
 ### HuggingFace Jobs

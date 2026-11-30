@@ -6,12 +6,14 @@
 #SBATCH --mem=4G
 #SBATCH --time=01:00:00
 #SBATCH --partition=gpu
-_clustrix_exit_record=/remote/job/job.exit; trap '_clustrix_end=$?; echo "$_clustrix_end" > "$_clustrix_exit_record.tmp" && mv -f "$_clustrix_exit_record.tmp" "$_clustrix_exit_record"' EXIT
+#SBATCH --no-requeue
+_clustrix_secret_env=/remote/job/.clustrix_environment
+_clustrix_exit_record=/remote/job/job.exit; trap '_clustrix_end=$?; rm -f "$_clustrix_secret_env"; echo "$_clustrix_end" > "$_clustrix_exit_record.tmp" && mv -f "$_clustrix_exit_record.tmp" "$_clustrix_exit_record"' EXIT
 _clustrix_key=; if [ -e /remote/job/.clustrix_result_key ]; then IFS= read -r _clustrix_key < /remote/job/.clustrix_result_key; rm -f /remote/job/.clustrix_result_key || exit 1; fi
 if ! type module >/dev/null 2>&1; then for _clustrix_m in /etc/profile.d/modules.sh /usr/share/modules/init/bash /etc/profile.d/lmod.sh /etc/profile.d/z00_lmod.sh /usr/share/lmod/lmod/init/bash; do if [ -r "$_clustrix_m" ]; then . "$_clustrix_m"; break; fi; done; fi
 module load python/3.11 || { echo 'clustrix: module load python/3.11 failed, so the job was not run. Check module_loads.' >&2; exit 1; }
 module load cuda/12.1 || { echo 'clustrix: module load cuda/12.1 failed, so the job was not run. Check module_loads.' >&2; exit 1; }
-export OMP_NUM_THREADS=4
+if [ ! -f /remote/job/.clustrix_environment ]; then echo 'clustrix: the file carrying environment_variables is not in the job directory (it is deleted once read, so a requeued or restarted job cannot be given them again: resubmit), so the job was not run.' >&2; exit 1; fi; . /remote/job/.clustrix_environment; _clustrix_env_rc=$?; rm -f /remote/job/.clustrix_environment || exit 1; if [ "$_clustrix_env_rc" -ne 0 ]; then echo 'clustrix: setting environment_variables failed (see the error above), so the job was not run.' >&2; exit 1; fi
 echo hello
 cd /remote/job
 # Two-venv approach for cross-version compatibility

@@ -29,8 +29,9 @@ from clustrix.config import (
     get_config_dir,
     load_config,
     save_config,
+    trust_config_dir,
 )
-from clustrix.profile_manager import ProfileManager
+from clustrix.profile_manager import ProfileManager, adopt_profile_store
 
 #: (keywords, a fragment the refusal must contain)
 REFUSED = [
@@ -301,11 +302,18 @@ class TestThereIsOnePort:
     def test_an_old_profile_store_still_loads(self, tmp_path):
         store = tmp_path / "profiles"
         store.mkdir()
+        # The user's own store, listed as `clustrix trust-config-dir` would.
+        trust_config_dir(store)
         (store / "profiles.yml").write_text(
             "active_profile: old\nprofiles:\n"
             "  old: {cluster_type: ssh, cluster_host: box.example.edu, "
             "ssh_port: 22, cluster_port: 2200}\n"
         )
+
+        # No record of who wrote it, in a store that predates store_format:
+        # withheld until adopted (see test_legacy_provenance_records.py). The
+        # adopted profile is the old one, ports and all.
+        assert adopt_profile_store(str(store / "profiles.yml")) == ["old"]
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")

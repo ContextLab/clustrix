@@ -635,10 +635,10 @@ def test_an_async_call_says_its_inputs_are_not_staged(backend, caplog):
 
     with caplog.at_level("WARNING", logger="clustrix.decorator"):
         handle = read_async()
-        with pytest.raises(RuntimeError) as failed:
+        # get_result raises the job's own exception (d4b1f24, #183); it was
+        # once wrapped in a RuntimeError.
+        with pytest.raises(FileNotFoundError, match="data/table.csv"):
             handle.get_result(timeout=300)
-
-    assert isinstance(failed.value.__cause__, FileNotFoundError)
 
     (said,) = [r.getMessage() for r in caplog.records if "async_submit" in r.message]
     assert "data/table.csv" in said and "not staged" in said

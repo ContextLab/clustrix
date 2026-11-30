@@ -24,6 +24,7 @@ from .utils import (
     JOB_EXIT_NAME,
     JOB_FUNCTION_DATA_NAME,
     JOB_RESULT_KEY_NAME,
+    JOB_SECRET_ENVIRONMENT_NAME,
     JOB_SCRIPT_NAME,
     JOB_STDERR_NAME,
     JOB_STDOUT_NAME,
@@ -32,6 +33,7 @@ from .utils import (
     create_job_script,
     process_tree_cancel_command,
     refuse_uninstallable_imports,
+    secret_environment_file,
     serializer_requirements,
     setup_two_venv_environment,
 )
@@ -91,6 +93,16 @@ class SchedulerManager:
         self.connection_manager.create_remote_file(
             f"{remote_job_dir}/{JOB_RESULT_KEY_NAME}", key, mode=0o600
         )
+        # environment_variables may be secrets, so they travel the way the
+        # key does -- 0600, over SFTP -- and job.sh only sources and deletes
+        # the file (utils.secret_environment_load_line).
+        environment = secret_environment_file(self.config)
+        if environment:
+            self.connection_manager.create_remote_file(
+                f"{remote_job_dir}/{JOB_SECRET_ENVIRONMENT_NAME}",
+                environment,
+                mode=0o600,
+            )
         return remote_job_dir, key
 
     def __init__(self, config, connection_manager):

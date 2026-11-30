@@ -116,6 +116,26 @@ def remote_home_directory(run: Callable[[str], str], path: str) -> str:
 _READ_BYTES = 1024 * 1024
 
 
+class ConnectionRefusedAt(paramiko.ssh_exception.NoValidConnectionsError):
+    """Nothing accepted a TCP connection at ``host:port``.
+
+    Still the ``NoValidConnectionsError`` (an ``OSError``) paramiko raised,
+    so existing handlers catch it; the message says which address and what
+    to check. A wrong ``cluster_port`` used to surface first as a warning
+    about stored credentials.
+    """
+
+    def __init__(self, errors, message: str):
+        super().__init__(errors)
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+    def __reduce__(self):
+        return (self.__class__, (self.errors, self.message))
+
+
 class ConnectionManager:
     """Manages SSH connections for cluster execution."""
 
@@ -254,6 +274,7 @@ class ConnectionManager:
         # the victim's private key to the same chosen host with no decision
         # taken at all. Naming ``config-field`` first keeps the precedence
         # this path has always had, and puts the branch behind the rule.
+        credential_refusal = None
         try:
             target = CredentialTarget.for_config(self.config)
         except ValueError as exc:
@@ -268,11 +289,10 @@ class ConnectionManager:
             connect_kwargs["look_for_keys"] = release.local_identities
             connect_kwargs["allow_agent"] = release.local_identities
             if release.refusal is not None:
-                logger.warning(
-                    "Not using a stored SSH credential for %s: %s.",
-                    self.config.cluster_host,
-                    release.refusal,
-                )
+                # Said once the host has answered: before a connection is
+                # refused it is noise, and it used to be the first line a
+                # wrong cluster_port produced.
+                credential_refusal = release.refusal
             elif release.password:
                 connect_kwargs["password"] = release.password
                 logger.info("Using SSH password from %s", release.method)
@@ -297,11 +317,29 @@ class ConnectionManager:
         connect_kwargs["banner_timeout"] = connect_timeout
         connect_kwargs["auth_timeout"] = connect_timeout
 
+        def explain_credential_refusal():
+            if credential_refusal is not None:
+                logger.warning(
+                    "Not using a stored SSH credential for %s: %s.",
+                    self.config.cluster_host,
+                    credential_refusal,
+                )
+
         try:
             client.connect(**connect_kwargs)
+        except paramiko.ssh_exception.NoValidConnectionsError as exc:
+            client.close()
+            raise ConnectionRefusedAt(
+                exc.errors,
+                f"Connection refused on {self.config.cluster_host}:"
+                f"{self.config.cluster_port}: nothing accepted an SSH connection "
+                f"there. Check cluster_host and cluster_port (the port is "
+                f"usually 22). ({exc})",
+            ) from exc
         except BaseException as exc:
             client.close()
             if not isinstance(exc, TimeoutError):
+                explain_credential_refusal()
                 raise
             # The bare exception says "timed out" and nothing else.
             raise TimeoutError(
@@ -311,6 +349,7 @@ class ConnectionManager:
                 "or a VPN that is not connected) or too busy to accept the "
                 "connection."
             ) from exc
+        explain_credential_refusal()
         transport = client.get_transport()
         if transport is not None:
             transport.set_keepalive(KEEPALIVE_INTERVAL)
@@ -687,15 +726,26 @@ class ConnectionManager:
     ):
         """Create file with content on remote cluster.
 
-        ``mode`` sets the file's permissions before anything is written, so a
-        secret never exists on disk world-readable even briefly.
+        With ``mode`` (the secret files: the result key and the environment
+        file), what keeps the content from other users is, in order:
+
+        * the job directory is ``mkdir -m 700`` (``_prepare_job_dir``), so no
+          other account can open anything inside it at any mode;
+        * the file is created exclusively (SFTP ``"wx"``, ``O_EXCL``): a file
+          or symlink already at the path is an error, not something written
+          through;
+        * ``chmod`` to ``mode`` happens before any byte is written.
+
+        SFTP's open as paramiko exposes it takes no permissions, so the file
+        does exist, *empty*, at the server's umask until the ``chmod``. It
+        holds nothing then; the content is written only afterwards.
         """
         if self.ssh_client is None:
             raise RuntimeError(
                 "SSH client not connected. Call setup_ssh_connection() first."
             )
         with self._channel(self._open_sftp) as sftp:
-            with sftp.open(remote_path, "w") as f:
+            with sftp.open(remote_path, "w" if mode is None else "wx") as f:
                 if mode is not None:
                     sftp.chmod(remote_path, mode)
                 f.write(content)

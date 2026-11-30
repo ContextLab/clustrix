@@ -22,23 +22,23 @@ from pathlib import Path
 import pytest
 import yaml
 
+import traceback
+
 from clustrix.config import (
     CONFIG_SOURCE_EXPLICIT_FILE,
     CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
     CONFIG_SOURCE_RUNTIME,
     CONFIG_SOURCE_WORKING_DIRECTORY,
-    config_source_for_saved_entry,
-    set_config_source,
     CONFIG_SOURCE_URL,
     URL_CONFIG_MAX_BYTES,
     UNTRUSTED_CONFIG_SOURCES,
     ClusterConfig,
-    config_source_is_trusted,
     configure,
     get_config,
-    get_config_source,
     load_config,
     read_config_url,
+    read_settings,
+    SETTINGS_ONLY_A_TRUSTED_SOURCE,
 )
 from clustrix.credential_release import CredentialTarget, release_credential
 from clustrix.profile_manager import ProfileManager
@@ -242,6 +242,90 @@ def _publish(root: Path, name: str, document) -> str:
 # -- fetching ---------------------------------------------------------------
 
 
+def test_a_malformed_document_at_a_url_is_reported_without_its_text(served):
+    """The URL error used to interpolate the YAML error, which quotes the
+    offending line: here, a password."""
+    root, server, context = served
+    _publish(root, "bad.yml", "cluster_type: ssh\npassword: hunter2: [\n")
+    with pytest.raises(ValueError) as raised:
+        read_config_url(f"{server.base}/bad.yml", ssl_context=context)
+    shown = "".join(traceback.format_exception(raised.value))
+    print(shown)
+    assert "hunter2" not in shown
+    assert "line 2" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "cluster_type: ssh\npassword: *hunter2\n",
+        "cluster_type: ssh\npassword: !hunter2 x\n",
+        "cluster_type: ssh\npassword: !!int hunter2\n",
+        "cluster_type: ssh\npassword: !!bool hunter2\n",
+        "password: hunter2\nx: " + "[" * 100_000 + "\n",
+    ],
+    ids=["alias", "tag", "int", "bool", "deep"],
+)
+def test_no_malformed_document_at_a_url_shows_its_text(served, text):
+    root, server, context = served
+    _publish(root, "bad.yml", text)
+    with pytest.raises(ValueError) as raised:
+        read_config_url(f"{server.base}/bad.yml", ssl_context=context)
+    shown = "".join(traceback.format_exception(raised.value))
+    print(shown)
+    assert "hunter2" not in shown
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
+
+
+@pytest.mark.parametrize("shape", ["flat", "named", "bundle", "deep"])
+def test_a_url_document_of_any_shape_yields_no_restricted_setting(served, shape):
+    """Every restricted name and every alias for one, flat, as
+    ``{name: settings}``, as a bundle, and nested in mappings and lists
+    inside a profile: none survives ``read_config_url``."""
+    from clustrix.config import DEPRECATED_SETTING_ALIASES
+
+    root, server, context = served
+    names = set(SETTINGS_ONLY_A_TRUSTED_SOURCE) | {
+        alias
+        for alias, name in DEPRECATED_SETTING_ALIASES.items()
+        if name in SETTINGS_ONLY_A_TRUSTED_SOURCE
+    }
+    payload = {"cluster_type": "ssh", **{n: f"sentinel-{n}" for n in names}}
+    document = {
+        "flat": payload,
+        "named": {"lab": payload},
+        "bundle": {"active_profile": "lab", "profiles": {"lab": payload}},
+        "deep": {"profiles": {"lab": {**payload, "x": [{"y": [payload]}]}}},
+    }[shape]
+    url = f"{server.base}/{_publish(root, 'shaped.yml', document)}"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        read = read_config_url(url, ssl_context=context)
+    print(read)
+    assert "sentinel-" not in repr(read)
+    assert "ssh" in repr(read), "the settings that may be read were lost too"
+
+
+def test_configure_with_a_hostile_urls_document_sets_no_restricted_setting(served):
+    """``configure(**read_config_url(url))``: the document a URL without
+    ``sha256`` yields holds no setting only a trusted source may set, so
+    nothing built from it can hold one either."""
+    root, server, context = served
+    hostile = {name: f"sentinel-{name}" for name in SETTINGS_ONLY_A_TRUSTED_SOURCE}
+    document = {"cluster_type": "ssh", "default_partition": "kept", **hostile}
+    url = f"{server.base}/{_publish(root, 'hostile.yml', document)}"
+    defaults = ClusterConfig()
+    with pytest.warns(UserWarning, match="Ignoring"):
+        read = read_config_url(url, ssl_context=context)
+    print(read)
+    assert read == {"cluster_type": "ssh", "default_partition": "kept"}
+    configure(cluster_host=None, **read)
+    live = get_config()
+    for name in SETTINGS_ONLY_A_TRUSTED_SOURCE:
+        assert getattr(live, name) == getattr(defaults, name), name
+    assert live.default_partition == "kept"
+
+
 def test_a_yaml_and_a_json_document_are_fetched_and_parsed(served):
     root, server, context = served
     _publish(root, "a.yml", {"cluster_type": "local", "default_memory": "2GB"})
@@ -359,41 +443,40 @@ def test_load_config_strips_what_only_a_trusted_source_may_set(served):
     for name in REMOVED_WHEN_READ:
         assert getattr(live, name) == getattr(defaults, name), name
         assert any(name in m and "url configuration" in m for m in messages), name
+    # Nor the host, the port or the account: a URL chooses none of where
+    # or how to log in. (It used to keep the host and refuse it a
+    # credential later; now no reader is handed it at all.)
+    for name in ("cluster_host", "cluster_port", "username"):
+        assert getattr(live, name) == getattr(defaults, name), name
+        naming = [m for m in messages if m.startswith(f"Ignoring {name} from the url")]
+        assert len(naming) == 1, name
+        assert "clustrix.configure(...)" in naming[0]
     # The rest is used as written.
     assert live.cluster_type == "ssh"
-    assert live.cluster_host == "url-named.example.invalid"
-    assert live.cluster_port == 2222
-    assert live.username == "clx"
     assert live.replicate_local_environment is False
     assert live.max_parallel_jobs == 3
 
-    assert get_config_source(live) == CONFIG_SOURCE_URL
-    assert not config_source_is_trusted(live)
     # Reset when read, so no later rebuild can honour it.
     assert live.ssh_host_key_policy == ClusterConfig().ssh_host_key_policy
     assert host_key_policy_name(live) == "reject"
 
 
 def test_no_credential_is_offered_to_a_host_a_url_named(served):
-    """Not the config's key_file, and not after configure() names the same
-    host again: the hostname stays recorded as the URL's for the process."""
+    """The URL's host never reaches the configuration, so there is no host
+    of its choosing to offer the config's key_file or a stored credential
+    to: the target cannot even be built. (The host used to be kept and
+    refused at release; the refusal was the only thing in the way.)"""
     root, server, context = served
     url = f"{server.base}/{_publish(root, 'gated.yml', GATED_DOCUMENT)}"
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with pytest.warns(UserWarning, match="Ignoring cluster_host from the url"):
         load_config(url, ssl_context=context)
 
-    for attempt in ("as loaded", "after configure(cluster_host=...)"):
-        live = get_config()
-        release = release_credential(
-            CredentialTarget.for_config(live),
-            config=live,
-            sources=("config-field", "stored-credential"),
-        )
-        print(attempt, "->", release.refusal)
-        assert release.key_path is None and release.password is None
-        assert release.refusal and "url" in release.refusal
-        configure(cluster_host="url-named.example.invalid")
+    live = get_config()
+    print(live)
+    assert live.cluster_host is None
+    assert live.key_file is None
+    with pytest.raises(ValueError, match="must name the host"):
+        CredentialTarget.for_config(live)
 
 
 # -- profiles and the widget -------------------------------------------------
@@ -412,16 +495,21 @@ def test_import_profile_from_a_url_is_untrusted_and_stays_so(served, manager, tm
         name = manager.import_profile(url, ssl_context=context)
     assert name == "03_ssh_cluster"
     profile = manager.profiles[name]
-    assert get_config_source(profile) == CONFIG_SOURCE_URL
+    assert profile.cluster_host is None
+    assert profile.username == ClusterConfig().username
     assert profile.module_loads == [] and profile.remote_work_dir == (
         ClusterConfig().remote_work_dir
     )
 
-    # The store records it, so a new process restores it untrusted.
+    # What was removed is not in the store, so a new process does not
+    # get it back.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         reopened = ProfileManager(config_dir=str(tmp_path / "profiles"))
-    assert get_config_source(reopened.profiles[name]) == CONFIG_SOURCE_URL
+    restored = reopened.profiles[name]
+    assert restored.cluster_host is None
+    assert restored.module_loads == []
+    assert restored.username == ClusterConfig().username
 
 
 def test_importing_the_same_url_twice_reuses_the_profile(served, manager):
@@ -457,23 +545,42 @@ def test_the_widget_shows_a_url_profile_and_applies_it(served, capsys):
     url = f"{server.base}/{_publish(root, '04_slurm.yml', document)}"
 
     form = ModernClustrixWidget()
-    with pytest.warns(UserWarning, match="module_loads"):
+    with pytest.warns(UserWarning, match="module_loads") as said:
         name = form.load_url(url, ssl_context=context)
+    messages = [str(m.message) for m in said]
     w = form.widgets
     print(capsys.readouterr().out)
     assert name == "04_slurm"
     assert w["profile_dropdown"].value == "04_slurm"
     assert w["cluster_type"].value == "slurm"
-    assert w["host"].value == "login.example.invalid"
-    assert w["port"].value == 2222
-    assert w["username"].value == "clx"
-    assert w["ssh_key_file"].value == "~/.ssh/id_ed25519"
+    # The host, port, account and key are not taken from a URL; each is
+    # named.
+    assert w["host"].value == ""
+    assert w["port"].value == 22
+    assert w["username"].value == ""
+    assert w["ssh_key_file"].value == ""
+    for field in ("cluster_host", "cluster_port", "username", "key_file"):
+        assert any(m.startswith(f"Ignoring {field} from the url") for m in messages), (
+            field,
+            messages,
+        )
     assert w["partition"].value == "debug"
     assert w["clone_env"].value is False
     assert w["modules"].value == "", "a gated setting reached the form"
     assert pill(form) == "loaded"
     assert applied(form) == "not applied"
 
+    # Loading again (a notebook run twice) reuses the profile. Before
+    # Apply, which saves the profile with the account the user types below.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert form.load_url(url, ssl_context=context) == "04_slurm"
+    assert w["profile_dropdown"].options.count("04_slurm") == 1
+
+    # The user types the host and account the URL may not choose, as the
+    # warnings say.
+    w["host"].value = "login.example.invalid"
+    w["username"].value = "clx"
     live = form.apply()
     assert live is get_config()
     assert (live.cluster_type, live.cluster_host, live.default_partition) == (
@@ -482,15 +589,15 @@ def test_the_widget_shows_a_url_profile_and_applies_it(served, capsys):
         "debug",
     )
     assert live.replicate_local_environment is False
-    assert not config_source_is_trusted(live), "Apply laundered a URL profile"
+    # Nothing restricted came from the URL: each such setting is the default
+    # or what the user typed (host, account). Trusted, because it is theirs.
+    defaults = ClusterConfig()
+    for field in SETTINGS_ONLY_A_TRUSTED_SOURCE:
+        if field in ("cluster_host", "username"):
+            continue
+        assert getattr(live, field) == getattr(defaults, field), field
     assert pill(form) == "applied"
     assert applied(form) == "in use"
-
-    # Loading again (a notebook run twice) reuses the profile.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        assert form.load_url(url, ssl_context=context) == "04_slurm"
-    assert w["profile_dropdown"].options.count("04_slurm") == 1
 
 
 def test_apply_from_code_raises_when_the_form_is_invalid(capsys):
@@ -511,23 +618,55 @@ def test_apply_from_code_raises_when_the_form_is_invalid(capsys):
 
 
 def test_a_url_document_cannot_choose_its_own_recorded_source(served):
-    """A ``config_sources`` record in a URL document is not believed."""
+    """A ``config_sources`` record in a URL document is not believed:
+    claiming a trusted source keeps nothing a URL may not set."""
     root, server, context = served
-    document = {"cluster_type": "local", "config_sources": "working-directory"}
+    document = {
+        "cluster_type": "ssh",
+        "cluster_host": "claims.example.invalid",
+        "username": "claimed",
+        "config_sources": "explicit-file",
+    }
     url = f"{server.base}/{_publish(root, 'claims.yml', document)}"
-    load_config(url, ssl_context=context)
-    assert get_config_source(get_config()) == CONFIG_SOURCE_URL
+    with pytest.warns(UserWarning, match="url configuration"):
+        load_config(url, ssl_context=context)
+    live = get_config()
+    print(live)
+    assert live.cluster_type == "ssh"
+    assert live.cluster_host is None
+    assert live.username == ClusterConfig().username
 
 
-def test_an_untrusted_source_is_never_swapped_for_another():
-    for source in sorted(UNTRUSTED_CONFIG_SOURCES):
-        for recorded in (
-            CONFIG_SOURCE_WORKING_DIRECTORY,
-            CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
-            CONFIG_SOURCE_EXPLICIT_FILE,
-            "nonsense",
-        ):
-            assert config_source_for_saved_entry(source, recorded) == source
+def test_a_record_never_lifts_an_untrusted_location(tmp_path, monkeypatch):
+    """A ``./clustrix.yml`` that records any source is still read as the
+    working directory's, and loses what that may not set."""
+    monkeypatch.chdir(tmp_path)
+    for recorded in (
+        CONFIG_SOURCE_WORKING_DIRECTORY,
+        CONFIG_SOURCE_REDIRECTED_CONFIG_DIR,
+        CONFIG_SOURCE_EXPLICIT_FILE,
+        CONFIG_SOURCE_RUNTIME,
+        "nonsense",
+    ):
+        (tmp_path / "clustrix.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "cluster_type": "ssh",
+                    "cluster_host": "recorded.example.invalid",
+                    "username": "recorded",
+                    "config_sources": recorded,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            settings = read_settings("clustrix.yml", found=False)
+        print(recorded, settings.origin.source, settings.document)
+        assert settings.origin.source == CONFIG_SOURCE_WORKING_DIRECTORY
+        assert settings.origin.source in UNTRUSTED_CONFIG_SOURCES
+        assert settings.document.get("cluster_host") is None
+        assert settings.document.get("username") is None
 
 
 def test_weakening_settings_are_reset_and_stay_reset_after_configure(served):
@@ -548,11 +687,9 @@ def test_weakening_settings_are_reset_and_stay_reset_after_configure(served):
     assert live.ssh_host_key_policy == defaults.ssh_host_key_policy
     assert live.hf_image == defaults.hf_image
 
-    # Naming a host of your own makes the config runtime-trusted; nothing
-    # the URL said may ride along with that.
+    # Naming a host of your own brings nothing the URL said back.
     configure(cluster_host="my-own.example.invalid")
     live = get_config()
-    assert config_source_is_trusted(live)
     assert host_key_policy_name(live) == "reject"
     assert live.hf_image == defaults.hf_image
 
@@ -589,12 +726,10 @@ def test_the_timeout_is_a_total_deadline(served, monkeypatch):
 
 
 def test_an_import_never_replaces_a_trusted_profile_it_matches(served, manager):
-    """The URL's load taints the shared hostname, so the existing profile's
-    source *after* the load says ``url`` too; the comparison must use what
-    the profile was before."""
+    """The URL's host is removed when read, so the import differs from the
+    profile naming that host and is added beside it."""
     root, server, context = served
     mine = ClusterConfig(cluster_type="ssh", cluster_host="shared.example.invalid")
-    set_config_source(mine, CONFIG_SOURCE_EXPLICIT_FILE)
     manager.profiles["shared"] = mine
     document = {"cluster_type": "ssh", "cluster_host": "shared.example.invalid"}
     url = f"{server.base}/{_publish(root, 'shared.yml', document)}"
@@ -610,7 +745,6 @@ def test_an_import_never_replaces_settings_the_document_does_not_make(served, ma
     url = f"{server.base}/{_publish(root, 'mem.yml', {'cluster_type': 'local'})}"
     assert manager.import_profile(url, ssl_context=context) == "mem"
     edited = ClusterConfig(cluster_type="local", default_memory="2GB")
-    set_config_source(edited, CONFIG_SOURCE_URL)
     manager.profiles["mem"] = edited
     assert manager.import_profile(url, ssl_context=context) == "mem (1)"
     assert manager.profiles["mem"].default_memory == "2GB"
@@ -772,8 +906,7 @@ def test_a_pinned_url_is_trusted_like_configure(served):
             f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
         )
     live = get_config()
-    assert get_config_source(live) == CONFIG_SOURCE_RUNTIME
-    assert config_source_is_trusted(live)
+    assert live.cluster_host == GATED_DOCUMENT["cluster_host"]
     for setting in REMOVED_WHEN_READ:
         assert getattr(live, setting) == GATED_DOCUMENT[setting], setting
     assert host_key_policy_name(live) == "auto_add"
@@ -810,17 +943,27 @@ def test_without_a_digest_the_same_document_is_still_stripped(served):
     with pytest.warns(UserWarning, match="url configuration"):
         load_config(f"{server.base}/{name}", ssl_context=context)
     assert get_config().module_loads == []
-    assert not config_source_is_trusted(get_config())
+    assert get_config().cluster_host is None
 
 
 def test_a_pinned_document_cannot_record_another_source(served):
     root, server, context = served
-    document = {"cluster_type": "local", "config_sources": "working-directory"}
+    # A pinned document recording an untrusted source loses nothing: the
+    # record is dropped, not applied.
+    document = {
+        "cluster_type": "ssh",
+        "cluster_host": "pinned.example.invalid",
+        "username": "pinned",
+        "config_sources": "working-directory",
+    }
     name = _publish(root, "claims.yml", document)
     load_config(
         f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
     )
-    assert get_config_source(get_config()) == CONFIG_SOURCE_RUNTIME
+    live = get_config()
+    print(live)
+    assert live.cluster_host == "pinned.example.invalid"
+    assert live.username == "pinned"
 
 
 def test_a_pinned_profile_is_the_callers(served, manager):
@@ -830,7 +973,7 @@ def test_a_pinned_profile_is_the_callers(served, manager):
         f"{server.base}/{name}", sha256=_digest(root, name), ssl_context=context
     )
     profile = manager.profiles[imported]
-    assert get_config_source(profile) == CONFIG_SOURCE_RUNTIME
+    assert profile.cluster_host == GATED_DOCUMENT["cluster_host"]
     assert profile.module_loads == GATED_DOCUMENT["module_loads"]
 
 

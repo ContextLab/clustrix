@@ -59,6 +59,19 @@ an explicit load replaces the configuration and supersedes the search.
 Note item 4: a ``clustrix.yml`` in the current working directory is picked up
 automatically, at first use. Changing directory afterwards does not reload it.
 
+**One file, not a merge.** The search adopts the first file that exists and
+reads no other: a personal ``~/.clustrix/config.yml`` and a lab's committed
+``./clustrix.yml`` are not combined field by field, so with both present the
+lab file has no effect at all. Each existing file that was not read is logged
+at ``WARNING`` (``Not reading ./clustrix.yml: clustrix uses only the first
+configuration file it finds, and ~/.clustrix/config.yml came first``), and the
+file that was read is logged at ``INFO``. To use the lab file's settings, copy
+what you need into the file that is read, or load the lab file explicitly with
+``clustrix.config.load_config(path)``, which replaces the configuration
+wholesale (the trust rules below still apply to it). Layering one file under
+another is tracked in
+`#187 <https://github.com/ContextLab/clustrix/issues/187>`_.
+
 .. warning::
 
    **Items 4-6 are not trusted with your credentials.** Nobody chooses a
@@ -67,164 +80,333 @@ automatically, at first use. Changing directory afterwards does not reload it.
    repository to supply one, and it usually wins outright, because
    ``~/.clustrix/clustrix.yml`` is not in this list at all (``config.yml``
    is). Adopting one therefore emits a ``UserWarning`` naming the file, and
-   a credential stored in ``~/.clustrix/.env`` that does not name a host of
-   its own is **not** offered to a ``cluster_host`` that came from one.
+   what such a file may set is limited.
 
-   Nothing else changes: every non-credential setting in a project-local
-   ``clustrix.yml`` takes effect as before. Two things make the credential
-   available again, and they are the only two:
+   These are **removed** when the file is read, each group with a
+   ``UserWarning`` that names them and why: ``cluster_host``,
+   ``cluster_packages``, ``venv_post_install_commands``, ``module_loads``,
+   ``pre_execution_commands``, ``environment_variables``,
+   ``plain_environment_variables`` (they run commands or set the
+   environment of your jobs), the HuggingFace account settings, and
+   ``remote_work_dir`` (reset to ``~/.clustrix/jobs``), and the connection
+   settings ``username``, ``cluster_port``, ``key_file``, ``password``,
+   ``use_env_password``, ``password_env_var``, ``ssh_host_key_policy`` and
+   ``hf_image`` (``config.CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
+   one warning each, naming where to set it instead). Partition, resources
+   and the rest take effect.
 
-   - Set ``SSH_HOST`` in the credential file (``~/.clustrix/.env``) to the
-     host that may receive the secret. That is you naming the recipient, in
-     a file only you can write, and it is checked before provenance is --
-     so it works whatever the hostname's provenance turns out to be.
-   - Move the settings into ``~/.clustrix/config.yml``, delete the
-     working-directory file, unset ``CLUSTRIX_CONFIG_DIR`` if it is set,
-     and start a new process.
-
-   Both remedies name ``~/.clustrix`` rather than ``<config dir>``. The
-   placeholder is right for *where clustrix looks*, and wrong here: under a
-   ``CLUSTRIX_CONFIG_DIR`` redirect it stands for a directory somebody else
-   chose, so a sentence about authorising a host would be pointing at a
-   file the redirector controls.
-
-   ``configure(cluster_host=...)`` and ``load_config(path)`` are **not** on
-   that list, however obvious they look. See the next paragraph.
+   Name the host and the connection settings yourself: in
+   ``clustrix.configure(cluster_host=...)``, in ``~/.clustrix/config.yml``,
+   or in a file you load with ``clustrix.config.load_config(path)``. A
+   credential stored in ``~/.clustrix/.env`` that names no host is offered
+   to the configuration's ``cluster_host`` and to no other host;
+   ``SSH_HOST`` beside the secret (``SSH_PASSWORD`` or
+   ``SSH_PRIVATE_KEY_PATH``) names the one host it is for. ``SSH_HOST``
+   counts only in ``~/.clustrix/.env``: under ``CLUSTRIX_CONFIG_DIR`` the
+   ``.env`` in the redirected directory still supplies secrets, but its
+   ``SSH_HOST`` only restricts them -- they go to no other host, and to
+   that one only when it is the configuration's ``cluster_host``. Under a
+   redirect ``~/.clustrix/.env`` is read first.
 
    **Items 1-3 are trusted only while** ``<config dir>`` **is**
-   ``~/.clustrix``.**
+   ``~/.clustrix`` **or a directory** ``~/.clustrix`` **lists.**
    The reason to trust them is that putting a file in your own
    ``~/.clustrix`` is something you did; that reason does not survive the
    *directory* being named by ``CLUSTRIX_CONFIG_DIR``, because an
    environment variable is inherited from whatever started the process and a
    repository-shipped ``.envrc``, ``Makefile`` or devcontainer definition
-   sets one for every command run inside the checkout. A redirected config
-   directory therefore behaves like items 4-6: the settings apply, a
-   ``UserWarning`` names the file, and a hostless stored credential is not
-   offered to a ``cluster_host`` it named. The redirect itself is unchanged
-   and still what you want in a container or on a shared machine; to
-   authorise a host from one, use either of the two remedies above.
+   sets one for every command run inside the checkout. (``HOME`` is
+   different: **the process environment is trusted -- whoever sets** ``HOME``
+   **chooses the configuration**, because it decides which ``~/.clustrix``
+   is read, just as whoever sets ``PATH`` or ``PYTHONPATH`` chooses what
+   runs. ``CLUSTRIX_CONFIG_DIR`` chooses where configuration is read and
+   written, and a directory it names is trusted only when that
+   ``~/.clustrix`` lists it. clustrix never sets either variable, or any
+   other, from what it reads: a ``.env`` is read, not exported.) Neither the owner nor
+   the mode of the directory tells the two apart -- a clone's files are
+   yours and mode 0644 like any checkout -- so the record that does is one
+   the clone cannot write: ``~/.clustrix/trusted_config_dirs.json``, a JSON
+   array recording each directory's resolved absolute path and its identity
+   (``st_dev``, ``st_ino``), written 0600 (in a directory created 0700) by
 
-   **Provenance follows the hostname, not the object, and it is permanent
-   within the process.** Once an untrusted file has named a ``cluster_host``,
-   rebuilding a config around that same hostname does not make it your
-   choice -- ``dataclasses.replace(config, ...)``,
-   ``configure(**asdict(config))`` (which is what the notebook widget's
-   *Apply* button does) and any other round trip all leave it untrusted.
-   Handing a value back through a function is not evidence that anyone chose
-   it.
+   .. code-block:: console
 
-   That is why typing ``configure(cluster_host="the-same-host")`` yourself
-   does not lift the refusal either, even though you really did type it:
-   the widget's *Apply* button makes that exact call, with that exact
-   hostname, on a config it read out of the file. The two are the same call.
-   Clearing the record for one would clear it for the other, which is the
-   laundering route this rule exists to close, so the record is never
-   cleared and there is no API to clear it. ``load_config(path)`` on the
-   offending file is the same story: naming a path you did not write is not
-   choosing a host.
+      $ clustrix trust-config-dir /path/to/your/config-dir
+      $ clustrix trust-config-dir --remove /path/to/your/config-dir
 
-   **In the notebook widget**, typing your own hostname into the Host field
-   and pressing Apply is you naming a host. Selecting, renaming, duplicating,
-   exporting or importing a profile is not, and a profile whose host came
-   from a file you did not choose keeps the refusal.
+   (see :ref:`cli`). The command never writes into the directory it lists,
+   and refuses ``/``, ``$HOME`` and any directory containing ``$HOME``, and
+   a path with whitespace around it or any part of it or a control or
+   line-separator character. It also refuses a directory another user owns,
+   or that everyone, or a group other than your private group, can write
+   to: every file in a listed directory is trusted as yours, so one another
+   user could put there would be too. Listing also warns about any file
+   already directly in it, or in its ``profiles/``, that fails the same
+   rule. The same rule is checked again on every read of a trusted file,
+   for ``~/.clustrix`` as well as a listed directory, and for the file as
+   well as its directory: a directory or file that has since become
+   writable by others is refused, and the message names the fix (for
+   example ``chmod go-w ~/.clustrix``). A directory made with the default
+   umask (022, or 002 with a private group) passes.
 
-   **A save writes the source down.** What a save writes is a credential
-   decision one restart later, so a configuration that came from an untrusted
-   source is saved with a top-level ``config_sources`` key recording that.
-   The record can only ever *lower* trust: a file claiming ``runtime`` for
-   itself is ignored.
+   *Your private group* is your primary group when it is named as you are,
+   lists no members, and is no other account's primary group as
+   ``getent passwd`` (Python's ``pwd.getpwall``) enumerates them; accounts
+   a directory service (LDAP, Active Directory) does not enumerate are not
+   seen. *Access control lists* are evaluated too: on macOS the extended
+   ACL (``chmod +a``), refused when any ``allow`` entry gives someone other
+   than you ``write``/``add_file``, ``append``/``add_subdirectory``,
+   ``delete_child``, ``writesecurity`` or ``chown`` (remove it with
+   ``chmod -N``); on Linux ``system.posix_acl_access`` (a write for a named
+   user other than you, the owning group, a named group or others -- the
+   private group excuses nothing here) and ``system.nfs4_acl`` (an
+   ``ALLOW`` entry with a write bit for anyone but ``OWNER@``, or
+   ``GROUP@`` unless the group is your private group), removed with
+   ``setfacl -b``; ``system.posix_acl_default`` is judged like the access
+   ACL, and the three are read directly, whether or not ``listxattr`` names
+   them. On macOS an inheritable or inherited ``allow`` entry
+   (``file_inherit``, ``directory_inherit``, ``inherited``) counts like any
+   other.
 
-   **Every writer of a configuration file does this.**
-   ``ClusterConfig.save_to_file(path)``, ``clustrix.config.save_config(path)``,
-   ``clustrix config --config-file <path>`` and
-   ``ProfileManager.export_profile(name, path)`` all write the same key, for
-   the same reason: any of them can be pointed at ``~/.clustrix/config.yml``
-   from inside a cloned repository, and what a save writes is a credential
-   decision one restart later. In the flat single-configuration file those
-   write, the key holds the source directly::
+   *What this protects against.* No other unprivileged account on the
+   machine can put or change a file in a trusted configuration directory,
+   judged on the open directory and file: owner, mode bits, and the access
+   control list entries clustrix can read. It does not protect against
+   root, the administrators of a file server or container host, or anyone
+   who can already write elsewhere in your home directory.
 
-       cluster_type: ssh
-       cluster_host: cluster.example.edu
-       username: researcher
-       config_sources: working-directory
+   .. list-table:: Out of scope
+      :header-rows: 1
+      :widths: 40 60
 
-   Reading such a file -- by the automatic search, ``load_config(path)``,
-   ``ClusterConfig.load_from_file(path)`` or ``import_profile(path)`` -- says
-   so and refuses the credential, and the automatic search names the file and
-   the line to delete if the settings are in fact yours.
+      * - Not checked
+        - Why
+      * - root, and a file server's or container host's administrators
+        - They can change any file; no check made from your account stops them.
+      * - Anyone who can write elsewhere in ``$HOME``
+        - They can already change your shell start-up files.
+      * - The filesystem and mount flags of ``~/.clustrix``
+        - clustrix does not claim to be stronger than the home directory it
+          lives in (the ``~/.ssh`` standard): an NFS home or a container's
+          root holds a trusted configuration.
+      * - ACLs of directories above the trusted one
+        - Only the directory and the file read are judged.
 
-   **To adopt a project's configuration on purpose**, do what
-   ``clustrix`` already tells you to do for a working-directory file: put
-   the settings into ``~/.clustrix/config.yml`` *yourself* and start a new
-   process. A file you wrote records nothing, and a file that records
-   nothing is yours -- which is the whole difference between moving a
-   configuration and pressing a button that moves it for you. If you would
-   rather keep the file where it is, ``SSH_HOST=<host>`` in the credential
-   file is authorisation for that one host, as always.
+   *Two tiers.* ``~/.clustrix`` (by identity) is held to the standard
+   ``~/.ssh`` is: refused for another owner, for the mode bits, or for an
+   access control list entry clustrix reads that grants someone else a
+   write -- and nothing else, so it works on an NFS home directory or in a
+   container. A listed directory is refused for all of that and also
+   wherever clustrix cannot rule a write out: an access control list it
+   cannot read, or of a kind it does not read (any other Linux ``system.*``
+   attribute: ``system.richacl``, ``system.cifs_acl``,
+   ``system.nfs4_acl_xdr``, ...), or a filesystem whose permissions are not
+   only its mode bits. On Linux the filesystem must be ext2/ext3/ext4, xfs,
+   btrfs, tmpfs or f2fs (``fstatfs``' ``f_type``); NFS, CIFS/SMB, GPFS, ZFS,
+   overlay (a container's root), FUSE, vfat and anything that cannot be
+   identified are refused. On macOS the filesystem must be APFS or HFS+,
+   local, and must not ignore ownership (a removable or ``-owners off``
+   volume, on which every file appears to be yours). The message says to
+   keep that configuration in ``~/.clustrix``. Every entry of every access
+   control list is read, so an entry that cannot be read never hides a
+   later grant; and a macOS ACL that was returned but cannot be parsed is
+   refused in both tiers, since it exists and what it allows is unknown.
+   The tier is decided from the directory as opened (its device and inode
+   against ``~/.clustrix``'s), not from how its path is spelled. ACLs on other platforms, and the ACLs
+   of directories *above* the trusted one, are not evaluated; on Windows
+   none of this is checked.
 
-   The cost is a refusal when a ``./clustrix.yml`` names the host you were
-   going to use anyway. Those two cases are genuinely indistinguishable, so
-   the refusal is the safe half of the pair, and the two remedies above are
-   the way out: ``SSH_HOST`` is authorisation no round trip can manufacture,
-   and a new process starts with an empty record.
+   The list itself, ``~/.clustrix/trusted_config_dirs.json``, grants only
+   while it and ``~/.clustrix`` are yours alone by ``~/.clustrix``'s rule: it is
+   read through ``~/.clustrix``'s descriptor without following a symlink,
+   and otherwise no listed directory is trusted, with a warning naming the
+   fix. (Files in the listed directories are still not trusted as ordinary
+   files elsewhere.) ``clustrix trust-config-dir``, adding or removing,
+   refuses to rewrite such a list, so what another user put in it is never
+   rewritten as yours: review or remove the file, then list your
+   directories again. A fix is printed as a command only when the path can be
+   shown as it is; a name with a control character is shown escaped, with
+   the advice to rename or remove it.
 
-   **A saved profile remembers where it came from.** That record is
-   per-process, but the notebook widget's profile store is not. Seven of its
-   operations write ``<config dir>/profiles/profiles.yml`` as a side effect
-   -- creating, cloning, renaming, removing or saving a profile, importing
-   one, and merely *switching* which is active -- so a profile read out of a
-   bundle a repository shipped ends up inside your own configuration
-   directory, where re-deriving its provenance from the file's location
-   would call it yours. Clustrix therefore writes the source down beside
-   each profile and restores it with them: an untrusted profile stays
-   untrusted across restarts, and carries the same refusal. A recorded
-   source can only ever *lower* trust -- a bundle claiming ``runtime`` for
-   its own profiles is ignored -- so a project-local profile you deliberately
-   keep is kept, along with the reason it is not handed your credential.
-   Deleting the profile and starting a new process is what clears it.
+   A listed directory counts only while its path
+   still reaches that same directory, by identity: a directory listed inside
+   a repository that a ``git pull`` replaces -- with another directory, a
+   symlink, or by turning a parent into one -- stops counting, with a
+   warning saying to run the command again, and so does an entry written by
+   an older clustrix without the identity. A file trusted because of the
+   directory it is in is read *from that directory*: clustrix opens the
+   directory, checks its identity again on the open descriptor, and opens
+   the file beneath it without following a symlink, so renaming the
+   directory or the file between the check and the read cannot put other
+   bytes in their place. Only a file directly in ``~/.clustrix`` or a
+   listed directory, or in the real (not symlinked) ``profiles/`` directly
+   in one, is trusted for where it is. Any other file in or beneath one of
+   them, or beneath the configuration directory -- a subdirectory, a
+   symlinked ``profiles/``, a listed directory that has been replaced (even
+   inside another listed one) -- is untrusted (``redirected-config-dir``),
+   even when you name it in a call. Spellings are
+   compared by identity and also casefolded and Unicode-normalised, so a
+   path that does not exist yet, or one spelled in another case, is not
+   let through. A listed entry counts as a configuration directory for the
+   stricter rules (an old profile store needing adoption) whether or not
+   it is still the directory listed, and a file trusted anywhere else is
+   refused if, once opened, its directory turns out to be one of these.
+   (Where Python cannot open a file relative to a
+   directory -- Windows -- both identities are checked again after the read,
+   and the read is refused if either changed; that narrows the window to
+   the read itself rather than closing it.) Listing it vouches for that
+   directory and its ``profiles/`` subdirectory only, and ``profiles/``
+   (of a listed directory or of ``~/.clustrix``) only while it is a real
+   directory inside it rather than a symlink: a file is trusted when the
+   directory it is in is ``~/.clustrix``, a listed directory, or the
+   ``profiles/`` of one, and never because a directory further up is listed -- that includes
+   a ``.env``, whose ``SSH_HOST`` names a host only from such a directory.
+   ``--remove`` matches the path as given, its resolved path, or (while it
+   exists) the same directory under another name, and exits 1, printing the
+   list, when nothing on the list matches.
 
-   **A profile with no recorded source.** A profile store that says nothing
-   about where a profile came from is not trusted for it, and clustrix does
-   not guess: working the source out from where the store sits would give
-   ``~/.clustrix``, which is trusted, and so would protect nobody whose
-   store had already been written into. Silence fails closed.
+   A listed directory loads everything, like ``~/.clustrix``. An **unlisted**
+   one still loads, but without ``cluster_host`` and the connection settings
+   listed above: each is removed with a ``UserWarning`` that names it and the
+   command to run if the directory is yours. The rest of the file applies.
+   The redirect itself is unchanged and still what you want in a container
+   or on a shared machine; list the directory, or name the host in your own
+   script as below.
 
-   What you see the first time you open such a store is a warning naming the
-   profiles concerned, and, if you go on to use one with a stored credential
-   that names no host, a refusal explaining the same thing. Nothing is
-   deleted, every profile still loads and every other way of connecting --
-   SSH keys, a credential that names its host, ``configure()`` in your own
-   Python -- is unaffected.
+   **What an untrusted file can set.** clustrix takes the host, port,
+   username, key file, password settings, host-key policy, HuggingFace
+   account and image, cluster commands, work directory and cache directories
+   only from: your Python calls, ``~/.clustrix``, a directory you listed with
+   ``clustrix trust-config-dir``, or a file you name (other than
+   ``./clustrix.yml`` or a file in an unlisted ``$CLUSTRIX_CONFIG_DIR``). From
+   any other file or URL they are discarded when read, with a warning, and
+   are never saved. Other settings (partition, resources, backend) are still
+   read from such files.
 
-   Two things clear it. ``SSH_HOST=<host>`` in the credential file is
-   authorisation for that one host, as always. Or, once you have looked at
-   the list in the warning and recognise every profile on it:
+   The settings are removed from each settings mapping the file holds --
+   the file itself, or each profile in a bundle -- before anything else sees
+   them, so a profile *named* like a setting is filtered like any other. A
+   file from such a location is also read without YAML anchors and aliases,
+   and every configuration file, from anywhere, is refused if it uses a
+   merge key (``<<``), nests more than 64 levels, holds more than 100,000
+   values, or holds a set, a tuple, a timestamp or binary data. A
+   ``profiles`` mapping beside any setting is refused rather than cut down.
+   Each refusal names the file, the line and column, and the kind of
+   problem -- never the text of the file.
+
+   Because the host is gone at the read, nothing is recorded about it:
+   naming the host yourself afterwards, in
+   ``configure(cluster_host=...)`` or by typing it into the widget, is you
+   choosing it, and set the port, account and key in the same call. So
+   under ``CLUSTRIX_CONFIG_DIR`` this works:
 
    .. code-block:: python
 
+      # cluster-required: needs an SSH host and a key
       import clustrix
-      clustrix.adopt_profile_store()   # then start a new process
 
-   That records, for each profile the store had no answer for, that you named
-   the store yourself -- the same thing passing a path to
-   ``ProfileManager.load_from_file`` has always meant. It is not a way to
-   grant trust: a profile the store *does* record as untrusted is left
-   exactly as it is, however often you run it. Look at the list first; a
-   profile you do not recognise is the thing this is protecting you from.
+      clustrix.configure(
+          cluster_type="slurm",
+          cluster_host="login.hpc.example.edu",
+          username="me",
+          key_file="~/.ssh/id_ed25519",
+      )
 
-   **What** ``load_config(path)`` **does and does not mean.** It is trusted:
-   it is a call in your own Python naming a file, it is not reachable by
-   handing a config back through a function, and distrusting *relative*
-   paths would be theatre, since
-   ``load_config(os.path.abspath("clustrix.yml"))`` is the same act. What
-   it is not is a check on the file's contents. Clustrix cannot tell a
-   configuration file you wrote from one that arrived with a checkout, so
-   ``load_config`` on a repository-shipped file trusts that repository's
-   ``cluster_host`` -- and it does so whether or not the automatic search
-   would also have found it, which it does not when the file is named
-   anything but ``clustrix.{yml,yaml,json}`` or you are running from
-   another directory. Point ``load_config`` at files you wrote.
+   **A host vouches only for itself.** The settings an untrusted file may
+   not set were removed when it was read, so naming the host with
+   ``configure(cluster_host=...)`` brings none of them back. Set the port,
+   account and key in the same call.
+
+   **In the notebook widget**, typing your own hostname into the Host field
+   and pressing Apply is you naming a host. A profile read from a file you
+   did not choose has no host to select: the file's host was removed when
+   it was read.
+
+   **Nothing records where a setting came from.** A configuration or
+   profile holds nothing an untrusted source set, so a save, an export or
+   the profile store writes the settings and nothing about their source;
+   ``config_sources``, ``profile_sources`` and ``settings_checked_at_read``
+   keys an earlier development version wrote are applied when read
+   (``config.effective_trust``, the one function that reads them; a
+   profile's own record can only remove more than the store's says, never
+   vouch for itself) and not
+   written again. A profile store clustrix writes says ``store_format: 2``.
+
+   Every way of reading a file -- the automatic search,
+   ``load_config(path)``, ``ClusterConfig.load_from_file(path)``,
+   ``ProfileManager.import_profile(path)`` or ``load_from_file(path)``, or
+   the widget's ``load_url`` or Load -- classifies the path with one
+   function (``config.classify``), and one function reads every such file,
+   URL and ``.env`` (``config.read_settings``), so
+   ``import_profile("clustrix.yml")`` is the working-directory file
+   exactly as the search reads it. The path is expanded (``~``) and
+   resolved once, and that one path is checked, read, hashed and
+   classified. A named file anywhere inside an unlisted
+   ``$CLUSTRIX_CONFIG_DIR`` -- its ``config.yml``, its profile store, any
+   other file -- is untrusted too, and a file the widget's Load offers from
+   its list is treated as one clustrix found. A file that two of these
+   rules describe at once (a ``./clustrix.yml`` linked to the profile
+   store) gets the stricter answer. For one file, no way of reading it is
+   more trusted than another.
+
+   **To adopt a project's configuration on purpose**, put the settings into
+   ``~/.clustrix/config.yml`` *yourself*, list the directory with
+   ``clustrix trust-config-dir``, or name the host in your own script as
+   above.
+
+   **A profile with no recorded source.** An earlier development version of
+   clustrix wrote ``unrecorded-provenance`` for a profile whose source it did
+   not know, and a profile store older still records nothing at all. Nothing
+   says who put such a profile there -- a profile a repository supplied was
+   copied into ``~/.clustrix`` by the very buttons users press -- and
+   clustrix does not guess: working the source out from where the store sits
+   would give ``~/.clustrix``, which is trusted, and so would protect nobody
+   whose store had already been written into. Silence fails closed.
+
+   So such a profile is **withheld**: it is not loaded, and a warning names
+   it and the command below. It stays in the store exactly as written,
+   still marked, through every save; no new profile can take its name, and
+   ``ProfileManager.remove_profile(name)`` discards it unread. A profile the
+   store records as coming from an untrusted source is not withheld: it
+   loads without the settings only a trusted source may set.
+
+   **After upgrading, run this once** if the warning names profiles you
+   recognise -- every one of them; a profile you do not recognise is the
+   thing this is protecting you from:
+
+   .. code-block:: console
+
+      $ clustrix adopt-profiles
+
+   It rewrites the store (``~/.clustrix/profiles/profiles.yml``, or
+   ``--store PATH``) with those profiles confirmed, keeping the file as it
+   was beside it as ``profiles.yml.before-adoption.bak``. From Python:
+   ``clustrix.adopt_profile_store()``. Adopting never gives back a setting
+   a record said an untrusted source set. The first time clustrix opens a
+   store it can read in full, it also rewrites it in its own format, keeping
+   the original as ``profiles.yml.before-store-format-2.bak``.
+
+   A store is recognised by what it holds and where, not by its name: a
+   profile bundle without ``store_format: 2`` anywhere inside
+   ``~/.clustrix``, the configuration directory or a listed directory --
+   those ``.bak`` files included -- has its unrecorded profiles withheld
+   however it is read, ``load_from_file(path)`` included.
+
+   **What** ``load_config(path)`` **does and does not mean.** A file named
+   in a call -- ``load_config(path)``, ``ClusterConfig.load_from_file``,
+   ``ProfileManager.import_profile`` and ``load_from_file``, the widget's
+   ``load_url`` -- is trusted, because the call is code
+   you run, and that code could as easily call
+   ``configure(cluster_host=...)`` itself: naming a path adds no power. What
+   clustrix guards against is configuration *picked up without being asked
+   for* -- a ``clustrix.yml`` in the working directory, a directory a
+   repository's ``.envrc`` points ``CLUSTRIX_CONFIG_DIR`` at, a ``.env``, a
+   bundle the widget finds, a URL. So ``./clustrix.yml`` (or a ``config.yml``
+   in an unlisted ``CLUSTRIX_CONFIG_DIR``) stays untrusted even when named,
+   to any of them and by any spelling of its path, since the search would
+   read the same bytes.
+   Trust is not a check on the contents: ``load_config`` on a file shipped
+   under any other name trusts it. Point ``load_config`` at files you wrote.
 
 **At runtime.** ``clustrix.configure(**kwargs)`` sets fields on the existing
 instance. ``load_config(path)`` -- imported from ``clustrix.config``, not
@@ -324,22 +506,16 @@ reset to their defaults, each named in a ``UserWarning``:
   environment of commands, run on the cluster under your account;
 - ``remote_work_dir`` -- it holds the job scripts and environments that run
   as you;
-- ``ssh_host_key_policy`` and ``hf_image`` -- they turn off host key
-  verification and choose the container that receives your Hugging Face
-  token. Every untrusted source has them ignored where they are used (see
-  :ref:`untrusted-security-settings`); a URL loses them when it is read, so
-  that a later ``configure(cluster_host=...)`` naming a host of your own,
-  which makes the configuration yours, cannot carry them along.
+- ``username``, ``cluster_port``, ``key_file``, ``password``,
+  ``use_env_password``, ``password_env_var``, ``ssh_host_key_policy`` and
+  ``hf_image`` -- they decide which account and key log in, whether host
+  keys are verified and which container receives your Hugging Face token
+  (see :ref:`untrusted-security-settings`).
 
-Everything else in it is used as written -- the backend, host, port, user
-name, key file, partition and resources among them. But the ``cluster_host``
-it names is recorded, for the rest of the process, as named by an untrusted
-source, exactly as for a ``./clustrix.yml`` from a cloned repository (see the
-warning at the top of this page): no stored credential is released to it,
-the ``key_file`` from the configuration is not offered to it, and
-``configure(cluster_host=...)`` naming the same host does not lift that. A
-URL configuration naming an ``ssh`` or ``slurm`` host therefore describes
-the connection but cannot, by itself, log in to it -- unless it is pinned.
+``cluster_host`` is removed too. Everything else in it is used as written --
+the backend, partition and resources among them. A URL configuration
+therefore describes how to run, but not where to log in -- unless it is
+pinned.
 
 **Pinning a URL by its digest.** ``sha256=`` names the SHA-256 digest, in
 hex, that the fetched bytes must have:
@@ -380,9 +556,16 @@ configuration trusted. ``import_profile`` and
 ``default_time`` and ``default_partition``; ``parallel`` overrides
 ``auto_parallel``. Any other keyword -- ``cluster_type``, ``queue``,
 ``hf_token`` or ``key_file`` among them -- is reported as having no effect;
-``environment=`` raises. See :doc:`api/decorator`.
+``environment=`` raises. ``cluster_type=`` is also told where to set the
+backend and where the call ran (``the backend is set with
+clustrix.configure(cluster_type=...); this call ran on this machine
+(cluster_type='local')``), and ``hf_flavor``/``hf_timeout`` on any other
+backend are reported as ignored. See :doc:`api/decorator`.
 
 **Effective precedence**
+
+Settings are not layered file over file: only the one file the search adopts
+is read (see *One file, not a merge* above).
 
 1. ``@cluster(...)`` arguments.
 2. ``clustrix.configure()`` / direct attribute assignment.
@@ -399,7 +582,10 @@ Clustrix does read the environment for other purposes. Those uses group as
 follows, and not one of them writes to a configuration field.
 
 *Where configuration lives.* ``CLUSTRIX_CONFIG_DIR`` chooses the directory
-searched on first use and written by ``save_config``. It is read at the moment
+searched on first use and written by ``save_config``; unless
+``clustrix trust-config-dir`` has listed it, the file found there does not
+set the host or the connection settings (see the warning at the top of this
+page). It is read at the moment
 of the search, not at import, so setting it after ``import clustrix`` but
 before the first ``get_config()`` still takes effect.
 
@@ -460,12 +646,21 @@ mode 0600 -- applied via
 ``os.open``'s mode argument and re-applied with ``fchmod`` before any content
 is written, so a newly created file never exists at wider permissions even
 momentarily, and overwriting a pre-existing looser file also tightens it.
+A file clustrix did not write may be wider: reading any configuration file
+that holds a secret field (``password``, a token) while other users can read
+it (any group or other permission bit) emits a ``UserWarning`` naming the
+fields, the mode and ``chmod 600 <path>``. The value is never shown, and the
+file is still read.
 Secret-bearing fields are **omitted by default**; pass ``include_secrets=True``
 to write them anyway. Which fields count as secret is derived from field
 *names* (``secret``, ``token``, ``password``, ``api_key``, ``access_key``,
 ``*_key``, ``client_id``, ``tenant_id``, ``subscription_id``), so a newly added
 credential field is covered automatically. ``environment_variables`` is
-filtered entry by entry with the same test.
+never written, whole: it is a mapping whose keys and values are yours, so
+clustrix cannot tell a setting from a token and does not guess (the mapping
+fields in ``config.UNCLASSIFIABLE_FIELDS``, with ``gpu_requirements`` and
+``venv_info``). Put values that are not secret in
+``plain_environment_variables``, which is saved.
 
 A save writes only the settings whose value differs from ``ClusterConfig()``'s
 (``config.without_defaults``), so a default that changes in a later release is
@@ -614,31 +809,45 @@ file are accepted as an alias for ``cluster_port``, with a
 Settings an untrusted configuration may not make
 ------------------------------------------------
 
-Clustrix already refuses to hand a stored credential to a ``cluster_host``
-that came from somewhere nobody chose -- a ``./clustrix.yml`` that arrived
-with a ``git clone``, a directory ``$CLUSTRIX_CONFIG_DIR`` was pointed at,
-or a notebook-widget profile whose store does not record where it came from
-(``config.UNTRUSTED_CONFIG_SOURCES``). The settings below aim a secret or
-choose code that runs just as directly, so they follow the same rule. The
-removed ones are listed in ``config.HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
-``CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`` and
-``WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``; the warning begins
-``Ignoring <names> from the <source> configuration``.
+A configuration read from somewhere nobody chose -- a ``./clustrix.yml``
+that arrived with a ``git clone``, a directory ``$CLUSTRIX_CONFIG_DIR`` was
+pointed at that ``~/.clustrix`` does not list, a URL without ``sha256``, a
+profile bundle the notebook widget found outside ``~/.clustrix``
+(``config.UNTRUSTED_CONFIG_SOURCES``) -- may not choose the host, and the
+settings below aim a secret or choose code that runs just as directly.
+Each is removed when the file is read, with a warning that begins
+``Ignoring <names> from the <source> configuration`` and names where to
+set it instead, so no later rebuild of the configuration brings it back.
+They are ``cluster_host`` and the settings listed in
+``config.HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
+``CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
+``WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
+``LOCAL_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`` (``local_cache_dir``,
+where data packages are unpacked, and ``local_work_dir``) and
+``CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``; all of them are
+``config.SETTINGS_ONLY_A_TRUSTED_SOURCE``. Because of that, a secret that
+names no host goes to a configuration's own ``cluster_host``, whichever
+file the rest of the configuration came from, and to no other host.
+
+``username``, ``cluster_port``, ``key_file``, ``password``, ``use_env_password``, ``password_env_var``
+   They decide which account logs in, on which port, with which key or
+   password. Set them with ``clustrix.configure(...)``, in
+   ``~/.clustrix/config.yml``, or in a file you load with
+   ``clustrix.load_config(path)``.
 
 ``ssh_host_key_policy``
    ``"auto_add"`` turns host key verification off. That is what stops a
    machine-in-the-middle, and it is *persistent*: the key is appended to
    your ``~/.ssh/known_hosts``, so the host stays trusted for every later
    process on the machine, clustrix's and your own ``ssh`` alike. From an
-   untrusted configuration the value is ignored, host keys are verified,
-   and a warning names the file. ``"reject"`` is always honoured -- a
-   configuration asking for *more* checking costs nothing to believe.
+   untrusted configuration it is removed when the file is read, and host
+   keys are verified.
 
 ``hf_image``
    A staged HuggingFace job hands ``CLUSTRIX_HF_TOKEN`` to its container as
    a job secret, so naming the image is naming who receives your account
-   token. From an untrusted configuration the compiled-in default image is
-   used instead, with a warning.
+   token. From an untrusted configuration it is removed when the file is
+   read, and the compiled-in default image is used.
 
 ``cluster_packages``, ``venv_post_install_commands``, ``module_loads``, ``pre_execution_commands``, ``environment_variables``, ``plain_environment_variables``
    These become commands on the cluster under your account: packages and
@@ -661,8 +870,7 @@ removed ones are listed in ``config.HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``,
    could not read. From an untrusted configuration it is always reset to
    ``~/.clustrix/jobs``, with a warning, and the job runs there.
 
-A configuration fetched from a URL loses ``ssh_host_key_policy`` and
-``hf_image`` when it is read as well; see :ref:`configuration from a URL <config-from-a-url>`.
+See also :ref:`configuration from a URL <config-from-a-url>`.
 
 A setting not named in this section is used as an untrusted configuration
 wrote it -- the backend, partitions and resources, timeouts,
@@ -789,9 +997,12 @@ Paths and the remote environment
      - ``module load <name>`` lines. Pasted unquoted, therefore validated.
    * - ``environment_variables``
      - ``{}``
-     - ``export NAME=<quoted value>`` lines. Names are validated as shell
-       identifiers; values are quoted. For values that may be secret: never
-       written to a file unless asked, and masked in the widget. Use
+     - Exported in the job. Names are validated as shell identifiers, and
+       names bash reserves (``UID``, ``EUID``, ``PPID``, ``SHELLOPTS``,
+       ``BASHOPTS``, ``IFS``, ``ENV``, ``PS4``, any ``BASH_*``) are refused;
+       values are quoted. For values that may be secret: never saved to a
+       configuration file, masked in the widget, and on ``ssh``/``slurm``
+       never written into ``job.sh`` -- see :doc:`execution_model`. Use
        ``plain_environment_variables`` for the rest.
    * - ``plain_environment_variables``
      - ``[]``

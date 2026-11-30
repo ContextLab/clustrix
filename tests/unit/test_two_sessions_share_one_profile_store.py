@@ -17,7 +17,7 @@ import warnings
 
 import pytest
 
-from clustrix.config import ClusterConfig
+from clustrix.config import ClusterConfig, trust_config_dir
 from clustrix.profile_manager import ProfileManager
 
 
@@ -27,7 +27,12 @@ def ssh_profile(host):
 
 @pytest.fixture
 def two_sessions(tmp_path):
-    """Two managers opened on the same, initially empty, store."""
+    """Two managers opened on the same, initially empty, store.
+
+    The store is the user's own directory, listed as
+    ``clustrix trust-config-dir`` would list it.
+    """
+    trust_config_dir(tmp_path)
     return ProfileManager(str(tmp_path)), ProfileManager(str(tmp_path))
 
 
@@ -136,6 +141,7 @@ def test_a_session_only_password_is_kept_through_a_merge(two_sessions):
 
 def test_one_session_alone_writes_exactly_what_it_holds(tmp_path):
     """No merge, no surprises, when nobody else is writing."""
+    trust_config_dir(tmp_path)
     manager = ProfileManager(str(tmp_path))
     manager.create_profile("mine", ssh_profile("box.example.edu"))
     manager.remove_profile("SLURM cluster")
