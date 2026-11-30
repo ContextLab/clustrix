@@ -1,0 +1,44 @@
+Configuration-directory trust on real NFS and overlay homes (2026-11-30)
+=====================================================================
+
+What docs/source/configuration.rst says about ``~/.clustrix`` (held to the
+standard ``~/.ssh`` is held to; a directory listed with ``clustrix
+trust-config-dir`` trusted only on a filesystem whose permissions are its mode
+bits and the ACLs clustrix reads), checked on two real machines with the code
+at dev e539ba3. Each run used a fresh ``$HOME`` made on the filesystem named,
+holding ``~/.clustrix/config.yml`` with ``ssh_host_key_policy: auto_add`` (a
+setting only a trusted file may make), then read it with ``get_config()`` and
+tried ``trust_config_dir`` on a second directory on the same filesystem.
+Usernames, group names and paths are replaced with <...>.
+
+1. University SLURM login node, home directory on NFS (statfs type 0x6969),
+   login umask 0022, primary group a site-wide group every cluster user is in.
+
+   umask 022: fs nfs, dir mode 0o755, file mode 0o644
+     xattrs: ['system.nfs4_acl']   (read and parsed: OWNER@, GROUP@, EVERYONE@)
+     loaded host: example.invalid | policy applied: auto_add
+   umask 002: fs nfs, dir mode 0o775, file mode 0o664
+     xattrs: ['system.nfs4_acl']
+     refused: ConfigFileError <home>/.clustrix is not yours alone (its group
+       (gid <site group>) can write to it, and that is not your private
+       group). Nothing from it was used. To fix it, run: chmod go-w ~/.clustrix
+   listing on nfs refused: ValueError <dir> is not listed: it is on a
+     filesystem (type 0x6969) whose permissions are not only its mode bits and
+     the ACLs clustrix reads. ...
+
+   The umask 002 refusal is correct here: the group is shared by every user of
+   the cluster, so a group-writable ``~/.clustrix`` is writable by all of them.
+   With a private group (named as the user, no other members) it is accepted;
+   that case is covered by tests/unit/test_a_listed_directory_is_yours_alone.py.
+
+2. Docker container (the local SLURM test container), home directory on
+   overlayfs (statfs type 0x794c7630), umask 022.
+
+   fs of home: overlayfs
+   loaded host: example.invalid | policy applied: auto_add
+   listing refused: ValueError <dir> is not listed: it is on a filesystem
+     (type 0x794c7630) whose permissions are not only its mode bits and the
+     ACLs clustrix reads. ... To fix it, keep this configuration in ~/.clustrix
+
+Probes: a copy of clustrix/ from the commit above, run with the container's or
+the cluster's Python 3.12 that has PyYAML; temporary directories removed after.

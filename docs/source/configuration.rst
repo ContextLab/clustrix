@@ -166,7 +166,10 @@ another is tracked in
    ACL, and the three are read directly, whether or not ``listxattr`` names
    them. On macOS an inheritable or inherited ``allow`` entry
    (``file_inherit``, ``directory_inherit``, ``inherited``) counts like any
-   other.
+   other. On a university cluster's NFS home and in a Docker container's
+   overlay home, ``~/.clustrix`` was trusted, a listed directory beside it
+   was refused, and on NFS a group-writable ``~/.clustrix`` whose group
+   every cluster user is in was refused (``docs/evidence/config-directory-trust.txt``).
 
    *What this protects against.* No other unprivileged account on the
    machine can put or change a file in a trusted configuration directory,
