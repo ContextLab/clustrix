@@ -738,3 +738,88 @@ def test_an_unlisted_library_function_handed_a_loop_variable_is_unknown():
 
     assert calls.unknown == ["line 3: email.utils.formatdate()"]
     assert calls.why_not_witnessed() is not None
+
+
+# -- operators: a call of the operand's class --------------------------------
+
+
+def report_over(body, items, env=None):
+    """The report for ``for x in items: <body>``, given the items."""
+    source = "for x in items:\n" + textwrap.indent(textwrap.dedent(body), "    ")
+    loop = ast.parse(source).body[0]
+    calls = loop_calls.classify(
+        loop_calls.sites(loop.body),
+        report,
+        {"items": items, **(env or {})},
+        parallelize._stored([loop]),
+        loop_calls.local_definitions(loop.body),
+        loop_calls.local_imports(loop.body),
+        items=items,
+    )
+    print(body, "->", calls)
+    return calls
+
+
+def test_an_operator_on_an_item_of_a_project_class_reads_its_method():
+    import _operator_model as model
+
+    calls = report_over("y = x + 1\n", [model.LogsWhenAdded(1), model.LogsWhenAdded(2)])
+    assert calls.stateful == ["line 15: logging.info()"]
+    assert calls.why_not_divided() is not None
+
+
+def test_sorting_items_of_a_project_class_reads_their_comparison():
+    import _operator_model as model
+
+    calls = report_over(
+        "y = sorted([x, x])\n",
+        [model.WritesWhenCompared(1), model.WritesWhenCompared(2)],
+    )
+    assert "line 24: builtins.open()" in calls.effects
+    assert calls.why_not_witnessed() is not None
+
+
+def test_an_operator_on_a_global_of_a_project_class_reads_its_method():
+    import _operator_model as model
+
+    calls = report_over("y = ADDER + x\n", [1, 2], {"ADDER": model.LogsWhenAdded(0)})
+    assert calls.stateful == ["line 15: logging.info()"]
+
+
+def test_setting_an_attribute_reads_the_class_s_setattr():
+    import _operator_model as model
+
+    calls = report_over("x.w = 1\n", [model.SetsTheLevelWhenAssigned()])
+    assert calls.stateful == ["line 42: logging.Logger.setLevel()"]
+
+
+def test_a_property_that_computes_and_operators_on_builtins_pass():
+    import _operator_model as model
+
+    assert report_over("y = x.doubled\n", [model.Counter(1)]) == loop_calls.Calls()
+    assert (
+        report_over(
+            "y = (x + 1) * 2 < 3 and x in [1]\nz = {x: x}[x]\nw = f'{x}'\n", [1, 2]
+        )
+        == loop_calls.Calls()
+    )
+
+
+def test_an_operator_on_a_value_of_untold_type_counts_every_class_it_may_be():
+    """``x.doubled`` is an int, but nothing before the loop says so: the
+    ``+`` on it is classified against every project class the code read
+    can reach. Reading Counter.doubled reached _operator_model, whose
+    LogsWhenAdded.__add__ logs. Conservative by design."""
+    import _operator_model as model
+
+    calls = report_over("y = x.doubled + 1\n", [model.Counter(1)])
+    assert calls.stateful == ["line 15: logging.info()"]
+
+
+def test_an_operator_on_an_item_of_an_unlisted_library_class_is_unknown():
+    import email.message
+
+    message = email.message.Message()
+    calls = report_over("y = x['Subject']\n", [message])
+    assert calls.unknown == ["line 2: email.message.Message.__getitem__()"]
+    assert calls.why_not_divided() is not None

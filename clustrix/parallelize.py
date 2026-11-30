@@ -4789,6 +4789,7 @@ def run(
         set(parallel_plan.loop_definitions),
         dict(parallel_plan.loop_imports),
         tuple(trust),
+        items,
     )
     undivided = calls.why_not_divided()
     if undivided is not None:

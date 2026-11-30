@@ -51,6 +51,22 @@ function the table does not list is unknown and refuses, whatever it is
 handed. So the table must list every listed function that may call an
 argument: one it leaves out is the way a loop-chosen callable gets past.
 
+An operator is a call too: ``a + b`` calls ``type(a).__add__`` (and
+``type(b).__radd__``), ``a < b``, ``x in c``, ``c[k]``, ``c[k] = v``,
+``a += b``, ``-a``, ``for _ in c``, ``with c:``, ``f"{a}"``, a truth test,
+``o.attr`` and ``o.attr = v`` (a property or other descriptor of its
+class, ``__getattr__``, ``__setattr__``), and the dunders the builtins
+call (``len``, ``str``, ``sorted``/``min``/``max`` on the elements'
+``__lt__``, ``sum`` on their ``__add__``). For an operand that resolves
+before the loop, its class's method is classified: a builtin type's is
+safe, a project class's is read, a library class's is looked up in the
+table. For an operand whose type cannot be told (a loop variable, a
+call's result), every project class the loop can reach -- in the globals
+of the code read, the values before the loop, the classes constructed,
+the items' types and the subclasses of each -- that defines the method
+has it read, and a library class the items are instances of has it
+looked up in the table.
+
 ``parallelize.run`` uses the report to decide whether each piece re-runs
 the next piece's first iteration (the overlap witness): only when the loop
 reaches nothing with effects, nothing that varies, nothing unknown and
@@ -251,6 +267,10 @@ class Site:
     #: (position or keyword, path) for each argument; ``"*"`` and ``"**"``
     #: for one unpacked.
     arguments: Tuple[Tuple[_Key, _Path], ...] = ()
+    #: For an operator: the methods of ``path``'s value's class it calls
+    #: (``"__add__"``), ``".name"`` / ``"=name"`` / ``"~name"`` for getting,
+    #: setting or deleting the attribute ``name`` through its class.
+    operator: Tuple[str, ...] = ()
 
 
 def _path(node: ast.expr) -> _Path:
@@ -279,11 +299,234 @@ def _argument(node: ast.expr) -> _Path:
     return _path(node)
 
 
+_BINARY = {
+    ast.Add: "add",
+    ast.Sub: "sub",
+    ast.Mult: "mul",
+    ast.MatMult: "matmul",
+    ast.Div: "truediv",
+    ast.FloorDiv: "floordiv",
+    ast.Mod: "mod",
+    ast.Pow: "pow",
+    ast.LShift: "lshift",
+    ast.RShift: "rshift",
+    ast.BitOr: "or",
+    ast.BitXor: "xor",
+    ast.BitAnd: "and",
+}
+_UNARY = {
+    ast.USub: ("__neg__",),
+    ast.UAdd: ("__pos__",),
+    ast.Invert: ("__invert__",),
+    ast.Not: ("__bool__", "__len__"),
+}
+#: Each comparison: the left operand's method and the right one's.
+_COMPARE = {
+    ast.Eq: ("__eq__", "__eq__"),
+    ast.NotEq: ("__ne__", "__eq__"),
+    ast.Lt: ("__lt__", "__gt__"),
+    ast.LtE: ("__le__", "__ge__"),
+    ast.Gt: ("__gt__", "__lt__"),
+    ast.GtE: ("__ge__", "__le__"),
+}
+_ITERATES = ("__iter__", "__getitem__", "__len__")
+#: What iterating, hashing and comparing elements calls on the elements:
+#: ``x in xs``, ``sorted(xs)``, a dict key. Their types cannot be told.
+_ON_ELEMENTS = ("__next__", "__eq__", "__hash__")
+_ORDERS = ("__lt__", "__gt__", "__le__", "__ge__")
+#: Builtins that call a method of their first argument, and the methods
+#: they call on the elements it holds.
+_BUILTIN_DUNDERS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    "len": (("__len__",), ()),
+    "str": (("__str__", "__repr__", "__format__"), ()),
+    "repr": (("__repr__",), ()),
+    "format": (("__format__", "__str__"), ()),
+    "print": (("__str__", "__repr__"), ()),
+    "abs": (("__abs__",), ()),
+    "hash": (("__hash__",), ()),
+    "bool": (("__bool__", "__len__"), ()),
+    "int": (("__int__", "__index__", "__trunc__"), ()),
+    "float": (("__float__", "__index__"), ()),
+    "complex": (("__complex__", "__float__", "__index__"), ()),
+    "round": (("__round__",), ()),
+    "divmod": (("__divmod__",), ()),
+    "pow": (("__pow__",), ()),
+    "bytes": (("__bytes__",) + _ITERATES, _ON_ELEMENTS),
+    "iter": (_ITERATES, ()),
+    "next": (("__next__",), ()),
+    "reversed": (("__reversed__",) + _ITERATES, ()),
+    "list": (_ITERATES, _ON_ELEMENTS),
+    "tuple": (_ITERATES, _ON_ELEMENTS),
+    "set": (_ITERATES, _ON_ELEMENTS),
+    "frozenset": (_ITERATES, _ON_ELEMENTS),
+    "dict": (_ITERATES + ("keys",), _ON_ELEMENTS),
+    "enumerate": (_ITERATES, _ON_ELEMENTS),
+    "zip": (_ITERATES, _ON_ELEMENTS),
+    "map": ((), _ON_ELEMENTS),
+    "filter": ((), _ON_ELEMENTS + ("__bool__", "__len__")),
+    "any": (_ITERATES, _ON_ELEMENTS + ("__bool__", "__len__")),
+    "all": (_ITERATES, _ON_ELEMENTS + ("__bool__", "__len__")),
+    "sorted": (_ITERATES, _ON_ELEMENTS + _ORDERS),
+    "min": (_ITERATES, _ON_ELEMENTS + _ORDERS),
+    "max": (_ITERATES, _ON_ELEMENTS + _ORDERS),
+    "sum": (_ITERATES, _ON_ELEMENTS + ("__add__", "__radd__")),
+}
+#: Methods of a list or dict the loop holds that compare its elements.
+_METHODS_ON_ELEMENTS = {
+    "sort": _ORDERS,
+    "index": ("__eq__",),
+    "count": ("__eq__",),
+    "remove": ("__eq__",),
+    "__contains__": ("__eq__",),
+}
+
+
+def _operand(node: ast.expr) -> Optional[_Path]:
+    """The path of an operand whose class's method an operator calls, or
+    None for a constant (a builtin type: its methods are safe)."""
+    if isinstance(node, ast.Constant):
+        return None
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+        # A display: a builtin container; what it holds is on its own.
+        return None
+    if isinstance(node, (ast.JoinedStr, ast.ListComp, ast.SetComp, ast.DictComp)):
+        return None
+    return _path(node)
+
+
+def _operator_sites(stmt: ast.stmt) -> List[Site]:
+    """Each operator in ``stmt`` as a call of its operand's class."""
+    found: List[Site] = []
+    called = {id(node.func) for node in ast.walk(stmt) if isinstance(node, ast.Call)}
+
+    def on(node: ast.expr, line: int, *operator: str) -> None:
+        path = _operand(node)
+        if path is not None:
+            found.append(Site(line, path, (), operator))
+
+    def on_elements(line: int, *operator: str) -> None:
+        found.append(Site(line, (("expr",),), (), operator))
+
+    for node in ast.walk(stmt):
+        line = getattr(node, "lineno", 0)
+        if isinstance(node, ast.BinOp):
+            name = _BINARY[type(node.op)]
+            on(node.left, line, f"__{name}__")
+            on(node.right, line, f"__r{name}__")
+        elif isinstance(node, ast.AugAssign):
+            name = _BINARY[type(node.op)]
+            target = node.target
+            on(target, line, f"__i{name}__", f"__{name}__")
+            on(node.value, line, f"__r{name}__")
+            if isinstance(target, ast.Subscript):
+                on(target.value, line, "__getitem__", "__setitem__")
+            elif isinstance(target, ast.Attribute):
+                on(target.value, line, f".{target.attr}", f"={target.attr}")
+        elif isinstance(node, ast.UnaryOp):
+            on(node.operand, line, *_UNARY[type(node.op)])
+        elif isinstance(node, ast.Compare):
+            left = node.left
+            for op, right in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    on(right, line, "__contains__", *_ITERATES)
+                    on_elements(line, *_ON_ELEMENTS)
+                elif type(op) in _COMPARE:
+                    mine, theirs = _COMPARE[type(op)]
+                    on(left, line, mine)
+                    on(right, line, theirs)
+                    if isinstance(op, (ast.Eq, ast.NotEq)):
+                        # Two containers compare their elements.
+                        on_elements(line, "__eq__")
+                left = right
+        elif isinstance(node, ast.Subscript):
+            operator = {
+                ast.Load: ("__getitem__", "__class_getitem__", "__missing__"),
+                ast.Store: ("__setitem__",),
+                ast.Del: ("__delitem__",),
+            }[type(node.ctx)]
+            on(node.value, line, *operator)
+            if not isinstance(node.slice, ast.Constant):
+                on_elements(line, "__hash__", "__eq__", "__index__")
+        elif isinstance(node, ast.Attribute):
+            if isinstance(node.ctx, ast.Load):
+                if id(node) not in called:
+                    on(
+                        node.value,
+                        line,
+                        "__getattribute__",
+                        "__getattr__",
+                        f".{node.attr}",
+                    )
+            elif isinstance(node.ctx, ast.Store):
+                on(node.value, line, "__setattr__", f"={node.attr}")
+            else:
+                on(node.value, line, "__delattr__", f"~{node.attr}")
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            on(node.iter, getattr(node.iter, "lineno", line), *_ITERATES)
+            on_elements(getattr(node.iter, "lineno", line), "__next__", "__iter__")
+            if isinstance(node.target, (ast.Tuple, ast.List)):
+                on_elements(getattr(node.iter, "lineno", line), *_ITERATES)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                on(
+                    item.context_expr,
+                    line,
+                    "__enter__",
+                    "__exit__",
+                    "__aenter__",
+                    "__aexit__",
+                )
+        elif isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+            on(node.test, line, "__bool__", "__len__")
+        elif isinstance(node, ast.BoolOp):
+            for value in node.values:
+                on(value, line, "__bool__", "__len__")
+        elif isinstance(node, ast.FormattedValue):
+            on(node.value, line, "__format__", "__str__", "__repr__")
+        elif isinstance(node, (ast.Starred, ast.YieldFrom, ast.Await)):
+            value = node.value
+            on(value, line, *_ITERATES, "__await__")
+            on_elements(line, "__next__")
+        elif isinstance(node, ast.Dict):
+            for key in node.keys:
+                if key is not None:
+                    on(key, line, "__hash__", "__eq__")
+                else:
+                    on_elements(line, "keys", "__getitem__")
+        elif isinstance(node, ast.Set):
+            for element in node.elts:
+                on(element, line, "__hash__", "__eq__")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _BUILTIN_DUNDERS:
+                itself, elements = _BUILTIN_DUNDERS[node.func.id]
+                for arg in node.args:
+                    if itself:
+                        on(
+                            arg.value if isinstance(arg, ast.Starred) else arg,
+                            line,
+                            *itself,
+                        )
+                if elements:
+                    on_elements(line, *elements)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _METHODS_ON_ELEMENTS
+            ):
+                on_elements(line, *_METHODS_ON_ELEMENTS[node.func.attr])
+            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+                keyword.arg is None for keyword in node.keywords
+            ):
+                on_elements(line, *_ITERATES, "keys", "__next__")
+    return found
+
+
 def sites(statements: List[ast.stmt]) -> Tuple[Site, ...]:
     """Every call in ``statements`` whose target is not a lambda written
-    there (a lambda's own calls are among the statements' calls)."""
+    there (a lambda's own calls are among the statements' calls), and every
+    operator as a call of its operand's class (``operator``)."""
     found = []
     for stmt in statements:
+        found.extend(_operator_sites(stmt))
         for node in ast.walk(stmt):
             if isinstance(node, ast.Call) and not isinstance(node.func, ast.Lambda):
                 arguments: List[Tuple[_Key, _Path]] = []
@@ -455,12 +698,36 @@ def _is_functools_wrapper(value: Any) -> bool:
     )
 
 
+#: The methods ``dataclasses`` writes for a class.
+_DATACLASS_WRITES = frozenset(
+    {
+        "__init__",
+        "__repr__",
+        "__eq__",
+        "__lt__",
+        "__le__",
+        "__gt__",
+        "__ge__",
+        "__hash__",
+        "__setattr__",
+        "__delattr__",
+        "__getstate__",
+        "__setstate__",
+        "__replace__",
+    }
+)
+
+
 def _generated(func: types.FunctionType, owner: type, name: str) -> Optional[str]:
     """``"dataclass"`` or ``"namedtuple"`` when ``func`` is the method that
     module wrote for ``owner`` (no source; it only stores the fields)."""
+    if func.__code__.co_filename == dataclasses.__file__:
+        # The wrapper dataclasses puts around a __repr__ it writes, to stop
+        # a recursive one.
+        func = getattr(func, "__wrapped__", func)
     if func.__code__.co_filename != "<string>":
         return None
-    if name == "__init__" and dataclasses.is_dataclass(owner):
+    if dataclasses.is_dataclass(owner) and name in _DATACLASS_WRITES:
         return "dataclass"
     if name == "__new__" and (func.__module__ or "").startswith("namedtuple_"):
         return "namedtuple"
@@ -522,10 +789,23 @@ class _Reader:
     It fails closed: a target that is neither read nor found in the table
     is reported unresolved."""
 
-    def __init__(self, trust: Tuple[str, ...] = ()) -> None:
+    def __init__(
+        self, trust: Tuple[str, ...] = (), item_types: FrozenSet[type] = frozenset()
+    ) -> None:
         self.calls = Calls()
         self.read: Set[Any] = set()
         self.trust = trust
+        #: Operators on a value whose type cannot be told: each method, and
+        #: the first place it was found.
+        self.untyped: Dict[str, str] = {}
+        #: Where the project classes such a value may be an instance of are
+        #: looked for: namespaces (globals, the values before the loop) and
+        #: classes met while reading.
+        self.namespaces: List[Dict[str, Any]] = []
+        self.classes: Set[type] = set()
+        #: The items' classes: a library one's methods are looked up too.
+        self.item_types = item_types
+        self.done: Set[Tuple[type, str]] = set()
 
     def add(self, tier: Optional[str], entry: str) -> None:
         bucket = {
@@ -552,6 +832,9 @@ class _Reader:
     # -- a call site ---------------------------------------------------
 
     def site(self, site: Site, scope: _Scope, depth: int) -> None:
+        if site.operator:
+            self.operator(site, scope, depth)
+            return
         path = site.path
         where = f"line {site.line}: "
         first = path[0]
@@ -661,6 +944,143 @@ class _Reader:
             return
         name = self.called_value(value, owner, method, dotted, entry, where, depth)
         self.arguments(site, scope, depth, name, method if on_an_object else None)
+
+    # -- an operator ---------------------------------------------------
+
+    def operator(self, site: Site, scope: _Scope, depth: int) -> None:
+        """``a + b`` and the rest: a call of the operand's class's method.
+        An operand that resolves is classified by its class; one whose type
+        cannot be told is classified against every class it may be (see
+        :meth:`untyped_operands`)."""
+        where = f"line {site.line}: "
+        path = site.path
+        first = path[0]
+        if first[0] == "name" and first[1] in scope.inline:
+            # A function or class the body defines: its own code is read.
+            return
+        typed = (
+            first[0] == "name"
+            and first[1] not in scope.unknowable
+            and not (first[1] == scope.receiver and scope.cls is not None)
+        )
+        if typed:
+            found, value = _peek(path, scope)
+            if found:
+                kind = value if isinstance(value, type) else type(value)
+                if isinstance(value, type):
+                    # An operator on a class itself runs its metaclass's.
+                    kind = type(value)
+                self.methods_of(kind, site.operator, where, depth, library=True)
+                return
+        if first[0] == "name" and first[1] == scope.receiver and scope.cls is not None:
+            if len(path) == 1:
+                self.methods_of(scope.cls, site.operator, where, depth, library=True)
+                return
+        for operator in site.operator:
+            self.untyped.setdefault(operator, where)
+
+    def methods_of(
+        self,
+        kind: type,
+        operators: Tuple[str, ...],
+        where: str,
+        depth: int,
+        library: bool,
+    ) -> None:
+        """Classify the methods ``operators`` calls on an instance of
+        ``kind``: a builtin type's are safe, a project class's are read, a
+        library class's are looked up in the table (when ``library``)."""
+        if _is_project(kind):
+            self.classes.add(kind)
+        for operator in operators:
+            if (kind, operator) in self.done:
+                continue
+            self.done.add((kind, operator))
+            entry = f"{where}{_type_name(kind)}.{operator.lstrip('.=~')}()"
+            if operator[0] in ".=~":
+                self.descriptor(kind, operator, entry, where, depth, library)
+                continue
+            defining, attribute = _mro_lookup(kind, operator)
+            if defining is None or defining.__module__ == "builtins":
+                continue
+            if attribute is None:
+                # ``__hash__ = None``: the operator raises TypeError.
+                continue
+            if _is_project(defining):
+                self.attribute(attribute, kind, defining, operator, entry, where, depth)
+            elif library:
+                self.tier(f"{_type_name(defining)}.{operator}", where)
+
+    def descriptor(
+        self,
+        kind: type,
+        operator: str,
+        entry: str,
+        where: str,
+        depth: int,
+        library: bool,
+    ) -> None:
+        """``o.name``, ``o.name = v``, ``del o.name`` through ``kind``: a
+        property's function, or another descriptor's ``__get__``/``__set__``/
+        ``__delete__``. A function stored on the class is only looked up."""
+        name = operator[1:]
+        defining, attribute = _mro_lookup(kind, name)
+        if defining is None or defining.__module__ == "builtins":
+            return
+        if isinstance(attribute, property):
+            function = {".": attribute.fget, "=": attribute.fset, "~": attribute.fdel}[
+                operator[0]
+            ]
+            if function is None:
+                return
+            if _is_project(function):
+                self.attribute(function, kind, defining, name, entry, where, depth)
+            elif library:
+                self.tier(f"{_type_name(defining)}.{name}", where)
+            return
+        if isinstance(
+            attribute,
+            (types.FunctionType, staticmethod, classmethod, types.BuiltinFunctionType),
+        ) or not hasattr(type(attribute), "__get__"):
+            return
+        method = {".": "__get__", "=": "__set__", "~": "__delete__"}[operator[0]]
+        owner, function = _mro_lookup(type(attribute), method)
+        if owner is None or owner.__module__ == "builtins":
+            return
+        if _is_project(owner):
+            self.attribute(
+                function, type(attribute), owner, method, entry, where, depth
+            )
+        elif library:
+            self.tier(f"{_type_name(defining)}.{name}", where)
+
+    def untyped_operands(self, depth: int) -> None:
+        """The operators on values whose type cannot be told, against every
+        class such a value may be: each project class the code read can
+        reach (and its subclasses), and the items' classes. Reading one
+        method may find more; this runs until nothing new is found."""
+        while True:
+            before = (len(self.done), len(self.untyped), len(self.classes))
+            candidates = set(self.classes)
+            for namespace in self.namespaces:
+                candidates |= _project_classes_in(namespace.values())
+            candidates |= {kind for kind in self.item_types if _is_project(kind)}
+            candidates = _with_subclasses(candidates)
+            self.classes |= candidates
+            operators = tuple(self.untyped)
+            for kind in sorted(candidates, key=_type_name):
+                for operator in operators:
+                    self.methods_of(
+                        kind, (operator,), self.untyped[operator], depth, library=False
+                    )
+            for kind in sorted(self.item_types, key=_type_name):
+                if not _is_project(kind):
+                    for operator in operators:
+                        self.methods_of(
+                            kind, (operator,), self.untyped[operator], depth, True
+                        )
+            if (len(self.done), len(self.untyped), len(self.classes)) == before:
+                return
 
     def on_unknown_value(
         self,
@@ -811,6 +1231,7 @@ class _Reader:
             name = dotted or _type_name(cls)
             self.tier(name, where, constructor=True)
             return name
+        self.classes.add(cls)
         special = ["__new__", "__init__"]
         if dataclasses.is_dataclass(cls):
             special.append("__post_init__")
@@ -845,6 +1266,11 @@ class _Reader:
             attribute = attribute.__wrapped__
         if isinstance(attribute, types.FunctionType):
             generated = _generated(attribute, defining, name)
+            if generated == "dataclass" and name != "__init__":
+                # __repr__, __eq__, __lt__, __hash__, a frozen one's
+                # __setattr__: the same method of each field's value.
+                self.untyped.setdefault(name, where)
+                return
             if generated == "dataclass":
                 for spec in dataclasses.fields(defining):
                     factory = spec.default_factory
@@ -965,6 +1391,17 @@ class _Reader:
             self.unresolved(f"{entry} (not read: more than {_DEPTH} calls deep)")
             return
         self.read.add(key)
+        self.namespaces.append(func.__globals__)
+        if func.__closure__:
+            self.namespaces.append(
+                {
+                    str(index): cell.cell_contents
+                    for index, cell in enumerate(func.__closure__)
+                    if _has_contents(cell)
+                }
+            )
+        if cls is not None and _is_project(cls):
+            self.classes.add(cls)
         try:
             node = _function_source(func, in_its_class=cls is not None)
         except Exception:
@@ -1000,6 +1437,7 @@ def classify(
     inline: Set[str],
     imports: Dict[str, Tuple[str, Optional[str]]],
     trust: Tuple[str, ...] = (),
+    items: Any = (),
 ) -> Calls:
     """What the loop's calls do: ``loop_sites`` are the body's, resolved
     against ``env`` (the function's variables before the loop) and then
@@ -1007,7 +1445,10 @@ def classify(
     the body binds, which hold nothing yet, except ``imports``, the names
     it binds only by importing (``local_imports``), which are resolved
     from the modules already loaded. A call the table does not list
-    whose name is in a package ``trust`` names counts as safe."""
+    whose name is in a package ``trust`` names counts as safe. ``items``
+    are what the loop goes over: their classes (and those of what each
+    holds, one level down) are what an operator on the loop's variable may
+    call."""
     from .parallelize import _resolve
 
     def lookup(name: str) -> Tuple[bool, Any]:
@@ -1015,8 +1456,92 @@ def classify(
             return True, env[name]
         return _resolve(func, name)
 
-    reader = _Reader(trust)
+    reader = _Reader(trust, _types_held(items))
+    reader.namespaces.append(env)
+    reader.namespaces.append(getattr(func, "__globals__", {}))
     scope = _Scope(lookup, loop_locals, inline, imports)
     for site in loop_sites:
         reader.site(site, scope, _DEPTH)
+    reader.untyped_operands(_DEPTH)
     return reader.calls
+
+
+def _has_contents(cell: Any) -> bool:
+    try:
+        cell.cell_contents
+    except ValueError:
+        return False
+    return True
+
+
+#: How many values of a container are looked at for their classes.
+_SAMPLED = 10000
+
+
+def _types_held(values: Any) -> FrozenSet[type]:
+    """The classes of ``values`` and of what each holds, one level down
+    (a list's elements, a dict's keys and values)."""
+    found: Set[type] = set()
+    try:
+        values = list(values)
+    except TypeError:
+        return frozenset()
+    for value in values:
+        found.add(type(value))
+        found |= _types_inside(value)
+    return frozenset(found)
+
+
+def _types_inside(value: Any) -> Set[type]:
+    if isinstance(value, dict):
+        held = [*list(value.keys())[:_SAMPLED], *list(value.values())[:_SAMPLED]]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        held = list(value)[:_SAMPLED]
+    else:
+        return set()
+    return {type(element) for element in held}
+
+
+def _project_classes_in(values: Any) -> Set[type]:
+    """The project classes among ``values``: a class, an instance's class,
+    the classes a project module defines, and the classes of what a list,
+    tuple, set or dict there holds."""
+    from .utils import _is_local_module
+
+    found: Set[type] = set()
+    for value in list(values):
+        if isinstance(value, types.ModuleType):
+            if _is_local_module(value):
+                found |= {
+                    member
+                    for member in vars(value).values()
+                    if isinstance(member, type) and member.__module__ == value.__name__
+                }
+            continue
+        if isinstance(value, type):
+            if _is_project(value):
+                found.add(value)
+            continue
+        if _is_project(type(value)) and not isinstance(
+            value, (types.FunctionType, types.MethodType)
+        ):
+            found.add(type(value))
+        found |= {kind for kind in _types_inside(value) if _is_project(kind)}
+    return found
+
+
+def _with_subclasses(classes: Set[type]) -> Set[type]:
+    """``classes`` and every project class that derives from one."""
+    found = set(classes)
+    pending = list(classes)
+    while pending:
+        kind = pending.pop()
+        try:
+            below: List[type] = kind.__subclasses__()
+        except TypeError:
+            continue
+        for sub in below:
+            if sub not in found and _is_project(sub):
+                found.add(sub)
+                pending.append(sub)
+    return found

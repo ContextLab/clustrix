@@ -638,6 +638,14 @@ the loop in order:
   ``warnings.filterwarnings``, seeding a generator, ``torch.set_*``;
 * a library call the table does not list, whose effects cannot be told.
 
+An operator counts as a call of its operand's class: ``a + b``, ``a < b``,
+``x in c``, ``c[k] = v``, ``for _ in c``, ``with c:``, a property read, and
+``sorted(xs)`` comparing its elements. A builtin type's method computes; a
+class of your project has its method read; a library class's is looked up
+in the table. When the operand's type cannot be told before the loop runs,
+every class of your project the loop can reach that defines the method is
+read, and the class of each item is looked up.
+
 .. code-block:: text
 
    WARNING clustrix.decorator: plots: not split -- line 9: matplotlib.pyplot.plot() changes state of the process that no check reads, so pieces in other processes would each start from their own and the caller's would not be changed. The loop ran in order instead, ...
