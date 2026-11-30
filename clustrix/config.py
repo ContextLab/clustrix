@@ -3639,6 +3639,18 @@ def _changed_while_read(location: str) -> ValueError:
     )
 
 
+def _refuse_unless_yours_alone(st: os.stat_result, location: str) -> None:
+    """Raise when the trusted directory a file is read from (``st``, as
+    opened) is one other users can now put files in."""
+    not_private = _not_yours_alone(st)
+    if not_private:
+        raise ValueError(
+            f"{location} was not read: the directory it is trusted for is no "
+            f"longer yours alone ({not_private}). Nothing from it was used. "
+            "Make it yours with no group or other write (chmod go-w)."
+        )
+
+
 def _same_identity(st: os.stat_result, dev: int, ino: int) -> bool:
     return (st.st_dev, st.st_ino) == (dev, ino)
 
@@ -3658,8 +3670,10 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
         return _read_then_recheck(anchor, path, location)
     directory = os.open(anchor.root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if not _same_identity(os.fstat(directory), anchor.dev, anchor.ino):
+        held = os.fstat(directory)
+        if not _same_identity(held, anchor.dev, anchor.ino):
             raise _changed_while_read(location)
+        _refuse_unless_yours_alone(held, location)
         if anchor.subdirectory is not None:
             inner = os.open(
                 anchor.subdirectory,
@@ -3668,6 +3682,7 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
             )
             os.close(directory)
             directory = inner
+            _refuse_unless_yours_alone(os.fstat(directory), location)
         # A FIFO named like a configuration file is read as its writer
         # supplies it.
         descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
@@ -3796,6 +3811,8 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         and stat.S_ISDIR(here.st_mode)
     ):
         raise _changed_while_read(shown)
+    _refuse_unless_yours_alone(root, shown)
+    _refuse_unless_yours_alone(here, shown)
     return body
 
 
@@ -3954,8 +3971,50 @@ def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
                 "replaced, removed, or a part of it is now a symlink)",
             )
             continue
+        not_private = _not_yours_alone(st)
+        if not_private:
+            _ignore_listed_entry(path, f"{not_private}, which it was not when listed")
+            continue
         valid.append((path, dev, ino))
     return valid
+
+
+def _is_private_group(gid: int) -> bool:
+    """Whether ``gid`` is this account's private group: its primary group,
+    named as the account is, with no other member listed -- the rule the job
+    root uses (``work_root._own_group``). Where it cannot be told, no."""
+    try:
+        import grp
+        import pwd
+    except ImportError:
+        return False
+    if gid != os.getgid():
+        return False
+    try:
+        name = pwd.getpwuid(os.getuid()).pw_name
+        group = grp.getgrgid(gid)
+    except KeyError:
+        return False
+    return group.gr_name == name and all(member == name for member in group.gr_mem)
+
+
+def _not_yours_alone(st: os.stat_result) -> str:
+    """What makes the directory ``st`` (its ``stat``) one other users can put
+    files in, or ``""``: owned by another user, writable by everyone, or
+    writable by a group that is not this account's private group. On a
+    platform without POSIX ownership (Windows) nothing is said."""
+    if not hasattr(os, "getuid"):
+        return ""
+    if st.st_uid != os.getuid():
+        return f"it is owned by another user (uid {st.st_uid}), not by you"
+    if st.st_mode & stat.S_IWOTH:
+        return "every user can write to it"
+    if st.st_mode & stat.S_IWGRP and not _is_private_group(st.st_gid):
+        return (
+            f"its group (gid {st.st_gid}) can write to it, and that is not "
+            "your private group"
+        )
+    return ""
 
 
 def _same_directory(path: Any, other: Any) -> bool:
@@ -4049,8 +4108,9 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
     the resolved path recorded or removed. A removal matches an entry by the
     literal absolute path, the resolved path, or (when both exist) the same
     directory, and raises when nothing matches. Refuses a path with control or
-    line-separator characters or surrounding whitespace, and refuses to list
-    ``/``, ``$HOME`` or any directory that contains ``$HOME``.
+    line-separator characters or surrounding whitespace, refuses to list
+    ``/``, ``$HOME`` or any directory that contains ``$HOME``, and refuses a
+    directory another user owns or can write to (:func:`_not_yours_alone`).
     """
     given = os.fspath(path)
     resolved = Path(os.path.realpath(given))
@@ -4068,6 +4128,14 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
             raise ValueError(
                 f"{resolved} is your home directory or contains it; list the "
                 "configuration directory itself"
+            )
+        not_private = _not_yours_alone(os.stat(resolved))
+        if not_private:
+            raise ValueError(
+                f"{resolved} is not listed: {not_private}. Every file in a "
+                "listed directory is trusted as yours, so one that another "
+                "user can put there would be too. Make it yours with no group "
+                "or other write (chmod go-w), then list it."
             )
     # Every entry as written, in either format, so that --remove can take
     # off one that no longer counts; a rewrite keeps only current-format ones.
@@ -4336,11 +4404,12 @@ def _load_default_config() -> None:
             continue
         if not found:
             continue
-        source = classify(path, found=True, search=True).source
         bundle = None
         try:
-            # Read once: the shape test and the load see one parse.
+            # Read once: the shape test and the load see one parse, and the
+            # source is the one the read was judged by.
             settings = read_settings(path, found=True, search=True)
+            source = settings.origin.source
             bundle = _named_profiles(settings)
             if bundle is None:
                 _load_config_locked(settings)

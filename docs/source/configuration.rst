@@ -137,7 +137,13 @@ another is tracked in
    (see :ref:`cli`). The command never writes into the directory it lists,
    and refuses ``/``, ``$HOME`` and any directory containing ``$HOME``, and
    a path with whitespace around it or any part of it or a control or
-   line-separator character. A listed directory counts only while its path
+   line-separator character. It also refuses a directory another user owns,
+   or that everyone, or a group other than your private group (your
+   primary group, named as you are, with no other members), can write to:
+   every file in a listed directory is trusted as yours, so one another
+   user could put there would be too. A listed directory that later
+   becomes writable by others stops counting, and a file is not read
+   through it. A listed directory counts only while its path
    still reaches that same directory, by identity: a directory listed inside
    a repository that a ``git pull`` replaces -- with another directory, a
    symlink, or by turning a parent into one -- stops counting, with a

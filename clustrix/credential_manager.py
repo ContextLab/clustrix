@@ -12,7 +12,6 @@ from typing import Dict, Mapping, Optional, List, Any
 from abc import ABC, abstractmethod
 from .config import (  # noqa: F401
     config_dir_is_default,
-    classify,
     default_config_dir,
     get_config_dir,
     read_settings,
@@ -169,7 +168,9 @@ class DotEnvCredentialSource(CredentialSource):
         if not self.is_available():
             return None
 
-        in_file = parse_env_file(self.env_file_path)
+        # One read: the bytes and the trust come from the same Origin.
+        settings = read_settings(self.env_file_path, found=True, dotenv=True)
+        in_file = settings.document
         credentials = resolve_provider_credentials({**in_file, **os.environ}, provider)
         if credentials is None:
             return None
@@ -194,7 +195,7 @@ class DotEnvCredentialSource(CredentialSource):
         # host it names still *restricts* them (``ONLY_HOST``): dropping it
         # outright let them go to any host chosen in Python, including one
         # the file did not name. It may never vouch, only restrict.
-        if not classify(self.env_file_path, found=True).trusted:
+        if not settings.origin.trusted:
             if not set(credentials) - {"port"}:
                 return None
             if from_file.get("host"):

@@ -954,6 +954,17 @@ The test suite and CI:
   spelling (a nonexistent or differently cased path no longer slips
   through), before and after the judgment; a file trusted elsewhere is
   refused if, once opened, its directory is one of them.
+- **A configuration directory is listed only while it is yours alone.**
+  `clustrix trust-config-dir` listed any directory, so one another user
+  owned or could write to made their files trusted as yours. It now refuses
+  a directory owned by another user, writable by everyone, or writable by a
+  group that is not your private group (the job root's rule), and says why;
+  a listed directory that later becomes writable by others is dropped from
+  the list, and the read checks the directory it opened.
+- **A `.env`'s trust is the trust of the read that returned its secrets.**
+  `DotEnvCredentialSource` classified the file a second time, apart from
+  the read; it now uses that read's `Origin`, and a test checks that
+  nothing outside `read_settings` calls `classify`.
 - **A backup of an old profile store is withheld like the store.** Whether
   a profile store needs records or `clustrix adopt-profiles` was decided by
   the source's label, so naming `profiles.yml.before-store-format-2.bak` to

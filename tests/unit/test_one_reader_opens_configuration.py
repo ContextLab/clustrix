@@ -191,6 +191,10 @@ def test_only_read_settings_reaches_the_configuration_parser_and_fetcher():
     assert set(_functions_calling({"_read_unanchored"})) == {
         ("config.py", "read_settings")
     }
+    # Trust is judged once, by the read: a caller wanting a file's trust
+    # takes Settings.origin. A second classify call could judge the file
+    # differently from the read (a .env's trust was once taken that way).
+    assert set(_functions_calling({"classify"})) == {("config.py", "read_settings")}
     # The anchored reads are read_settings' own: nothing else reaches them.
     assert set(_functions_calling({"_read_anchored"})) == {
         ("config.py", "read_settings")
