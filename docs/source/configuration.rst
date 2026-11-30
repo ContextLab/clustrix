@@ -212,9 +212,11 @@ another is tracked in
    later grant; and a macOS ACL that was returned but cannot be parsed is
    refused in both tiers, since it exists and what it allows is unknown.
    The tier is decided from the directory as opened (its device and inode
-   against ``~/.clustrix``'s), not from how its path is spelled. ACLs on other platforms, and the ACLs
-   of directories *above* the trusted one, are not evaluated; on Windows
-   none of this is checked.
+   against ``~/.clustrix``'s), not from how its path is spelled. ACLs on
+   other platforms, and the ACLs of directories *above* the trusted one,
+   are not evaluated. On Windows nothing is evaluated: ``~/.clustrix`` is
+   trusted, and a directory cannot be listed ("its permissions are not
+   evaluated on Windows; keep this configuration in ~/.clustrix").
 
    The list itself, ``~/.clustrix/trusted_config_dirs.json``, grants only
    while it and ``~/.clustrix`` are yours alone by ``~/.clustrix``'s rule: it is

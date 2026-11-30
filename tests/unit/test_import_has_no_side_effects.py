@@ -264,6 +264,11 @@ def unloaded_config(tmp_path, monkeypatch):
     monkeypatch.setenv(CONFIG_DIR_ENV_VAR, str(config_dir))
     # The test owns this directory, so it lists it as trusted, as
     # `clustrix trust-config-dir` would.
+    if sys.platform == "win32":
+        pytest.skip(
+            "a listed directory is refused on Windows, "
+            "where its permissions are not evaluated"
+        )
     config_module.trust_config_dir(config_dir)
     # cwd is part of the search path, so a stray ./clustrix.yml would make
     # these tests depend on where pytest was started from.

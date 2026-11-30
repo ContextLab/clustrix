@@ -14,6 +14,8 @@ here drives the real handler on a real widget and then asserts on
 ``get_config()``.
 """
 
+import sys
+
 import pytest
 
 pytest.importorskip("ipywidgets")
@@ -57,6 +59,12 @@ def isolated_profile_store(tmp_path, monkeypatch):
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    if sys.platform == "win32":
+        # A listed directory is refused on Windows, where its permissions
+        # are not evaluated; ~/.clustrix is trusted there.
+        monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(home / ".clustrix"))
+        (home / ".clustrix").mkdir()
+        return
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "clustrix-config"))
     # The user's own redirected directory, so listed as theirs: an unlisted
     # one is a repository's until shown otherwise (test_trusted_config_dirs).

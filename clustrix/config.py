@@ -3738,7 +3738,7 @@ def _read_unanchored(path: Path, location: str) -> bytes:
     one above it (``..``), compared with every restricting directory's;
     elsewhere, the restricting checks are run on the path again."""
     # A FIFO named like a configuration file is read as its writer supplies it.
-    descriptor = os.open(path, os.O_RDONLY)
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     try:
         opened = os.fstat(descriptor)
         if _opened_in_a_config_dir(path, opened):
@@ -3823,7 +3823,9 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         directory = directory / anchor.subdirectory
     # The root's identity is the anchor's, checked again after the read.
     home = _is_home_identity(os.stat(anchor.root))
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
     try:
         opened = os.fstat(descriptor)
         _refuse_unless_yours_alone(opened, descriptor, path, shown, home)
@@ -4125,13 +4127,15 @@ def _judge_directory(path: Any) -> Tuple[str, str, Optional[os.stat_result]]:
     descriptor, its tier (:func:`_is_home_identity`) read from the same
     ``fstat``. ``stat`` is ``None`` when it cannot be opened as a
     directory. Where ``os.open`` cannot open a directory (Windows), the
-    ``lstat``, and no permissions are judged."""
+    ``lstat``, judged by :func:`_unowned_platform`."""
     if not hasattr(os, "O_DIRECTORY"):
         try:
             st = os.lstat(path)
         except OSError:
             return "", "", None
-        return "", "", (st if stat.S_ISDIR(st.st_mode) else None)
+        if not stat.S_ISDIR(st.st_mode):
+            return "", "", None
+        return (*_not_yours_alone(st, None, _is_home_identity(st)), st)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
@@ -4217,9 +4221,10 @@ def _not_yours_alone(
     kind clustrix does not read, or a filesystem whose permissions are not
     its mode bits). ``~/.clustrix`` (``home``) is held to the standard
     ``~/.ssh`` is: those are accepted. On a platform without POSIX
-    ownership (Windows) nothing is said."""
+    ownership (Windows) nothing is evaluated: ``~/.clustrix`` is accepted
+    and a listed directory refused (:func:`_unowned_platform`)."""
     if not hasattr(os, "getuid"):
-        return "", ""
+        return _unowned_platform(home)
     if st.st_uid != os.getuid():
         return f"it is owned by another user (uid {st.st_uid}), not by you", _OWNER
     if st.st_mode & stat.S_IWOTH:
@@ -4242,7 +4247,10 @@ def _not_yours_alone(
 def _not_yours_alone_at(path: Any, home: bool) -> Tuple[str, str]:
     """:func:`_not_yours_alone` for ``path``, through a descriptor opened
     for the purpose (non-blocking, so a FIFO does not wait for a writer);
-    one that cannot be opened or inspected is not yours alone either."""
+    one that cannot be opened or inspected is not yours alone either. On
+    Windows, where a directory cannot be opened so, nothing is opened."""
+    if not hasattr(os, "getuid"):
+        return _unowned_platform(home)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError as error:
@@ -4253,6 +4261,15 @@ def _not_yours_alone_at(path: Any, home: bool) -> Tuple[str, str]:
         return f"it cannot be inspected ({error.strerror})", _MODE
     finally:
         os.close(fd)
+
+
+def _unowned_platform(home: bool) -> Tuple[str, str]:
+    """A platform without POSIX ownership (Windows): nothing is evaluated.
+    ``~/.clustrix`` is accepted, as ``~/.ssh`` is there; a listed directory
+    is refused, since nothing says who else can write to it."""
+    if home:
+        return "", ""
+    return "its permissions are not evaluated on Windows", _UNEVALUATED
 
 
 def _is_home_identity(st: os.stat_result) -> bool:

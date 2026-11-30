@@ -112,6 +112,11 @@ def _connect(home, redirected, prelude="", exported=None):
 
 def _trust(home, directory):
     """``clustrix trust-config-dir`` itself, in a process whose $HOME is ``home``."""
+    if sys.platform == "win32":
+        pytest.skip(
+            "a listed directory is refused on Windows, "
+            "where its permissions are not evaluated"
+        )
     env = {k: v for k, v in os.environ.items() if not k.startswith("SSH_")}
     env.update(HOME=str(home), PYTHONPATH=str(REPO_ROOT))
     completed = subprocess.run(

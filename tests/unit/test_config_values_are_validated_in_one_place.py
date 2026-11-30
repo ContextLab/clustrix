@@ -303,6 +303,11 @@ class TestThereIsOnePort:
         store = tmp_path / "profiles"
         store.mkdir()
         # The user's own store, listed as `clustrix trust-config-dir` would.
+        if sys.platform == "win32":
+            pytest.skip(
+                "a listed directory is refused on Windows, "
+                "where its permissions are not evaluated"
+            )
         trust_config_dir(store)
         (store / "profiles.yml").write_text(
             "active_profile: old\nprofiles:\n"

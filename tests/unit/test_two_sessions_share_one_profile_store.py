@@ -32,6 +32,11 @@ def two_sessions(tmp_path):
     The store is the user's own directory, listed as
     ``clustrix trust-config-dir`` would list it.
     """
+    if sys.platform == "win32":
+        pytest.skip(
+            "a listed directory is refused on Windows, "
+            "where its permissions are not evaluated"
+        )
     trust_config_dir(tmp_path)
     return ProfileManager(str(tmp_path)), ProfileManager(str(tmp_path))
 
@@ -141,6 +146,11 @@ def test_a_session_only_password_is_kept_through_a_merge(two_sessions):
 
 def test_one_session_alone_writes_exactly_what_it_holds(tmp_path):
     """No merge, no surprises, when nobody else is writing."""
+    if sys.platform == "win32":
+        pytest.skip(
+            "a listed directory is refused on Windows, "
+            "where its permissions are not evaluated"
+        )
     trust_config_dir(tmp_path)
     manager = ProfileManager(str(tmp_path))
     manager.create_profile("mine", ssh_profile("box.example.edu"))
