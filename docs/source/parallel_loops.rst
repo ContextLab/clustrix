@@ -53,6 +53,7 @@ Saved as a script and run on a 4-CPU machine, this prints:
          private to each iteration: i, seed, total
      code before the loop runs in the caller
      code after the loop runs in the caller
+     its calls: nothing found that keeps the loop in order
    1.0707919409038549
 
 The return value is the same object a plain call returns: here a float, not a
@@ -65,8 +66,12 @@ list of per-worker results.
    :no-index:
 
 ``explain`` takes a function (decorated or not), runs nothing, and returns a
-string. Print it before relying on a loop being divided. For a loop that
-cannot be divided it gives the line and the reason:
+string. Print it before relying on a loop being divided. Its last line says
+whether a call the loop makes keeps it in order (below, "What the loop's
+calls decide"), naming the call or the library class and where the loop
+reached it; read without the values the function has before the loop or the
+items, a call reached through them is decided when the function runs. For a
+loop that cannot be divided it gives the line and the reason:
 
 .. code-block:: python
 

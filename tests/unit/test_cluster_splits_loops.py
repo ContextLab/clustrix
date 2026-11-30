@@ -2876,3 +2876,50 @@ def test_an_operator_of_an_installed_library_reached_through_a_container(tmp_pat
     assert outcome["direct"] == [list(range(8)), 8]
     assert outcome["divided"] == outcome["direct"]
     assert "cxoplib" in run.stderr and "not split" in run.stderr
+
+
+def test_explain_says_which_call_keeps_the_loop_in_order():
+    pytest.importorskip("matplotlib")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot  # noqa: F401  (loaded, as a session that plots has it)
+
+    text = explain(plots_each_value)
+    print(text)
+    assert "its calls: the loop runs in order" in text
+    assert "matplotlib.pyplot.plot() changes state of the process" in text
+
+    text = explain(formats_each_address)
+    print(text)
+    assert "email.utils.formataddr() is not in clustrix's table" in text
+    trusted = explain(cluster(cores=4, trust=["email"])(formats_each_address))
+    print(trusted)
+    assert "its calls: nothing found that keeps the loop in order" in trusted
+
+
+_LIBRARY_VALUES = []
+
+
+def adds_to_what_a_list_holds(values):
+    out = []
+    for value in values:
+        held = _LIBRARY_VALUES[0]
+        out.append(held + value)
+    return out
+
+
+def test_explain_names_the_library_class_found_in_what_the_loop_reaches():
+    """Whether a list holds a library object is a fact of the moment, not of
+    the code: explain says which class, and where the loop reached it."""
+    import email.message
+
+    _LIBRARY_VALUES[:] = [email.message.Message()]
+    try:
+        text = explain(adds_to_what_a_list_holds)
+    finally:
+        _LIBRARY_VALUES.clear()
+    print(text)
+    assert "email.message.Message(): __add__ on what it makes" in text
+    assert "(met at line " in text
+    assert "its calls: nothing found" in explain(adds_to_what_a_list_holds)

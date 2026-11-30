@@ -4365,9 +4365,42 @@ def explain(func: Callable) -> str:
 
     Accepts the function as written or as ``@cluster`` returns it.
     """
+    trust: Tuple[str, ...] = ()
     if hasattr(func, "_cluster_config") and hasattr(func, "__wrapped__"):
+        trust = tuple(func._cluster_config.get("trust") or ())
         func = func.__wrapped__
-    return plan(func).explain()
+    found = plan(func)
+    text = found.explain()
+    if not found.parallelizable:
+        return text
+    # Without the values before the loop, a module the function imports
+    # itself (``import matplotlib.pyplot as plt`` above the loop) is still
+    # known when it is loaded. (A plan that divides read the source.)
+    imports = {
+        **loop_calls.local_imports(_function_source(func).body),
+        **dict(found.loop_imports),
+    }
+    calls = loop_calls.classify_calls(
+        found.call_sites,
+        func,
+        {},
+        set(found.loop_locals),
+        set(found.loop_definitions),
+        imports,
+        trust,
+    )
+    why = calls.why_not_divided()
+    if why is None:
+        verdict = "  its calls: nothing found that keeps the loop in order"
+        if calls.unresolved:
+            # A module the function imports that is not loaded yet, a name
+            # bound before the loop: what it calls is told when it runs.
+            verdict += f"; not told here: {calls.unresolved[0]}"
+    else:
+        verdict = f"  its calls: the loop runs in order -- {why}"
+    # The values before the loop and the items are not known here; a call
+    # reached through them is classified when the function runs.
+    return text + "\n" + verdict
 
 
 # --------------------------------------------------------------------------

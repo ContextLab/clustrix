@@ -741,7 +741,7 @@ def test_an_unlisted_library_function_handed_a_loop_variable_is_unknown():
     assert calls.unknown[0] == "line 3: email.utils.formatdate()"
     assert calls.unknown[1:] and all(
         entry.startswith("line 2: email.utils.formatdate(): ")
-        and entry.endswith(" on what it makes")
+        and entry.endswith(" on what it makes (met at line 3)")
         for entry in calls.unknown[1:]
     )
     assert calls.why_not_witnessed() is not None
@@ -832,7 +832,7 @@ def test_an_operator_on_an_item_of_an_unlisted_library_class_is_unknown():
     # And the operators on what a Message may make: email lists none.
     assert all(
         entry.startswith("line 2: email.message.Message")
-        and entry.endswith(" on what it makes")
+        and " on what it makes (met at " in entry
         for entry in calls.unknown[1:]
     )
     assert calls.why_not_divided() is not None

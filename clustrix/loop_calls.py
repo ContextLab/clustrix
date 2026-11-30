@@ -1149,13 +1149,20 @@ class _Reader:
                 break
         # A value of untold type may be of any class a library the loop
         # reaches makes: each such library must list the operator.
-        for name in sorted(self.sources):
+        for name, met in sorted(self.sources.items()):
             if is_trusted(name, self.trust):
                 continue
             for operator, where in self.untyped.items():
                 if not operator_is_listed(name, operator):
                     shown = operator if operator[0] not in ".=~" else "an attribute"
-                    self.add(None, f"{where}{name}(): {shown} on what it makes")
+                    # Where the library was met: a class found in what the
+                    # loop reaches (sys.modules, a list) depends on what is
+                    # there at the time, so say where it came from.
+                    self.add(
+                        None,
+                        f"{where}{name}(): {shown} on what it makes "
+                        f"(met at {met.rstrip(': ')})",
+                    )
 
     def on_unknown_value(
         self,
