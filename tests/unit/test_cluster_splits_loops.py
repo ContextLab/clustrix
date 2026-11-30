@@ -2535,15 +2535,15 @@ def over_a_bar(xs):
 @pytest.mark.parametrize(
     "which, named",
     [
-        ("columns", "it runs over an Index, which"),
-        ("rows", "it runs over DataFrame.iterrows(), a generator, which"),
         ("files", "it runs over Path.glob(), a generator, which"),
         ("bar", "it runs over a tqdm, which"),
     ],
 )
 def test_what_a_loop_runs_over_is_named_by_its_type(which, named, caplog, tmp_path):
     """Each was reported as "it runs over a generator": the generator is
-    what the object handed out, not what the code wrote."""
+    what the object handed out, not what the code wrote. (An Index and
+    DataFrame.iterrows() were cases here too, until they were listed as
+    listable in library_calls.json; the test below has them now.)"""
     for i in range(3):
         (tmp_path / f"f{i}.txt").write_text("x")
     func, args = {
@@ -2561,6 +2561,21 @@ def test_what_a_loop_runs_over_is_named_by_its_type(which, named, caplog, tmp_pa
     assert result == expected
     assert named in caplog.text
     assert "a generator, which" not in caplog.text.replace(named, "")
+
+
+@needs_two_cpus
+@pytest.mark.parametrize("func", [over_columns, over_rows])
+def test_a_loop_over_an_index_or_iterrows_is_divided(func, caplog):
+    """``listable`` in library_calls.json: iterating an Index or
+    ``df.iterrows()`` reads only the frame, so the items are listed first."""
+    expected = func(_frame())
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(func)(_frame())
+
+    print(caplog.text)
+    assert result == expected
+    assert "runs over" not in caplog.text and "not split" not in caplog.text
 
 
 def assigns_to_parts(dfs):

@@ -843,22 +843,24 @@ def test_an_operator_on_an_item_of_an_unlisted_library_class_is_unknown():
 
 def test_an_operator_on_a_library_object_made_in_the_loop_needs_an_entry():
     """``g`` is made in the loop, so its class is not known before it runs;
-    networkx says nothing about the operators on what it makes."""
+    networkx lists no in_place operator on what it makes (``nx.config``'s
+    ``__setitem__`` changes what later calls read). This used ``x in g``
+    until networkx's reading operators were listed."""
     import networkx
 
     calls = report_over(
-        "g = networkx.Graph()\ny = x in g\n", [1, 2], {"networkx": networkx}
+        "g = networkx.Graph()\ng |= x\n", [1, 2], {"networkx": networkx}
     )
     assert calls.unknown and all(
         entry.startswith("line 3: networkx.Graph(): ")
         or entry.startswith("line 3: builtins.")
         for entry in calls.unknown
     ), calls.unknown
-    assert any("__contains__ on what it makes" in e for e in calls.unknown)
+    assert any("__ior__ on what it makes" in e for e in calls.unknown)
     assert calls.why_not_divided() is not None
 
     trusted = loop_calls.classify_calls(
-        *_loop_arguments("g = networkx.Graph()\ny = x in g\n", {"networkx": networkx}),
+        *_loop_arguments("g = networkx.Graph()\ng |= x\n", {"networkx": networkx}),
         trust=("networkx",),
         items=[1, 2],
     )
@@ -902,3 +904,42 @@ def test_reading_a_namedtuple_field_is_reading_a_tuple_item():
     calls = body_report("y = str(x)\n", {"NamedPair": NamedPair})
 
     assert calls == loop_calls.Calls()
+
+
+# -- operators of sympy, networkx and Pillow ----------------------------------
+#
+# Each is listed with the groups its source was read for, and a reason
+# (library_calls.json "operators"). The corpus's four sympy loops ran in
+# order because "__str__ on what it makes" was not listed.
+
+
+@pytest.mark.parametrize(
+    "library, operator, listed",
+    [
+        ("sympy.core.symbol.Symbol", "__add__", True),
+        ("sympy.simplify", "__hash__", True),
+        ("sympy.matrices.dense.MutableDenseMatrix", "__getitem__", True),
+        # Matrix.__setitem__ changes the matrix: in_place is not listed.
+        ("sympy.matrices.dense.MutableDenseMatrix", "__setitem__", False),
+        ("networkx.classes.graph.Graph", "__getitem__", True),
+        ("networkx.clustering", "__round__", True),
+        # nx.config["..."] = ... changes what every later call reads.
+        ("networkx.utils.configs.Config", "__setitem__", False),
+        ("PIL.Image.Image", "__eq__", True),
+        # ImageSequence.Iterator.__getitem__ seeks the image to a frame.
+        ("PIL.ImageSequence.Iterator", "__getitem__", False),
+        ("PIL.Image.Image", "__exit__", False),
+    ],
+)
+def test_the_operators_listed_for_sympy_networkx_and_pillow(library, operator, listed):
+    assert loop_calls.operator_is_listed(library, operator) is listed
+
+
+def test_every_library_listed_by_groups_gives_its_reason():
+    table = json.loads(
+        (Path(loop_calls.__file__).parent / "library_calls.json").read_text()
+    )
+    for library in ("sympy", "networkx", "PIL"):
+        entry = table["operators"][library]
+        print(library, entry)
+        assert entry["reason"] and entry["groups"]

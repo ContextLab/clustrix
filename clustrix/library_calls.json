@@ -1575,7 +1575,7 @@
   ]
  },
  "operators": {
-  "_about": "By the longest listed prefix of a library name (a function, a class, a method's class): which operator groups are safe on what it makes or returns. '*' is every operator. An operator on a value whose type cannot be told before the loop runs is unknown when a library its value may come from is not listed here or does not list it. The standard library's classes compute in their operators. in_place operators change their operand: on a value the loop made that is the iteration's own; on a value the loop was handed or reaches, or a view of one (numpy's v = OUTER[:]; v += 1), the state digest of that value sees the change after the pieces ran.",
+  "_about": "By the longest listed prefix of a library name (a function, a class, a method's class): which operator groups are safe on what it makes or returns. '*' is every operator. An operator on a value whose type cannot be told before the loop runs is unknown when a library its value may come from is not listed here or does not list it. The standard library's classes compute in their operators. in_place operators change their operand: on a value the loop made that is the iteration's own; on a value the loop was handed or reaches, or a view of one (numpy's v = OUTER[:]; v += 1), the state digest of that value sees the change after the pieces ran. An entry may be {\"groups\": [...], \"reason\": \"...\"}: the reason is what was read in that library's source (sympy 1.14, networkx, Pillow 13) to list those groups and leave the others out.",
   "builtins": "*",
   "abc": "*",
   "array": "*",
@@ -1708,6 +1708,85 @@
    "conversion",
    "in_place"
   ],
-  "clustrix": "*"
+  "clustrix": "*",
+  "sympy": {
+   "groups": [
+    "arithmetic",
+    "comparison",
+    "reading",
+    "conversion"
+   ],
+   "reason": "expressions (Basic) are immutable: no operator changes one, each returns a new object; reading is __getitem__/__iter__ over Tuple, Dict, matrices and traversals, and the with-block of sympy.evaluate, which restores the global flag on exit. in_place is left out: MutableDenseMatrix.__setitem__ and CNF.__iand__ change their operand"
+  },
+  "networkx": {
+   "groups": [
+    "arithmetic",
+    "comparison",
+    "reading",
+    "conversion"
+   ],
+   "reason": "the operators networkx defines: __contains__/__len__/__getitem__/__iter__/__str__ of Graph and its views read the graph's dicts; nothing in networkx defines arithmetic, so an arithmetic operator on what it returns runs on the numbers it computed (int, float, NumPy scalars), which compute. in_place is left out: networkx.utils.configs.Config.__setitem__/__setattr__ change nx.config, which every later call reads"
+  },
+  "PIL": {
+   "groups": [
+    "arithmetic",
+    "comparison",
+    "conversion"
+   ],
+   "reason": "the operators Pillow defines: ImageMath._Operand, IFDRational and ImagePointTransform arithmetic returns a new object; Image.__eq__ compares mode, size, info and pixels; __repr__/__str__/__bytes__ format. reading is left out: ImageSequence.Iterator.__getitem__ seeks the image to that frame and Image.__exit__ closes its file; in_place: Exif and ImageFileDirectory __setitem__ change their operand"
+  }
+ },
+ "listable": {
+  "_about": "Library iterables whose items a divided loop may list before its first iteration, though they are produced as the loop goes: iterating them reads only the object they were made from and changes nothing outside it, so producing every item first gives the items a sequential run would get. Keyed by the class that defines __iter__ (an object of it, or of a subclass from the same package, whose attributes are all of that package, numpy or builtins) or by the generator function (module.qualname; its self, if any, of that package). 'seeded': the producer draws from self.random_state when self.shuffle is true or absent, so it is listed only when random_state is an int. 'immutable': a class whose instances (subclasses included) cannot change, so the body may reach one; it names no __iter__ of its own. 'reads_at_start': the producer reads everything it is given when the first item is asked for (the number of samples, the folds), which is when listing reads it too, so the body may reach what it was given. Each entry's reason is the source read; the body must not reach the object or what it holds (checked when the loop runs), or the loop runs in order.",
+  "pandas.core.groupby.groupby.BaseGroupBy": {
+   "reason": "__iter__ is self._grouper.get_iterator(self._selected_obj): yields (key, the rows of that group) taken from the frame; the grouping is computed once, at the first item either way"
+  },
+  "pandas.core.base.IndexOpsMixin": {
+   "reason": "Index and Series __iter__: map(self._values.item, range(size)) over a NumPy array, or iter(self._values) over a pandas extension array (an array of another package is refused by the attribute rule)"
+  },
+  "pandas.RangeIndex": {
+   "reason": "__iter__ yields from the range it holds"
+  },
+  "pandas.core.generic.NDFrame": {
+   "reason": "DataFrame __iter__ is iter(self._info_axis): its column labels"
+  },
+  "pandas.core.frame.DataFrame.iterrows": {
+   "reason": "yields (label, a Series made from each row's values); the copy-on-write reference it adds to the frame's manager changes no value"
+  },
+  "pandas.core.frame.DataFrame.items": {
+   "reason": "yields (label, self._ixs(i, axis=1)) for each column"
+  },
+  "numpy.flatiter": {
+   "reason": "C iterator over the array's elements"
+  },
+  "sklearn.model_selection._split._BaseKFold.split": {
+   "reason": "checks n_splits against the samples, then yields from BaseCrossValidator.split; its subclasses' _iter_test_indices draw from random_state only when shuffling It reads its inputs when the first item is asked for: n_samples = _num_samples(X), and the folds (_iter_test_indices / _make_test_folds / _iter_indices compute them, or the sizes they slice by, before the first yield), so a change the body makes to X, y or groups reaches no later item.",
+   "seeded": true,
+   "reads_at_start": true
+  },
+  "sklearn.model_selection._split.BaseCrossValidator.split": {
+   "reason": "indexable(X, y, groups), then for each test mask from _iter_test_masks yields (train, test) index arrays It reads its inputs when the first item is asked for: n_samples = _num_samples(X), and the folds (_iter_test_indices / _make_test_folds / _iter_indices compute them, or the sizes they slice by, before the first yield), so a change the body makes to X, y or groups reaches no later item.",
+   "seeded": true,
+   "reads_at_start": true
+  },
+  "sklearn.model_selection._split.BaseShuffleSplit.split": {
+   "reason": "yields from _iter_indices, which draws every split from check_random_state(self.random_state) It reads its inputs when the first item is asked for: n_samples = _num_samples(X), and the folds (_iter_test_indices / _make_test_folds / _iter_indices compute them, or the sizes they slice by, before the first yield), so a change the body makes to X, y or groups reaches no later item.",
+   "seeded": true,
+   "reads_at_start": true
+  },
+  "sklearn.model_selection._split.TimeSeriesSplit._split": {
+   "reason": "yields consecutive index ranges; draws nothing It reads its inputs when the first item is asked for: n_samples = _num_samples(X), and the folds (_iter_test_indices / _make_test_folds / _iter_indices compute them, or the sizes they slice by, before the first yield), so a change the body makes to X, y or groups reaches no later item.",
+   "reads_at_start": true
+  },
+  "pandas.Index": {
+   "reason": "an Index cannot be changed in place (no public setter changes its values; assigning df.columns or a new column replaces the Index object), so a body that reaches it cannot change the items it is producing",
+   "immutable": true
+  },
+  "pandas.core.indexes.range.RangeIndex.__iter__": {
+   "reason": "yields from self._range (iter(df.index) in Series.items, itertuples)"
+  },
+  "pandas.core.arrays.base.ExtensionArray.__iter__": {
+   "reason": "for i in range(len(self)): yield self[i] -- reads the array; an array of a class from another package (a user's ExtensionArray, whose __getitem__ is its own) is refused by the self rule"
+  }
  }
 }

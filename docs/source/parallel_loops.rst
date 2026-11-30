@@ -483,10 +483,24 @@ Items produced as the loop goes
    move all of that to before the first iteration. Such a loop runs in order
    and the message says ``it runs over a generator, which produces its items
    as the loop goes; wrap it in list(...) if they can all be produced before
-   the first iteration``. So ``for row in df.iterrows()`` and ``for p in
-   Path(d).glob("*.csv")`` are divided only as ``list(df.iterrows())`` and
-   ``sorted(Path(d).glob("*.csv"))``. The same happens when the body can
-   reach the iterator it runs over (``next(it)`` inside ``for x in it``).
+   the first iteration``. So ``for p in Path(d).glob("*.csv")`` is divided
+   only as ``sorted(Path(d).glob("*.csv"))``. The same happens when the body
+   can reach the iterator it runs over (``next(it)`` inside ``for x in it``).
+
+   A few library producers whose source was read and found to only read
+   what they were made from are listed early too (``listable`` in
+   ``clustrix/library_calls.json``, each entry with its reason): a pandas
+   ``groupby``, an ``Index``, a ``Series``, ``df.iterrows()``,
+   ``df.items()``, ``df.itertuples()``, a NumPy ``flat`` iterator, and
+   scikit-learn's ``KFold``-family, ``ShuffleSplit``-family and
+   ``TimeSeriesSplit`` ``.split()``. Not when the object is a subclass from
+   another package or holds an object of one; not a splitter that shuffles
+   with a ``random_state`` other than an int (it would draw from a generator
+   the body may share); and not when the body can reach the frame or Series
+   the items are taken from (``scale(df)`` inside ``for k, g in
+   df.groupby(...)``), since a change it made would reach a later item. An
+   ``Index`` cannot be changed in place, and a splitter reads ``X`` when the
+   first fold is asked for, so for those the body may reach them.
 
 Mutation
    Each piece fingerprints, before and after it runs, the values it reads,

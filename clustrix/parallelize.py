@@ -2110,6 +2110,11 @@ def _bind_from_env(names: Sequence[str]) -> List[ast.stmt]:
     return statements
 
 
+#: The library iterables a loop may list first (``library_calls.json``
+#: ``listable``), written into the generated code as a literal: it runs
+#: where the code before the loop runs, which may not have clustrix.
+_LISTABLE = loop_calls.listable_iterables()
+
 #: Functions the generated code calls. They are compiled into the same
 #: module as ``pre``/``body``/``post`` rather than imported, so a worker
 #: without clustrix can still run them.
@@ -2618,6 +2623,107 @@ def {_P}outside({_P}names, {_P}env):
     }}
 
 
+def {_P}listed({_P}items, {_P}source):
+    # (None, ()) when neither what the loop runs over nor the iterator it
+    # got is in the table of listable library iterables (``listable`` in
+    # library_calls.json); ("", held) when it is and may be listed, held
+    # being what the producer reads from; (reason, ()) when it is but may
+    # not be: a subclass or attribute from elsewhere, or a shared generator.
+    import types
+    table = {_LISTABLE!r}
+
+    def name_of(kind):
+        return kind.__module__ + "." + kind.__qualname__
+
+    def top(kind):
+        return kind.__module__.split(".")[0]
+
+    for obj in ({_P}source, {_P}items):
+        if obj is None:
+            continue
+        if isinstance(obj, types.GeneratorType):
+            frame = obj.gi_frame
+            if frame is None:
+                continue
+            key = frame.f_globals.get("__name__", "") + "." + obj.__qualname__
+            if key not in table:
+                continue
+            held = [v for v in frame.f_locals.values()]
+            owner = frame.f_locals.get("self")
+            package = key.split(".")[0]
+            if owner is not None and top(type(owner)) != package:
+                return "%s is a %s" % (key, name_of(type(owner))), ()
+        else:
+            definer = next(
+                (c for c in type(obj).__mro__ if "__iter__" in c.__dict__), None
+            )
+            if (
+                definer is None
+                or name_of(definer) not in table
+                or table[name_of(definer)]["immutable"]
+            ):
+                continue
+            key = name_of(definer)
+            package = key.split(".")[0]
+            owner = obj
+            held = [obj]
+            if top(type(obj)) != package:
+                return "it is a %s" % name_of(type(obj)), ()
+            for value in getattr(obj, "__dict__", {{}}).values():
+                if top(type(value)) not in (package, "numpy", "builtins"):
+                    return (
+                        "%s holds a %s" % (name_of(type(obj)), name_of(type(value))),
+                        (),
+                    )
+        if owner is not None:
+            held.extend(getattr(owner, "__dict__", {{}}).values())
+        if table[key]["reads_at_start"] or any(
+            table.get(name_of(c), {{}}).get("immutable") for c in type(obj).__mro__
+        ):
+            # It cannot change, or what it reads is read as the first item
+            # is produced, as listing produces it: the body may reach it.
+            held = []
+        if table[key]["seeded"] and owner is not None:
+            seed = getattr(owner, "random_state", 0)
+            if getattr(owner, "shuffle", True) and type(seed) is not int:
+                return (
+                    "%s draws from random_state=%r, which is not an int, as it "
+                    "produces its items" % (key, seed),
+                    (),
+                )
+        return "", tuple(held)
+    return None, ()
+
+
+def {_P}pure_map({_P}mapped):
+    # Whether a map's function only reads its arguments: a NumPy array's
+    # ``item`` (bound to that array), or a namedtuple class's ``_make``.
+    import gc
+    import sys
+    import types
+    numpy = sys.modules.get("numpy")
+    for function in gc.get_referents({_P}mapped):
+        if type(function) is tuple:
+            continue
+        if (
+            numpy is not None
+            and isinstance(function, types.BuiltinMethodType)
+            and type(getattr(function, "__self__", None)) is numpy.ndarray
+            and function.__name__ == "item"
+        ):
+            return True
+        owner = getattr(function, "__self__", None)
+        return (
+            isinstance(function, types.MethodType)
+            and isinstance(owner, type)
+            and issubclass(owner, tuple)
+            and hasattr(owner, "_fields")
+            and function.__func__.__module__ == "collections"
+            and function.__func__.__name__ == "_make"
+        )
+    return False
+
+
 def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
     # Why the items cannot be listed before the loop starts, or None.
     # A list, a dict, an array can be: looping over one twice gives the same
@@ -2677,7 +2783,11 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
         type(iter("")), type(iter(b"")), type(iter({{}}.values())),
         type(iter({{}}.items())), type(reversed([])), type(reversed(())),
     }}
-    pending = [({_P}items, False)]
+    refused, found = {_P}listed({_P}items, {_P}source)
+    if refused:
+        return (reason % named({_P}items)) + " (%s)" % refused
+    held = list(found)
+    pending = [] if refused == "" else [({_P}items, False)]
     seen = set()
     while pending:
         obj, elements_are_sources = pending.pop()
@@ -2725,15 +2835,44 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
                     )
                 else:
                     pending.append((r, sources))
+        elif kind is map and {_P}pure_map(obj):
+            # ``map(array.item, range(n))`` (iterating a Series or an Index)
+            # and ``map(Row._make, zip(...))`` (``df.itertuples()``): the
+            # function only reads; what it maps over must pass too.
+            for r in gc.get_referents(obj):
+                if type(r) is tuple:
+                    pending.extend((e, False) for e in r)
         else:
+            # A library producer the table lists (``enumerate(df.iterrows())``).
+            refused, found = {_P}listed(obj, None)
+            if refused == "":
+                held.extend(found)
+                continue
+            if refused:
+                return (reason % named(obj)) + " (%s)" % refused
             return reason % named(obj)
-    # Listable -- unless the body can reach the iterator and advance it.
+    # Listable -- unless the body can reach the iterator and advance it, or
+    # reach what a listed library producer reads its items from and change
+    # it before a later item is produced.
+    stop = {{id({_P}items): None}}
+    stop.update(
+        (id(obj), None)
+        for obj in held
+        if type(obj) not in (int, float, complex, bool, str, bytes, type(None))
+    )
     for name in {_P}read:
         if name in {_P}env:
-            if {_P}walk([{_P}env[name]], True, {{}}, {{id({_P}items): None}}) is not None:
+            found = {_P}walk([{_P}env[name]], True, {{}}, stop)
+            if found == id({_P}items):
                 return (
                     "the loop body can reach the iterator it runs over (%s), "
                     "so it could take items out of turn" % name
+                )
+            if found is not None:
+                return (
+                    "the loop body can reach what %s produces its items from "
+                    "(%s), so a change it made could reach a later item"
+                    % (named({_P}items), name)
                 )
     return None
 

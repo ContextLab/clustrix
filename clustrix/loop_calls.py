@@ -122,6 +122,9 @@ class _Table(NamedTuple):
     calls_nothing_it_is_handed: FrozenSet[str]
     #: By prefix: the operator methods safe on what it makes; None is all.
     operators: Dict[str, Optional[FrozenSet[str]]]
+    #: Iterables a loop may list first: name -> {"seeded", "immutable",
+    #: "reads_at_start"}.
+    listable: Dict[str, Dict[str, bool]]
 
 
 @functools.lru_cache(maxsize=1)
@@ -152,6 +155,15 @@ def _table() -> _Table:
         tuple(data["callable_keywords"]),
         frozenset(data["calls_nothing_it_is_handed"]),
         _operator_entries(data),
+        {
+            name: {
+                "seeded": bool(entry.get("seeded")),
+                "immutable": bool(entry.get("immutable")),
+                "reads_at_start": bool(entry.get("reads_at_start")),
+            }
+            for name, entry in data["listable"].items()
+            if name != "_about"
+        },
     )
 
 
@@ -164,6 +176,8 @@ def _operator_entries(data: Dict[str, Any]) -> Dict[str, Optional[FrozenSet[str]
         if listed == "*":
             entries[prefix] = None
             continue
+        if isinstance(listed, dict):
+            listed = listed["groups"]
         unknown = [group for group in listed if group not in groups]
         if unknown:
             raise ValueError(f"library_calls.json: {prefix} names {unknown}")
@@ -171,6 +185,15 @@ def _operator_entries(data: Dict[str, Any]) -> Dict[str, Optional[FrozenSet[str]
             operator for group in listed for operator in groups[group]
         )
     return entries
+
+
+def listable_iterables() -> Dict[str, Dict[str, bool]]:
+    """The library iterables a loop may list before its first iteration
+    (``library_calls.json`` ``listable``), each with whether it draws from
+    ``self.random_state`` ("seeded"), whether it is a class whose
+    instances cannot change ("immutable") and whether it reads what it is
+    given when the first item is asked for ("reads_at_start")."""
+    return {name: dict(entry) for name, entry in _table().listable.items()}
 
 
 def operator_is_listed(library: str, operator: str) -> bool:

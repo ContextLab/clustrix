@@ -3423,3 +3423,156 @@ def test_a_method_of_a_collectors_item_handed_a_list_read_again_runs_in_order():
     print(how, result)
 
     assert (how, result) == ("fallback", expected)
+
+
+# -- library iterables listed before dividing ---------------------------------
+#
+# ``listable`` in library_calls.json: a pandas groupby, Index or Series, a
+# DataFrame's iterrows()/items(), scikit-learn's splitters. Found by the
+# corpus: 22 loops over them ran in order as "produces its items as the
+# loop goes".
+
+
+def sums_each_group(n):
+    import pandas as pd
+
+    df = pd.DataFrame(
+        {"k": [i % 4 for i in range(n)], "v": [i * 1.0 for i in range(n)]}
+    )
+    sums = []
+    for key, group in df.groupby("k"):
+        sums.append((key, float(group["v"].sum())))
+    return sums
+
+
+def sums_each_group_reading_the_frame(n):
+    import pandas as pd
+
+    df = pd.DataFrame(
+        {"k": [i % 4 for i in range(n)], "v": [i * 1.0 for i in range(n)]}
+    )
+    sums = []
+    for key, group in df.groupby("k"):
+        sums.append((key, float(group["v"].sum()), len(df)))
+    return sums
+
+
+def scores_each_fold(X, splitter):
+    out = []
+    for train, test in splitter.split(X):
+        out.append((test.tolist(), float(X[train].sum())))
+    return out
+
+
+def test_a_groupby_is_listed_and_the_loop_split():
+    pytest.importorskip("pandas")
+    expected = sums_each_group(16)
+
+    how, result = outcome_of(sums_each_group, 16)
+
+    assert (how, result) == ("split", expected)
+
+
+def test_a_groupby_whose_frame_the_body_reaches_runs_in_order():
+    pytest.importorskip("pandas")
+    expected = sums_each_group_reading_the_frame(16)
+    reasons = []
+    plan = parallelize.plan(sums_each_group_reading_the_frame)
+    result = parallelize.run(
+        plan,
+        sums_each_group_reading_the_frame,
+        (16,),
+        {},
+        in_process,
+        3,
+        on_fallback=reasons.append,
+    )
+    print(reasons)
+
+    assert result == expected
+    assert len(reasons) == 1 and "the loop body can reach what" in reasons[0]
+
+
+@pytest.mark.parametrize(
+    "make, listed",
+    [
+        (lambda m: m.KFold(4), True),
+        (lambda m: m.KFold(4, shuffle=True, random_state=2), True),
+        (lambda m: m.KFold(4, shuffle=True), False),
+        (
+            lambda m: m.ShuffleSplit(
+                4, random_state=__import__("numpy").random.RandomState(0)
+            ),
+            False,
+        ),
+        (lambda m: m.TimeSeriesSplit(3), True),
+    ],
+)
+def test_a_splitter_is_listed_only_when_it_draws_from_a_fixed_seed(make, listed):
+    np = pytest.importorskip("numpy")
+    selection = pytest.importorskip("sklearn.model_selection")
+    X = np.arange(32.0).reshape(16, 2)
+    expected = scores_each_fold(X, make(selection))
+    reasons = []
+    plan = parallelize.plan(scores_each_fold)
+    result = parallelize.run(
+        plan,
+        scores_each_fold,
+        (X, make(selection)),
+        {},
+        in_process,
+        3,
+        on_fallback=reasons.append,
+    )
+    print(reasons)
+
+    if listed:
+        assert (result, reasons) == (expected, [])
+    else:
+        assert len(reasons) == 1 and "which is not an int" in reasons[0]
+
+
+def test_a_splitter_subclass_from_elsewhere_is_not_listed():
+    np = pytest.importorskip("numpy")
+    selection = pytest.importorskip("sklearn.model_selection")
+
+    class Folds(selection.KFold):
+        def _iter_test_indices(self, X, y=None, groups=None):
+            yield from super()._iter_test_indices(X, y, groups)
+
+    X = np.arange(32.0).reshape(16, 2)
+    reasons = []
+    plan = parallelize.plan(scores_each_fold)
+    parallelize.run(
+        plan,
+        scores_each_fold,
+        (X, Folds(4)),
+        {},
+        in_process,
+        3,
+        on_fallback=reasons.append,
+    )
+    print(reasons)
+
+    assert len(reasons) == 1 and "produces its items as the loop goes" in reasons[0]
+    assert "is a test_parallelize" in reasons[0]
+
+
+def derivative_of_each(n):
+    import sympy
+
+    x = sympy.Symbol("x")
+    out = []
+    for k in range(n):
+        expression = x**k + k * x
+        out.append(str(sympy.diff(expression, x)))
+    return out
+
+
+def test_a_loop_over_sympy_expressions_is_split():
+    pytest.importorskip("sympy")
+    expected = derivative_of_each(8)
+
+    how, result = outcome_of(derivative_of_each, 8)
+
+    assert (how, result) == ("split", expected)
