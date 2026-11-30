@@ -63,6 +63,9 @@ INVENTORY = {
     # read_settings' bytes for an origin trusted without an anchor, refused
     # if, once opened, the file is in a configuration directory after all.
     ("config.py", "_read_unanchored"): CONFIGURATION,
+    ("config.py", "_not_yours_alone_at"): (
+        "opens a directory or file only to fstat it and read its ACL; no bytes"
+    ),
     ("config.py", "_opened_in_a_config_dir"): (
         "opens directories only (O_DIRECTORY), to compare their identities"
     ),

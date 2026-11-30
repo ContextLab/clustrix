@@ -1,4 +1,5 @@
 import collections.abc as collections_abc
+import errno
 import hashlib
 import hmac
 import http.client
@@ -9,6 +10,8 @@ import secrets as _secrets
 import socket
 import stat
 import ssl
+import struct
+import sys
 import threading
 import time
 import unicodedata
@@ -3639,15 +3642,26 @@ def _changed_while_read(location: str) -> ValueError:
     )
 
 
-def _refuse_unless_yours_alone(st: os.stat_result, location: str) -> None:
-    """Raise when the trusted directory a file is read from (``st``, as
-    opened) is one other users can now put files in."""
-    not_private = _not_yours_alone(st)
-    if not_private:
+def _refuse_unless_yours_alone(
+    st: os.stat_result, fd: Optional[int], what: Any, location: str
+) -> None:
+    """Raise when ``what`` -- the trusted directory a file is read from, or
+    the file -- (``st`` and ``fd``, as opened) lets other users put or change
+    files: ``~/.clustrix`` as much as a listed one."""
+    reason, kind = _not_yours_alone(st, fd)
+    if reason:
         raise ValueError(
-            f"{location} was not read: the directory it is trusted for is no "
-            f"longer yours alone ({not_private}). Nothing from it was used. "
-            "Make it yours with no group or other write (chmod go-w)."
+            f"{location} was not read: {what} is not yours alone ({reason}). "
+            f"Nothing from it was used. To fix it, {_remedy(kind, what)}"
+        )
+
+
+def _refuse_unless_yours_alone_at(what: Any, location: str) -> None:
+    reason, kind = _not_yours_alone_at(what)
+    if reason:
+        raise ValueError(
+            f"{location} was not read: {what} is not yours alone ({reason}). "
+            f"Nothing from it was used. To fix it, {_remedy(kind, what)}"
         )
 
 
@@ -3673,7 +3687,7 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
         held = os.fstat(directory)
         if not _same_identity(held, anchor.dev, anchor.ino):
             raise _changed_while_read(location)
-        _refuse_unless_yours_alone(held, location)
+        _refuse_unless_yours_alone(held, directory, anchor.root, location)
         if anchor.subdirectory is not None:
             inner = os.open(
                 anchor.subdirectory,
@@ -3682,12 +3696,23 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
             )
             os.close(directory)
             directory = inner
-            _refuse_unless_yours_alone(os.fstat(directory), location)
+            _refuse_unless_yours_alone(
+                os.fstat(directory),
+                directory,
+                Path(anchor.root) / anchor.subdirectory,
+                location,
+            )
         # A FIFO named like a configuration file is read as its writer
         # supplies it.
         descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
     finally:
         os.close(directory)
+    try:
+        # The file as well: one another user can write is theirs to change.
+        _refuse_unless_yours_alone(os.fstat(descriptor), descriptor, path, location)
+    except BaseException:
+        os.close(descriptor)
+        raise
     return _read_descriptor(descriptor)
 
 
@@ -3793,7 +3818,8 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         opened = os.fstat(descriptor)
-    except OSError:
+        _refuse_unless_yours_alone(opened, descriptor, path, shown)
+    except BaseException:
         os.close(descriptor)
         raise
     body = _read_descriptor(descriptor)
@@ -3811,8 +3837,8 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         and stat.S_ISDIR(here.st_mode)
     ):
         raise _changed_while_read(shown)
-    _refuse_unless_yours_alone(root, shown)
-    _refuse_unless_yours_alone(here, shown)
+    _refuse_unless_yours_alone_at(anchor.root, shown)
+    _refuse_unless_yours_alone_at(directory, shown)
     return body
 
 
@@ -3971,9 +3997,13 @@ def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
                 "replaced, removed, or a part of it is now a symlink)",
             )
             continue
-        not_private = _not_yours_alone(st)
-        if not_private:
-            _ignore_listed_entry(path, f"{not_private}, which it was not when listed")
+        reason, kind = _not_yours_alone_at(path)
+        if reason:
+            _ignore_listed_entry(
+                path,
+                f"{reason}, which it was not when listed (to fix it, "
+                f"{_remedy(kind, path)})",
+            )
             continue
         valid.append((path, dev, ino))
     return valid
@@ -3981,40 +4011,256 @@ def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
 
 def _is_private_group(gid: int) -> bool:
     """Whether ``gid`` is this account's private group: its primary group,
-    named as the account is, with no other member listed -- the rule the job
-    root uses (``work_root._own_group``). Where it cannot be told, no."""
+    named as the account is, with no member listed in the group entry and
+    no other account (as ``pwd.getpwall`` enumerates them) having it as its
+    primary group -- the rule the job root uses (``work_root._own_group``),
+    hardened. Accounts a directory service (LDAP, AD) does not enumerate are
+    not seen. Where it cannot be told, no."""
     try:
         import grp
         import pwd
     except ImportError:
         return False
+    uid = os.getuid()
     if gid != os.getgid():
         return False
     try:
-        name = pwd.getpwuid(os.getuid()).pw_name
+        name = pwd.getpwuid(uid).pw_name
         group = grp.getgrgid(gid)
-    except KeyError:
+        sharing = [e for e in pwd.getpwall() if e.pw_gid == gid and e.pw_uid != uid]
+    except (KeyError, OSError):
         return False
-    return group.gr_name == name and all(member == name for member in group.gr_mem)
+    return group.gr_name == name and not group.gr_mem and not sharing
 
 
-def _not_yours_alone(st: os.stat_result) -> str:
-    """What makes the directory ``st`` (its ``stat``) one other users can put
-    files in, or ``""``: owned by another user, writable by everyone, or
-    writable by a group that is not this account's private group. On a
-    platform without POSIX ownership (Windows) nothing is said."""
+#: The kinds of exposure :func:`_not_yours_alone` names, each with its fix.
+_OWNER, _MODE, _ACL = "owner", "mode", "acl"
+
+#: macOS ACL permissions that let a principal put, change or replace files,
+#: or change who may (``acl_to_text`` spells ``add_file`` as ``write`` and
+#: ``add_subdirectory`` as ``append``).
+_DARWIN_ACL_WRITE = frozenset(
+    {
+        "write",
+        "add_file",
+        "append",
+        "add_subdirectory",
+        "delete_child",
+        "writesecurity",
+        "chown",
+    }
+)
+_DARWIN_ACL_TYPE_EXTENDED = 0x00000100
+
+#: NFSv4 access-mask bits with the same effect: WRITE_DATA/ADD_FILE,
+#: APPEND_DATA/ADD_SUBDIRECTORY, DELETE_CHILD, WRITE_ACL, WRITE_OWNER.
+_NFS4_WRITE_MASK = 0x2 | 0x4 | 0x40 | 0x40000 | 0x80000
+
+_ACL_UNREADABLE = "its access control list cannot be read"
+
+
+def _not_yours_alone(st: os.stat_result, fd: Optional[int] = None) -> Tuple[str, str]:
+    """What lets other users put or change files through ``st`` (a
+    directory's or file's ``stat``), as ``(reason, kind)``, or ``("", "")``:
+    owned by another user; writable by everyone; writable by a group that is
+    not this account's private group; or, given its open descriptor ``fd``,
+    an access control list entry that lets anyone else write
+    (:func:`_acl_problem`). On a platform without POSIX ownership (Windows)
+    nothing is said."""
     if not hasattr(os, "getuid"):
-        return ""
+        return "", ""
     if st.st_uid != os.getuid():
-        return f"it is owned by another user (uid {st.st_uid}), not by you"
+        return f"it is owned by another user (uid {st.st_uid}), not by you", _OWNER
     if st.st_mode & stat.S_IWOTH:
-        return "every user can write to it"
+        return "every user can write to it", _MODE
     if st.st_mode & stat.S_IWGRP and not _is_private_group(st.st_gid):
         return (
             f"its group (gid {st.st_gid}) can write to it, and that is not "
-            "your private group"
+            "your private group",
+            _MODE,
+        )
+    if fd is not None:
+        problem = _acl_problem(fd)
+        if problem:
+            return problem, _ACL
+    return "", ""
+
+
+def _not_yours_alone_at(path: Any) -> Tuple[str, str]:
+    """:func:`_not_yours_alone` for ``path``, through a descriptor opened
+    for the purpose (non-blocking, so a FIFO does not wait for a writer);
+    one that cannot be opened or inspected is not yours alone either."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as error:
+        return f"it cannot be inspected ({error.strerror})", _MODE
+    try:
+        return _not_yours_alone(os.fstat(fd), fd)
+    except OSError as error:
+        return f"it cannot be inspected ({error.strerror})", _MODE
+    finally:
+        os.close(fd)
+
+
+def _acl_problem(fd: int) -> str:
+    """What an access control list on ``fd`` lets others do, or ``""``.
+
+    macOS: the extended ACL (``acl_get_fd_np``), refused when any ``allow``
+    entry gives a principal other than this user one of
+    :data:`_DARWIN_ACL_WRITE`. Linux: ``system.posix_acl_access`` (refused
+    when a named user other than this one, the owning group, a named group or
+    other may write -- the private group excuses nothing here) and
+    ``system.nfs4_acl`` (refused when an ``ALLOW`` entry for anyone but
+    ``OWNER@`` has a write bit). An ACL that cannot be read is refused. Other
+    platforms' ACLs are not evaluated."""
+    if sys.platform == "darwin":
+        return _darwin_acl_problem(fd)
+    if sys.platform.startswith("linux"):
+        return _linux_acl_problem(fd)
+    return ""
+
+
+def _darwin_libc() -> Any:
+    import ctypes
+    import ctypes.util
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc.acl_get_fd_np.restype = ctypes.c_void_p
+    libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+    libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+    libc.acl_free.restype = ctypes.c_int
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    return libc
+
+
+def _darwin_acl_problem(fd: int) -> str:
+    import ctypes
+
+    try:
+        libc = _darwin_libc()
+    except (OSError, AttributeError) as error:
+        return f"{_ACL_UNREADABLE} ({error})"
+    acl = libc.acl_get_fd_np(fd, _DARWIN_ACL_TYPE_EXTENDED)
+    if not acl:
+        code = ctypes.get_errno()
+        if code == errno.ENOENT:
+            return ""
+        return f"{_ACL_UNREADABLE} ({os.strerror(code)})"
+    try:
+        size = ctypes.c_ssize_t()
+        text = libc.acl_to_text(acl, ctypes.byref(size))
+        if not text:
+            return f"{_ACL_UNREADABLE} ({os.strerror(ctypes.get_errno())})"
+        try:
+            listing = ctypes.string_at(text, size.value).decode("utf-8", "replace")
+        finally:
+            libc.acl_free(text)
+    finally:
+        libc.acl_free(acl)
+    return _darwin_acl_text_problem(listing)
+
+
+def _darwin_acl_text_problem(listing: str) -> str:
+    """The problem in an ``acl_to_text`` listing (``!#acl 1`` then one
+    ``user|group:uuid:name:id:allow|deny:perms`` line per entry), or ``""``."""
+    lines = listing.splitlines()
+    if not lines or not lines[0].startswith("!#acl"):
+        return f"{_ACL_UNREADABLE} (unexpected format)"
+    for line in lines[1:]:
+        fields = line.split(":")
+        if len(fields) < 6:
+            return f"{_ACL_UNREADABLE} (unexpected entry {line!r})"
+        kind, uuid, name, ident, rule, perms = fields[:6]
+        if rule != "allow" or not set(perms.split(",")) & _DARWIN_ACL_WRITE:
+            continue
+        if kind == "user" and ident == str(os.getuid()):
+            continue
+        return (
+            f"an access control list entry lets {kind} {name or uuid} "
+            f"write to it ({perms})"
         )
     return ""
+
+
+def _linux_acl_problem(fd: int) -> str:
+    for name, judge in (
+        ("system.posix_acl_access", _posix_acl_problem),
+        ("system.nfs4_acl", _nfs4_acl_problem),
+    ):
+        try:
+            value = os.getxattr(fd, name)  # type: ignore[attr-defined]
+        except OSError as error:
+            if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                continue
+            return f"{_ACL_UNREADABLE} ({error.strerror})"
+        problem = judge(value)
+        if problem:
+            return problem
+    return ""
+
+
+_POSIX_ACL_USER_OBJ, _POSIX_ACL_USER, _POSIX_ACL_MASK = 0x01, 0x02, 0x10
+_POSIX_ACL_WRITE = 0x02
+
+
+def _posix_acl_problem(value: bytes) -> str:
+    """``system.posix_acl_access`` (version 2: then ``<tag u16, perm u16,
+    id u32>`` entries, little-endian): a write for anyone but the owner
+    (``USER_OBJ``) or this account named, the mask aside, is refused."""
+    if len(value) < 4 or (len(value) - 4) % 8:
+        return f"{_ACL_UNREADABLE} (malformed POSIX ACL)"
+    if struct.unpack("<I", value[:4])[0] != 2:
+        return f"{_ACL_UNREADABLE} (unknown POSIX ACL version)"
+    for offset in range(4, len(value), 8):
+        tag, perm, ident = struct.unpack("<HHI", value[offset : offset + 8])
+        if not perm & _POSIX_ACL_WRITE or tag in (_POSIX_ACL_USER_OBJ, _POSIX_ACL_MASK):
+            continue
+        if tag == _POSIX_ACL_USER and ident == os.getuid():
+            continue
+        return f"a POSIX access control list entry (tag {tag:#x}, id {ident}) lets others write to it"
+    return ""
+
+
+def _nfs4_acl_problem(value: bytes) -> str:
+    """``system.nfs4_acl`` (XDR: a count, then ``type, flag, mask, who``
+    entries, ``who`` a length-prefixed string padded to 4 bytes): an
+    ``ALLOW`` (type 0) entry for anyone but ``OWNER@`` with a write bit
+    (:data:`_NFS4_WRITE_MASK`) is refused."""
+    try:
+        (count,) = struct.unpack(">I", value[:4])
+        offset = 4
+        for _ in range(count):
+            kind, _flag, mask, length = struct.unpack(
+                ">IIII", value[offset : offset + 16]
+            )
+            offset += 16
+            who = value[offset : offset + length].decode("utf-8", "replace")
+            if len(value) < offset + length:
+                raise struct.error("truncated")
+            offset += (length + 3) // 4 * 4
+            if kind == 0 and mask & _NFS4_WRITE_MASK and who != "OWNER@":
+                return f"an NFSv4 access control list entry lets {who} write to it"
+    except struct.error:
+        return f"{_ACL_UNREADABLE} (malformed NFSv4 ACL)"
+    return ""
+
+
+def _remedy(kind: str, path: Any) -> str:
+    """The command (or step) that fixes an exposure of ``kind`` on ``path``,
+    which is spelled ``~/.clustrix`` for that one."""
+    spelled = shlex.quote(os.fspath(path))
+    try:
+        if _same_directory(path, default_config_dir()):
+            spelled = "~/.clustrix"
+    except (OSError, RuntimeError, KeyError):
+        pass
+    if kind == _OWNER:
+        return f"keep your configuration in a directory you own, not {spelled}"
+    if kind == _ACL:
+        command = "chmod -N" if sys.platform == "darwin" else "setfacl -b"
+        return f"run: {command} {spelled}"
+    return f"run: chmod go-w {spelled}"
 
 
 def _same_directory(path: Any, other: Any) -> bool:
@@ -4100,6 +4346,39 @@ def _unlistable_characters(text: str) -> bool:
     )
 
 
+def _report_files_not_yours_alone(directory: Path) -> None:
+    """Warn about each regular file directly in ``directory`` or its real
+    ``profiles/`` that is not yours alone: a read refuses it until fixed."""
+    places = [directory]
+    profiles = _real_profiles_directory(directory)
+    if profiles is not None:
+        places.append(profiles)
+    found = []
+    for place in places:
+        try:
+            names = sorted(os.listdir(place))
+        except OSError:
+            continue
+        for name in names:
+            entry = place / name
+            try:
+                if not stat.S_ISREG(os.lstat(entry).st_mode):
+                    continue
+            except OSError:
+                continue
+            reason, kind = _not_yours_alone_at(entry)
+            if reason:
+                found.append(
+                    f"{shown_key(name)} in {place}: {reason}; to fix it, "
+                    f"{_remedy(kind, entry)}"
+                )
+    if found:
+        warn_about_configuration(
+            f"{directory} is listed, but these files in it are not yours alone "
+            "and will not be read until fixed: " + "; ".join(found)
+        )
+
+
 def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
     """Add ``path`` to (or with ``remove``, take it off) the trusted list.
 
@@ -4129,14 +4408,15 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
                 f"{resolved} is your home directory or contains it; list the "
                 "configuration directory itself"
             )
-        not_private = _not_yours_alone(os.stat(resolved))
-        if not_private:
+        reason, kind = _not_yours_alone_at(resolved)
+        if reason:
             raise ValueError(
-                f"{resolved} is not listed: {not_private}. Every file in a "
+                f"{resolved} is not listed: {reason}. Every file in a "
                 "listed directory is trusted as yours, so one that another "
-                "user can put there would be too. Make it yours with no group "
-                "or other write (chmod go-w), then list it."
+                f"user can put there would be too. To fix it, "
+                f"{_remedy(kind, resolved)}, then list it again."
             )
+        _report_files_not_yours_alone(resolved)
     # Every entry as written, in either format, so that --remove can take
     # off one that no longer counts; a rewrite keeps only current-format ones.
     listed_now = [e for e in _listed_entries() if _entry_path(e) is not None]

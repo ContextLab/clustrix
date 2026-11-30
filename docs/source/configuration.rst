@@ -138,12 +138,34 @@ another is tracked in
    and refuses ``/``, ``$HOME`` and any directory containing ``$HOME``, and
    a path with whitespace around it or any part of it or a control or
    line-separator character. It also refuses a directory another user owns,
-   or that everyone, or a group other than your private group (your
-   primary group, named as you are, with no other members), can write to:
-   every file in a listed directory is trusted as yours, so one another
-   user could put there would be too. A listed directory that later
-   becomes writable by others stops counting, and a file is not read
-   through it. A listed directory counts only while its path
+   or that everyone, or a group other than your private group, can write
+   to: every file in a listed directory is trusted as yours, so one another
+   user could put there would be too. Listing also warns about any file
+   already directly in it, or in its ``profiles/``, that fails the same
+   rule. The same rule is checked again on every read of a trusted file,
+   for ``~/.clustrix`` as well as a listed directory, and for the file as
+   well as its directory: a directory or file that has since become
+   writable by others is refused, and the message names the fix (for
+   example ``chmod go-w ~/.clustrix``). A directory made with the default
+   umask (022, or 002 with a private group) passes.
+
+   *Your private group* is your primary group when it is named as you are,
+   lists no members, and is no other account's primary group as
+   ``getent passwd`` (Python's ``pwd.getpwall``) enumerates them; accounts
+   a directory service (LDAP, Active Directory) does not enumerate are not
+   seen. *Access control lists* are evaluated too: on macOS the extended
+   ACL (``chmod +a``), refused when any ``allow`` entry gives someone other
+   than you ``write``/``add_file``, ``append``/``add_subdirectory``,
+   ``delete_child``, ``writesecurity`` or ``chown`` (remove it with
+   ``chmod -N``); on Linux ``system.posix_acl_access`` (a write for a named
+   user other than you, the owning group, a named group or others -- the
+   private group excuses nothing here) and ``system.nfs4_acl`` (an
+   ``ALLOW`` entry with a write bit for anyone but ``OWNER@``), removed with
+   ``setfacl -b``. An ACL that cannot be read is refused. ACLs on other
+   platforms, and the ACLs of directories *above* the listed one, are not
+   evaluated; on Windows none of this is checked.
+
+   A listed directory counts only while its path
    still reaches that same directory, by identity: a directory listed inside
    a repository that a ``git pull`` replaces -- with another directory, a
    symlink, or by turning a parent into one -- stops counting, with a

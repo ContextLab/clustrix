@@ -960,7 +960,13 @@ The test suite and CI:
   a directory owned by another user, writable by everyone, or writable by a
   group that is not your private group (the job root's rule), and says why;
   a listed directory that later becomes writable by others is dropped from
-  the list, and the read checks the directory it opened.
+  the list, and the read checks the directory it opened -- `~/.clustrix`
+  included, whose message says `chmod go-w ~/.clustrix` -- and the file it
+  opened. Listing warns about files already there that fail the rule. The
+  private group must also be no other account's primary group (as
+  `pwd.getpwall` lists them), and access control lists count: macOS
+  extended ACLs (`acl_get_fd_np`), Linux `system.posix_acl_access` and
+  `system.nfs4_acl`; one that cannot be read is refused.
 - **A `.env`'s trust is the trust of the read that returned its secrets.**
   `DotEnvCredentialSource` classified the file a second time, apart from
   the read; it now uses that read's `Origin`, and a test checks that

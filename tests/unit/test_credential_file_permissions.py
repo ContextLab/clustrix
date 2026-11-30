@@ -214,7 +214,11 @@ def _open_violation(rel, call, what, index=1):
 
 #: The ``os`` flags that only read: an ``os.open`` whose flags are these
 #: alone, joined by ``|``, opens an existing file and cannot create one.
-READ_ONLY_OS_FLAGS = frozenset({"O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC"})
+#: ``O_NONBLOCK`` creates nothing either: config._not_yours_alone_at opens a
+#: file only to fstat it, without waiting on a FIFO's writer.
+READ_ONLY_OS_FLAGS = frozenset(
+    {"O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK"}
+)
 
 
 def _read_only_os_flags(flags):
