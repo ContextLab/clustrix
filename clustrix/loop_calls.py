@@ -115,6 +115,8 @@ class _Table(NamedTuple):
     callable_method_arguments: Dict[str, Tuple[_Key, ...]]
     callable_keywords: Tuple[str, ...]
     calls_nothing_it_is_handed: FrozenSet[str]
+    #: By prefix: the operator methods safe on what it makes; None is all.
+    operators: Dict[str, Optional[FrozenSet[str]]]
 
 
 @functools.lru_cache(maxsize=1)
@@ -144,7 +146,42 @@ def _table() -> _Table:
         {k: tuple(v) for k, v in data["callable_method_arguments"].items()},
         tuple(data["callable_keywords"]),
         frozenset(data["calls_nothing_it_is_handed"]),
+        _operator_entries(data),
     )
+
+
+def _operator_entries(data: Dict[str, Any]) -> Dict[str, Optional[FrozenSet[str]]]:
+    groups = {k: v for k, v in data["operator_groups"].items() if k != "_about"}
+    entries: Dict[str, Optional[FrozenSet[str]]] = {}
+    for prefix, listed in data["operators"].items():
+        if prefix == "_about":
+            continue
+        if listed == "*":
+            entries[prefix] = None
+            continue
+        unknown = [group for group in listed if group not in groups]
+        if unknown:
+            raise ValueError(f"library_calls.json: {prefix} names {unknown}")
+        entries[prefix] = frozenset(
+            operator for group in listed for operator in groups[group]
+        )
+    return entries
+
+
+def operator_is_listed(library: str, operator: str) -> bool:
+    """Whether ``operator`` (``"__add__"``, ``".name"``) is safe on what
+    ``library`` (by its longest listed prefix) makes or returns."""
+    entries = _table().operators
+    parts = library.split(".")
+    for end in range(len(parts), 0, -1):
+        prefix = ".".join(parts[:end])
+        if prefix in entries:
+            allowed = entries[prefix]
+            return (
+                allowed is None
+                or (operator[0] if operator[0] in ".=~" else operator) in allowed
+            )
+    return False
 
 
 def tier_of(dotted: str, constructor: bool = False) -> Optional[str]:
@@ -805,6 +842,11 @@ class _Reader:
         self.classes: Set[type] = set()
         #: The items' classes: a library one's methods are looked up too.
         self.item_types = item_types
+        #: Each library name a value may come from (a call, a value's class),
+        #: and where it was first met.
+        self.sources: Dict[str, str] = {}
+        for kind in item_types:
+            self.value_of_class(kind, "the items: ")
         self.done: Set[Tuple[type, str]] = set()
 
     def add(self, tier: Optional[str], entry: str) -> None:
@@ -821,7 +863,14 @@ class _Reader:
     def unresolved(self, entry: str) -> None:
         self.add("unresolved", entry)
 
+    def value_of_class(self, kind: type, where: str) -> None:
+        """A value of ``kind`` reaches the loop: a library class's operators
+        must be listed (see :meth:`untyped_operands`)."""
+        if kind.__module__ != "builtins" and not _is_project(kind):
+            self.sources.setdefault(_type_name(kind), where)
+
     def tier(self, name: str, where: str, constructor: bool = False) -> None:
+        self.sources.setdefault(name, where)
         tier = tier_of(name, constructor)
         if tier is None and is_trusted(name, self.trust):
             # Not listed, and the caller vouches for its package.
@@ -875,6 +924,8 @@ class _Reader:
         if not found:
             self.unresolved(entry)
             return
+        if not isinstance(value, (types.ModuleType, type)) and not callable(value):
+            self.value_of_class(type(value), where)
         dotted: Optional[str] = None
         module, attribute_name = scope.imports.get(first[1], (None, None))
         if attribute_name is not None:
@@ -966,6 +1017,7 @@ class _Reader:
         if typed:
             found, value = _peek(path, scope)
             if found:
+                self.value_of_class(type(value), where)
                 kind = value if isinstance(value, type) else type(value)
                 if isinstance(value, type):
                     # An operator on a class itself runs its metaclass's.
@@ -1080,7 +1132,16 @@ class _Reader:
                             kind, (operator,), self.untyped[operator], depth, True
                         )
             if (len(self.done), len(self.untyped), len(self.classes)) == before:
-                return
+                break
+        # A value of untold type may be of any class a library the loop
+        # reaches makes: each such library must list the operator.
+        for name in sorted(self.sources):
+            if is_trusted(name, self.trust):
+                continue
+            for operator, where in self.untyped.items():
+                if not operator_is_listed(name, operator):
+                    shown = operator if operator[0] not in ".=~" else "an attribute"
+                    self.add(None, f"{where}{name}(): {shown} on what it makes")
 
     def on_unknown_value(
         self,

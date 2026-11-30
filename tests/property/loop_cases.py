@@ -123,6 +123,15 @@ ROUTES: Dict[str, Tuple[str, str, str, str, str, Optional[str]]] = {
         "torch",
     ),
     # -- S: shared state reached through code --------------------------------
+    # An in-place operator on a view of a global array: the global changes.
+    "numpy_view_of_global_in_place": (
+        "S",
+        "operators (coordinator)",
+        "import numpy as np\nOUTER = np.zeros(4)",
+        "v = OUTER[:]\n    v += 1\n    return float(OUTER[0])",
+        "OUTER.tolist()",
+        "numpy",
+    ),
     "global_dict_item": (
         "S",
         "18",

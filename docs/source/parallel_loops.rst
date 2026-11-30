@@ -644,7 +644,13 @@ An operator counts as a call of its operand's class: ``a + b``, ``a < b``,
 class of your project has its method read; a library class's is looked up
 in the table. When the operand's type cannot be told before the loop runs,
 every class of your project the loop can reach that defines the method is
-read, and the class of each item is looked up.
+read, and each library the loop calls or reaches must list the operator as
+safe on what it makes (``operators`` in the table: the standard library,
+NumPy, pandas, torch, SciPy, scikit-learn, xarray, polars and JAX); otherwise
+the loop runs in order, unless you trust that library. An in-place operator on a
+view of an array the loop reaches (``v = OUTER[:]; v += 1``) changes that
+array, which its state digest sees after the pieces ran: the loop then
+runs in order.
 
 .. code-block:: text
 

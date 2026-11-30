@@ -736,7 +736,14 @@ def test_an_unlisted_library_function_handed_a_loop_variable_is_unknown():
         {"email": email, "PREDICATES": [bool]},
     )
 
-    assert calls.unknown == ["line 3: email.utils.formatdate()"]
+    # The call, then each operator on a value of untold type (x % 1, the
+    # index) that may be something formatdate made: email lists none.
+    assert calls.unknown[0] == "line 3: email.utils.formatdate()"
+    assert calls.unknown[1:] and all(
+        entry.startswith("line 2: email.utils.formatdate(): ")
+        and entry.endswith(" on what it makes")
+        for entry in calls.unknown[1:]
+    )
     assert calls.why_not_witnessed() is not None
 
 
@@ -821,5 +828,57 @@ def test_an_operator_on_an_item_of_an_unlisted_library_class_is_unknown():
 
     message = email.message.Message()
     calls = report_over("y = x['Subject']\n", [message])
-    assert calls.unknown == ["line 2: email.message.Message.__getitem__()"]
+    assert calls.unknown[0] == "line 2: email.message.Message.__getitem__()"
+    # And the operators on what a Message may make: email lists none.
+    assert all(
+        entry.startswith("line 2: email.message.Message")
+        and entry.endswith(" on what it makes")
+        for entry in calls.unknown[1:]
+    )
     assert calls.why_not_divided() is not None
+
+
+def test_an_operator_on_a_library_object_made_in_the_loop_needs_an_entry():
+    """``g`` is made in the loop, so its class is not known before it runs;
+    networkx says nothing about the operators on what it makes."""
+    import networkx
+
+    calls = report_over(
+        "g = networkx.Graph()\ny = x in g\n", [1, 2], {"networkx": networkx}
+    )
+    assert calls.unknown and all(
+        entry.startswith("line 3: networkx.Graph(): ")
+        or entry.startswith("line 3: builtins.")
+        for entry in calls.unknown
+    ), calls.unknown
+    assert any("__contains__ on what it makes" in e for e in calls.unknown)
+    assert calls.why_not_divided() is not None
+
+    trusted = loop_calls.classify(
+        *_loop_arguments("g = networkx.Graph()\ny = x in g\n", {"networkx": networkx}),
+        trust=("networkx",),
+        items=[1, 2],
+    )
+    assert trusted.unknown == []
+
+
+def test_operators_on_numpy_and_standard_library_values_made_in_the_loop_pass():
+    calls = report_over(
+        "a = np.zeros(3)\nb = a + x\na += 1\nc = a[0] < 2\nd = Path('p') / str(x)\n",
+        [1, 2],
+        {"np": np, "Path": Path},
+    )
+    assert calls == loop_calls.Calls()
+
+
+def _loop_arguments(body, env):
+    source = "for x in items:\n" + textwrap.indent(textwrap.dedent(body), "    ")
+    loop = ast.parse(source).body[0]
+    return (
+        loop_calls.sites(loop.body),
+        report,
+        {"items": [1, 2], **env},
+        parallelize._stored([loop]),
+        loop_calls.local_definitions(loop.body),
+        loop_calls.local_imports(loop.body),
+    )
