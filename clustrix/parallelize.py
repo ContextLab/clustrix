@@ -4623,6 +4623,7 @@ def run(
     should_split: Optional[Callable[[int], bool]] = None,
     on_unsplit: Optional[Callable[[int, float], None]] = None,
     on_divided: Optional[Callable[[int, List[float]], None]] = None,
+    trust: Sequence[str] = (),
 ) -> Any:
     """Execute ``func`` through its split and return what it would have.
 
@@ -4662,6 +4663,14 @@ def run(
     ``on_divided(count, seconds)`` is told, after the pieces have run, how
     long each piece's iterations took where they ran -- the loop alone, not
     the checks around it or the job that carried it.
+
+    Before anything is divided, every call the loop makes is classified
+    (``loop_calls.classify``). One that changes state of the process no
+    check reads (pyplot's current figure, a logger's level), or a library
+    call clustrix does not list, runs the loop in order; ``trust`` names
+    packages (``"mylib"``, ``"mylib.sub"``) whose unlisted calls the caller
+    asserts change nothing outside their arguments and reach nothing
+    outside the process.
     """
     name = parallel_plan.func_name
 
@@ -4772,12 +4781,6 @@ def run(
             on_unsplit(len(items), time.perf_counter() - started)
         return result
 
-    body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
-    chunks = chunk(items, jobs)
-    unkept, caller_states = split.keeps(body_env, chunks)
-    if unkept is not None:
-        return unsplit(unkept)
-    body_env[_HERE] = caller_states
     calls = loop_calls.classify(
         parallel_plan.call_sites,
         func,
@@ -4785,7 +4788,17 @@ def run(
         set(parallel_plan.loop_locals),
         set(parallel_plan.loop_definitions),
         dict(parallel_plan.loop_imports),
+        tuple(trust),
     )
+    undivided = calls.why_not_divided()
+    if undivided is not None:
+        return unsplit(undivided)
+    body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
+    chunks = chunk(items, jobs)
+    unkept, caller_states = split.keeps(body_env, chunks)
+    if unkept is not None:
+        return unsplit(unkept)
+    body_env[_HERE] = caller_states
     unwitnessed = calls.why_not_witnessed()
     if unwitnessed is None:
         body_env[_WITNESS] = _witness_table(

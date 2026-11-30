@@ -183,6 +183,12 @@ def callable_arguments(library: str, method: Optional[str]) -> Tuple[_Key, ...]:
     return found + table.callable_keywords
 
 
+def is_trusted(name: str, trust: Tuple[str, ...]) -> bool:
+    """Whether ``name`` is in one of the packages ``trust`` names:
+    ``"mylib"`` covers ``mylib.f`` and ``mylib.sub.g``, not ``mylibx.f``."""
+    return any(name == package or name.startswith(package + ".") for package in trust)
+
+
 def calls_nothing_it_is_handed(library: str) -> bool:
     return library in _table().calls_nothing_it_is_handed
 
@@ -196,6 +202,27 @@ class Calls:
     varies: List[str] = field(default_factory=list)
     unknown: List[str] = field(default_factory=list)
     unresolved: List[str] = field(default_factory=list)
+
+    def why_not_divided(self) -> Optional[str]:
+        """Why the loop must run in order, or None when it may be divided:
+        a call that changes state of the process no check reads, or a
+        library call the table does not list."""
+        if self.stateful:
+            return (
+                f"{self.stateful[0]} changes state of the process that no check "
+                "reads, so pieces in other processes would each start from their "
+                "own and the caller's would not be changed"
+            )
+        if self.unknown:
+            entry = self.unknown[0]
+            package = entry.split(": ", 1)[-1].split(".", 1)[0].rstrip("()")
+            return (
+                f"{entry} is not in clustrix's table of library calls, so what it "
+                "changes or reaches cannot be told; if it changes nothing but its "
+                "arguments and reaches nothing outside the process, say so with "
+                f"@cluster(trust=[{package!r}])"
+            )
+        return None
 
     def why_not_witnessed(self) -> Optional[str]:
         """Why re-running an iteration is not safe, or None when it is."""
@@ -451,6 +478,21 @@ def _plain_attribute(value: Any) -> bool:
     return not hasattr(type(value), "__get__")
 
 
+def _imports_a_loaded_module(value: Any, site: Site) -> bool:
+    import importlib
+    import sys
+
+    if value is not importlib.import_module or len(site.arguments) != 1:
+        return False
+    key, path = site.arguments[0]
+    return (
+        key in (0, "name")
+        and path[0][0] == "const"
+        and isinstance(path[0][1], str)
+        and sys.modules.get(path[0][1]) is not None
+    )
+
+
 def _peek(path: _Path, scope: "_Scope") -> Tuple[bool, Any]:
     """What ``path`` holds, recording nothing."""
     found, value = scope.lookup(path[0][1])
@@ -480,9 +522,10 @@ class _Reader:
     It fails closed: a target that is neither read nor found in the table
     is reported unresolved."""
 
-    def __init__(self) -> None:
+    def __init__(self, trust: Tuple[str, ...] = ()) -> None:
         self.calls = Calls()
         self.read: Set[Any] = set()
+        self.trust = trust
 
     def add(self, tier: Optional[str], entry: str) -> None:
         bucket = {
@@ -500,6 +543,9 @@ class _Reader:
 
     def tier(self, name: str, where: str, constructor: bool = False) -> None:
         tier = tier_of(name, constructor)
+        if tier is None and is_trusted(name, self.trust):
+            # Not listed, and the caller vouches for its package.
+            return
         if tier != "safe":
             self.add(tier, f"{where}{name}()")
 
@@ -574,7 +620,11 @@ class _Reader:
                         self.unresolved(entry)
                         return
                     value = getattr(value, step[1])
-                    dotted = f"{dotted}.{step[1]}" if dotted else None
+                    if isinstance(value, types.ModuleType):
+                        # ``model.np`` is numpy, named as numpy names itself.
+                        dotted = value.__name__
+                    else:
+                        dotted = f"{dotted}.{step[1]}" if dotted else None
                     continue
                 try:
                     value = inspect.getattr_static(value, step[1])
@@ -604,6 +654,10 @@ class _Reader:
         on_an_object = owner is not None and not isinstance(owner, types.ModuleType)
         if on_an_object and method is not None and is_effect_method(method):
             self.add("effects", entry)
+            return
+        if _imports_a_loaded_module(value, site):
+            # importlib.import_module("name") of a module already loaded
+            # only looks it up in sys.modules, as ``import name`` does.
             return
         name = self.called_value(value, owner, method, dotted, entry, where, depth)
         self.arguments(site, scope, depth, name, method if on_an_object else None)
@@ -945,13 +999,15 @@ def classify(
     loop_locals: Set[str],
     inline: Set[str],
     imports: Dict[str, Tuple[str, Optional[str]]],
+    trust: Tuple[str, ...] = (),
 ) -> Calls:
     """What the loop's calls do: ``loop_sites`` are the body's, resolved
     against ``env`` (the function's variables before the loop) and then
     ``func``'s globals, closure and builtins; ``loop_locals`` are the names
     the body binds, which hold nothing yet, except ``imports``, the names
     it binds only by importing (``local_imports``), which are resolved
-    from the modules already loaded."""
+    from the modules already loaded. A call the table does not list
+    whose name is in a package ``trust`` names counts as safe."""
     from .parallelize import _resolve
 
     def lookup(name: str) -> Tuple[bool, Any]:
@@ -959,7 +1015,7 @@ def classify(
             return True, env[name]
         return _resolve(func, name)
 
-    reader = _Reader()
+    reader = _Reader(trust)
     scope = _Scope(lookup, loop_locals, inline, imports)
     for site in loop_sites:
         reader.site(site, scope, _DEPTH)

@@ -56,11 +56,12 @@ Loop parallelisation
   cache (``functools.lru_cache``, treated as code: a list a cached function
   returns and the loop appends to is each worker's own), the part of a
   library object its pickle leaves out (a ``logging.Logger`` travels as its
-  name, so ``LOG.setLevel(...)`` in the loop is not seen), state held only
+  name; ``LOG.setLevel(...)`` in the loop is a listed stateful call and
+  keeps it in order), state held only
   by C code, a file, a database, a GPU's random state.
 * **The overlap witness catches some of that, after the pieces ran.** When
   every call the loop makes is to your project's code or to a library
-  function clustrix lists as safe or stateful (``clustrix/library_calls.json``),
+  function clustrix lists as safe (``clustrix/library_calls.json``),
   and every function such a call is handed is too,
   each piece runs the next piece's first item once more after its own, with
   its output, logging and warnings thrown away, and the caller compares what
@@ -485,6 +486,15 @@ Smaller sharp edges
 * ``cluster_type="ssh"`` **or** ``"slurm"`` **with no** ``cluster_host``
   **raises** ``ValueError`` when a decorated function is called; it does not
   run on this machine instead.
+* **A call that changes process state, or one clustrix does not list,
+  keeps the loop in order.** ``matplotlib.pyplot``, ``logging``,
+  ``os.chdir``, ``np.seterr``, seeding and other calls listed ``stateful``
+  in ``clustrix/library_calls.json`` would change only each worker's
+  process; an unlisted library call cannot be told apart from one that
+  does. ``@cluster(trust=["mylib"])`` makes ``mylib``'s unlisted calls count
+  as safe: that is your assertion, and nothing checks it. The table is a
+  list, not an analysis: a listed function that does more than the table
+  says is a mistake in the table.
 * **Unknown** ``@cluster`` **keywords are warned about, not rejected.** The
   warning goes to the ``clustrix.decorator`` logger on every call, so a typo in
   a keyword name is easy to miss if nothing is watching that logger. This is

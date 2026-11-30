@@ -633,8 +633,11 @@ def test_a_handed_value_that_is_never_called_or_is_safe_passes(call):
         ("torch.cuda.synchronize", None),
         ("logging.FileHandler", "effects"),
         ("logging.handlers.RotatingFileHandler", "effects"),
-        ("logging.config.dictConfig", "effects"),
-        ("logging.basicConfig", "effects"),
+        # Configuring logging changes the process (the caller's root logger
+        # would stay unconfigured if divided): stateful keeps the loop in
+        # order, which also covers the file basicConfig(filename=) opens.
+        ("logging.config.dictConfig", "stateful"),
+        ("logging.basicConfig", "stateful"),
         ("logging.info", "stateful"),
         ("logging.Logger.info", "safe"),
         ("logging.getLogger", "safe"),

@@ -26,3 +26,14 @@ def reset():
 
 def step(x):
     return x * DT
+
+
+class Holder:
+    """Made in the loop: its methods are called on a value of unknown type."""
+
+    def compute(self, x):
+        return x * x
+
+
+def make_holder():
+    return Holder()

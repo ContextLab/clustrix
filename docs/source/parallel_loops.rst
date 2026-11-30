@@ -623,6 +623,40 @@ effects once:
    WARNING clustrix.decorator: mutates_shared: not split -- the loop changed the items being looped over, which its iterations share. That was found after the loop had been run in pieces, so anything it does besides computing (writing a file, calling a service) happened in that attempt as well. The loop ran in order instead, so the result is the one a direct call gives. It will not be divided again in this session; pass parallel=False to say so in the code.
    [2, 2, 2, 2]
 
+What the loop's calls decide
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Before anything is divided, clustrix reads every call the loop makes --
+into your project's functions, methods and classes, as below -- and looks
+each library call up in ``clustrix/library_calls.json``. Two kinds keep
+the loop in order:
+
+* a call that changes state of the process no check reads:
+  ``matplotlib.pyplot`` (each piece would draw into its own process's
+  current figure, and the caller's ``savefig`` would save an empty plot),
+  ``logging`` calls and configuration, ``os.chdir``, ``np.seterr``,
+  ``warnings.filterwarnings``, seeding a generator, ``torch.set_*``;
+* a library call the table does not list, whose effects cannot be told.
+
+.. code-block:: text
+
+   WARNING clustrix.decorator: plots: not split -- line 9: matplotlib.pyplot.plot() changes state of the process that no check reads, so pieces in other processes would each start from their own and the caller's would not be changed. The loop ran in order instead, ...
+
+If an unlisted package only computes -- changes nothing but the arguments
+it is handed and reaches nothing outside the process (no file, socket,
+process or global setting) -- say so, and its calls count as safe:
+
+.. code-block:: python
+
+   @cluster(cores=8, trust=["mylib"])     # covers mylib.sub.f as well
+   def score_all(items):
+       return [mylib.score(item) for item in items]
+
+That is your assertion, not a check: clustrix does not read ``mylib``'s
+code. Calls with effects outside the process (files, sockets) and calls
+whose value differs between processes (a pid, a clock) are divided as
+before; what they give up is the witness below.
+
 The overlap witness
 ~~~~~~~~~~~~~~~~~~~
 
@@ -630,7 +664,7 @@ When every call the loop makes is to your project's code (read from its
 source, through helpers, methods, ``functools.partial`` and lambdas; a
 class through the ``__new__``, ``__init__`` and ``__post_init__`` it
 inherits, ``self.method()`` and ``super()``) or to a library function
-listed as safe or stateful in ``clustrix/library_calls.json`` -- and every
+listed as safe in ``clustrix/library_calls.json`` (or trusted) -- and every
 function such a library call is handed (``map(f, xs)``,
 ``sorted(xs, key=f)``, ``df.apply(f)``) is one of those too, known before
 the loop runs (a function the loop picks from a list as it goes gives no
@@ -666,7 +700,7 @@ one no common type uses for anything but computing (``strip``, ``append``,
 ``row.get(...)`` gives no witness. Packages that read or write files are
 listed function by function (``pandas.concat`` is safe,
 ``pandas.read_csv`` and a frame's ``to_*`` methods are not; a name the table
-does not list counts as unknown). The witness is skipped too for a loop
+does not list keeps the loop in order, above). The witness is skipped too for a loop
 that records a process id, a clock, an ``id()``, the working directory,
 an environment variable or the host name, which would differ between the two runs by itself (each ssh or
 slurm piece runs in its own job directory, with its own
@@ -683,8 +717,9 @@ lives anywhere else:
 * a global reached through ``sys.modules[name]`` or a frame
   (``inspect.currentframe()``, ``sys._getframe()``), and the part of a
   library object its pickle leaves out (a ``logging.Logger`` travels as its
-  name, so ``LOG.setLevel(...)`` in the loop is not seen) -- except where
-  the overlap witness (above) sees the next iteration come out differently,
+  name; ``LOG.setLevel(...)`` in the loop keeps it in order, as a listed
+  stateful call) -- except where the overlap witness (above) sees the next
+  iteration come out differently,
 * state the search above does not reach: a module of your project
   imported by a computed name (``import_module(name)``), the module
   globals, class attributes and caches of the standard library and of

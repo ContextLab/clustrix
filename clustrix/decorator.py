@@ -140,6 +140,12 @@ def cluster(
             ``reuse_results=True`` also takes back an identical
             call's already *delivered* result -- its job directory is kept
             for that -- instead of running it again.
+            ``trust=["mylib"]`` lets a loop that calls a library clustrix
+            does not list be divided: you assert that its calls change
+            nothing but their arguments and reach nothing outside the
+            process (no file, network, process, global setting). A package
+            name covers its submodules. Without it, such a loop runs in
+            order and the log names the call.
             Any other keyword has no effect and is reported, except
             ``environment``, which is refused: it named an existing conda
             environment to run in, and that has been removed.
@@ -192,6 +198,8 @@ def cluster(
             f"@cluster(cores={cores!r}) is not a usable worker count: {detail}"
         )
 
+    trusted = _validated_trust(kwargs.get("trust", ()))
+
     def decorator(func: Callable) -> Callable:
 
         # One record per decorated function of the (request, reason) pairs
@@ -236,6 +244,8 @@ def cluster(
             # that no argument and no ``inputs`` entry names.
             if kwargs.get("reuse_results"):
                 job_config["reuse_results"] = True
+            if trusted:
+                job_config["trust"] = trusted
 
             # A silently ignored option is worse than a rejected one: the job
             # runs with settings the caller believes they changed.
@@ -243,7 +253,7 @@ def cluster(
                 set(kwargs)
                 - set(passthrough_params)
                 - set(INPUT_DATA_OPTIONS)
-                - {"inputs", "reuse_results"}
+                - {"inputs", "reuse_results", "trust"}
             )
             if unknown_kwargs:
                 logger.warning(
@@ -257,6 +267,7 @@ def cluster(
                                 *INPUT_DATA_OPTIONS,
                                 "inputs",
                                 "reuse_results",
+                                "trust",
                             ]
                         )
                     ),
@@ -618,7 +629,9 @@ def _run_remotely(
                 getattr(func, "__name__", repr(func)),
                 *changes_files,
             )
-        elif loop_plan.parallelizable and not _runs_undivided(func):
+        elif loop_plan.parallelizable and not _runs_undivided(
+            func, job_config.get("trust", ())
+        ):
             result = _run_split_remotely(
                 loop_plan,
                 executor,
@@ -1001,8 +1014,11 @@ _OVERHEAD_WORTH_A_WARNING = 10.0
 #: that needs real values, with the reason. Dividing such a loop again would
 #: run its chunks, discard them and run the loop a second time on every
 #: call -- twice the work, and twice any side effect the loop has outside
-#: its return value.
-_ABANDONED: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
+#: its return value. Kept per ``trust``: a loop refused for an unlisted
+#: call may be divided under a decorator that trusts its package.
+_ABANDONED: "weakref.WeakKeyDictionary[Any, Dict[Tuple[str, ...], str]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 #: The GPUs an ssh account may use, by ``(host, port, username)``: asked
@@ -1084,11 +1100,11 @@ def _plan_for(func: Callable) -> parallelize.ParallelPlan:
     return plan
 
 
-def _abandon(func: Callable) -> Callable[[str], None]:
+def _abandon(func: Callable, trust: Tuple[str, ...]) -> Callable[[str], None]:
     """What to do when a split of ``func`` is abandoned at run time."""
 
     def on_fallback(reason: str) -> None:
-        _ABANDONED[func.__code__] = reason
+        _ABANDONED.setdefault(func.__code__, {})[trust] = reason
         logger.warning(
             "%s. The loop ran in order instead, so the result is the one a "
             "direct call gives. It will not be divided again in this "
@@ -1099,9 +1115,9 @@ def _abandon(func: Callable) -> Callable[[str], None]:
     return on_fallback
 
 
-def _runs_undivided(func: Callable) -> bool:
+def _runs_undivided(func: Callable, trust: Tuple[str, ...]) -> bool:
     """True, and says why once per call, for a loop abandoned earlier."""
-    reason = _ABANDONED.get(func.__code__)
+    reason = _ABANDONED.get(func.__code__, {}).get(trust)
     if reason is None:
         return False
     logger.info("%s (found on an earlier call)", reason)
@@ -1313,11 +1329,33 @@ def _run_split_remotely(
         map_chunks,
         jobs=max(1, max_jobs),
         invoke=invoke,
-        on_fallback=_abandon(func),
+        on_fallback=_abandon(func, job_config.get("trust", ())),
         should_split=should_split,
         on_unsplit=on_unsplit,
         on_divided=on_divided,
+        trust=job_config.get("trust", ()),
     )
+
+
+def _validated_trust(trust: Any) -> Tuple[str, ...]:
+    """``@cluster(trust=...)`` as a tuple of package names, or ValueError.
+
+    A string is refused rather than read as one name: ``trust="numpy"``
+    would otherwise be taken letter by letter."""
+    if isinstance(trust, str) or not isinstance(trust, (list, tuple, set, frozenset)):
+        raise ValueError(
+            f"@cluster(trust={trust!r}) must be a list of package names, "
+            "such as trust=['mylib']"
+        )
+    for name in trust:
+        if not isinstance(name, str) or not all(
+            part.isidentifier() for part in name.split(".")
+        ):
+            raise ValueError(
+                f"@cluster(trust=...) holds {name!r}, which is not a package "
+                "name such as 'mylib' or 'mylib.sub'"
+            )
+    return tuple(sorted(trust))
 
 
 def _refuse_a_backend_with_no_host(config) -> None:
@@ -1584,7 +1622,7 @@ def _run_split_locally(
         logger.info("%s runs unsplit.\n%s", name, plan.explain())
         return func(*args, **kwargs)
 
-    if _runs_undivided(func):
+    if _runs_undivided(func, job_config.get("trust", ())):
         return func(*args, **kwargs)
 
     if in_worker():
@@ -1700,9 +1738,10 @@ def _run_split_locally(
             kwargs,
             map_chunks,
             jobs=workers,
-            on_fallback=_abandon(func),
+            on_fallback=_abandon(func, job_config.get("trust", ())),
             should_split=should_split,
             on_unsplit=on_unsplit,
+            trust=job_config.get("trust", ()),
         )
     except BaseException as error:
         if failed and failed[0][0] is error:

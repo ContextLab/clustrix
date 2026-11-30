@@ -29,9 +29,9 @@ from tests.property.loop_cases import (
 
 #: Routes that give a wrong answer at this commit, and the step of the plan
 #: that is to close each.
-OPEN_ROUTES = {
-    "pyplot_current_figure": "step 4 (A: pyplot is stateful)",
-}
+#: Empty: pyplot_current_figure closed when a stateful call began keeping
+#: the loop in order (plan step 4).
+OPEN_ROUTES: dict = {}
 
 COMBINATIONS = all_combinations()
 CLOSED = [c for c in COMBINATIONS if c[0] not in OPEN_ROUTES]

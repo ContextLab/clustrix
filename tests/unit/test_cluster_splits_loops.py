@@ -2588,3 +2588,184 @@ def test_a_frame_that_shares_memory_under_copy_on_write_is_divided(caplog):
     print(caplog.text)
     assert result == expected
     assert "not split" not in caplog.text
+
+
+# --------------------------------------------------------------------------
+# What the loop's calls do decides whether it is divided (plan step 4)
+# --------------------------------------------------------------------------
+
+
+def plots_each_value(values, seconds, path):
+    """The probe: plt.plot in the body, savefig after the loop."""
+    import matplotlib.pyplot as plt
+
+    plt.figure()
+    out = []
+    for value in values:
+        time.sleep(seconds)
+        plt.plot([0, 1], [value, value])
+        out.append((value, os.getpid()))
+    lines = len(plt.gca().get_lines())
+    plt.savefig(path)
+    plt.close()
+    return out, lines
+
+
+@needs_two_cpus
+def test_the_pyplot_probe_runs_in_order_and_draws_every_line(tmp_path, caplog):
+    """Divided, each piece drew into its own process's current figure and
+    the caller's figure held none of the eight lines: the saved plot was
+    empty and no check said so. ``matplotlib.pyplot.plot`` is listed as
+    changing state of the process no check reads, so the loop runs here."""
+    pytest.importorskip("matplotlib")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    values = list(range(8))
+    expected, expected_lines = plots_each_value(values, 0.0, tmp_path / "direct.png")
+    assert expected_lines == 8
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result, lines = cluster(cores=4)(plots_each_value)(
+            values, 0.05, tmp_path / "divided.png"
+        )
+    print(caplog.text)
+
+    assert lines == 8
+    assert values_of(result) == values_of(expected)
+    assert pids_of(result) == {os.getpid()}
+    assert "matplotlib.pyplot.plot() changes state of the process" in caplog.text
+
+
+def formats_each_address(values, seconds):
+    import email.utils
+
+    out = []
+    for value in values:
+        time.sleep(seconds)
+        out.append((email.utils.formataddr(("n", f"{value}@x")), os.getpid()))
+    return out
+
+
+@needs_two_cpus
+def test_a_library_clustrix_does_not_list_runs_in_order_unless_trusted(caplog):
+    values = list(range(8))
+    expected = formats_each_address(values, 0.0)
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(formats_each_address)(values, 0.05)
+    print(caplog.text)
+
+    assert values_of(result) == values_of(expected)
+    assert pids_of(result) == {os.getpid()}
+    assert "email.utils.formataddr() is not in clustrix's table" in caplog.text
+    assert "@cluster(trust=['email'])" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        trusted = cluster(cores=4, trust=["email"])(formats_each_address)
+        result = trusted(values, 0.05)
+    print(caplog.text)
+
+    assert values_of(result) == values_of(expected)
+    assert os.getpid() not in pids_of(result)
+    assert "unrecognised" not in caplog.text
+
+
+def appends_to_a_file(values, seconds, path):
+    out = []
+    for value in values:
+        time.sleep(seconds)
+        with open(path, "a") as handle:
+            handle.write(f"{value}\n")
+        out.append((value, os.getpid()))
+    return out
+
+
+def made_by_a_project_object(values, seconds):
+    out = []
+    for value in values:
+        time.sleep(seconds)
+        holder = _reachable_state_model.make_holder()
+        out.append((holder.compute(value), os.getpid()))
+    return out
+
+
+@needs_two_cpus
+@pytest.mark.parametrize("tier", ["safe", "effects", "unresolved"])
+def test_a_loop_whose_calls_are_safe_have_effects_or_are_unresolved_is_divided(
+    tier, tmp_path, caplog
+):
+    """Only stateful and unknown calls keep a loop from being divided. One
+    that writes files or calls a method of a value it makes is divided as
+    before (the overlap witness is what it gives up), and its effects
+    happen once each."""
+    values = list(range(8))
+    if tier == "safe":
+        func, extra = labelled, ()
+    elif tier == "effects":
+        func, extra = appends_to_a_file, (tmp_path / "lines.txt",)
+    else:
+        func, extra = made_by_a_project_object, ()
+    expected = func(values, 0.0, *extra)
+    if tier == "effects":
+        (tmp_path / "lines.txt").unlink()
+
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(func)(values, 0.05, *extra)
+    print(caplog.text)
+
+    assert values_of(result) == values_of(expected)
+    assert os.getpid() not in pids_of(result)
+    assert "not split" not in caplog.text
+    if tier == "effects":
+        written = (tmp_path / "lines.txt").read_text().split()
+        assert sorted(written, key=int) == [str(v) for v in values]
+
+
+@pytest.mark.parametrize(
+    "trust, why",
+    [
+        ("email", "must be a list of package names"),
+        (["email", 3], "is not a package name"),
+        (["email utils"], "is not a package name"),
+        (["email."], "is not a package name"),
+        (None, "must be a list of package names"),
+    ],
+)
+def test_trust_is_a_list_of_package_names(trust, why):
+    with pytest.raises(ValueError, match=why):
+        cluster(trust=trust)
+
+
+def ends_in_the_last_directory(directories, seconds):
+    out = []
+    for directory in directories:
+        time.sleep(seconds)
+        os.chdir(directory)
+        out.append((len(str(directory)), os.getpid()))
+    return out, os.getcwd()
+
+
+@needs_two_cpus
+def test_a_loop_that_changes_the_working_directory_runs_in_order(tmp_path, caplog):
+    """Divided, each worker changed its own working directory and the
+    caller's stayed where it was: the function returned the directory it
+    started in. ``os.chdir`` is listed as changing state of the process."""
+    directories = [tmp_path / f"d{i}" for i in range(8)]
+    for directory in directories:
+        directory.mkdir()
+    started = os.getcwd()
+    try:
+        expected = ends_in_the_last_directory(directories, 0.0)
+        os.chdir(started)
+        with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+            result = cluster(cores=4)(ends_in_the_last_directory)(directories, 0.05)
+        print(caplog.text)
+        ended = os.getcwd()
+    finally:
+        os.chdir(started)
+
+    assert result[1] == expected[1] == ended == os.path.realpath(directories[-1])
+    assert pids_of(result[0]) == {os.getpid()}
+    assert "os.chdir() changes state of the process" in caplog.text
