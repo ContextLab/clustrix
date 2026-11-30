@@ -8,7 +8,10 @@ settings had just been ignored.
 """
 
 import logging
+import sys
 import warnings
+
+import pytest
 
 from clustrix import config as config_module
 from clustrix.config import default_config_dir, get_config
@@ -85,6 +88,10 @@ def _load_warnings():
     return [str(w.message) for w in raised]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="NTFS does not model 0644; clustrix gives this warning only where mode bits exist",
+)
 def test_a_readable_file_holding_a_password_is_warned_about(tmp_path, monkeypatch):
     """RED before the fix: a 0644 config.yml with a password said nothing."""
     monkeypatch.chdir(tmp_path)

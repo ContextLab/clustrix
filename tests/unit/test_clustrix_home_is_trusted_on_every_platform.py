@@ -68,7 +68,7 @@ def test_the_read_without_dir_fd_refuses_a_profiles_directory_elsewhere(tmp_path
     home = _clustrix_home()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (elsewhere / "lab.yml").write_text(GOOD)
+    (elsewhere / "lab.yml").write_bytes(GOOD.encode())
     (home / "profiles").symlink_to(elsewhere, target_is_directory=True)
     with pytest.raises(ValueError, match="junction or other reparse point") as no:
         config_module._read_then_recheck(
@@ -77,7 +77,7 @@ def test_the_read_without_dir_fd_refuses_a_profiles_directory_elsewhere(tmp_path
     print(no.value)
     (home / "profiles").unlink()
     (home / "profiles").mkdir(mode=0o700)
-    (home / "profiles" / "lab.yml").write_text(GOOD)
+    (home / "profiles" / "lab.yml").write_bytes(GOOD.encode())
     body = config_module._read_then_recheck(
         _anchor(home, "profiles"), home / "profiles" / "lab.yml"
     )
@@ -91,7 +91,7 @@ def test_a_junction_at_profiles_is_refused_on_windows(tmp_path):
     home = _clustrix_home()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (elsewhere / "lab.yml").write_text(GOOD)
+    (elsewhere / "lab.yml").write_bytes(GOOD.encode())
     subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(home / "profiles"), str(elsewhere)],
         check=True,

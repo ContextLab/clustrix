@@ -22,6 +22,7 @@ not when part of it cannot be read.
 
 import logging
 import os
+import sys
 import stat
 import warnings
 from pathlib import Path
@@ -159,7 +160,9 @@ def test_a_store_with_records_applies_each_and_withholds_the_unknown(
     # Rewritten in this format, after a backup; the withheld entries are as
     # they were and still marked, the others as they were read.
     backup = path.with_name("profiles.yml.before-store-format-2.bak")
-    assert backup.exists() and stat.S_IMODE(os.stat(backup).st_mode) == 0o600
+    assert backup.exists()
+    if sys.platform != "win32":  # NTFS does not model 0600
+        assert stat.S_IMODE(os.stat(backup).st_mode) == 0o600
     assert "sentinel-user" in backup.read_text(encoding="utf-8")
     rewritten = _on_disk(path)
     print(rewritten)
@@ -473,7 +476,8 @@ def test_a_store_with_an_unreadable_entry_is_not_rewritten_and_is_kept_whole(
     manager.create_profile("new", ClusterConfig(cluster_type="local"))
     (kept,) = path.parent.glob("profiles.yml.unreadable-*.bak")
     assert kept.read_bytes() == before
-    assert stat.S_IMODE(os.stat(kept).st_mode) == 0o600
+    if sys.platform != "win32":  # NTFS does not model 0600
+        assert stat.S_IMODE(os.stat(kept).st_mode) == 0o600
 
 
 def test_saving_writes_the_format_and_no_record(isolate_config_dir):
