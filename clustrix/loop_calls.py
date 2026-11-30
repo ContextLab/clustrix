@@ -82,6 +82,7 @@ processes; a value that varies would differ there by itself.
 import ast
 import builtins
 import dataclasses
+import reprlib
 import functools
 import inspect
 import json
@@ -838,9 +839,10 @@ _DATACLASS_WRITES = frozenset(
 def _generated(func: types.FunctionType, owner: type, name: str) -> Optional[str]:
     """``"dataclass"`` or ``"namedtuple"`` when ``func`` is the method that
     module wrote for ``owner`` (no source; it only stores the fields)."""
-    if func.__code__.co_filename == dataclasses.__file__:
+    if func.__code__.co_filename in (dataclasses.__file__, reprlib.__file__):
         # The wrapper dataclasses puts around a __repr__ it writes, to stop
-        # a recursive one.
+        # a recursive one: its own up to 3.12, ``reprlib.recursive_repr``'s
+        # from 3.13.
         func = getattr(func, "__wrapped__", func)
     if func.__code__.co_filename != "<string>":
         return None

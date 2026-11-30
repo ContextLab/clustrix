@@ -104,6 +104,9 @@ dev = [
     # (every shape a reader accepts, every alias) with hypothesis.
     "hypothesis>=6.100",
     "matplotlib>=3.5",
+    # tests/unit/test_loop_calls.py checks networkx's operators against the
+    # listed library calls, and the loop corpus runs networkx loops.
+    "networkx>=3.0",
     "mutmut>=3.0",
     # tests/unit/test_docs_notebook_checker.py drives the docs example
     # checker over notebook targets, and the checker's kernel path imports

@@ -2535,7 +2535,15 @@ def over_a_bar(xs):
 @pytest.mark.parametrize(
     "which, named",
     [
-        ("files", "it runs over Path.glob(), a generator, which"),
+        # Path.glob() is a generator up to 3.12 and returns a map from 3.13.
+        (
+            "files",
+            (
+                "it runs over a map, which"
+                if sys.version_info >= (3, 13)
+                else "it runs over Path.glob(), a generator, which"
+            ),
+        ),
         ("bar", "it runs over a tqdm, which"),
     ],
 )
