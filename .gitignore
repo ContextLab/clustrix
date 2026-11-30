@@ -103,3 +103,6 @@ tests/real_world/screenshots/
 
 # Hypothesis example database (tests/unit/test_property_*.py)
 .hypothesis/
+
+# Session notes kept beside the checkout (not project files)
+notes/
