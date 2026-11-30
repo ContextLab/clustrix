@@ -1004,9 +1004,11 @@ Paths and the remote environment
    * - ``environment_variables``
      - ``{}``
      - Exported in the job. Names are validated as shell identifiers, and
-       names bash reserves (``UID``, ``EUID``, ``PPID``, ``SHELLOPTS``,
-       ``BASHOPTS``, ``IFS``, ``ENV``, ``PS4``, any ``BASH_*``) are refused;
-       values are quoted. For values that may be secret: never saved to a
+       names bash reserves or overwrites (``UID``, ``EUID``, ``PPID``,
+       ``GROUPS``, ``SHELLOPTS``, ``BASHOPTS``, ``BASHPID``, ``IFS``,
+       ``ENV``, ``PS4``, ``_``, any ``BASH_*``) are refused; values are
+       quoted, and one holding a NUL character is refused by name (no
+       environment can hold it). For values that may be secret: never saved to a
        configuration file, masked in the widget, and on ``ssh``/``slurm``
        never written into ``job.sh`` -- see :doc:`execution_model`. Use
        ``plain_environment_variables`` for the rest.

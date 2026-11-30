@@ -653,6 +653,12 @@ Remote jobs:
 
 ### Fixed
 
+- **An environment variable value with a NUL character is refused by
+  name**, before the job is written (the value is not shown). It was quoted
+  into the export line, and the job's shell stopped on a quoting syntax
+  error. The name `_` is refused like the other reserved names: the shell
+  sets it after every command, so its value never reached the job. Both
+  were found by sourcing the generated environment file in a real `sh`.
 - **An untrusted file is warned about only for values it chose.** Every
   setting only a trusted source may set is still removed from it, but a
   removed value equal to the default is no longer named: a profile store
