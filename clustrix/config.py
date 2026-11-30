@@ -3645,16 +3645,17 @@ def _changed_while_read(location: str) -> ValueError:
 
 
 def _refuse_unless_yours_alone(
-    st: os.stat_result, fd: Optional[int], what: Any, location: str
+    st: os.stat_result, fd: Optional[int], what: Any, location: str, home: bool
 ) -> None:
     """Raise when ``what`` -- the trusted directory a file is read from, or
     the file -- (``st`` and ``fd``, as opened) lets other users put or change
-    files: ``~/.clustrix`` as much as a listed one."""
-    _raise_unless_yours_alone(*_not_yours_alone(st, fd), what, location)
+    files: ``~/.clustrix`` as much as a listed one, each by its tier
+    (``home``, :func:`_not_yours_alone`)."""
+    _raise_unless_yours_alone(*_not_yours_alone(st, fd, home), what, location)
 
 
-def _refuse_unless_yours_alone_at(what: Any, location: str) -> None:
-    _raise_unless_yours_alone(*_not_yours_alone_at(what), what, location)
+def _refuse_unless_yours_alone_at(what: Any, location: str, home: bool) -> None:
+    _raise_unless_yours_alone(*_not_yours_alone_at(what, home), what, location)
 
 
 def _raise_unless_yours_alone(reason: str, kind: str, what: Any, location: str) -> None:
@@ -3683,12 +3684,13 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
     """
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
         return _read_then_recheck(anchor, path, location)
+    home = _is_home(anchor.root)
     directory = os.open(anchor.root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         held = os.fstat(directory)
         if not _same_identity(held, anchor.dev, anchor.ino):
             raise _changed_while_read(location)
-        _refuse_unless_yours_alone(held, directory, anchor.root, location)
+        _refuse_unless_yours_alone(held, directory, anchor.root, location, home)
         if anchor.subdirectory is not None:
             inner = os.open(
                 anchor.subdirectory,
@@ -3702,6 +3704,7 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
                 directory,
                 Path(anchor.root) / anchor.subdirectory,
                 location,
+                home,
             )
         # A FIFO named like a configuration file is read as its writer
         # supplies it.
@@ -3710,7 +3713,9 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
         os.close(directory)
     try:
         # The file as well: one another user can write is theirs to change.
-        _refuse_unless_yours_alone(os.fstat(descriptor), descriptor, path, location)
+        _refuse_unless_yours_alone(
+            os.fstat(descriptor), descriptor, path, location, home
+        )
     except BaseException:
         os.close(descriptor)
         raise
@@ -3816,10 +3821,11 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     directory = Path(anchor.root)
     if anchor.subdirectory is not None:
         directory = directory / anchor.subdirectory
+    home = _is_home(anchor.root)
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         opened = os.fstat(descriptor)
-        _refuse_unless_yours_alone(opened, descriptor, path, shown)
+        _refuse_unless_yours_alone(opened, descriptor, path, shown, home)
     except BaseException:
         os.close(descriptor)
         raise
@@ -3838,8 +3844,8 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         and stat.S_ISDIR(here.st_mode)
     ):
         raise _changed_while_read(shown)
-    _refuse_unless_yours_alone_at(anchor.root, shown)
-    _refuse_unless_yours_alone_at(directory, shown)
+    _refuse_unless_yours_alone_at(anchor.root, shown, home)
+    _refuse_unless_yours_alone_at(directory, shown, home)
     return body
 
 
@@ -3992,7 +3998,7 @@ def _trust_list_bytes() -> Optional[bytes]:
     except FileNotFoundError:
         return None
     try:
-        reason, kind = _not_yours_alone(os.fstat(directory), directory)
+        reason, kind = _not_yours_alone(os.fstat(directory), directory, home=True)
         what: Any = path.parent
         descriptor = None
         if not reason:
@@ -4017,7 +4023,7 @@ def _trust_list_bytes() -> Optional[bytes]:
                 if not stat.S_ISREG(held.st_mode):
                     reason, kind = "it is not a regular file", _MODE
                 else:
-                    reason, kind = _not_yours_alone(held, descriptor)
+                    reason, kind = _not_yours_alone(held, descriptor, home=True)
     finally:
         os.close(directory)
     if reason:
@@ -4104,7 +4110,7 @@ def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
                 "replaced, removed, or a part of it is now a symlink)",
             )
             continue
-        reason, kind = _not_yours_alone_at(path)
+        reason, kind = _not_yours_alone_at(path, _is_home(path))
         if reason:
             _ignore_listed_entry(
                 path,
@@ -4141,7 +4147,10 @@ def _is_private_group(gid: int) -> bool:
 
 
 #: The kinds of exposure :func:`_not_yours_alone` names, each with its fix.
-_OWNER, _MODE, _ACL = "owner", "mode", "acl"
+#: ``_UNEVALUATED`` is not an exposure seen but one that could not be ruled
+#: out (an ACL that cannot be read, a filesystem whose permissions are not
+#: its mode bits); it refuses a listed directory only.
+_OWNER, _MODE, _ACL, _UNEVALUATED = "owner", "mode", "acl", "unevaluated"
 
 #: macOS ACL permissions that let a principal put, change or replace files,
 #: or change who may (``acl_to_text`` spells ``add_file`` as ``write`` and
@@ -4166,14 +4175,27 @@ _NFS4_WRITE_MASK = 0x2 | 0x4 | 0x40 | 0x40000 | 0x80000
 _ACL_UNREADABLE = "its access control list cannot be read"
 
 
-def _not_yours_alone(st: os.stat_result, fd: Optional[int] = None) -> Tuple[str, str]:
+def _not_yours_alone(
+    st: os.stat_result, fd: Optional[int] = None, home: bool = False
+) -> Tuple[str, str]:
     """What lets other users put or change files through ``st`` (a
-    directory's or file's ``stat``), as ``(reason, kind)``, or ``("", "")``:
-    owned by another user; writable by everyone; writable by a group that is
-    not this account's private group; or, given its open descriptor ``fd``,
-    an access control list entry that lets anyone else write
-    (:func:`_acl_problem`). On a platform without POSIX ownership (Windows)
-    nothing is said."""
+    directory's or file's ``stat``), as ``(reason, kind)``, or ``("", "")``.
+
+    Threat model: no other unprivileged local account can put or change a
+    file there, judged on the open descriptor. Not root, a file server's or
+    container host's administrators, or anyone who can already write
+    elsewhere in ``$HOME``.
+
+    Both tiers refuse a directory or file owned by another user, writable by
+    everyone, writable by a group that is not this account's private group,
+    or -- given its open descriptor ``fd`` -- one an access control list
+    entry clustrix can read lets anyone else write. A listed directory
+    (``home`` false) is also refused when that cannot be ruled out
+    (:func:`_descriptor_findings`: an ACL that cannot be read or is of a
+    kind clustrix does not read, or a filesystem whose permissions are not
+    its mode bits). ``~/.clustrix`` (``home``) is held to the standard
+    ``~/.ssh`` is: those are accepted. On a platform without POSIX
+    ownership (Windows) nothing is said."""
     if not hasattr(os, "getuid"):
         return "", ""
     if st.st_uid != os.getuid():
@@ -4187,13 +4209,15 @@ def _not_yours_alone(st: os.stat_result, fd: Optional[int] = None) -> Tuple[str,
             _MODE,
         )
     if fd is not None:
-        problem = _acl_problem(fd)
-        if problem:
-            return problem, _ACL
+        grant, unevaluated = _descriptor_findings(fd, st)
+        if grant:
+            return grant, _ACL
+        if unevaluated and not home:
+            return unevaluated, _UNEVALUATED
     return "", ""
 
 
-def _not_yours_alone_at(path: Any) -> Tuple[str, str]:
+def _not_yours_alone_at(path: Any, home: bool) -> Tuple[str, str]:
     """:func:`_not_yours_alone` for ``path``, through a descriptor opened
     for the purpose (non-blocking, so a FIFO does not wait for a writer);
     one that cannot be opened or inspected is not yours alone either."""
@@ -4202,31 +4226,57 @@ def _not_yours_alone_at(path: Any) -> Tuple[str, str]:
     except OSError as error:
         return f"it cannot be inspected ({error.strerror})", _MODE
     try:
-        return _not_yours_alone(os.fstat(fd), fd)
+        return _not_yours_alone(os.fstat(fd), fd, home)
     except OSError as error:
         return f"it cannot be inspected ({error.strerror})", _MODE
     finally:
         os.close(fd)
 
 
-def _acl_problem(fd: int) -> str:
-    """What an access control list on ``fd`` lets others do, or ``""``.
+def _is_home(path: Any) -> bool:
+    """Whether ``path`` is ``~/.clustrix`` itself (by identity), the tier
+    held to the ``~/.ssh`` standard."""
+    try:
+        return _same_directory(path, default_config_dir())
+    except (OSError, RuntimeError, KeyError):
+        return False
 
-    macOS: the extended ACL (``acl_get_fd_np``), refused when any ``allow``
-    entry gives a principal other than this user one of
-    :data:`_DARWIN_ACL_WRITE`. Linux: ``system.posix_acl_access`` (refused
-    when a named user other than this one, the owning group, a named group or
-    other may write -- the private group excuses nothing here) and
-    ``system.nfs4_acl`` (refused when an ``ALLOW`` entry for anyone but
-    ``OWNER@`` has a write bit). An ACL that cannot be read is refused, as
-    is a filesystem not on the allowlist (:data:`_LINUX_EVALUATED_FILESYSTEMS`,
-    :data:`_DARWIN_EVALUATED_FILESYSTEMS`). Other platforms' ACLs are not
-    evaluated."""
+
+def _descriptor_findings(fd: int, st: os.stat_result) -> Tuple[str, str]:
+    """``(grant, unevaluated)`` for the open descriptor ``fd``: the first
+    access control list entry clustrix read that lets someone else write,
+    and the first thing that kept it from ruling that out. Every reader runs
+    before either is returned, so a grant is never hidden behind an
+    unreadable attribute.
+
+    macOS: the extended ACL (``acl_get_fd_np``; an ``allow`` entry giving a
+    principal other than this user one of :data:`_DARWIN_ACL_WRITE`), and
+    the mount (``fstatfs``: not ``MNT_LOCAL``, or ``MNT_IGNORE_OWNERSHIP``,
+    is unevaluated). Linux: ``system.posix_acl_access`` and
+    ``system.posix_acl_default`` (a write for a named user other than this
+    one, the owning group, a named group or others -- the private group
+    excuses nothing here), ``system.nfs4_acl`` (an ``ALLOW`` entry with a
+    write bit for anyone but ``OWNER@``, or ``GROUP@`` when the group is
+    private), any other ``system.*`` attribute (unevaluated), and the
+    filesystem's ``f_type`` (:data:`_LINUX_EVALUATED_FILESYSTEMS`; anything
+    else is unevaluated). Other platforms are not evaluated."""
+    findings: List[str] = []
     if sys.platform == "darwin":
-        return _darwin_filesystem_problem(fd) or _darwin_acl_problem(fd)
-    if sys.platform.startswith("linux"):
-        return _linux_acl_problem(fd)
-    return ""
+        findings = [_darwin_acl_problem(fd), _darwin_mount_problem(fd)]
+    elif sys.platform.startswith("linux"):
+        findings = _linux_acl_problems(fd, st) + [_linux_filesystem_problem(fd)]
+    grants = [f for f in findings if f and not _is_unevaluated(f)]
+    unevaluated = [f for f in findings if f and _is_unevaluated(f)]
+    return (grants[0] if grants else ""), (unevaluated[0] if unevaluated else "")
+
+
+#: The prefixes of a finding that could not rule a write out, as opposed
+#: to one that saw a write granted.
+_UNEVALUATED_PREFIXES = (_ACL_UNREADABLE, "it carries ", "it is on ")
+
+
+def _is_unevaluated(finding: str) -> bool:
+    return finding.startswith(_UNEVALUATED_PREFIXES)
 
 
 def _darwin_libc() -> Any:
@@ -4304,34 +4354,40 @@ def _darwin_acl_text_problem(listing: str) -> str:
 #: ``getxattr`` whether or not ``listxattr`` names it; any other ``system.*``
 #: attribute (``system.richacl``, ``system.cifs_acl``,
 #: ``system.nfs4_acl_xdr``, ...) may carry permissions clustrix does not
-#: evaluate, so it refuses: what is not evaluated does not grant.
+#: evaluate.
 _LINUX_ACL_READERS = frozenset(
     {"system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl"}
 )
 
-#: The filesystems whose permissions are their mode bits plus the attributes
-#: above. Every other type refuses (NFS, CIFS/SMB, GPFS, FUSE, ...). ZFS
-#: counts only without NFSv4 ACLs, overlay only when its upper layer is on
-#: one of these.
-_LINUX_EVALUATED_FILESYSTEMS = frozenset(
-    {"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs", "f2fs", "zfs"}
-)
-_DARWIN_EVALUATED_FILESYSTEMS = frozenset({"apfs", "hfs"})
+#: ``statfs`` ``f_type`` magic numbers (``linux/magic.h``) of the
+#: filesystems whose permissions are their mode bits plus the attributes
+#: above. A listed directory anywhere else is not evaluated.
+_LINUX_EVALUATED_FILESYSTEMS = {
+    0xEF53: "ext2/ext3/ext4",
+    0x58465342: "xfs",
+    0x9123683E: "btrfs",
+    0x01021994: "tmpfs",
+    0xF2F52010: "f2fs",
+}
+
+#: ``sys/mount.h``: ``MNT_LOCAL``, ``MNT_IGNORE_OWNERSHIP``; ``f_flags`` is
+#: at byte 64 of ``struct statfs`` (64-bit inodes).
+_MNT_LOCAL, _MNT_IGNORE_OWNERSHIP = 0x00001000, 0x00200000
 
 
-def _linux_acl_problem(fd: int) -> str:
-    problem = _linux_filesystem_problem(fd)
-    if problem:
-        return problem
+def _linux_acl_problems(fd: int, st: os.stat_result) -> List[str]:
+    """Every finding of the Linux ACL attributes on ``fd`` (see
+    :func:`_descriptor_findings`)."""
+    findings = []
     try:
         names = set(os.listxattr(fd))  # type: ignore[attr-defined]
     except OSError as error:
-        if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
-            return f"{_ACL_UNREADABLE} ({error.strerror})"
         names = set()
+        if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            findings.append(f"{_ACL_UNREADABLE} ({error.strerror})")
     unevaluated = _unevaluated_acl_attributes(sorted(names))
     if unevaluated:
-        return (
+        findings.append(
             f"it carries {', '.join(unevaluated)}, permissions clustrix "
             "does not evaluate"
         )
@@ -4339,14 +4395,14 @@ def _linux_acl_problem(fd: int) -> str:
         try:
             value = os.getxattr(fd, name)  # type: ignore[attr-defined]
         except OSError as error:
-            if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
-                continue
-            return f"{_ACL_UNREADABLE} ({error.strerror})"
-        judge = _nfs4_acl_problem if name == "system.nfs4_acl" else _posix_acl_problem
-        problem = judge(value)
-        if problem:
-            return problem
-    return ""
+            if error.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                findings.append(f"{_ACL_UNREADABLE} ({error.strerror})")
+            continue
+        if name == "system.nfs4_acl":
+            findings.append(_nfs4_acl_problem(value, _is_private_group(st.st_gid)))
+        else:
+            findings.append(_posix_acl_problem(value))
+    return findings
 
 
 def _unevaluated_acl_attributes(names: List[str]) -> List[str]:
@@ -4354,121 +4410,60 @@ def _unevaluated_acl_attributes(names: List[str]) -> List[str]:
     return [n for n in names if n.startswith("system.") and n not in _LINUX_ACL_READERS]
 
 
-_Mount = Tuple[str, str, str, List[str]]
+def _statfs(fd: int, name: str) -> Any:
+    """``fstatfs(fd)``'s raw ``struct statfs`` (a 4096-byte buffer), through
+    the C library's function ``name``; raises ``OSError``."""
+    import ctypes
+    import ctypes.util
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    fstatfs = getattr(libc, name)
+    fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    fstatfs.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(4096)
+    if fstatfs(fd, buffer) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return buffer
 
 
 def _linux_filesystem_problem(fd: int) -> str:
-    """Why the filesystem ``fd`` is on is not one clustrix evaluates
-    (:func:`_evaluated_filesystem`), or ``""``. Found in
-    ``/proc/self/mountinfo`` by ``st_dev`` (every mount of that device must
-    pass), or else by the longest mount point above the descriptor's path; a
-    filesystem that cannot be identified is refused."""
-    try:
-        st = os.fstat(fd)
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as handle:
-            mounts = _parse_mountinfo(handle.read())
-    except OSError as error:
-        return f"its filesystem cannot be identified ({error.strerror})"
-    device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
-    found = [m for m in mounts if m[0] == device]
-    if not found:
-        try:
-            found = _mounts_holding(mounts, os.readlink(f"/proc/self/fd/{fd}"))
-        except OSError:
-            found = []
-    if not found:
-        return "its filesystem cannot be identified"
-    for mount in found:
-        if not _evaluated_filesystem(mount, mounts):
-            return (
-                f"it is on a {mount[2]} filesystem ({mount[1]}), whose permissions "
-                "clustrix does not evaluate; keep it on a local disk"
-            )
-    return ""
-
-
-def _mounts_holding(mounts: List[_Mount], path: str) -> List[_Mount]:
-    """The mounts at the longest mount point that ``path`` is at or under."""
-    above = [
-        m for m in mounts if path == m[1] or path.startswith(m[1].rstrip("/") + "/")
-    ]
-    if not above:
-        return []
-    longest = max(len(m[1]) for m in above)
-    return [m for m in above if len(m[1]) == longest]
-
-
-def _evaluated_filesystem(mount: _Mount, mounts: List[_Mount], depth: int = 0) -> bool:
-    """Whether ``mount``'s permissions are its mode bits and the ACL
-    attributes clustrix reads: a type in :data:`_LINUX_EVALUATED_FILESYSTEMS`
-    (ZFS without NFSv4 ACLs, ``acltype=nfsv4`` shown as ``nfs4acl``), or
-    overlay whose ``upperdir`` is on one (found in ``mounts``)."""
-    _, _, fstype, options = mount
-    if fstype == "overlay":
-        upper = [o[len("upperdir=") :] for o in options if o.startswith("upperdir=")]
-        if len(upper) != 1 or depth > 4:
-            return False
-        holding = _mounts_holding(mounts, upper[0])
-        return bool(holding) and all(
-            _evaluated_filesystem(m, mounts, depth + 1) for m in holding
-        )
-    if fstype not in _LINUX_EVALUATED_FILESYSTEMS:
-        return False
-    return not (fstype == "zfs" and {"nfs4acl", "acltype=nfsv4"} & set(options))
-
-
-def _parse_mountinfo(text: str) -> List[_Mount]:
-    """``(major:minor, mount point, filesystem type, super options)`` for
-    each line of ``/proc/self/mountinfo`` (proc(5): optional fields end at
-    ``-``; a space, tab, newline or backslash in a path is ``\\ooo``)."""
-    mounts = []
-    for line in text.splitlines():
-        left, _, right = line.partition(" - ")
-        fields, tail = left.split(), right.split()
-        if len(fields) < 5 or len(tail) < 1:
-            continue
-        options = tail[2].split(",") if len(tail) > 2 else []
-        mounts.append(
-            (
-                fields[2],
-                _mountinfo_unescaped(fields[4]),
-                tail[0],
-                [_mountinfo_unescaped(o) for o in options],
-            )
-        )
-    return mounts
-
-
-def _mountinfo_unescaped(text: str) -> str:
-    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
-
-
-def _darwin_filesystem_problem(fd: int) -> str:
-    """Why ``fd``'s filesystem (``fstatfs``'s ``f_fstypename``) is not APFS
-    or HFS+, or ``""``. ``struct statfs`` (64-bit inodes) holds the name at
-    byte 72, 16 bytes long."""
+    """Why ``fd``'s filesystem (``fstatfs``'s ``f_type``, the first field,
+    a C ``long``) is not one in :data:`_LINUX_EVALUATED_FILESYSTEMS`, or
+    ``""``; one that cannot be identified is not either."""
     import ctypes
-    import platform
 
     try:
-        libc = _darwin_libc()
-        name = "fstatfs" if platform.machine() == "arm64" else "fstatfs$INODE64"
-        fstatfs = getattr(libc, name)
-        fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
-        fstatfs.restype = ctypes.c_int
-        buffer = ctypes.create_string_buffer(4096)
-        if fstatfs(fd, buffer) != 0:
-            code = ctypes.get_errno()
-            return f"its filesystem cannot be identified ({os.strerror(code)})"
+        buffer = _statfs(fd, "fstatfs")
     except (OSError, AttributeError) as error:
-        return f"its filesystem cannot be identified ({error})"
-    fstype = buffer.raw[72:88].split(b"\0")[0].decode("ascii", "replace")
-    if fstype in _DARWIN_EVALUATED_FILESYSTEMS:
+        return f"it is on a filesystem that cannot be identified ({error})"
+    magic = ctypes.c_ulong.from_buffer(buffer).value & 0xFFFFFFFF
+    if magic in _LINUX_EVALUATED_FILESYSTEMS:
         return ""
     return (
-        f"it is on a {fstype or 'unnamed'} filesystem, whose permissions clustrix "
-        "does not evaluate; keep it on a local disk"
+        f"it is on a filesystem (type {magic:#x}) whose permissions are not "
+        "only its mode bits and the ACLs clustrix reads"
     )
+
+
+def _darwin_mount_problem(fd: int) -> str:
+    """Why ``fd``'s mount (``fstatfs``'s ``f_flags``) is not local, or
+    ignores ownership (a removable or ``-owners off`` volume: every file
+    appears to be yours), or ``""``."""
+    import platform
+
+    name = "fstatfs" if platform.machine() == "arm64" else "fstatfs$INODE64"
+    try:
+        buffer = _statfs(fd, name)
+    except (OSError, AttributeError) as error:
+        return f"it is on a filesystem that cannot be identified ({error})"
+    flags = int.from_bytes(buffer.raw[64:68], sys.byteorder)
+    kind = buffer.raw[72:88].split(b"\0")[0].decode("ascii", "replace")
+    if not flags & _MNT_LOCAL:
+        return f"it is on a filesystem ({kind}) that is not local"
+    if flags & _MNT_IGNORE_OWNERSHIP:
+        return f"it is on a volume ({kind}) that ignores ownership"
+    return ""
 
 
 _POSIX_ACL_USER_OBJ, _POSIX_ACL_USER, _POSIX_ACL_MASK = 0x01, 0x02, 0x10
@@ -4493,11 +4488,13 @@ def _posix_acl_problem(value: bytes) -> str:
     return ""
 
 
-def _nfs4_acl_problem(value: bytes) -> str:
+def _nfs4_acl_problem(value: bytes, private_group: bool = False) -> str:
     """``system.nfs4_acl`` (XDR: a count, then ``type, flag, mask, who``
     entries, ``who`` a length-prefixed string padded to 4 bytes): an
-    ``ALLOW`` (type 0) entry for anyone but ``OWNER@`` with a write bit
-    (:data:`_NFS4_WRITE_MASK`) is refused."""
+    ``ALLOW`` (type 0) entry with a write bit (:data:`_NFS4_WRITE_MASK`)
+    for anyone but ``OWNER@`` -- or ``GROUP@`` when the owning group is
+    this account's private group (``private_group``), the rule the mode
+    bits follow -- is refused."""
     try:
         (count,) = struct.unpack(">I", value[:4])
         offset = 4
@@ -4510,7 +4507,9 @@ def _nfs4_acl_problem(value: bytes) -> str:
             if len(value) < offset + length:
                 raise struct.error("truncated")
             offset += (length + 3) // 4 * 4
-            if kind == 0 and mask & _NFS4_WRITE_MASK and who != "OWNER@":
+            if who == "OWNER@" or (who == "GROUP@" and private_group):
+                continue
+            if kind == 0 and mask & _NFS4_WRITE_MASK:
                 return f"an NFSv4 access control list entry lets {who} write to it"
     except struct.error:
         return f"{_ACL_UNREADABLE} (malformed NFSv4 ACL)"
@@ -4542,6 +4541,8 @@ def _remedy(kind: str, path: Any) -> str:
         pass
     if kind == _OWNER:
         return f"keep your configuration in a directory you own, not {spelled}"
+    if kind == _UNEVALUATED:
+        return "keep this configuration in ~/.clustrix"
     if kind == _ACL:
         command = "chmod -N" if sys.platform == "darwin" else "setfacl -b"
         return f"run: {command} {spelled}"
@@ -4651,7 +4652,7 @@ def _report_files_not_yours_alone(directory: Path) -> None:
                     continue
             except OSError:
                 continue
-            reason, kind = _not_yours_alone_at(entry)
+            reason, kind = _not_yours_alone_at(entry, _is_home(directory))
             if reason:
                 found.append(
                     f"{shown_key(name)} in {_shown_path(place)}: {reason}; to fix it, "
@@ -4693,13 +4694,17 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
                 f"{resolved} is your home directory or contains it; list the "
                 "configuration directory itself"
             )
-        reason, kind = _not_yours_alone_at(resolved)
+        reason, kind = _not_yours_alone_at(resolved, _is_home(resolved))
         if reason:
             raise ValueError(
                 f"{resolved} is not listed: {reason}. Every file in a "
                 "listed directory is trusted as yours, so one that another "
                 f"user can put there would be too. To fix it, "
-                f"{_remedy(kind, resolved)}, then list it again."
+                + (
+                    f"{_remedy(kind, resolved)}; it cannot be listed."
+                    if kind == _UNEVALUATED
+                    else f"{_remedy(kind, resolved)}, then list it again."
+                )
             )
         _report_files_not_yours_alone(resolved)
     # Every entry as written, in either format, so that --remove can take

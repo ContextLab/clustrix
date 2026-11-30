@@ -59,10 +59,16 @@ jobs:
           # regardless of the code.
           pip install -e ".[dev]"
 
-      # setfacl, for the Linux POSIX ACL test of a listed configuration
-      # directory; it fails rather than skips on CI without it.
-      - name: Install acl (setfacl)
-        run: command -v setfacl || sudo apt-get install -y --no-install-recommends acl
+      # setfacl (acl) and mkfs.vfat (dosfstools), for the tests of a
+      # configuration directory on real ACLs and on a filesystem clustrix
+      # does not evaluate; they fail rather than skip on CI without them.
+      - name: Install acl and dosfstools
+        run: |
+          sudo apt-get install -y --no-install-recommends acl dosfstools || {
+            sudo timeout 120 apt-get update -o Acquire::Retries=3 || true
+            sudo apt-get install -y --no-install-recommends acl dosfstools
+          }
+          command -v setfacl && command -v mkfs.vfat
 
       - name: Format check with Black
         # Same scope as tests.yml's black step. They covered different

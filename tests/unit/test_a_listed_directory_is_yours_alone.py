@@ -13,6 +13,7 @@ Real directories, real modes, real ``read_settings``; ``$HOME`` is the empty
 one ``tests/conftest.py`` gives every test.
 """
 
+import contextlib
 import os
 import re
 import shutil
@@ -520,6 +521,13 @@ def test_the_nfs4_acl_reader():
     for who, mask in (("EVERYONE@", 0x2), ("GROUP@", 0x40), ("eve@lab", 0x40000)):
         problem = config_module._nfs4_acl_problem(acl(_nfs4_ace(0, mask, who)))
         assert who in problem, (who, problem)
+    # GROUP@ follows the private-group rule, as the mode bits do; nobody
+    # else is excused by it.
+    group = acl(_nfs4_ace(0, 0x6, "GROUP@"))
+    assert config_module._nfs4_acl_problem(group, private_group=True) == ""
+    assert "GROUP@" in config_module._nfs4_acl_problem(group, private_group=False)
+    everyone = acl(_nfs4_ace(0, 0x6, "EVERYONE@"))
+    assert "EVERYONE@" in config_module._nfs4_acl_problem(everyone, private_group=True)
     truncated = acl(_nfs4_ace(0, 0x2, "EVERYONE@"))[:-6]
     assert "cannot be read" in config_module._nfs4_acl_problem(truncated)
 
@@ -545,97 +553,229 @@ def test_an_acl_attribute_clustrix_does_not_read_is_named():
     ]
 
 
-#: Lines in /proc/self/mountinfo's format (proc(5)): an Ubuntu host's root
-#: and /var/lib/docker, a container overlay on it and one whose upper layer
-#: is on NFS, and mounts whose permissions are not their mode bits.
-MOUNTINFO = (
-    "29 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,discard,errors=remount-ro\n"
-    "31 29 8:2 / /var/lib/docker rw,relatime shared:5 - xfs /dev/sda2 rw,attr2,inode64\n"
-    "33 29 0:27 / /tmp rw,nosuid,nodev shared:9 - tmpfs tmpfs rw,size=8G,inode64\n"
-    "1100 29 0:62 / /srv/app rw,relatime - overlay overlay "
-    "rw,lowerdir=/var/lib/docker/overlay2/l/A:/var/lib/docker/overlay2/l/B,"
-    "upperdir=/var/lib/docker/overlay2/abc/diff,"
-    "workdir=/var/lib/docker/overlay2/abc/work\n"
-    "40 29 0:45 / /home/lab\\040share rw shared:20 - nfs4 srv:/home "
-    "rw,vers=4.2,sec=sys\n"
-    "1101 29 0:63 / /srv/nfs-app rw - overlay overlay "
-    "rw,lowerdir=/l,upperdir=/home/lab\\040share/upper,workdir=/home/lab\\040share/w\n"
-    "41 29 0:46 / /mnt/smb rw - cifs //srv/data rw,vers=3.1.1\n"
-    "42 29 0:47 / /tank rw - zfs tank rw,xattr,nfs4acl\n"
-    "43 29 0:48 / /pool rw - zfs pool rw,xattr,posixacl\n"
-    "44 29 0:49 / /gpfs rw - gpfs gpfs0 rw\n"
-    "45 29 0:50 / /mnt/remote rw,nosuid - fuse.sshfs lab:/ rw,user_id=1000\n"
-    "46 29 0:51 / /mnt/odd rw - ntfs3 /dev/sdb1 rw\n"
-)
+# -- two tiers: ~/.clustrix and a listed directory ---------------------------
+#
+# A listed directory is refused where clustrix cannot rule out that someone
+# else can write (a filesystem whose permissions are not its mode bits, an
+# ACL it cannot read); ~/.clustrix is held to the ~/.ssh standard and is
+# not. Each case runs on a real filesystem of that kind. On CI the tools
+# must be there (the workflows install them): these fail there rather than
+# skip.
 
 
-def test_mountinfo_is_read_as_proc5_describes_it():
-    mounts = config_module._parse_mountinfo(MOUNTINFO)
-    print(mounts)
-    assert mounts[0] == (
-        "8:1",
-        "/",
-        "ext4",
-        ["rw", "discard", "errors=remount-ro"],
+def _require(condition: bool, what: str) -> None:
+    if condition:
+        return
+    if os.environ.get("CI") == "true":
+        pytest.fail(f"{what} is required on CI")
+    pytest.skip(what)
+
+
+def _run(*command: str) -> None:
+    print("$", " ".join(command))
+    subprocess.run(list(command), check=True)
+
+
+@contextlib.contextmanager
+def _linux_mount(kind: str, mountpoint: Path, scratch: Path):
+    """A real ``vfat`` (loop image) or ``overlay`` filesystem mounted at
+    ``mountpoint`` (created), owned by this account."""
+    _require(sys.platform.startswith("linux"), "Linux")
+    sudo_works = (
+        shutil.which("sudo") is not None
+        and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
     )
-    assert mounts[4][:3] == ("0:45", "/home/lab share", "nfs4")
-    assert "upperdir=/home/lab share/upper" in mounts[5][3]
+    _require(sudo_works, "passwordless sudo, to mount a test filesystem")
+    scratch.mkdir()
+    mountpoint.mkdir(exist_ok=True)
+    if kind == "vfat":
+        _require(shutil.which("mkfs.vfat") is not None, "mkfs.vfat (dosfstools)")
+        image = scratch / "fat.img"
+        with open(image, "wb") as handle:
+            handle.truncate(16 << 20)
+        _run("mkfs.vfat", "-q", str(image))
+        options = f"loop,uid={os.getuid()},gid={os.getgid()},umask=077"
+        _run("sudo", "-n", "mount", "-o", options, str(image), str(mountpoint))
+    else:
+        layers = {n: scratch / n for n in ("lower", "upper", "work")}
+        for layer in layers.values():
+            layer.mkdir(mode=0o700)
+        options = ",".join(f"{n}dir={d}" for n, d in layers.items())
+        _run(
+            "sudo",
+            "-n",
+            "mount",
+            "-t",
+            "overlay",
+            "overlay",
+            "-o",
+            options,
+            str(mountpoint),
+        )
+    try:
+        # vfat's modes come from umask=077 (chmod there is EPERM); the
+        # overlay's root is the upper layer, made 0700 above.
+        print(oct(mountpoint.stat().st_mode), mountpoint.stat().st_uid)
+        yield mountpoint
+    finally:
+        _run("sudo", "-n", "umount", str(mountpoint))
 
 
-def test_only_allowlisted_filesystems_are_evaluated():
-    """An allowlist: ext2/3/4, xfs, btrfs, tmpfs, f2fs, ZFS without NFSv4
-    ACLs, and overlay on one of those. Everything else refuses."""
-    mounts = config_module._parse_mountinfo(MOUNTINFO)
-    judged = {m[1]: config_module._evaluated_filesystem(m, mounts) for m in mounts}
-    print(judged)
-    assert judged == {
-        "/": True,
-        "/var/lib/docker": True,
-        "/tmp": True,
-        "/srv/app": True,
-        "/home/lab share": False,
-        "/srv/nfs-app": False,
-        "/mnt/smb": False,
-        "/tank": False,
-        "/pool": True,
-        "/gpfs": False,
-        "/mnt/remote": False,
-        "/mnt/odd": False,
-    }
-    # An overlay whose upper layer cannot be found (a container's own view:
-    # the upper path is on the host) is not judged safe.
-    alone = [("0:62", "/", "overlay", ["rw", "upperdir=/var/lib/docker/x/diff"])]
-    assert not config_module._evaluated_filesystem(alone[0], alone)
+@contextlib.contextmanager
+def _disk_image(scratch: Path, filesystem: str, owners: str, mountpoint: Path):
+    """A real ``hdiutil`` disk image of ``filesystem`` attached (never shown
+    in the Finder) at ``mountpoint`` with ownership ``owners`` on or off."""
+    _require(sys.platform == "darwin", "macOS")
+    _require(shutil.which("hdiutil") is not None, "hdiutil")
+    scratch.mkdir()
+    mountpoint.mkdir(exist_ok=True)
+    image = scratch / "volume.dmg"
+    _run(
+        "hdiutil",
+        "create",
+        "-quiet",
+        "-size",
+        "40m",
+        "-fs",
+        filesystem,
+        "-volname",
+        "CLX",
+        str(image),
+    )
+    _run(
+        "hdiutil",
+        "attach",
+        "-quiet",
+        "-nobrowse",
+        "-owners",
+        owners,
+        "-mountpoint",
+        str(mountpoint),
+        str(image),
+    )
+    try:
+        yield mountpoint
+    finally:
+        _run("hdiutil", "detach", "-quiet", str(mountpoint))
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS fstatfs")
-def test_the_macos_filesystem_is_read_from_the_descriptor(tmp_path):
-    """Real ``fstatfs``: the test's own APFS directory passes, and devfs
-    (``/dev``), which is not on the allowlist, is refused."""
+def _refused_for_listing(directory: Path, said: str) -> None:
+    (directory / "config.yml").write_text(GOOD)
+    with pytest.raises(ValueError) as refused:
+        config_module.trust_config_dir(directory)
+    print(refused.value)
+    assert said in str(refused.value)
+    assert "keep this configuration in ~/.clustrix" in str(refused.value)
+    assert "it cannot be listed" in str(refused.value)
+    assert str(directory.resolve()) not in _listed_file()
+
+
+def _trusted_as_home(home: Path) -> None:
+    (home / "config.yml").write_text(GOOD)
+    settings = config_module.read_settings(
+        home / "config.yml", found=True, report=False
+    )
+    print(settings.origin)
+    assert settings.origin.trusted and settings.origin.anchor is not None
+
+
+@pytest.mark.parametrize("kind", ["vfat", "overlay"])
+def test_a_listed_directory_on_a_linux_filesystem_not_evaluated_is_refused(
+    tmp_path, kind
+):
+    with _linux_mount(kind, tmp_path / "mnt", tmp_path / "scratch") as mounted:
+        directory = mounted / "lab-config"
+        directory.mkdir(mode=0o755)
+        _refused_for_listing(directory, "whose permissions are not only its mode bits")
+
+
+@pytest.mark.parametrize("kind", ["vfat", "overlay"])
+def test_clustrix_home_on_a_linux_filesystem_not_evaluated_is_trusted(tmp_path, kind):
+    home = Path.home() / ".clustrix"
+    with _linux_mount(kind, home, tmp_path / "scratch"):
+        _trusted_as_home(home)
+
+
+def test_a_linux_acl_grant_on_clustrix_home_is_refused():
+    setfacl = _setfacl()
+    home = Path.home() / ".clustrix"
+    home.mkdir(mode=0o700, exist_ok=True)
+    (home / "config.yml").write_text(GOOD)
+    _run(setfacl, "-m", "u:nobody:rwx,m::r-x", str(home))
+    with pytest.raises(ValueError, match="access control list") as refused:
+        config_module.read_settings(home / "config.yml", found=True, report=False)
+    print(refused.value)
+    assert "setfacl -b ~/.clustrix" in str(refused.value)
+
+
+def test_the_local_linux_filesystem_here_is_evaluated(tmp_path):
+    """The real ``fstatfs`` and ``listxattr`` on the test's own directory
+    (ext4 or tmpfs on CI): no grant, and nothing left unevaluated."""
+    _require(sys.platform.startswith("linux"), "Linux")
     fd = os.open(tmp_path, os.O_RDONLY)
     try:
-        assert config_module._darwin_filesystem_problem(fd) == ""
+        print(os.listxattr(fd), config_module._linux_filesystem_problem(fd))
+        assert config_module._descriptor_findings(fd, os.fstat(fd)) == ("", "")
     finally:
         os.close(fd)
-    fd = os.open("/dev", os.O_RDONLY)
-    try:
-        problem = config_module._darwin_filesystem_problem(fd)
-    finally:
-        os.close(fd)
-    print(problem)
-    assert "devfs filesystem" in problem
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mountinfo")
-def test_a_file_on_a_local_linux_filesystem_is_judged_by_its_attributes(tmp_path):
-    """The real ``/proc/self/mountinfo`` and ``listxattr``: the test's own
-    file is found on its filesystem and nothing unevaluated is on it."""
-    path = tmp_path / "config.yml"
-    path.write_text(GOOD)
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        print(os.listxattr(fd))
-        assert config_module._linux_filesystem_problem(fd) == ""
-        assert config_module._linux_acl_problem(fd) == ""
-    finally:
-        os.close(fd)
+def test_an_apfs_volume_that_honours_ownership_can_be_listed(tmp_path):
+    with _disk_image(tmp_path / "scratch", "APFS", "on", tmp_path / "mnt") as mounted:
+        directory = mounted / "lab-config"
+        directory.mkdir(mode=0o755)
+        (directory / "config.yml").write_text(GOOD)
+        assert config_module.trust_config_dir(directory) == directory.resolve()
+        settings = config_module.read_settings(
+            directory / "config.yml", found=True, report=False
+        )
+        assert settings.origin.trusted
+
+
+@pytest.mark.parametrize("filesystem", ["APFS", "MS-DOS FAT32"])
+def test_a_listed_directory_on_a_volume_ignoring_ownership_is_refused(
+    tmp_path, filesystem
+):
+    """``-owners off`` (``MNT_IGNORE_OWNERSHIP``): every file appears to be
+    yours, whoever wrote it."""
+    with _disk_image(
+        tmp_path / "scratch", filesystem, "off", tmp_path / "mnt"
+    ) as mounted:
+        directory = mounted / "lab-config"
+        directory.mkdir(mode=0o755)
+        kind = "apfs" if filesystem == "APFS" else "msdos"
+        _refused_for_listing(directory, f"volume ({kind}) that ignores ownership")
+
+
+@pytest.mark.parametrize("filesystem", ["APFS", "MS-DOS FAT32"])
+def test_clustrix_home_on_a_volume_ignoring_ownership_is_trusted(tmp_path, filesystem):
+    home = Path.home() / ".clustrix"
+    with _disk_image(tmp_path / "scratch", filesystem, "off", home):
+        # An APFS root is made 0755; FAT's is 0700 and takes no chmod.
+        if stat.S_IMODE(home.stat().st_mode) & 0o022:
+            home.chmod(0o700)
+        _trusted_as_home(home)
+
+
+@needs_macos_acls
+def test_a_macos_acl_grant_on_clustrix_home_is_refused():
+    home = Path.home() / ".clustrix"
+    home.mkdir(mode=0o700, exist_ok=True)
+    (home / "config.yml").write_text(GOOD)
+    _chmod_acl(home, "everyone allow add_file")
+    with pytest.raises(ValueError, match="access control list") as refused:
+        config_module.read_settings(home / "config.yml", found=True, report=False)
+    print(refused.value)
+    assert "chmod -N ~/.clustrix" in str(refused.value)
+
+
+def test_a_grant_is_reported_before_what_could_not_be_evaluated():
+    """A grant clustrix read refuses even ~/.clustrix, so it must not hide
+    behind an unreadable finding that ~/.clustrix would accept."""
+    unreadable = config_module._ACL_UNREADABLE + " (malformed POSIX ACL)"
+    assert config_module._is_unevaluated(unreadable)
+    assert config_module._is_unevaluated("it carries system.richacl, ...")
+    assert config_module._is_unevaluated("it is on a filesystem (type 0x4d44) ...")
+    assert not config_module._is_unevaluated(
+        "an access control list entry lets group everyone write to it (write)"
+    )

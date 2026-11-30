@@ -966,17 +966,20 @@ The test suite and CI:
   private group must also be no other account's primary group (as
   `pwd.getpwall` lists them), and access control lists count: macOS
   extended ACLs (`acl_get_fd_np`), Linux `system.posix_acl_access` and
-  `system.nfs4_acl`; one that cannot be read is refused. What is not
-  evaluated does not grant:
+  `system.nfs4_acl` (`GROUP@` follows the private-group rule). Two tiers:
+  - `~/.clustrix` is held to the `~/.ssh` standard. Another owner, the
+    mode bits, or an ACL entry clustrix reads that grants a write refuse
+    it. Nothing else does, so an NFS home or a container still works.
+  - A listed directory is also refused wherever clustrix cannot rule a
+    write out. That covers an unreadable ACL, an unknown macOS rule tag,
+    and any other Linux `system.*` attribute. It also covers a Linux
+    filesystem other than ext2/3/4, xfs, btrfs, tmpfs or f2fs (by
+    `fstatfs` `f_type`), and on macOS a volume that is not local or that
+    ignores ownership. The message says to keep that configuration in
+    `~/.clustrix`.
   - A macOS rule written `allow,file_inherit` (or `inherited`,
-    `directory_inherit`) was skipped; now only `deny` is skipped, and an
-    unknown tag refuses.
-  - On Linux any `system.*` attribute without a reader refuses. The ACL
-    attributes are probed directly, whatever `listxattr` says.
-  - Filesystems are an allowlist. On Linux (`/proc/self/mountinfo`) that is
-    ext2/3/4, xfs, btrfs, tmpfs, f2fs, ZFS without NFSv4 ACLs, and overlay
-    on one of those. On macOS (`fstatfs`) it is APFS and HFS+. Everything
-    else refuses, `~/.clustrix` on an NFS home included.
+    `directory_inherit`) used to be skipped. Now only `deny` is skipped.
+  - The ACL attributes are read directly, whatever `listxattr` says.
   - The trust list grants only while it and `~/.clustrix` are yours alone.
     It is opened beneath `~/.clustrix`'s descriptor with `O_NOFOLLOW`.
     `trust-config-dir` used to rebuild and rewrite the list from an

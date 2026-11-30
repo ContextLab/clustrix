@@ -81,9 +81,6 @@ INVENTORY = {
         "the trust list, opened beneath ~/.clustrix's descriptor (O_NOFOLLOW) "
         "and read only when both are yours alone"
     ),
-    ("config.py", "_linux_filesystem_problem"): (
-        "/proc/self/mountinfo, for the filesystem type of a configuration file"
-    ),
     ("config.py", "write_text_securely"): "writes a file (os.open/os.fdopen for 0600)",
     ("cli_credentials.py", "_write_credentials_to_env_file"): (
         "the .env text it rewrites, lines kept; values are never parsed here"

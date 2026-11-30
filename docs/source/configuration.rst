@@ -160,28 +160,42 @@ another is tracked in
    ``chmod -N``); on Linux ``system.posix_acl_access`` (a write for a named
    user other than you, the owning group, a named group or others -- the
    private group excuses nothing here) and ``system.nfs4_acl`` (an
-   ``ALLOW`` entry with a write bit for anyone but ``OWNER@``), removed with
-   ``setfacl -b``. On macOS an inheritable or inherited ``allow`` entry
+   ``ALLOW`` entry with a write bit for anyone but ``OWNER@``, or
+   ``GROUP@`` unless the group is your private group), removed with
+   ``setfacl -b``; ``system.posix_acl_default`` is judged like the access
+   ACL, and the three are read directly, whether or not ``listxattr`` names
+   them. On macOS an inheritable or inherited ``allow`` entry
    (``file_inherit``, ``directory_inherit``, ``inherited``) counts like any
-   other. An ACL that cannot be read is refused, and so is anything
-   clustrix does not evaluate: on Linux any other ``system.*`` attribute
-   (``system.richacl``, ``system.cifs_acl``, ``system.nfs4_acl_xdr``, ...),
-   ``system.posix_acl_default`` being judged like the access ACL (the three
-   ACL attributes are read directly, whether or not ``listxattr`` names
-   them); and a directory or file on a filesystem not on the allowlist. On
-   Linux (from ``/proc/self/mountinfo``) that is ext2, ext3, ext4, xfs,
-   btrfs, tmpfs, f2fs, ZFS without NFSv4 ACLs, and overlay whose upper layer
-   is on one of those; on macOS (``fstatfs``) APFS and HFS+. Every other
-   filesystem is refused -- NFS, CIFS/SMB, GPFS, FUSE mounts such as sshfs,
-   and one that cannot be identified -- because there the mode bits do not
-   tell the whole story. This includes ``~/.clustrix`` itself, so a home
-   directory on NFS cannot hold a trusted configuration; keep it on a local
-   disk. ACLs on other
-   platforms, and the ACLs of directories *above* the listed one, are not
-   evaluated; on Windows none of this is checked.
+   other.
+
+   *What this protects against.* No other unprivileged account on the
+   machine can put or change a file in a trusted configuration directory,
+   judged on the open directory and file: owner, mode bits, and the access
+   control list entries clustrix can read. It does not protect against
+   root, the administrators of a file server or container host, or anyone
+   who can already write elsewhere in your home directory.
+
+   *Two tiers.* ``~/.clustrix`` (by identity) is held to the standard
+   ``~/.ssh`` is: refused for another owner, for the mode bits, or for an
+   access control list entry clustrix reads that grants someone else a
+   write -- and nothing else, so it works on an NFS home directory or in a
+   container. A listed directory is refused for all of that and also
+   wherever clustrix cannot rule a write out: an access control list it
+   cannot read, or of a kind it does not read (any other Linux ``system.*``
+   attribute: ``system.richacl``, ``system.cifs_acl``,
+   ``system.nfs4_acl_xdr``, ...), or a filesystem whose permissions are not
+   only its mode bits. On Linux the filesystem must be ext2/ext3/ext4, xfs,
+   btrfs, tmpfs or f2fs (``fstatfs``' ``f_type``); NFS, CIFS/SMB, GPFS, ZFS,
+   overlay (a container's root), FUSE, vfat and anything that cannot be
+   identified are refused. On macOS a volume that is not local, or that
+   ignores ownership (a removable or ``-owners off`` volume, on which every
+   file appears to be yours), is refused. The message says to keep that
+   configuration in ``~/.clustrix``. ACLs on other platforms, and the ACLs
+   of directories *above* the trusted one, are not evaluated; on Windows
+   none of this is checked.
 
    The list itself, ``~/.clustrix/trusted_config_dirs.json``, grants only
-   while it and ``~/.clustrix`` are yours alone by the same rule: it is
+   while it and ``~/.clustrix`` are yours alone by ``~/.clustrix``'s rule: it is
    read through ``~/.clustrix``'s descriptor without following a symlink,
    and otherwise no listed directory is trusted, with a warning naming the
    fix. (Files in the listed directories are still not trusted as ordinary
