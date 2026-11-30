@@ -58,7 +58,12 @@ jobs:
           # --timeout=60, so this job failed with "unrecognized arguments"
           # regardless of the code.
           pip install -e ".[dev]"
-      
+
+      # setfacl, for the Linux POSIX ACL test of a listed configuration
+      # directory; it fails rather than skips on CI without it.
+      - name: Install acl (setfacl)
+        run: command -v setfacl || sudo apt-get install -y --no-install-recommends acl
+
       - name: Format check with Black
         # Same scope as tests.yml's black step. They covered different
         # directories, so a file could pass one gate and fail the other.

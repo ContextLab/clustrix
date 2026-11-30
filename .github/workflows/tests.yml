@@ -60,6 +60,12 @@ jobs:
         python -m pip install --upgrade pip
         pip install -e ".[dev,test,widget]"
 
+    # setfacl, for the Linux POSIX ACL test of a listed configuration
+    # directory; it fails rather than skips on CI without it.
+    - name: Install acl (setfacl)
+      if: matrix.os == 'ubuntu-latest'
+      run: command -v setfacl || sudo apt-get install -y --no-install-recommends acl
+
     # Linting is version-independent, so run it once on the primary target
     # rather than on every matrix combination.
     - name: Lint with black

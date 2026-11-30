@@ -269,15 +269,55 @@ def test_an_acl_for_yourself_or_a_deny_is_not_an_exposure(tmp_path):
     assert settings.origin.trusted
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux") or shutil.which("setfacl") is None,
-    reason="Linux POSIX ACLs (setfacl)",
-)
+def _setfacl() -> str:
+    """``setfacl``'s path. On Linux CI it must be there (the workflows
+    install the ``acl`` package): a skip there would hide that the kernel's
+    real ACL bytes were never read. Elsewhere, skip."""
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux POSIX ACLs (setfacl)")
+    found = shutil.which("setfacl")
+    if found is None:
+        if os.environ.get("CI") == "true":
+            pytest.fail("setfacl is missing on Linux CI: install the acl package")
+        pytest.skip("setfacl is not installed (package acl)")
+    return found
+
+
 def test_a_linux_posix_acl_granting_write_is_refused(tmp_path):
+    setfacl = _setfacl()
     directory = _directory(tmp_path, 0o755)
-    subprocess.run(["setfacl", "-m", "u:nobody:rwx", str(directory)], check=True)
-    with pytest.raises(ValueError, match="access control list"):
+    subprocess.run([setfacl, "-m", "u:nobody:rwx,m::r-x", str(directory)], check=True)
+    with pytest.raises(ValueError, match="access control list") as refused:
         config_module.trust_config_dir(directory)
+    print(refused.value)
+    assert "setfacl -b" in str(refused.value)
+
+
+def test_a_linux_posix_acl_added_after_listing_stops_the_read(tmp_path):
+    setfacl = _setfacl()
+    directory = _directory(tmp_path, 0o755)
+    config_module.trust_config_dir(directory)
+    origin = config_module.classify(directory / "config.yml", found=True)
+    assert origin.anchor is not None
+    # The mask keeps the mode's group bits r-x: only the ACL says "write".
+    subprocess.run(
+        [setfacl, "-m", "u:nobody:rwx,m::r-x", str(directory / "config.yml")],
+        check=True,
+    )
+    with pytest.raises(ValueError, match="access control list"):
+        config_module.read_settings(directory / "config.yml", found=True, report=False)
+
+
+def test_a_linux_posix_acl_naming_only_yourself_is_not_an_exposure(tmp_path):
+    setfacl = _setfacl()
+    directory = _directory(tmp_path, 0o755)
+    me = str(os.getuid())
+    subprocess.run([setfacl, "-m", f"u:{me}:rwx,m::r-x", str(directory)], check=True)
+    config_module.trust_config_dir(directory)
+    settings = config_module.read_settings(
+        directory / "config.yml", found=True, report=False
+    )
+    assert settings.origin.trusted
 
 
 def _posix_acl(*entries) -> bytes:
