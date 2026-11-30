@@ -123,9 +123,63 @@ def test_a_failing_iteration_raises_its_own_exception_here(ssh):
     with pytest.raises(LookupError, match="nothing is filed under 4") as raised:
         checked(list(range(6)))
 
-    if sys.version_info >= (3, 11):
-        notes = "\n".join(raised.value.__notes__)
-        assert "Raised in iteration 5 of 6 (item 4)" in notes, notes
+    # Item 4 is in the third of three pieces. A piece after the first starts
+    # without what the iterations before it changed, so its error need not be
+    # one a direct call meets: the loop is run again in order, and raises as
+    # a direct call does, with no note naming a piece's iteration (the job
+    # that ran it in order adds its own, as for any job). This asserted that
+    # note, which a later piece's error can no longer carry.
+    assert not any(
+        "Raised in iteration" in note for note in getattr(raised.value, "__notes__", [])
+    )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_the_first_pieces_error_carries_the_note_naming_its_iteration(ssh):
+    configure(max_parallel_jobs=3)
+
+    @cluster(cores=1)
+    def checked(values):
+        out = []
+        for value in values:
+            if value == 1:
+                raise LookupError(f"nothing is filed under {value}")
+            out.append(value)
+        return out
+
+    with pytest.raises(LookupError, match="nothing is filed under 1") as raised:
+        checked(list(range(6)))
+
+    notes = "\n".join(raised.value.__notes__)
+    assert "Raised in iteration 2 of 6 (item 1)" in notes, notes
+
+
+def test_a_later_piece_raising_where_a_direct_call_does_not_returns_the_direct_answer(
+    ssh,
+):
+    """``bump_all`` has no source, so nothing sees that it moves ``holder``
+    on every iteration; a piece that did not run the earlier iterations
+    finds it still 0 and raises. A direct call never does."""
+    np = pytest.importorskip("numpy")
+    configure(max_parallel_jobs=3)
+    namespace: dict = {}
+    exec("def bump_all(a):\n    a += 1\n", namespace)
+    bump_all = namespace["bump_all"]
+
+    def raises_on_a_holder_still_zero(xs, holder):
+        out = []
+        for i, v in enumerate(xs):
+            if i > 0 and holder[0] == 0:
+                raise ValueError(f"holder still 0 at {i}")
+            out.append(v)
+            bump_all(holder)
+        return out
+
+    direct = raises_on_a_holder_still_zero(list(range(6)), np.zeros(1))
+    holder = np.zeros(1)
+    result = cluster(cores=1)(raises_on_a_holder_still_zero)(list(range(6)), holder)
+
+    assert result == direct == list(range(6))
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")

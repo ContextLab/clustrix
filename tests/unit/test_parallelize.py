@@ -336,12 +336,31 @@ def fails_for_one_parameter(settings):
     return out
 
 
+def test_an_error_from_a_later_piece_is_raised_as_a_direct_call_raises_it():
+    """Iteration 8 of 12 is in the second of three pieces, which starts
+    without what iterations 1-4 changed: its error need not be one a direct
+    call meets, so the loop runs again in order and its error is raised as a
+    direct call raises it, with no note. (This asserted a note naming
+    iteration 8; a later piece's error is no evidence of the direct call's.)"""
+    settings = [{"alpha": a / 10} for a in range(12)]
+
+    with pytest.raises(ValueError, match="diverged") as raised:
+        split_run(
+            fails_for_one_parameter, settings, jobs=3, backend=in_worker_processes
+        )
+
+    assert getattr(raised.value, "__notes__", []) == []
+    assert not hasattr(raised.value, "_clustrix_failed_item")
+
+
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
 def test_the_note_on_an_iterations_error_names_the_item_and_its_number():
     """A simulated user's sweep failed at one setting and the error did not
     say which. The pieces run in other processes, so what is recorded must
-    come back with the exception."""
+    come back with the exception. The setting is in the first piece, whose
+    error is the direct call's."""
     settings = [{"alpha": a / 10} for a in range(12)]
+    settings[2], settings[7] = settings[7], settings[2]
 
     with pytest.raises(ValueError, match="diverged") as raised:
         split_run(
@@ -352,7 +371,7 @@ def test_the_note_on_an_iterations_error_names_the_item_and_its_number():
     print(notes)
     # The number always; a dict only by its type: an item may hold anything,
     # and the note is printed and logged. The item is kept, unrendered.
-    assert "Raised in iteration 8 of 12 (a dict of 1 item)" in notes
+    assert "Raised in iteration 3 of 12 (a dict of 1 item)" in notes
     assert "alpha" not in notes
     assert raised.value._clustrix_failed_item == {"alpha": 0.7}
     assert "catch the exception inside the loop body" in notes
@@ -376,6 +395,15 @@ def fails_for_one_value(values):
     out = []
     for value in values:
         if value == values[-1]:
+            raise ValueError("diverged")
+        out.append(value)
+    return out
+
+
+def fails_for_the_first_value(values):
+    out = []
+    for value in values:
+        if value == values[0]:
             raise ValueError("diverged")
         out.append(value)
     return out
@@ -417,40 +445,49 @@ def fails_on_its_token(records):
     ],
 )
 def test_the_note_shows_an_item_only_when_it_is_a_number_bool_or_none(values, shown):
+    # The item raises first, in the first piece: only that piece's error is
+    # the direct call's, and carries the note. (This raised at the last
+    # item, in the last piece, whose error now runs the loop in order.)
+    values = values[-1:] + values[:-1]
     with pytest.raises(ValueError, match="diverged") as raised:
-        split_run(fails_for_one_value, values, jobs=3, backend=in_worker_processes)
+        split_run(
+            fails_for_the_first_value, values, jobs=3, backend=in_worker_processes
+        )
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert f"Raised in iteration 8 of 8 {shown}" in notes
-    assert raised.value._clustrix_failed_item == values[-1]
+    assert f"Raised in iteration 1 of 8 {shown}" in notes
+    assert raised.value._clustrix_failed_item == values[0]
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
 def test_a_token_held_by_an_item_does_not_reach_the_note():
     records = [f"token-{'s' * 90}-{i}" for i in range(9)]
+    # The record that raises is in the first piece, whose error carries the
+    # note; a later piece's runs the loop in order, with none.
+    records[1], records[7] = records[7], records[1]
 
     with pytest.raises(PermissionError) as raised:
         split_run(fails_on_its_token, records, jobs=3, backend=in_worker_processes)
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert "Raised in iteration 8 of 9 (a str of 98 characters)" in notes
+    assert "Raised in iteration 2 of 9 (a str of 98 characters)" in notes
     assert "token-" not in notes
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
-def test_an_equal_item_in_another_piece_is_said_to_be_possible():
-    """Pieces of [5, 5] and [5, 5]: the second item of either may be the
-    one that raised. The earliest is named, and the doubt said."""
+def test_an_error_an_equal_item_in_a_later_piece_could_have_raised_runs_in_order():
+    """Pieces of [5, 5] and [5, 5]: the first item of either may be the one
+    that raised, and only the first piece's error is the direct call's. The
+    loop runs in order, and raises as a direct call does, with no note.
+    (This asserted a note naming iteration 1 "or a later one with the same
+    item": the later one's error is no evidence of the direct call's.)"""
     with pytest.raises(ValueError, match="diverged") as raised:
         split_run(
             fails_for_one_value, [5, 5, 5, 5], jobs=2, backend=in_worker_processes
         )
 
-    notes = "\n".join(raised.value.__notes__)
-    print(notes)
-    assert "Raised in iteration 1 of 4 or a later one with the same item" in notes
+    assert getattr(raised.value, "__notes__", []) == []
 
 
 def test_a_file_write_before_the_loop_is_named_without_its_arguments():
@@ -2860,10 +2897,10 @@ def test_a_method_whose_result_the_body_uses_does_not_refuse_the_loop(method, tm
     assert plan.parallelizable, plan.explain()
 
 
-def fails_for_the_seventh(values):
+def fails_for_the_third(values):
     out = []
     for value in values:
-        if value(0) == 6:
+        if value(0) == 2:
             raise ValueError("diverged")
         out.append(value(0))
     return out
@@ -2872,17 +2909,19 @@ def fails_for_the_seventh(values):
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
 def test_an_item_stdlib_pickle_cannot_digest_is_still_identified():
     """Two pieces of four: by position alone the third item of either may be
-    the one that raised, and the earlier one was named and kept -- the wrong
-    item. A lambda pickles with cloudpickle, as it was sent, not with pickle."""
+    the one that raised; only its digest says it was the first piece's, the
+    one whose error is the direct call's. A lambda pickles with cloudpickle,
+    as it was sent, not with pickle. (This raised in the second piece, whose
+    error now runs the loop in order.)"""
     values = [(lambda i: lambda _: i)(i) for i in range(8)]
 
     with pytest.raises(ValueError, match="diverged") as raised:
-        split_run(fails_for_the_seventh, values, jobs=2, backend=in_worker_processes)
+        split_run(fails_for_the_third, values, jobs=2, backend=in_worker_processes)
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert "Raised in iteration 7 of 8 (a function)" in notes
-    assert raised.value._clustrix_failed_item is values[6]
+    assert "Raised in iteration 3 of 8 (a function)" in notes
+    assert raised.value._clustrix_failed_item is values[2]
 
 
 def fails_for_the_big_set(values):
@@ -2894,27 +2933,26 @@ def fails_for_the_big_set(values):
     return out
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
-def test_an_item_that_cannot_be_matched_names_the_iterations_it_could_be():
+def test_an_item_that_cannot_be_matched_runs_the_loop_in_order():
     """A set of strings pickles in its own process's order, so its digest
-    from a worker matches nothing here. Two pieces agree by position: both
-    are named, and no item is kept rather than perhaps the wrong one."""
+    from a worker matches nothing here. Two pieces agree by position, and
+    the error may be the second's, which is no evidence of the direct
+    call's: the loop runs in order and raises as a direct call does, with no
+    note and no item kept. (This asserted a note naming "iteration 3 or 7".)"""
     values = [{f"s{j}-{i}" for j in range(40)} for i in range(8)]
     values[6] = {f"s{j}" for j in range(60)}
 
     with pytest.raises(ValueError, match="diverged") as raised:
         split_run(fails_for_the_big_set, values, jobs=2, backend=in_worker_processes)
 
-    notes = "\n".join(raised.value.__notes__)
-    print(notes)
-    assert "Raised in iteration 3 or 7 of 8 (which one could not be told)" in notes
+    assert getattr(raised.value, "__notes__", []) == []
     assert not hasattr(raised.value, "_clustrix_failed_item")
 
 
-def fails_for_the_seventh_tensor(values):
+def fails_for_the_third_tensor(values):
     out = []
     for value in values:
-        if int(value[0]) == 6:
+        if int(value[0]) == 2:
             raise ValueError("diverged")
         out.append(float(value.sum()))
     return out
@@ -2931,15 +2969,17 @@ def test_a_tensor_item_is_identified_by_its_contents_not_its_address():
     torch = pytest.importorskip("torch")
     values = [torch.full((3,), float(i)) for i in range(8)]
 
+    # The third item, in the first piece: only the digest tells it from the
+    # second piece's third, and only the first piece's error has a note.
     with pytest.raises(ValueError, match="diverged") as raised:
         split_run(
-            fails_for_the_seventh_tensor, values, jobs=2, backend=in_worker_processes
+            fails_for_the_third_tensor, values, jobs=2, backend=in_worker_processes
         )
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert "Raised in iteration 7 of 8 (a Tensor of 3 items)" in notes
-    assert raised.value._clustrix_failed_item is values[6]
+    assert "Raised in iteration 3 of 8 (a Tensor of 3 items)" in notes
+    assert raised.value._clustrix_failed_item is values[2]
 
 
 def adds_one_in_place(a):
@@ -2973,18 +3013,17 @@ def _squares(n):
     return out
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="exception notes (BaseException.add_note) arrived in Python 3.11",
-)
-def test_an_iteration_error_from_a_divided_loop_carries_the_note():
+def test_an_error_no_piece_marked_runs_the_loop_in_order():
+    """An error with no piece's mark cannot be placed in the first piece, so
+    it is no evidence of what a direct call raises: the loop runs in order,
+    and its answer is the call's. (This asserted a note, "Raised in an
+    iteration", on an error a direct call of ``_squares`` never raises.)"""
+
     def failing(body, env, chunks):
         raise KeyError("b")
 
     plan = parallelize.plan(_squares)
-    with pytest.raises(KeyError) as raised:
-        parallelize.run(plan, _squares, (6,), {}, failing, 3)
-    assert "Raised in an iteration" in " ".join(raised.value.__notes__)
+    assert parallelize.run(plan, _squares, (6,), {}, failing, 3) == _squares(6)
 
 
 def test_an_environment_build_failure_is_raised_as_is_and_not_retried_in_order():
@@ -4229,26 +4268,24 @@ def digest_that_fails(item):
 @pytest.mark.parametrize(
     "mark, chunks, digest_of, said, kept",
     [
-        # A position that is not a number, or past the piece: no iteration.
-        ((None, 3, "d"), [[1, 2, 3]], repr, "an iteration", None),
-        ((3, 3, "d"), [[1, 2, 3], [4, 5, 6]], repr, "an iteration", None),
-        # One piece of that length: named, though the digest disagrees.
+        # A position that is not a number, or past the first piece: not
+        # placed there. (These were named "an iteration".)
+        ((None, 3, "d"), [[1, 2, 3]], repr, None, None),
+        ((3, 3, "d"), [[1, 2, 3], [4, 5, 6]], repr, None, None),
+        # The first piece alone has that length: named, though the digest
+        # disagrees. One of the second piece's length is the second's.
         ((1, 3, "no"), [[1, 2, 3], [4, 5]], repr, "iteration 2 of 5 (item 2)", 2),
-        # Two or three agree by position only: no item is kept.
-        (
-            (1, 3, "d"),
-            [[1, 2, 3], [4, 5, 6]],
-            digest_that_fails,
-            "iteration 2 or 5 of 6 (which one could not be told)",
-            None,
-        ),
-        (
-            (0, 2, None),
-            [[1, 2], [3, 4], [5, 6]],
-            repr,
-            "iteration 1, 3 or 5 of 6 (which one could not be told)",
-            None,
-        ),
+        ((1, 2, "4"), [[1, 2, 3], [4, 5]], repr, None, None),
+        # The first piece's item agrees by digest and the other's does not.
+        ((1, 3, "2"), [[1, 2, 3], [4, 5, 6]], repr, "iteration 2 of 6 (item 2)", 2),
+        # The other's does: its error, or an equal item's in either.
+        ((1, 3, "5"), [[1, 2, 3], [4, 5, 6]], repr, None, None),
+        ((0, 2, "5"), [[5, 5], [5, 5]], repr, None, None),
+        # Pieces agree by position only: not placed. (These were named
+        # "iteration 2 or 5 ..." and "1, 3 or 5 ... (which one could not be
+        # told)": an error that may be a later piece's is no evidence.)
+        ((1, 3, "d"), [[1, 2, 3], [4, 5, 6]], digest_that_fails, None, None),
+        ((0, 2, None), [[1, 2], [3, 4], [5, 6]], repr, None, None),
     ],
 )
 def test_the_failed_iteration_is_named_only_as_far_as_it_can_be_told(
@@ -4256,7 +4293,7 @@ def test_the_failed_iteration_is_named_only_as_far_as_it_can_be_told(
 ):
     error = failure_marked(*mark)
 
-    assert parallelize._failed_iteration(error, chunks, digest_of) == said
+    assert parallelize._first_piece_iteration(error, chunks, digest_of) == said
     assert getattr(error, "_clustrix_failed_item", None) == kept
 
 

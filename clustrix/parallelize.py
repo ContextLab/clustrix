@@ -297,7 +297,10 @@ class NotFromAnIteration(Exception):
     An environment that could not be built, a connection that ended: no
     iteration raised it, so :func:`run` does not add its note about
     iterations that depend on earlier ones (that note once followed an
-    environment-build timeout and read as its cause).
+    environment-build timeout and read as its cause). Also mixed into
+    ``loop_workers.WorkerDied``: a worker that ended without answering is
+    reported, never answered by running the loop again in this process,
+    which whatever ended the worker could end too.
     """
 
 
@@ -5064,59 +5067,56 @@ def _shown_item(item: Any) -> str:
     return f"{described} of {length} {unit}{'' if length == 1 else 's'}"
 
 
-def _failed_iteration(
+def _first_piece_iteration(
     error: BaseException, chunks: List[Sequence[Any]], digest_of: Callable[[Any], str]
 ) -> Optional[str]:
-    """Which iteration raised ``error`` -- "iteration 8 of 20 (item 7)" --
-    from what the piece recorded on it (``__cx_mark``), or None when no
-    iteration did. The item itself goes on ``error._clustrix_failed_item``,
-    which is not rendered, for a debugger.
+    """Which iteration of the first piece raised ``error`` -- "iteration 3
+    of 20 (item 2)" -- or None unless the error can only have come from the
+    first piece.
 
-    The piece knows its position, its length and a digest of its item; the
-    piece is the one among ``chunks`` that agrees on all three. A digest
-    can differ across processes (a set's pickle), so failing that, on
-    position and length. When more than one piece agrees by digest (equal
-    items), the earliest is named and the note says a later one is
-    possible. When pieces agree only by position, the iterations they could
-    be are named and no item is kept: it might be the wrong one.
-    ``digest_of`` is the generated ``__cx_item_digest``, which the piece
-    used."""
+    The first piece starts from what a direct call starts from and runs the
+    first iterations, so its error is the one a direct call raises. A later
+    piece starts without what the iterations before it changed, so its error
+    may be one a direct call never meets; for None, ``run`` runs the loop in
+    order instead.
+
+    The piece recorded its position, its length and a digest of its item
+    on the error (``__cx_mark``); ``digest_of`` is the generated
+    ``__cx_item_digest`` it used. The first piece raised it when its item
+    there agrees by digest and no later piece's does, or when no later piece
+    has that length. A digest can differ across processes (a set's pickle),
+    so an error that agrees with pieces by position only is not placed. The
+    item goes on ``error._clustrix_failed_item``, unrendered, for a
+    debugger."""
     mark = getattr(error, "_clustrix_iteration", None)
     if not (isinstance(mark, tuple) and len(mark) == 3):
         return None
     at, length, digest = mark
-    total = sum(len(piece) for piece in chunks)
-    by_position: List[Tuple[int, Any]] = []
-    by_digest: List[Tuple[int, Any]] = []
-    start = 0
+    first = chunks[0]
+    if not (isinstance(at, int) and 0 <= at < len(first) == length):
+        return None
+
+    # Whether each piece of that length has, there, the item that raised.
+    agree: List[bool] = []
     for piece in chunks:
-        if isinstance(at, int) and 0 <= at < len(piece) == length:
-            item = piece[at]
-            by_position.append((start + at + 1, item))
-            if digest is not None:
-                try:
-                    same = digest_of(item) == digest
-                except Exception:
-                    same = False
-                if same:
-                    by_digest.append((start + at + 1, item))
-        start += len(piece)
-    candidates = by_digest or by_position
-    if not candidates:
-        return "an iteration"
-    if not by_digest and len(by_position) > 1:
-        numbers = [str(number) for number, _ in by_position]
-        return (
-            f"iteration {', '.join(numbers[:-1])} or {numbers[-1]} of {total} "
-            "(which one could not be told)"
-        )
-    number, item = candidates[0]
+        if len(piece) != length:
+            continue
+        same = False
+        if digest is not None:
+            try:
+                same = digest_of(piece[at]) == digest
+            except Exception:
+                same = False  # an item whose digest raises is not a match
+        agree.append(bool(same))
+    if len(agree) > 1 and (not agree[0] or any(agree[1:])):
+        return None
+    item = first[at]
     try:
         error._clustrix_failed_item = item  # type: ignore[attr-defined]
     except Exception:
         pass
-    later = " or a later one with the same item" if len(candidates) > 1 else ""
-    return f"iteration {number} of {total}{later} ({_shown_item(item)})"
+    total = sum(len(piece) for piece in chunks)
+    return f"iteration {at + 1} of {total} ({_shown_item(item)})"
 
 
 def _witness_table(
@@ -5404,7 +5404,8 @@ def run(
         return unsplit(str(error))
     except NotFromAnIteration:
         # Running the loop in order would meet the same failure again (a
-        # second environment build, after the first timed out).
+        # second environment build, after the first timed out), or end
+        # this process as it ended a worker.
         raise
     except Exception as error:
         collected = tuple(parallel_plan.chosen.accumulators)  # type: ignore[union-attr]
@@ -5433,13 +5434,30 @@ def run(
             # loop in order -- where the rest of the work runs.
             return invoke(split.rest, env, in_order)
         # A job that could not be set up, or one that outlasted its
-        # timeout, is ``NotFromAnIteration`` and passed through above; an
-        # error that lost the piece's mark on the way back came from an
-        # iteration that cannot be named.
-        where = (
-            _failed_iteration(error, chunks, split.body.__globals__[f"{_P}item_digest"])
-            or "an iteration"
+        # timeout, is ``NotFromAnIteration`` and passed through above. Only
+        # the first piece starts from what a direct call starts from; an
+        # error from any later one, or one that cannot be placed (its mark
+        # lost on the way back, an item equal to one in a later piece), may
+        # be one a direct call never meets -- an earlier iteration changed
+        # something no check sees. The loop runs in order, and what it does
+        # is the answer. What the pieces printed is not shown: the backend
+        # shows it only with the error it came with.
+        where = _first_piece_iteration(
+            error, chunks, split.body.__globals__[f"{_P}item_digest"]
         )
+        if where is None:
+            logger.warning(
+                "%s: a piece of its divided loop after the first raised %s, "
+                "which a direct call might not meet: a piece starts without "
+                "what the iterations before it changed. The loop is being "
+                "run again in order, and what that does is the result.",
+                name,
+                type(error).__name__,
+            )
+            try:
+                return invoke(split.rest, env, in_order)
+            except CannotShip as unshipped:
+                return whole(str(unshipped))
         if hasattr(error, "add_note"):
             error.add_note(
                 f"Raised in {where} of the loop in {name}, which clustrix "

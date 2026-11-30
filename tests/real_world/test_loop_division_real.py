@@ -264,14 +264,18 @@ def test_a_file_written_with_with_in_the_body_is_divided_into_jobs(slurm, projec
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
 def test_a_failing_iteration_is_named_in_the_error(slurm, project):
+    # The failing setting is second, in the first job: only the first
+    # piece's error is the direct call's and named. (It was eighth, in a
+    # later job, whose error now runs the loop in order, without the note.)
     settings = [{"alpha": a / 10} for a in range(12)]
+    settings[1], settings[7] = settings[7], settings[1]
 
     with pytest.raises(ValueError, match="diverged") as raised:
         cluster(cores=1)(project.fails_for_one)(settings)
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert "Raised in iteration 8 of 12 (a dict of 1 item)" in notes
+    assert "Raised in iteration 2 of 12 (a dict of 1 item)" in notes
     assert "alpha" not in notes
 
 

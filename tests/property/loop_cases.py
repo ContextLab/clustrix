@@ -574,6 +574,20 @@ WHOLE_CASES: Dict[str, Tuple[str, str, str, Optional[str]]] = {
         "ARGS = lambda: (np.zeros(N_ITEMS),)\nobserve = lambda: None\n",
         "numpy",
     ),
+    # An iteration raises unless an earlier one has changed ``holder``
+    # through a helper with no source: only a piece after the first meets
+    # the error, which a direct call never raises.
+    "error_after_a_hidden_change": (
+        "V",
+        "-",
+        "exec('def bump(h):\\n    h[0] += 1\\n')\n"
+        "def f(xs, holder):\n    out = []\n    for i, v in enumerate(xs):\n"
+        "        if i > 0 and holder[0] == 0:\n"
+        "            raise ValueError('holder still 0 at %d' % i)\n"
+        "        out.append(v)\n        bump(holder)\n    return out, list(holder)\n"
+        "ARGS = lambda: (list(range(N_ITEMS)), [0])\nobserve = lambda: None\n",
+        None,
+    ),
     "torch_view_of_collector": (
         "M",
         "26",

@@ -674,6 +674,15 @@ Remote jobs:
   still meets an error (`inspect.getattr_static` on such a class), the loop
   runs in order and gives the direct answer.
 
+- **An error only a later piece meets is not raised.** A piece after the
+  first starts without what the iterations before it changed, so it could
+  raise where a direct call returns. Only the first piece's error is now
+  raised (with the note naming its iteration); any other runs the loop again
+  in order, and what that does is the answer. Notes such as "iteration 3 or
+  7 (which one could not be told)" are gone with it. A worker that died
+  (`WorkerDied`) is still raised as it is: running the loop again in the
+  caller's process could end it the same way.
+
 - **Dividing a loop no longer slows a hundredfold after a notebook
   traceback.** IPython's traceback display sets a ``parent`` attribute on
   every syntax node it reads, including the ``Load``/``Store`` objects that

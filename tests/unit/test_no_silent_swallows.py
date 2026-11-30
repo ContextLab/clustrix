@@ -721,11 +721,12 @@ JUSTIFIED_SWALLOWS = {
         "without a length. The user's exception is re-raised unchanged "
         "either way."
     ),
-    ("parallelize.py", "_failed_iteration"): (
-        "It only labels an error already being raised: an item whose repr "
-        "raises is not counted as a match, so the note names no number "
-        "rather than a wrong one. The user's exception is re-raised "
-        "unchanged either way."
+    ("parallelize.py", "_first_piece_iteration"): (
+        "It only places an error already raised: an item whose digest "
+        "raises is not counted as a match, so the error is not placed in "
+        "the first piece and the loop runs in order, which raises what a "
+        "direct call raises; a note that cannot be attached is left off. "
+        "The user's exception is raised either way."
     ),
     ("loop_workers.py", "_survives_pickling"): (
         "A predicate: its whole answer is whether pickling and unpickling "

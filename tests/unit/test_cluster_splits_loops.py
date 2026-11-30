@@ -754,15 +754,18 @@ def test_an_exception_in_an_iteration_arrives_as_itself_with_the_worker_s_traceb
     values = list(range(16))
     decorated = cluster(cores=4)(trips_on)
 
+    # 2 is in the first of the four pieces: only its error arrives from a
+    # worker (a later piece's runs the loop again in order here:
+    # test_a_later_pieces_error_is_raised_as_a_direct_call_raises_it).
     with pytest.raises(Unlucky) as raised:
-        decorated(values, {6, 13}, rounds // 4)
+        decorated(values, {2, 13}, rounds // 4)
 
     # The one a sequential run would have hit first, not whichever chunk
     # happened to finish first.
-    assert raised.value.args == ("value 6 is not allowed",)
+    assert raised.value.args == ("value 2 is not allowed",)
     assert isinstance(raised.value.__cause__, RemoteTraceback)
     shown = "".join(traceback.format_exception(raised.value))
-    assert "Unlucky: value 6 is not allowed" in shown
+    assert "Unlucky: value 2 is not allowed" in shown
     # The worker's frame is the generated loop body, numbered as the user's
     # editor numbers the line that raised. (Its file name is not the user's:
     # cloudpickle replaces a shipped code object's with "<dynamic-code>".)
@@ -772,7 +775,7 @@ def test_an_exception_in_an_iteration_arrives_as_itself_with_the_worker_s_traceb
 
     # What the iterations before the failing one printed is not lost.
     printed = capsys.readouterr().out
-    assert printed.startswith("".join(f"reached {v}\n" for v in range(7))), printed
+    assert printed.startswith("".join(f"reached {v}\n" for v in range(3))), printed
 
 
 def announces(values, rounds):
@@ -3353,3 +3356,103 @@ def test_an_array_subclass_with_its_own_iteration_is_iterated_once_as_in_a_direc
     assert result == direct
     assert repr(np.asarray(b)) == after_direct
     assert kind.iterations == direct_iterations
+
+
+# -- a piece after the first raised: the loop runs in order -----------------
+#
+# A later piece starts from a copy of what the loop reads, without what the
+# iterations before it changed. Its error may be one a direct call never
+# meets: here ``bump_all`` (no source, so nothing sees what it does) moves
+# ``holder`` on every iteration, and only a piece that did not run the
+# earlier ones finds it still 0. The first piece starts where a direct call
+# does, so its error is the direct call's; any later piece's error makes the
+# loop run in order, and what that does is the answer.
+
+
+def raises_on_a_holder_still_zero(xs, holder):
+    out = []
+    for i, v in enumerate(xs):
+        if i > 0 and holder[0] == 0:
+            raise ValueError(f"holder still 0 at {i}")
+        out.append(v)
+        bump_all(holder)  # noqa: F821
+    return out
+
+
+@needs_two_cpus
+def test_a_later_piece_raising_where_a_direct_call_does_not_returns_the_direct_answer(
+    caplog,
+):
+    np = pytest.importorskip("numpy")
+    holder = np.zeros(1)
+    direct = raises_on_a_holder_still_zero(list(range(8)), holder)
+    after_direct = repr(holder)
+
+    holder = np.zeros(1)
+    with caplog.at_level(logging.WARNING, logger="clustrix"):
+        result = cluster(cores=4)(raises_on_a_holder_still_zero)(list(range(8)), holder)
+    print(caplog.text)
+
+    assert result == direct == list(range(8))
+    assert repr(holder) == after_direct
+    assert "raised ValueError" in caplog.text
+    assert "run again in order" in caplog.text
+
+
+def prints_and_fails_at_six(values, rounds):
+    out = []
+    for value in values:
+        spin(rounds)
+        print(f"out {value}")
+        print(f"err {value}", file=sys.stderr)
+        if value == 6:
+            raise LookupError(f"nothing is filed under {value}")
+        out.append(value)
+    return out
+
+
+@needs_two_cpus
+def test_a_later_pieces_error_is_raised_as_a_direct_call_raises_it(rounds, capsys):
+    """Iteration 7 of 8 raises in a direct call too. What the pieces printed
+    before it is not shown: the loop runs again in order, which prints it,
+    once, and raises the error a direct call raises, with no note that it
+    came from a divided loop."""
+    values = list(range(8))
+    with pytest.raises(LookupError) as direct:
+        prints_and_fails_at_six(values, rounds // 4)
+    printed_directly = capsys.readouterr()
+
+    with pytest.raises(LookupError) as divided:
+        cluster(cores=4)(prints_and_fails_at_six)(values, rounds // 4)
+    printed = capsys.readouterr()
+
+    assert str(divided.value) == str(direct.value)
+    assert not any(
+        "Raised in" in note for note in getattr(divided.value, "__notes__", [])
+    )
+    assert (
+        printed.out == printed_directly.out == "".join(f"out {v}\n" for v in range(7))
+    )
+    assert printed.err == printed_directly.err
+
+
+@needs_two_cpus
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
+def test_the_first_pieces_error_is_raised_with_the_note_naming_its_iteration(
+    rounds, capsys
+):
+    """The first piece runs the first iterations from the caller's own state,
+    as a direct call does: its error is the direct call's, raised with the
+    note, and what the pieces printed up to it is shown once."""
+    values = [6] + list(range(7))
+    with pytest.raises(LookupError):
+        prints_and_fails_at_six(values, rounds // 4)
+    printed_directly = capsys.readouterr()
+
+    with pytest.raises(LookupError) as divided:
+        cluster(cores=4)(prints_and_fails_at_six)(values, rounds // 4)
+    printed = capsys.readouterr()
+
+    notes = "\n".join(divided.value.__notes__)
+    assert "Raised in iteration 1 of 8 (item 6)" in notes, notes
+    assert printed.out == printed_directly.out == "out 6\n"

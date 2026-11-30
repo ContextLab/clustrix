@@ -838,36 +838,40 @@ names the table above describes, turn the feature off for that function.
 When an iteration raises
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The exception that reaches you is the one from the earliest failing
-iteration, as in a sequential run. Locally, the loop is then run again in
-order in the calling process in two cases: when it collects into something
-the caller passed in, so that object holds what was collected before the
-error, as it would after a direct call; and when a write the split postpones
-could itself have raised (``remaining.remove(x)``), so that whichever error
-comes first in order is the one raised. On a cluster the caller's objects
-are never touched, with or without a split.
+Only an error from the first piece is raised as it is. That piece starts
+from what a direct call starts from and runs the first iterations, so its
+error is the one a direct call raises. A later piece starts without what the
+iterations before it changed -- through a helper whose effect no check
+sees, say -- so its error may be one a direct call never meets. When a later
+piece raises, or the error cannot be placed in the first piece, the loop is
+run again, in order (in the calling process locally, as one job on a
+cluster), a warning says so, and what that run does is the answer: the
+value a direct call returns, or the error it raises. Locally, the loop is
+also run again in order when it collects into something the caller passed
+in, so that object holds what was collected before the error, as it would
+after a direct call; and when a write the split postpones could itself have
+raised (``remaining.remove(x)``), so that whichever error comes first in
+order is the one raised. On a cluster the caller's objects are never
+touched, with or without a split.
 
-Two things differ from a direct call and are not corrected. Iterations after
-the failing one may already have run, so what they printed or wrote appears
-although a direct call would have stopped. And an iteration that can only
-succeed after an earlier one changed some hidden state raises in a worker
-where a direct call would have returned; ``parallel=False`` is the fix.
+What the pieces printed is shown only with the error it came with; when the
+loop runs again in order, that run prints. What the pieces wrote elsewhere
+(a file, a service) has happened, once for the divided attempt and again
+for the run in order, and iterations after the failing one may have run.
 
-On Python 3.11 and later the exception carries a note naming the iteration,
-for example ``Raised in iteration 8 of 12 (a dict of 1 item) of the loop in sweep,
-which clustrix had divided among processes; the results of the other
-iterations are not returned. ...`` The item itself is shown only when it is
-a number, ``bool``, ``None``, or a short tuple (exactly ``tuple``, not a
-namedtuple or other subclass) of those (``iteration 8 of 12 (item 0.7)``).
-Anything else, ``str`` and ``bytes`` included -- they are often paths,
-names or tokens -- is named by its type and length (``iteration 8 of 12 (a
-str of 14 characters)``), because the note is printed and logged. The exception keeps the item, unrendered, as
-``error._clustrix_failed_item``. When another piece holds an equal item at
-the same place, the earliest is named and the note says ``or a later one
-with the same item``. An
-error that no iteration raised -- a job that outlasted
-``job_wait_timeout``, an environment that could not be built -- gets no
-such note.
+On Python 3.11 and later an error from the first piece carries a note
+naming the iteration, for example ``Raised in iteration 3 of 12 (a dict of
+1 item) of the loop in sweep, which clustrix had divided among processes;
+the results of the other iterations are not returned. ...`` The item itself
+is shown only when it is a number, ``bool``, ``None``, or a short tuple
+(exactly ``tuple``, not a namedtuple or other subclass) of those
+(``iteration 3 of 12 (item 0.7)``). Anything else, ``str`` and ``bytes``
+included -- they are often paths, names or tokens -- is named by its type
+and length (``iteration 3 of 12 (a str of 14 characters)``), because the
+note is printed and logged. The exception keeps the item, unrendered, as
+``error._clustrix_failed_item``. An error that no iteration raised -- a job
+that outlasted ``job_wait_timeout``, an environment that could not be built
+-- is raised as it is, with no such note, and the loop is not run again.
 
 As in a direct call, one failing iteration means no return value. To keep
 the results of the others, catch the error inside the body and collect it:
