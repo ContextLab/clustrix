@@ -45,7 +45,8 @@ can be recovered or tested for from it. It covers exactly:
   imported inside the function body;
 * the arguments, and the content of the input files it names
   (``@cluster(inputs=[...])``, symlinked directories followed) or
-  ``auto_stage`` uploads. A directory that holds more than 200,000
+  ``auto_stage`` uploads. A directory that cannot be walked (unreadable, or
+  more symlinks in one path than the system follows), holds more than 200,000
   entries (counting each way symlinks reach one), or takes more than 10
   seconds to fingerprint, gives no key: the call runs without one, and the
   log says which directory and why;

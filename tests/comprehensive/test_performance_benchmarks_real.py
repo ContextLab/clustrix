@@ -276,6 +276,15 @@ class TestSerializationCost:
 @pytest.mark.skipif(
     WORKERS < 2, reason="a divided loop needs at least two CPUs to be worth timing"
 )
+@pytest.mark.skipif(
+    sys.gettrace() is not None,
+    reason=(
+        "a sys.settrace tracer (coverage on Python 3.11 and earlier) is "
+        "active: it slows this process's share of a divided loop, not the "
+        "workers', so the scaling ratios would measure the tracer. The "
+        "integration-test job runs these without coverage."
+    ),
+)
 class TestDividedLoopScaling:
     """A loop divided among local worker processes, against the same loop
     run directly in this process."""

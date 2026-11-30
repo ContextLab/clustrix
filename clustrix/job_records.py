@@ -565,7 +565,19 @@ class _TreeDigester:
         self.deadline = time.monotonic() + MAX_TREE_SECONDS
 
     def digest(self, root: Path) -> bytes:
-        return self._directory(root, "")[0]
+        try:
+            return self._directory(root, "")[0]
+        except OSError as error:
+            # A tree the operating system will not walk -- more symlinks in
+            # one path than the kernel follows (ELOOP: 40 on Linux), an
+            # unreadable directory -- cannot be fingerprinted either; the
+            # call runs without a key rather than failing.
+            raise Unkeyable(
+                f"@cluster(inputs=[...]) names {str(self.named)!r}, which "
+                f"could not be walked to fingerprint it ({error.strerror or error}"
+                f" after {self.walked} entries). Name the files the function "
+                "reads instead."
+            ) from None
 
     def _directory(self, directory: Path, prefix: str) -> Tuple[bytes, bool]:
         """The directory's digest, and whether a cycle is under it."""
