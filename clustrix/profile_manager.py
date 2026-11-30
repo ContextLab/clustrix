@@ -286,7 +286,7 @@ def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
     version of clustrix wrote may hold profiles with no record of where they
     came from -- an entry recorded ``unrecorded-provenance``, or any entry of
     a store in your configuration directory that predates
-    :data:`clustrix.config.STORE_FORMAT_KEY`. Nothing says who put them
+    ``clustrix.config.STORE_FORMAT_KEY``. Nothing says who put them
     there, and a profile a repository supplied was copied into that store by
     the very mutators users press, so they load without the settings only a
     trusted source may set (host, account, key, commands, directories) until
@@ -298,7 +298,7 @@ def adopt_profile_store(store_path: Optional[str] = None) -> List[str]:
     them in memory -- and no record, after the file as it was is kept
     beside it (``profiles.yml.before-adoption.bak``). An entry a record
     says came from an untrusted source is not withheld (the most
-    restrictive record wins, :func:`clustrix.config.effective_trust`): it
+    restrictive record wins, ``clustrix.config.effective_trust()``): it
     lost what it may not set when it was read, and adopting cannot give it
     back.
 

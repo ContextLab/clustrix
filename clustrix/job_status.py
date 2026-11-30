@@ -169,7 +169,7 @@ def jobs(live: bool = False) -> List[Dict[str, Any]]:
     job id, the recorded ``state``, ``created``/``submitted_at``/``updated``
     times, and for a piece of a divided loop its ``piece`` (position,
     count) and ``group`` key. With ``live=True`` each also gets ``live``
-    (one of :data:`LIVE_STATES`, or ``None`` when not checked) and a
+    (one of ``LIVE_STATES``, or ``None`` when not checked) and a
     ``note`` saying why, from the backend, without waiting for anything.
     """
     listed = list_records()
@@ -183,7 +183,7 @@ def status(key: str) -> Dict[str, Any]:
     """The live status of one recorded job, or of every piece of one loop.
 
     Checked against the current configuration (:func:`clustrix.get_config`);
-    see :func:`status_under`.
+    see ``status_under()``.
     """
     return status_under(key, get_config())
 
@@ -274,7 +274,7 @@ def cancel(key: str) -> List[Dict[str, Any]]:
     """Cancel the job recorded under ``key``, or every piece of loop ``key``.
 
     Checked against the current configuration (:func:`clustrix.get_config`);
-    see :func:`cancel_under`.
+    see ``cancel_under()``.
     """
     return cancel_under(key, get_config())
 

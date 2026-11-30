@@ -17,7 +17,8 @@ authors = [
 ]
 description = "Seamless distributed computing for Python functions"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 # Three hard dependencies -- click, huggingface_hub and python-dotenv
 # -- require >=3.10 at their current versions, and paramiko and dill require
 # >=3.9. A ">=3.8" floor was therefore never true: installing on 3.8 or 3.9
@@ -28,7 +29,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers", 
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
