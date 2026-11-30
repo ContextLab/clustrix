@@ -22,6 +22,8 @@ import os
 import pickle
 import secrets
 import statistics
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, List
@@ -61,6 +63,37 @@ def _burn(n: int) -> int:
     for i in range(n):
         total += i * i
     return total
+
+
+def _plain_processes_seconds(block: int, processes: int) -> float:
+    """How long ``processes`` plain interpreters take to each burn ``block``
+    at once, timed inside each around the burn alone: what this machine
+    gives that many CPU-bound processes, with no clustrix involved.
+
+    On a runner whose vCPUs are hyperthreads (two per core), four processes
+    burning together take about twice as long as one, so a divided loop's
+    weak scaling cannot be better than that, however little clustrix adds.
+    """
+    # The same loop as ``_burn``, inside a function: at module level its
+    # names would be globals, which is slower and would flatter clustrix.
+    program = (
+        "import time\n"
+        "def burn(n):\n"
+        "    total = 0\n"
+        "    for i in range(n):\n"
+        "        total += i * i\n"
+        "    return total\n"
+        "start = time.perf_counter()\n"
+        f"burn({block})\n"
+        "print(time.perf_counter() - start)\n"
+    )
+    running = [
+        subprocess.Popen(
+            [sys.executable, "-I", "-c", program], stdout=subprocess.PIPE, text=True
+        )
+        for _ in range(processes)
+    ]
+    return max(float(process.communicate()[0]) for process in running)
 
 
 def _sum_blocks(blocks):
@@ -243,6 +276,15 @@ class TestSerializationCost:
 @pytest.mark.skipif(
     WORKERS < 2, reason="a divided loop needs at least two CPUs to be worth timing"
 )
+@pytest.mark.skipif(
+    sys.gettrace() is not None,
+    reason=(
+        "a sys.settrace tracer (coverage on Python 3.11 and earlier) is "
+        "active: it slows this process's share of a divided loop, not the "
+        "workers', so the scaling ratios would measure the tracer. The "
+        "integration-test job runs these without coverage."
+    ),
+)
 class TestDividedLoopScaling:
     """A loop divided among local worker processes, against the same loop
     run directly in this process."""
@@ -281,11 +323,17 @@ class TestDividedLoopScaling:
 
     def test_weak_scaling(self):
         """``WORKERS`` times the work divided among ``WORKERS`` workers
-        takes no more than twice as long as one share run directly.
+        takes no more than twice as long as one share run directly -- or,
+        where the machine itself cannot run that many at full speed, no more
+        than 1.5 times what ``WORKERS`` plain interpreters take side by side.
 
         Ideal weak scaling keeps the time constant; twice the time allows
         for dispatch and a loaded machine, and still fails a loop that ran
         its pieces one after another (``WORKERS`` times as long, at least 2x).
+        The plain-process bound is for a runner whose vCPUs are hyperthreads:
+        there four blocks at once take about twice one block with no clustrix
+        at all (ubuntu-latest: 0.50 s alone, 1.01 s divided), and pieces run
+        one after another would still take 1.5 times longer than that.
         """
         configure(cluster_type="local")
         _warm_pool()
@@ -293,16 +341,18 @@ class TestDividedLoopScaling:
         divided = cluster(cores=WORKERS)(_sum_blocks)
 
         one_share = _median_seconds(_sum_blocks, [block], repeats=3)
+        side_by_side = _plain_processes_seconds(block, WORKERS)
         start = time.perf_counter()
         result = divided([block] * WORKERS)
         divided_seconds = time.perf_counter() - start
 
         print(
-            f"\n1 block direct {one_share:.2f}s; {WORKERS} blocks on "
+            f"\n1 block direct {one_share:.2f}s; {WORKERS} plain processes "
+            f"side by side {side_by_side:.2f}s; {WORKERS} blocks on "
             f"{WORKERS} workers {divided_seconds:.2f}s"
         )
         assert result == [_burn(block)] * WORKERS
-        assert divided_seconds < 2 * one_share
+        assert divided_seconds < max(2 * one_share, 1.5 * side_by_side)
 
 
 HOST = os.environ.get("CLUSTRIX_TEST_SSH_HOST")

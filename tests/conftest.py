@@ -75,6 +75,76 @@ def keep_the_coverage_tracer():
         )
 
 
+#: The prefix of a line the in-process test server (tests/ssh_server.py)
+#: leaves in known_hosts: it listens on 127.0.0.1 at an ephemeral port.
+LOOPBACK_KNOWN_HOSTS_PREFIX = "[127.0.0.1]:"
+
+
+def loopback_known_hosts_lines(path):
+    """How many lines of ``path`` begin with ``[127.0.0.1]:``; 0 if absent.
+
+    Only the count leaves this function: no line is kept or shown.
+    """
+    try:
+        with open(path, "rb") as handle:
+            return sum(
+                1
+                for line in handle
+                if line.startswith(LOOPBACK_KNOWN_HOSTS_PREFIX.encode())
+            )
+    except FileNotFoundError:
+        return 0
+
+
+@pytest.fixture(scope="session", autouse=True)
+def the_real_known_hosts_gains_no_loopback_line():
+    """Fail the run if it added a ``[127.0.0.1]:`` line to the real known_hosts.
+
+    ``isolate_home`` redirects ``$HOME``, but only for the test function: a
+    module- or session-scoped fixture is set up before it, in the real
+    ``$HOME``. That is how the 60 junk lines got there -- the module-scoped
+    ``ssh`` fixture in tests/unit/test_property_result_authentication.py
+    connected with ``auto_add`` -- and the line-count is what caught it.
+
+    Redirecting ``$HOME`` also only covers code that asks ``$HOME``.
+    OpenSSH's own binaries find ``~`` through the passwd database,
+    and so does ``os.path.expanduser`` when ``HOME`` is unset (a subprocess
+    started with ``env={...}`` that leaves it out). Both reach the real file
+    with ``$HOME`` redirected. So this looks at the passwd home, which every
+    one of those reaches, not ``$HOME``.
+
+    It counts lines rather than comparing contents so that nothing else of
+    the user's file is read into the run. A count can also grow because some
+    other process on the machine (a second test run, the user's own ``ssh``
+    to a loopback port) wrote one meanwhile; the message says so.
+    """
+    try:
+        import pwd
+
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except ImportError:
+        # Windows has no passwd database. This runs at session start, before
+        # isolate_home has moved USERPROFILE, so this is the real profile.
+        home = os.path.expanduser("~")
+    path = os.path.join(home, ".ssh", "known_hosts")
+    before = loopback_known_hosts_lines(path)
+    yield
+    after = loopback_known_hosts_lines(path)
+    if after > before:
+        pytest.fail(
+            f"{path} gained {after - before} '{LOOPBACK_KNOWN_HOSTS_PREFIX}' "
+            f"line(s) during this run ({before} -> {after}). Something wrote "
+            "the test server's host key to the real file rather than the "
+            "isolated $HOME -- a module- or session-scoped fixture that "
+            "connects with auto_add (it runs before isolate_home), an "
+            "OpenSSH binary run without -o UserKnownHostsFile, or a "
+            "subprocess whose env has no HOME. "
+            "(Another process on this machine writing one meanwhile would "
+            "also do it.)",
+            pytrace=False,
+        )
+
+
 @pytest.fixture
 def temp_dir():
     """Create a temporary directory for test files."""
