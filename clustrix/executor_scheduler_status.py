@@ -174,6 +174,32 @@ class JobFailedError(RuntimeError):
         )
 
 
+def _missing_module_note(module: str) -> str:
+    """What to do about a module the job could not import.
+
+    The environment holds what clustrix found imported in the function and
+    the code shipped with it (or, by default, everything installed here); an
+    import it cannot see -- ``importlib.import_module(name)``, a plugin
+    loaded by string -- is not installed unless asked for.
+    """
+    from importlib.metadata import packages_distributions
+
+    top = module.split(".")[0]
+    distributions = packages_distributions().get(top) or []
+    if distributions:
+        requirement = distributions[0]
+        found = f"; here it comes from the distribution {requirement!r}"
+    else:
+        requirement = top
+        found = "; it is not installed on this machine either"
+    return (
+        f"The job could not import {module!r}{found}. clustrix installs what it "
+        f"sees imported, and a module imported by name at run time (importlib, "
+        f"__import__, a plugin) is not seen. Name it in cluster_packages: "
+        f"clustrix.configure(cluster_packages=[{requirement!r}])."
+    )
+
+
 def describe_exit_status(status: str) -> str:
     """Say what a recorded exit status means, where it means something.
 
@@ -845,6 +871,42 @@ class SchedulerStatusManager:
         return "No error log found"
 
     def extract_original_exception(
+        self, job_id: str, active_jobs: Dict[str, Any]
+    ) -> Optional[Exception]:
+        """The exception a failed job raised, with notes saying where it ran.
+
+        The re-raised exception is the function's own, so ``except
+        ValueError`` works; the traceback then pointed only at the caller's
+        line, and nothing said which job, which directory or which log to
+        look at. See :meth:`_unpickled_exception` for the reconstruction.
+        """
+        exception = self._unpickled_exception(job_id, active_jobs)
+        if exception is not None and hasattr(exception, "add_note"):
+            for note in self._notes_for_a_remote_exception(
+                job_id, active_jobs.get(job_id) or {}, exception
+            ):
+                exception.add_note(note)
+        return exception
+
+    def _notes_for_a_remote_exception(
+        self, job_id: str, job_info: Dict[str, Any], exception: BaseException
+    ) -> List[str]:
+        remote_dir = job_info.get("remote_dir")
+        host = getattr(self.config, "cluster_host", None)
+        notes = [f"Raised in clustrix job {job_id}" + (f" on {host}" if host else "")]
+        if remote_dir:
+            if getattr(self.config, "cluster_type", None) == "slurm":
+                log = f"{remote_dir}/slurm-{job_id}.out (and .err)"
+            else:
+                log = f"{remote_dir}/job.err (and job.out)"
+            notes[0] += f"; its directory is {remote_dir} and its log is {log}."
+        else:
+            notes[0] += "."
+        if isinstance(exception, ModuleNotFoundError) and exception.name:
+            notes.append(_missing_module_note(exception.name))
+        return notes
+
+    def _unpickled_exception(
         self, job_id: str, active_jobs: Dict[str, Any]
     ) -> Optional[Exception]:
         """

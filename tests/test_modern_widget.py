@@ -23,6 +23,7 @@ import pathlib
 import platform
 import shutil
 import socket
+import warnings
 from dataclasses import asdict
 
 import pytest
@@ -1328,7 +1329,10 @@ class TestExportingAndImportingAFile:
         second = ModernClustrixWidget()
         second.widgets["profile_dropdown"].value = "SLURM cluster"
         second.widgets["config_filename"].value = str(target)
-        told = _click(second, "load_btn", capsys)
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            told = _click(second, "load_btn", capsys)
+        messages = [str(w.message) for w in said]
 
         assert pill(second) == "imported"
         assert "Imported" in told and "SLURM cluster" in told
@@ -1346,8 +1350,19 @@ class TestExportingAndImportingAFile:
         assert second.secret("hf_token") == ""
         second.widgets["profile_dropdown"].value = "SLURM cluster"
         controls = second.widgets
-        assert controls["host"].value == "hpc.example.edu"
-        assert controls["username"].value == "researcher"
+        # Not carried either: a file outside every trusted directory may not
+        # choose the host or the account. These asserted "hpc.example.edu"
+        # and "researcher"; each is named in a warning with the remedy.
+        assert controls["host"].value == ""
+        assert controls["username"].value == ""
+        for name in ("cluster_host", "username"):
+            naming = [
+                m
+                for m in messages
+                if m.startswith(f"Ignoring {name} from the redirected-config-dir")
+            ]
+            assert naming, (name, messages)
+            assert f"clustrix trust-config-dir {tmp_path}" in naming[0]
         assert controls["partition"].value == "gpu-long"
         # Not carried either, for the same reason: module loads and
         # pre-execution commands run on the cluster, and an untrusted source

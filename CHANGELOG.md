@@ -60,6 +60,112 @@ Backends and configuration:
   `CLUSTRIX_PASSWORD_<HOST>` or `CLUSTER_PASSWORD_<HOST>`.
 - **A configuration from an untrusted source loses the settings that choose
   an account or run commands**; see "Security".
+- **A `$CLUSTRIX_CONFIG_DIR` is trusted only when `~/.clustrix` lists it.**
+  `clustrix trust-config-dir PATH` adds it to
+  `~/.clustrix/trusted_config_dirs.json` (`--remove` takes it off); the list
+  covers that directory and its `profiles/` subdirectory, and the command
+  refuses `/`, `$HOME` and any directory containing `$HOME`. An unlisted one
+  still loads, without `cluster_host`, `username`, `cluster_port`,
+  `key_file`, `password`, `use_env_password`, `password_env_var`,
+  `ssh_host_key_policy` and `hf_image`, one `UserWarning` each naming the
+  command. A profile bundle the notebook widget finds outside `~/.clustrix`
+  is read the same way. *Migration:* run `clustrix trust-config-dir` on the
+  directory you point `CLUSTRIX_CONFIG_DIR` at.
+- **Every other untrusted source (a working-directory `clustrix.yml`, a URL
+  without `sha256`) no longer sets `cluster_host`, `username`,
+  `cluster_port`, `key_file`, the password settings,
+  `ssh_host_key_policy` or `hf_image`**; they are removed when the file is
+  read, one `UserWarning` each, instead of being kept and refused or ignored
+  at use. *Migration:* set them in `clustrix.configure(...)` or
+  `~/.clustrix/config.yml`. A file in `~/.clustrix` or a listed directory
+  keeps every field. `clustrix trust-config-dir --remove` of a path not on the list exits
+  1 and prints the list. Every API taking a path
+  (`load_config`, `ClusterConfig.load_from_file`,
+  `ProfileManager.import_profile`/`load_from_file`, the widget's `load_url`
+  and Load) classifies it one way, so `import_profile("clustrix.yml")` is
+  untrusted as the search's read is. The path is expanded and resolved once
+  and that one path is checked, read, hashed and classified, so
+  `~/.clustrix/config.yml` and its absolute spelling agree. Naming the
+  profile store that `ProfileManager` restores by itself gives it the
+  restore's source, and a file the widget's Load offers gets the stricter
+  of its standard location's source and the found-file answer. For one
+  file, no entry point gives a weaker source than another. A file at two
+  standard locations (a `./clustrix.yml` symlinked to the profile store)
+  gets the stricter of their sources, and a path that cannot be compared
+  gets the strictest. One classifier, `config.classify`, now answers for
+  every reader, and a named file anywhere inside an unlisted
+  `$CLUSTRIX_CONFIG_DIR` is untrusted, not only its `config.yml`. A location
+  is judged as spelled and as resolved, the stricter winning, and directories
+  are compared by identity, so a symlink or a different-case spelling does
+  not make an untrusted file trusted.
+  `clustrix trust-config-dir` records each directory's identity
+  (`st_dev`, `st_ino`); an entry counts only while its path is still that
+  directory with no symlink in it, and `profiles/` only while it is a real
+  directory inside the root. Entries written without an identity are
+  ignored with a warning to list them again. `local_cache_dir` and `local_work_dir`
+  are restricted too.
+  One function, `config.read_settings(location, *, found, sha256=None)`,
+  now opens every configuration file, profile bundle or store, URL and
+  `.env`; callers pass a location, never a source, and
+  `ProfileManager.load_from_file` takes `found=` instead of `source=`.
+  `parse_config_file` and `config_document_from_url` are gone. An AST
+  inventory (`tests/unit/test_one_reader_opens_configuration.py`) fails
+  on any new reader of bytes in `clustrix/` until it says what it reads.
+  Only `load_config`, `read_config_url` and `ProfileManager.import_profile`
+  fetch a URL; a bundle, store or `.env` reader handed one refuses it
+  without a request. A malformed file or URL document is reported by
+  problem, line and column only: the YAML error used to quote the
+  offending line, which could be a password. Reading a file (including
+  the widget's check of whether a file is a profile bundle) no longer
+  records its host.
+  `read_settings` returns one canonical form (a settings mapping, or
+  `(profile name, settings)` pairs for a bundle or store) and removes every
+  restricted setting from each settings mapping an untrusted origin holds
+  -- `cluster_host` included, for `./clustrix.yml`, an unlisted
+  `$CLUSTRIX_CONFIG_DIR` and a URL alike -- after translating the old
+  setting names (`ssh_port` and the rest), so neither a nested profile, a
+  profile named like a setting, nor an old name carries one through.
+  `read_config_url` returns only that filtered form. A host dropped there
+  is never recorded, so `configure(cluster_host=...)` afterwards is the user
+  choosing it. Untrusted files
+  are parsed without YAML anchors and aliases; every file is refused for a
+  merge key (`<<`), more than 64 levels or 100,000 values (counted while
+  composing), a set, tuple, timestamp or binary value, a `profiles`
+  mapping beside a setting, or a setting given a value of the wrong type
+  in an untrusted file.
+- **No configuration carries a record of where it came from, and nothing
+  clustrix saves records one.** Since nothing an untrusted source set
+  survives the read, the provenance labels are gone: a `ClusterConfig`
+  has no source attribute, there is no per-process record of hosts
+  untrusted files named, and `config.set_config_source`,
+  `get_config_source`, `config_source_is_trusted`,
+  `record_discovered_hostname`, `source_that_named_hostname`,
+  `host_was_chosen_in_python`, `config_built_from_file`,
+  `describe_config_source`, `config_source_for_saved_entry`,
+  `CONFIG_SOURCES`, `profile_manager.carry_profile_provenance`,
+  `credential_release.derived_provenance` and
+  `ssh_security.may_weaken_host_key_checking` are removed.
+  `ClusterConfig.from_file_content(mapping, *, origin)` takes no source.
+  Saves, exports and the profile store write no `config_sources`,
+  `profile_sources` or `settings_checked_at_read` key; one an earlier
+  development version wrote is applied when read, by
+  `config.effective_trust` alone (what each record removes is combined, and
+  a profile's own record can only remove more, never vouch for itself). **Upgrade note:** an existing `~/.clustrix` profile
+  store needs `clustrix adopt-profiles` once after upgrading. A profile
+  recorded `unrecorded-provenance`, or any profile of a store without
+  `store_format: 2`, is withheld -- not loaded, kept in the file, its name
+  reserved -- until `clustrix adopt-profiles` (`adopt_profile_store()`)
+  confirms it; `remove_profile(name)` discards one. Stores are written with
+  `store_format: 2`; the original is kept as
+  `profiles.yml.before-store-format-2.bak` (or `.before-adoption.bak`). A stored
+  credential that names no host is released to the configuration's own
+  `cluster_host` and to no other host; `hf_image`, `cluster_packages` and
+  `ssh_host_key_policy: auto_add` are honoured as configured, since an
+  untrusted source cannot set them. `ProfileManager.import_profile`
+  replaces a same-named profile only when nothing it holds would be lost.
+- **`ClusterConfig.venv_info` is removed.** Nothing read it. A saved file
+  holding it at `null` still loads; any other value raises `ValueError`, and
+  `ClusterConfig(venv_info=...)` raises `TypeError`.
 - **`ssh` and `slurm` jobs always run in an environment clustrix builds
   itself, from a Python of the submitting interpreter's minor version that
   it downloads; the settings that chose another are removed.** No Python,
@@ -547,6 +653,21 @@ Remote jobs:
 
 ### Fixed
 
+- **An untrusted file is warned about only for values it chose.** Every
+  setting only a trusted source may set is still removed from it, but a
+  removed value equal to the default is no longer named: a profile store
+  clustrix saved holds every field, so opening one from an unlisted
+  `$CLUSTRIX_CONFIG_DIR` printed a paragraph per default per profile
+  (`cluster_port: 22`, `ssh_host_key_policy: reject`, ...).
+- **The notebook widget's Test connection, Run test job and key setup no
+  longer take `ssh_host_key_policy` or `hf_image` from the selected
+  profile**; they use the live configuration's, as Apply always did.
+- **A killed job's folded command line keeps its marker when the paths are
+  long.** The line bash prints for a killed `python -c` is folded to
+  `-c "<the job program, N lines>"`, then cut to 300 characters; a long job
+  directory or interpreter path pushed the marker past the cut, so the
+  message ended in the middle of a path. The cut is now taken from the
+  middle of the echoed command.
 - **An `ssh` job with `gpus=N` and no divided loop saw every GPU on the
   host.** On an eight-GPU host a `gpus=2` function counted 8 devices:
   nothing set `CUDA_VISIBLE_DEVICES` for a job run whole. It is now given
@@ -811,6 +932,79 @@ The test suite and CI:
 
 ### Security
 
+- **A trusted configuration file is read from the directory it was judged
+  in.** Trust was decided from the path, and the file then opened by the
+  path again; renaming a listed directory (or the file, for a symlink)
+  between the two gave 280 of 3000 racing reads the replacement's host,
+  trusted. `config.read_settings` now opens the trusted directory, compares
+  its identity with the one listed, and opens the file beneath that
+  descriptor with `O_NOFOLLOW`; where `os.open` takes no `dir_fd` it checks
+  both identities again after the read and refuses on a change.
+- **A file in a configuration directory is trusted through its anchor or
+  not at all.** With `$CLUSTRIX_CONFIG_DIR` set to a listed directory and
+  the file named in a call, the same rename race let 1 to 4 reads in 3000
+  through trusted, unanchored, with the replacement's host. Trust there now
+  needs the file's own directory to be a listed directory or `~/.clustrix`
+  (or the real `profiles/` directly in one), its identity checked at read
+  time; any other file in or beneath one of them or the configuration
+  directory -- deeper, under a symlinked `profiles/`, or in a replaced
+  listed directory nested in another -- is `redirected-config-dir`, even
+  when named in a call. Whether a file is in a configuration directory is now judged
+  from every listed entry, by identity and by casefolded, NFC-normalised
+  spelling (a nonexistent or differently cased path no longer slips
+  through), before and after the judgment; a file trusted elsewhere is
+  refused if, once opened, its directory is one of them.
+- **A configuration directory is listed only while it is yours alone.**
+  `clustrix trust-config-dir` listed any directory, so one another user
+  owned or could write to made their files trusted as yours. It now refuses
+  a directory owned by another user, writable by everyone, or writable by a
+  group that is not your private group (the job root's rule), and says why;
+  a listed directory that later becomes writable by others is dropped from
+  the list, and the read checks the directory it opened -- `~/.clustrix`
+  included, whose message says `chmod go-w ~/.clustrix` -- and the file it
+  opened. Listing warns about files already there that fail the rule. The
+  private group must also be no other account's primary group (as
+  `pwd.getpwall` lists them), and access control lists count: macOS
+  extended ACLs (`acl_get_fd_np`), Linux `system.posix_acl_access` and
+  `system.nfs4_acl` (`GROUP@` follows the private-group rule). Two tiers:
+  - `~/.clustrix` is held to the `~/.ssh` standard. Another owner, the
+    mode bits, or an ACL entry clustrix reads that grants a write refuse
+    it. Nothing else does, so an NFS home or a container still works.
+  - A listed directory is also refused wherever clustrix cannot rule a
+    write out. That covers an unreadable ACL, an unknown macOS rule tag,
+    and any other Linux `system.*` attribute. It also covers a Linux
+    filesystem other than ext2/3/4, xfs, btrfs, tmpfs or f2fs (by
+    `fstatfs` `f_type`), and on macOS a filesystem other than APFS or HFS+,
+    one not local, or one that ignores ownership. The message says to keep
+    that configuration in `~/.clustrix`. The tier comes from the opened
+    directory's device and inode.
+  - Every entry of every ACL is read, so an unreadable entry never hides a
+    later grant. A macOS ACL that was returned but cannot be parsed refuses
+    both tiers.
+  - A macOS rule written `allow,file_inherit` (or `inherited`,
+    `directory_inherit`) used to be skipped. Now only `deny` is skipped.
+  - The ACL attributes are read directly, whatever `listxattr` says.
+  - The trust list grants only while it and `~/.clustrix` are yours alone.
+    It is opened beneath `~/.clustrix`'s descriptor with `O_NOFOLLOW`.
+    `trust-config-dir` used to rebuild and rewrite the list from an
+    unverified read, which laundered a tampered list into one written by
+    you. It now refuses to rewrite a list that fails the check.
+  - A fix is printed as a command only for a printable path.
+- **A `.env`'s trust is the trust of the read that returned its secrets.**
+  `DotEnvCredentialSource` classified the file a second time, apart from
+  the read; it now uses that read's `Origin`, and a test checks that
+  nothing outside `read_settings` calls `classify`.
+- **A backup of an old profile store is withheld like the store.** Whether
+  a profile store needs records or `clustrix adopt-profiles` was decided by
+  the source's label, so naming `profiles.yml.before-store-format-2.bak` to
+  `load_from_file` loaded what the store itself withheld. It is decided by
+  content and location now: a bundle without `store_format: 2` anywhere in
+  `~/.clustrix`, the configuration directory or a listed one.
+- **Names read from a file are shown escaped.** An unknown setting's name
+  (and a profile name in a warning) was printed as written, so an escape
+  sequence or a newline in it reached the terminal. `config.shown_key`
+  prints such a name as its `repr`.
+
 - **Remote-to-local code execution via `error.pkl`.** Results were
   HMAC-verified before deserialization; error payloads were not. A hostile or
   compromised cluster only had to make the job fail and write its own
@@ -835,17 +1029,17 @@ The test suite and CI:
   "Limitations" in the documentation.
 - **An untrusted configuration source can no longer choose an account or
   run commands.** A `./clustrix.yml` in a cloned repository, a directory
-  `CLUSTRIX_CONFIG_DIR` names, or a profile store with no recorded source
-  loses, when it is read and with a warning: `hf_token`, `hf_username`,
+  `CLUSTRIX_CONFIG_DIR` names that `~/.clustrix` does not list, or a URL
+  without `sha256` loses, when it is read and with a warning: `hf_token`, `hf_username`,
   `hf_namespace`, `hf_data_repo`, `hf_allow_gpu_flavors`,
   `cluster_packages`, `venv_post_install_commands`, `module_loads`,
   `pre_execution_commands`, `environment_variables` and
   `plain_environment_variables`; `remote_work_dir` is reset to
-  `~/.clustrix/jobs`. `hf_image` and `ssh_host_key_policy="auto_add"` from
-  such a source are still refused where they are used. The notebook widget's
-  Test connection, Run test job, Save and Apply, and `%clustrix config
-  <profile>`, used to rebuild an untrusted profile into a trusted
-  configuration, which honoured both; they now keep where it came from.
+  `~/.clustrix/jobs`. `hf_image` and `ssh_host_key_policy` are removed the
+  same way, so the notebook widget's Test connection, Run test job, Save
+  and Apply, and `%clustrix config <profile>` -- which used to rebuild an
+  untrusted profile into a trusted configuration that honoured both --
+  have nothing of the kind to honour.
 - **The environment build ran whatever was at `tools/uv-<version>/uv`**
   under a `remote_work_dir` that may be shared. It now runs under
   `umask 077`, creates its directories with mode 0700, refuses a `tools/` or
@@ -866,25 +1060,27 @@ The test suite and CI:
   one leak). All now go through
   `clustrix.credential_release.release_credential(target)`, whose first
   positional parameter is the recipient: a frozen `CredentialTarget` naming
-  the hostname, the username, and who chose the hostname. A target that names
+  the hostname, the username and how to describe it in a refusal; a secret
+  that names no host goes only to the configuration's own `cluster_host`.
+  A target that names
   nobody cannot be constructed; a release carries a secret or a refusal,
   never both and never neither; and
   `FlexibleCredentialManager._ensure_credential_unchecked` raises for any
   caller that is not the gate.
 - **`ClusterConfig.get_env_password()` is removed.** It read
-  `os.environ[password_env_var]` with no host or provenance check, and the
-  result went straight into `paramiko.connect(hostname=config.cluster_host)`;
-  with a working-directory `clustrix.yml`, the file named both. This is a
-  user-visible change: `clustrix credentials` now reports a refusal, naming
-  the remedy, for a `cluster_host` that came from a source you did not
-  choose. `ConnectionManager.setup_ssh_connection` now honours
+  `os.environ[password_env_var]` with no host check, and the result went
+  straight into `paramiko.connect(hostname=config.cluster_host)`; with a
+  working-directory `clustrix.yml`, the file named both. Neither can come
+  from such a file now, and the variable is offered only to the
+  configuration's own `cluster_host`. `ConnectionManager.setup_ssh_connection` now honours
   `password_env_var`, which it never did, under the same rules.
 - **The interactive password prompt no longer offers to persist an untrusted
   host** (`SSH_HOST=<whatever cluster_host says>` plus the password, written
   to `~/.clustrix/.env`).
-- **`ClusterConfig.from_file_content(mapping, source)`** is the only
-  supported way to build a config from parsed file bytes; provenance is a
-  required argument, so it survives being handed to another thread.
+- **`ClusterConfig.from_file_content(mapping, *, origin)`** is the only
+  supported way to build a config from a settings mapping
+  `config.read_settings` read, which has already removed what an
+  untrusted origin may not set.
 - **Shell injection into the generated job script.** `clustrix/utils.py`
   contained no `shlex.quote`; `remote_work_dir`, module loads, environment
   variables, partition, queue and requirement strings reached the shell

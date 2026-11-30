@@ -88,7 +88,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .config import (
     config_dir_is_default,
-    config_source_is_trusted,
     get_config_dir,
     write_text_securely,
 )
@@ -198,7 +197,7 @@ KEY_SETTINGS = (
 #: job computes; resources reach the key through ``job_config``
 #: (:data:`RESOURCE_FIELDS`), which the ``default_*`` settings fill;
 #: ``auto_stage`` and ``auto_parallel`` through what they produce
-#: (``data_links``, the piece); ``venv_info`` is not a setting.
+#: (``data_links``, the piece).
 NOT_KEY_SETTINGS = (
     "username",
     "password",
@@ -252,7 +251,6 @@ NOT_KEY_SETTINGS = (
     "prefer_gpu_execution",
     "gpu_requirements",
     "rapids_ecosystem",
-    "venv_info",
 )
 
 #: Module attributes that say where a module came from, not what it holds.
@@ -875,17 +873,14 @@ def records_refused() -> str:
 def records_are_trusted(config) -> bool:
     """Whether records may be written and read for ``config`` at all.
 
-    Not on a platform that keeps none (:func:`records_refused_on`), not in
-    a configuration directory ``CLUSTRIX_CONFIG_DIR`` redirected elsewhere,
-    and not for a configuration from an untrusted source: the same lines
-    ``config_source_is_trusted`` draws for credentials, because a record
-    carries one (the result's HMAC key).
+    Not on a platform that keeps none (:func:`records_refused_on`), and
+    not in a configuration directory ``CLUSTRIX_CONFIG_DIR`` redirected
+    elsewhere, because a record carries a credential (the result's HMAC
+    key). Where ``config`` came from needs no check: an untrusted source
+    cannot set its host or anything else that aims a job, because
+    ``config.read_settings`` removed those when it was read.
     """
-    return (
-        not records_refused_on(os.name)
-        and config_dir_is_default()
-        and config_source_is_trusted(config)
-    )
+    return not records_refused_on(os.name) and config_dir_is_default()
 
 
 def _read_private_json(path: Path) -> Any:

@@ -100,6 +100,8 @@ dev = [
     # tests/property/ draws generated loops with hypothesis and runs one
     # route through pyplot's current figure; mutmut checks that those tests
     # notice a change to clustrix/parallelize.py.
+    # tests/unit/test_property_config_trust.py generates attacker documents
+    # (every shape a reader accepts, every alias) with hypothesis.
     "hypothesis>=6.100",
     "matplotlib>=3.5",
     "mutmut>=3.0",

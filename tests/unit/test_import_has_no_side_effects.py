@@ -75,16 +75,26 @@ _PROBE = textwrap.dedent(r"""
     HOME = os.environ["HOME"]
     CWD = os.getcwd()
     opened = []
+    # A trusted configuration file is opened relative to its directory's
+    # descriptor (``dir_fd``), and the audit event carries only the name:
+    # it is joined to the directory under $HOME or the cwd opened just
+    # before it, so such a read is recorded like any other.
+    directory = [None]
 
     def _hook(event, args):
         if event != "open":
             return
         try:
             path = str(args[0])
+            flags = int(args[2]) if len(args) > 2 and args[2] is not None else 0
         except Exception:
             return
+        if not os.path.isabs(path) and directory[0] is not None:
+            path = os.path.join(directory[0], path)
         if path.startswith(HOME) or path.startswith(CWD):
             opened.append(path)
+            if flags & getattr(os, "O_DIRECTORY", 0):
+                directory[0] = path
 
     sys.addaudithook(_hook)
 
@@ -252,6 +262,9 @@ def unloaded_config(tmp_path, monkeypatch):
     config_dir = tmp_path / "conf"
     config_dir.mkdir()
     monkeypatch.setenv(CONFIG_DIR_ENV_VAR, str(config_dir))
+    # The test owns this directory, so it lists it as trusted, as
+    # `clustrix trust-config-dir` would.
+    config_module.trust_config_dir(config_dir)
     # cwd is part of the search path, so a stray ./clustrix.yml would make
     # these tests depend on where pytest was started from.
     monkeypatch.chdir(tmp_path / "conf")

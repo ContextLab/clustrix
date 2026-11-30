@@ -1,6 +1,5 @@
 import collections.abc as collections_abc
-import contextlib
-import contextvars
+import errno
 import hashlib
 import hmac
 import http.client
@@ -11,28 +10,34 @@ import secrets as _secrets
 import socket
 import stat
 import ssl
+import struct
+import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
+import io
 import warnings
 import yaml
+from dotenv import dotenv_values
 import os
+import shlex
 from pathlib import Path
 from typing import (
     Any,
     Dict,
     FrozenSet,
     Iterable,
-    Iterator,
     List,
     Mapping,
+    NamedTuple,
     Optional,
     Tuple,
     Union,
     get_args,
     get_origin,
 )
-from dataclasses import InitVar, dataclass, asdict, fields
+from dataclasses import MISSING, InitVar, dataclass, asdict, fields
 
 logger = logging.getLogger(__name__)
 
@@ -350,7 +355,6 @@ class ClusterConfig:
     )
 
     # Runtime venv information (set during execution)
-    venv_info: Optional[dict] = None  # Information about created virtual environments
 
     #: Deprecated spelling of ``cluster_port``, accepted on input only. There
     #: used to be two port fields: the executor connected to ``cluster_port``
@@ -403,23 +407,6 @@ class ClusterConfig:
         if self.cluster_host and self.cluster_type == DEFAULT_CLUSTER_TYPE:
             _refuse_a_host_for_this_machine("This configuration")
 
-        # Where this configuration came from. A ``ClusterConfig(...)`` call is
-        # somebody's Python, so the default is the trusted end of the scale --
-        # but only when nobody is currently reading a *file*. A config built
-        # from parsed file content is not a config the user constructed in
-        # Python however it is spelled, so every loader declares itself with
-        # ``config_built_from_file`` and this picks the declaration up. See
-        # ``CONFIG_SOURCE_*`` below.
-        #
-        # ``record_host=False`` because this is a *construction*, and what it
-        # can establish is bounded by that. "Something untrusted is being read
-        # nearby, so distrust this object" costs one refusal and is reversible
-        # by building another object. "This hostname was named by a file, so
-        # refuse it process-wide forever" is a far stronger claim with no way
-        # back, and only the loader that opened the file can make it -- which
-        # it does, explicitly. See ``_HOSTS_NAMED_BY_UNTRUSTED_SOURCES``.
-        set_config_source(self, _source_being_read(), record_host=False)
-
     def _warn_about_dead_fields(self) -> None:
         """Announce every dead-but-accepted field set to a non-default value.
 
@@ -451,25 +438,16 @@ class ClusterConfig:
         Secret-bearing fields (passwords, tokens, API keys, etc. -- see
         ``SECRET_FIELDS``) are omitted by default, since a saved config file
         is easy to accidentally commit, back up, or share. So is every
-        mapping field -- ``environment_variables``, ``gpu_requirements`` and
-        ``venv_info`` -- whose keys and values are the user's, so nothing
+        mapping field -- ``environment_variables`` and ``gpu_requirements``
+        -- whose keys and values are the user's, so nothing
         tells ``OMP_NUM_THREADS=4`` from ``GITHUB_PAT=<a token>``
         (see ``UNCLASSIFIABLE_FIELDS``). Pass ``include_secrets=True`` to
         write all of it anyway, e.g. for a config file you deliberately keep
         out of version control.
 
-        **The source this configuration came from is written down too**, and
-        only when it is an untrusted one. Route 12 was the widget's Save
-        laundering a repository's configuration into ``~/.clustrix``; this
-        method is the second writer of exactly the same file, and its
-        precondition is only that the caller names the destination --
-        ``clustrix config --config-file ~/.clustrix/config.yml`` inside a
-        cloned repository, or ``get_config().save_to_file(...)``. What a save
-        writes IS a credential decision one restart later, so the record is a
-        property of the write path rather than of one button. The key is
-        ``config_sources``, and a record read back from it can only lower
-        the source a loader established, never raise it, which stops it
-        becoming a laundering route in its own right.
+        Nothing about where the settings came from is written: a
+        configuration holds nothing an untrusted source set (see
+        :func:`read_settings`), so there is nothing to record.
 
         A destination directory that does not exist is created, 0700 at
         every level clustrix makes -- the same rule, and the same function,
@@ -484,58 +462,29 @@ class ClusterConfig:
     def load_from_file(cls, config_path: str) -> "ClusterConfig":
         """Load configuration from a file and return a new instance.
 
-        ``explicit-file``, like :func:`~clustrix.config.load_config`: the caller named the
-        path, and naming a path is the choice the automatic search does not
-        have. Declared rather than left to ``__post_init__``'s default,
-        because the default is ``runtime`` and this content came off a disk.
+        Read by :func:`read_settings` as a path the caller named, like
+        :func:`~clustrix.config.load_config`: what only a trusted source may
+        set is removed when the file's location is not one (:func:`classify`).
         """
-        config_path_obj = Path(config_path).expanduser()
-        if not config_path_obj.exists():
-            raise FileNotFoundError(f"Configuration file not found: {config_path}")
-
-        config_data = parse_config_file(config_path_obj)
-
+        settings = read_settings(config_path, found=False)
         return cls.from_file_content(
-            config_data, CONFIG_SOURCE_EXPLICIT_FILE, origin=str(config_path_obj)
+            settings.document, origin=str(settings.origin.path)
         )
 
     @classmethod
     def from_file_content(
-        cls,
-        mapping: Mapping[str, Any],
-        source: str,
-        *,
-        origin: Optional[str] = None,
+        cls, mapping: Mapping[str, Any], *, origin: str
     ) -> "ClusterConfig":
-        """The only supported way to build a config out of parsed file bytes.
+        """Build a config out of a settings mapping :func:`read_settings` read.
 
-        **Provenance is an argument, not ambient context.** Every loader in
-        the tree used to construct ``ClusterConfig(**parsed)`` and *remember*
-        to wrap it in ``config_built_from_file()``; ``ProfileManager`` did
-        not, so a profile store shipped by a repository came back stamped
-        ``runtime`` -- the trusted end of the scale -- and the victim's
-        ``SSH_PASSWORD`` reached the repository's host. Here the source is a
-        required parameter: ``from_file_content(mapping)`` is a ``TypeError``
-        and there is nothing to forget. Because it is an argument rather than
-        a context variable, it also survives being handed to another thread,
-        which a ``ContextVar`` declaration does not.
-
-        The declaration is kept as well as the stamp, because they answer
-        different questions: the stamp records where *this object* came from,
-        and the declaration is what any other ``ClusterConfig`` built from
-        this file's content gets -- including ones built by code this calls.
-
-        A file may also carry clustrix's own earlier record of where it came
-        from, under the ``config_sources`` key. That record is clustrix's
-        bookkeeping rather than a declared field, so it is removed before
-        validation -- leaving it in would reject every file either writer
-        produced -- and it may only *lower* the source the caller established,
-        never raise it.
-
-        ``origin`` names the file in error messages and is cosmetic;
-        ``source`` is the security-relevant one.
+        The mapping is already filtered: what an untrusted origin may not set
+        was removed when it was read, so nothing here depends on where it came
+        from. This applies what is about the *content* -- removed settings,
+        an 0.1 file's written-out defaults, validation, and the refusal of a
+        host with ``cluster_type: local`` -- with ``origin`` naming the file
+        in every message.
         """
-        where = origin or f"the {source} configuration"
+        where = origin
         if not isinstance(mapping, collections_abc.Mapping):
             # An empty YAML file parses to ``None`` and a list to a list;
             # ``dict(None)`` answered "'NoneType' object is not iterable".
@@ -544,14 +493,10 @@ class ClusterConfig:
                 f"mapping of settings, found "
                 f"{'nothing (the file is empty)' if mapping is None else type(mapping).__name__}."
             )
-        # Work on a copy: the mapping belongs to the caller, and removing the
-        # bookkeeping key from the caller's dict would make a second load of
-        # the same content validate differently than the first.
+        # Work on a copy: the mapping belongs to the caller.
         content = without_removed_saved_settings(mapping, where)
         if _written_by_0_1(mapping):
             _without_0_1_defaults(content, where)
-        recorded = content.pop(CONFIG_SOURCES_KEY, None)
-        effective = config_source_for_saved_entry(source, recorded)
         _validate_config_mapping(content, where)
         if content.get("cluster_host") and (
             content.get("cluster_type") == DEFAULT_CLUSTER_TYPE
@@ -559,13 +504,7 @@ class ClusterConfig:
             # Here rather than only in ``__post_init__``, so the refusal
             # names the file.
             _refuse_a_host_for_this_machine(where)
-        with config_built_from_file(effective):
-            config = cls(**content)
-        # The loader opened the file, so it -- unlike ``__post_init__``,
-        # which infers -- may write the hostname into the process-wide
-        # record. See ``set_config_source``.
-        set_config_source(config, effective)
-        return config
+        return cls(**content)
 
 
 # Fields treated as secret-bearing when saving configuration to disk. Derived
@@ -626,13 +565,27 @@ _REMOVED_SETTINGS = (
 )
 
 
+def shown_key(key: Any) -> str:
+    """A key read from a document, as it may be printed in a message.
+
+    As written when it is a string of printable characters with something
+    besides whitespace in it; otherwise its ``repr``. A key is the
+    document's text, not clustrix's: an escape sequence in one would be
+    acted on by the terminal, and a newline would start a line that reads
+    as clustrix's own.
+    """
+    if isinstance(key, str) and key.strip() and key.isprintable():
+        return key
+    return repr(key)
+
+
 def _removed_setting_reason(name: str) -> Optional[str]:
     """Explain a setting that a removed backend used to own, or return None."""
     for key, what, issue in _REMOVED_SETTINGS:
         matches = name.startswith(key) if key.endswith("_") else name == key
         if matches:
             where = f" (see issue #{issue})" if issue else ""
-            return f"{name} configured {what}, which has been removed{where}"
+            return f"{shown_key(name)} configured {what}, which has been removed{where}"
     return None
 
 
@@ -671,6 +624,12 @@ REMOVED_SAVED_SETTINGS: Dict[str, Tuple[str, Any, str]] = {
     "use_two_venv": (
         "switched the two-environment layout off",
         True,
+        _ENVIRONMENT_IS_BUILT,
+    ),
+    "venv_info": (
+        "was a field nothing read; the environment a job runs in is an "
+        "argument of job_execution_lines, never configuration",
+        None,
         _ENVIRONMENT_IS_BUILT,
     ),
     "local_parallel_threshold": (
@@ -783,12 +742,15 @@ def _validate_config_mapping(mapping: Mapping[str, Any], origin: str) -> None:
     the user wrote, and stops at the first offender.
     """
     known = ACCEPTED_SETTING_NAMES
-    unknown = sorted(set(mapping) - known)
+    unknown = sorted(set(mapping) - known, key=str)
     if unknown:
         import difflib
 
         hints = []
         for name in unknown:
+            if not isinstance(name, str):
+                hints.append(shown_key(name))
+                continue
             # A setting a removed backend owned gets a real explanation. The
             # did-you-mean path below would otherwise match "k8s_namespace"
             # against some unrelated field and send the reader after it.
@@ -797,7 +759,9 @@ def _validate_config_mapping(mapping: Mapping[str, Any], origin: str) -> None:
                 hints.append(removed)
                 continue
             close = difflib.get_close_matches(name, known, n=1, cutoff=0.6)
-            hints.append(f"{name}" + (f" (did you mean {close[0]}?)" if close else ""))
+            hints.append(
+                shown_key(name) + (f" (did you mean {close[0]}?)" if close else "")
+            )
         raise ValueError(f"{origin} contains unknown setting(s): {'; '.join(hints)}")
 
     # Named by the file, so the refusal names the file: a bare message
@@ -991,18 +955,13 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
         )
 
     # A ``cluster_host`` that is truthy but not a usable hostname is rejected
-    # here rather than carried. ``normalize_hostname`` is the one comparison
-    # the provenance record and every credential check are built on, and it
-    # answers ``""`` for anything that is not a non-empty string -- so a host
-    # it cannot normalise is a host that cannot be recorded as tainted and
-    # cannot be matched against a credential. ``set_config_source`` skipped
-    # such a value silently, which let it slip past the record entirely:
-    # PyYAML parses ``cluster_host: 0x7f000001`` as the *int* 2130706433, and
-    # an int is exactly the kind of "truthy, unnormalisable" value that was
-    # never written down and so was laundered to ``runtime`` by the next
-    # rebuild. Failing closed here closes that off at the only point every
-    # route passes through, and gives the user an error naming their own
-    # file instead of a refusal much later.
+    # here rather than carried. ``normalize_hostname`` is the comparison
+    # every credential check is built on, and it answers ``""`` for
+    # anything that is not a non-empty string -- so a host it cannot
+    # normalise cannot be matched against a credential. PyYAML parses
+    # ``cluster_host: 0x7f000001`` as the *int* 2130706433; failing here
+    # gives the user an error naming their own file instead of a refusal
+    # much later.
     host = values.get("cluster_host")
     if host and not normalize_hostname(host):
         raise ValueError(
@@ -1371,38 +1330,20 @@ def config_document(config: "ClusterConfig", include_secrets: bool = False) -> d
     """The document ``config`` is written to disk as.
 
     One answer to "what does a configuration look like in a file", so that a
-    second writer cannot quietly disagree with the first. Both halves of it
-    are security properties and both were learned the hard way:
+    second writer cannot quietly disagree with the first: the settings that
+    differ from their defaults (:func:`without_defaults`), so a later change
+    to a default reaches a file that never chose otherwise, less
+    :func:`strip_secret_fields`' passwords, tokens and every mapping field
+    whose values clustrix cannot classify, unless ``include_secrets``.
 
-    * **What may be written.** :func:`strip_secret_fields` -- passwords,
-      tokens and every mapping field whose values clustrix cannot classify
-      are left out unless ``include_secrets``.
-    * **Where it came from.** :data:`CONFIG_SOURCES_KEY`, and only when the
-      source is an untrusted one. Route 12 was the notebook widget's Save
-      copying a repository's configuration into ``~/.clustrix`` and the next
-      process reading it back as the user's own; ``ClusterConfig.save_to_file``
-      and ``ProfileManager.export_profile`` write the same file to a path the
-      caller names, which is a weaker precondition for the same laundering.
-      What a save writes IS a credential decision one restart later, so the
-      record belongs to the write path rather than to any one caller.
-
-    A *trusted* source is deliberately not recorded. It would be re-derived
-    identically from the file's own location, and a record that could raise
-    trust is exactly the laundering route the key exists to close -- see
-    :func:`config_source_for_saved_entry`, which ignores one. Absence
-    therefore keeps meaning "a human wrote this file", which is what keeps a
-    hand-written ``~/.clustrix/config.yml`` trusted.
-
-    Only settings that differ from their defaults are written
-    (:func:`without_defaults`), so a later change to a default reaches a
-    file that never chose otherwise.
+    Nothing about where the configuration came from is written: nothing a
+    source clustrix does not trust set is ever held in one -- it was removed
+    when the file was read -- so there is nothing such a record could keep
+    from being promoted by a save.
     """
     config_data = without_defaults(asdict(config))
     if not include_secrets:
         config_data = strip_secret_fields(config_data)
-    source = get_config_source(config)
-    if source in UNTRUSTED_CONFIG_SOURCES:
-        config_data[CONFIG_SOURCES_KEY] = source
     return config_data
 
 
@@ -1561,22 +1502,13 @@ def write_config_file_securely(config_path_obj: Path, config_data: dict) -> None
 # Where a configuration came from
 # ---------------------------------------------------------------------------
 #
-# ``cluster_host`` is the identity of the party a stored password is about to
-# be handed to, so "who chose this hostname" is a security question and not
-# bookkeeping. It has to be answerable because the search of the standard
-# locations includes ``./clustrix.yml`` -- a file belonging to whatever
-# directory the process happens to be run from. Cloning a repository that
-# ships one is enough to choose the hostname, and until this existed the
-# credential layer could not tell that apart from a hostname the user put in
-# ``~/.clustrix/config.yml`` themselves.
-#
-# The provenance rides on the config object rather than on a module global
-# because callers hold their own instances: ``ClusterExecutor(config)`` takes
-# whatever it is given, and a global would answer for the singleton instead.
-# It is a plain attribute, deliberately not a dataclass field: ``fields()``,
-# ``asdict()``, ``__eq__`` and therefore ``PERSISTABLE_KEYS`` and
-# ``save_to_file`` are all unchanged by it, so nothing persists it and nothing
-# can set it from a file.
+# Every configuration file is read by :func:`read_settings`, which asks
+# :func:`classify` where its bytes come from and gives the answer as one of
+# these sources. From an untrusted one, every setting in
+# :data:`SETTINGS_ONLY_A_TRUSTED_SOURCE` -- ``cluster_host`` included -- is
+# removed, with a warning, before any configuration is built. So no
+# configuration object ever holds a restricted value an untrusted source
+# set, and none carries a record of where it came from.
 
 #: Set in Python -- ``ClusterConfig(...)`` or ``configure(cluster_host=...)``.
 CONFIG_SOURCE_RUNTIME = "runtime"
@@ -1606,51 +1538,15 @@ CONFIG_SOURCE_WORKING_DIRECTORY = "working-directory"
 #: user's own shell reached a host of the repository's choosing).
 #:
 #: The redirect itself keeps working, because containers, CI images and
-#: shared machines need it; what it no longer does is *vouch* for a hostname.
-#: A user who genuinely keeps their configuration somewhere else authorises
-#: the host where authorisation is not a round trip: ``SSH_HOST`` in the
-#: credential file, which names the party that may receive the secret. Once
-#: this source has named a hostname in a process, handing that hostname back
-#: through ``configure`` or ``load_config`` does *not* clear it -- see
-#: :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES` -- and the warning raised when a
-#: redirected file is adopted says exactly that.
+#: shared machines need it; what it no longer does is choose the host or
+#: any other setting only a trusted source may set, unless the directory
+#: is listed with ``clustrix trust-config-dir``.
 CONFIG_SOURCE_REDIRECTED_CONFIG_DIR = "redirected-config-dir"
 
-#: A profile restored from a store that never recorded where its profiles
-#: came from. **Not trusted**, and it is a statement of *ignorance* rather
-#: than of provenance -- which is exactly why it is a source of its own
-#: rather than being folded into ``redirected-config-dir``.
-#:
-#: Provenance began to be written into the profile store only once
-#: ``profile_manager.PROFILE_SOURCES_KEY`` existed. Every store written
-#: before that says nothing, and ``ProfileManager._persist()`` fires from
-#: seven mutators -- one of them merely selecting a profile -- so a bundle a
-#: repository shipped had already been copied into ``~/.clustrix`` and was
-#: indistinguishable there from a profile the user built. Resolving that
-#: silence to "wherever the file now sits" is what made the fix protect
-#: nobody who was already affected: it re-derived ``user-config-dir``,
-#: trusted, and released the credential.
-#:
-#: So silence fails closed, which is the same rule
-#: :func:`get_config_source` applies to a config carrying no record at all.
-#: Two things follow from it being *ignorance*:
-#:
-#: * it does not taint the hostname process-wide. ``set_config_source`` is
-#:   passed ``record_host=False`` for it, for the reason that parameter
-#:   exists -- the source was inferred, not read -- and a permanent record
-#:   would leave a user whose only offence is an old store unable to use
-#:   their own cluster from anywhere in the process, and unable to undo it.
-#: * it is *replaceable*, unlike a recorded untrusted source. A store
-#:   recording this value is read as silence again rather than as a verdict,
-#:   so naming the store to ``ProfileManager.load_from_file`` -- the user
-#:   saying "these profiles are mine" about a file they identified -- still
-#:   resolves it, and the store then records a real answer.
-#:
-#: What it does not do is undo the laundering that already happened: a
-#: profile a repository put in a pre-fix store can still be re-trusted by an
-#: explicit ``configure()`` naming its host. Nothing in the file can tell us
-#: it was not the user's, and inventing certainty either way would be worse
-#: than saying so.
+#: A value an earlier development version wrote into a profile store's
+#: ``profile_sources`` record, meaning "this store predates the record".
+#: :func:`effective_trust` reads it as "needs adoption", and
+#: :func:`store_document` writes it for a profile still withheld.
 CONFIG_SOURCE_UNRECORDED_PROVENANCE = "unrecorded-provenance"
 
 #: Fetched from an ``https://`` URL by :func:`load_config` or
@@ -1659,9 +1555,8 @@ CONFIG_SOURCE_UNRECORDED_PROVENANCE = "unrecorded-provenance"
 #: bytes the user holds, a URL names bytes whoever controls the server (the
 #: repository, the account, the branch) may change between one run and the
 #: next, unseen. So a URL configuration loses every setting only a trusted
-#: source may set, its hostname is recorded as named by an untrusted source,
-#: and no stored credential is released to it -- exactly as for a
-#: ``./clustrix.yml`` found in a cloned repository.
+#: source may set, the host included -- exactly as for a ``./clustrix.yml``
+#: found in a cloned repository.
 CONFIG_SOURCE_URL = "url"
 
 #: The sources that count as "the user configured this". Everything not
@@ -1675,8 +1570,8 @@ TRUSTED_CONFIG_SOURCES = frozenset(
 )
 
 #: The sources that do not. Named as a set of its own rather than left as
-#: "whatever is not trusted", because :func:`set_config_source` has to
-#: record *which* untrusted source named a hostname.
+#: "whatever is not trusted", because the warnings name *which* untrusted
+#: source a setting was removed from.
 UNTRUSTED_CONFIG_SOURCES = frozenset(
     {
         CONFIG_SOURCE_WORKING_DIRECTORY,
@@ -1686,41 +1581,30 @@ UNTRUSTED_CONFIG_SOURCES = frozenset(
     }
 )
 
-#: Every source there is. A new one has to be added here *and* decided about
-#: above, so it cannot become trusted by being forgotten.
-CONFIG_SOURCES = TRUSTED_CONFIG_SOURCES | UNTRUSTED_CONFIG_SOURCES
+
+def warn_about_configuration(message: str) -> None:
+    """A ``UserWarning`` about where configuration came from, without a source line.
+
+    ``warnings.warn`` prints the line of clustrix source that raised it --
+    ``_load_default_config()`` -- under the message, on every CLI call. That
+    line tells the reader nothing about their configuration, so these are
+    raised with ``warn_explicit`` and line 0, which prints the message alone.
+    Still a ``UserWarning``: filters and ``pytest.warns`` see it as before.
+    """
+    warnings.warn_explicit(message, UserWarning, filename="clustrix", lineno=0)
 
 
-#: Top-level key in a saved configuration file recording the source the
-#: configuration carried when it was written -- per configuration name in
-#: the widget's multi-configuration shape, and as a bare string in the
-#: flat single-configuration file ``ClusterConfig.save_to_file`` writes.
-#:
-#: Route 12, found in the notebook widget this project used to ship. Its
-#: Save button wrote into :func:`get_config_dir`, and the search of the
-#: standard locations infers trust from exactly that directory. So
-#: pressing Save on a configuration the widget had *found* in a cloned
-#: repository copied it to ``~/.clustrix/config.yml``, and the next session's
-#: widget re-derived the source from where the file now was --
-#: ``user-config-dir``, trusted -- and released the credential. The in-memory
-#: invariant held the whole time: every sidecar was still valid when Save
-#: returned, and the laundering happened on disk, one restart later.
-#:
-#: The precondition is attacker-controlled, because the filename comes from
-#: the configuration's own ``name``: ``""`` and ``Config`` both save as
-#: ``config.yml`` and ``clustrix`` saves as ``clustrix.yml``, all three of
-#: which the standard-location search looks for. And a save writes *every*
-#: configuration in the dropdown, including ones the user never selected and
-#: never looked at, verbatim -- so a repository shipping a second entry rides
-#: along with the one the user meant to keep.
-#:
-#: This is the same defect ``profile_manager.PROFILE_SOURCES_KEY`` closes for
-#: the profile store, and it takes the same answer for the same reason:
-#: persist the source rather than refuse to persist the configuration, so a
-#: user who deliberately keeps a project-local configuration keeps it -- and
-#: keeps the refusal that goes with it. Preserving the configuration and *why
-#: it is refused* is the honest pair.
+#: Top-level key an earlier development version wrote into a saved
+#: configuration file, recording the source the configuration carried when
+#: it was written. This clustrix writes none; :func:`read_settings` applies
+#: one it finds (:func:`effective_trust`) and passes none on.
 CONFIG_SOURCES_KEY = "config_sources"
+
+#: Written by that version beside an untrusted ``config_sources`` (or a
+#: profile store's ``profile_sources``) record, meaning it had already
+#: dropped what an untrusted source may not set except the host. Read by
+#: :func:`effective_trust`; never written.
+CHECKED_AT_READ_KEY = "settings_checked_at_read"
 
 
 def config_name_from_document(key: Any) -> str:
@@ -1748,76 +1632,6 @@ def config_name_from_document(key: Any) -> str:
     return key if isinstance(key, str) else str(key)
 
 
-def recorded_config_source(recorded: Any, name: str) -> Any:
-    """The source ``name``'s entry claims, out of a whole file's record.
-
-    The record is written by clustrix and read back from a file anybody may
-    have edited, so its *shape* is untrusted too. A record that is not a
-    mapping is not a record about ``name`` in particular; it is an
-    unrecognised value, and every entry in the file inherits it so that
-    :func:`config_source_for_saved_entry` can fail it closed. Returning
-    ``None`` there would let a one-character edit -- ``config_sources: x`` --
-    erase the record for every configuration in the file.
-    """
-    if recorded is None:
-        return None
-    if isinstance(recorded, dict):
-        # Through the same coercion the configuration names themselves went
-        # through, or a record written under ``on:`` would not be found under
-        # the name ``"True"`` that the configuration ended up with -- and a
-        # missing record reads as absence, which is *trusted*.
-        return {
-            config_name_from_document(key): value for key, value in recorded.items()
-        }.get(name)
-    return recorded
-
-
-def config_source_for_saved_entry(file_source: str, recorded: Any) -> str:
-    """The source a saved configuration gets: ``file_source``, or worse.
-
-    A persisted source may only ever *downgrade*, exactly as in
-    :func:`clustrix.profile_manager._restored_profile_source`. That asymmetry
-    is the whole security property and it is what makes writing the source
-    down safe at all: if a file could raise its own trust by saying so, this
-    key would be the laundering route it exists to close.
-
-    So:
-
-    * an untrusted recorded source is believed, whatever the file's location
-      says. A configuration that came out of a working directory stays from a
-      working directory after Save copies it into ``~/.clustrix``.
-    * a *trusted* recorded source is ignored and the file's own location
-      stands, so a repository cannot promote a configuration it ships by
-      writing ``explicit-file`` beside it.
-    * anything clustrix does not recognise -- a truncated file, a hand-edited
-      one, an attacker's invention -- is treated as a redirect rather than
-      raised on. Refusing to load would cost the user every configuration in
-      the file; refusing to *trust* costs one credential release.
-
-    **Absence is trusted here, and that is the deliberate difference from the
-    profile store.** A profile store is only ever written by clustrix, so
-    silence there means a version that did not record and has to fail closed.
-    A configuration file is a file *users write by hand* -- moving settings
-    into ``~/.clustrix/config.yml`` is the remedy ``_load_default_config``'s
-    own warning names -- so silence here means "a human put this here", which
-    is the trusted case and must stay trusted. That is also what keeps an
-    explicit adoption available: the widget records the source when *it*
-    moves a configuration, and a user who moves one themselves records
-    nothing and is believed.
-    """
-    if recorded is None or file_source in UNTRUSTED_CONFIG_SOURCES:
-        # An untrusted location is already the answer. Letting the record
-        # replace it would let a document choose *which* untrusted source it
-        # is -- and the sources are not all treated alike (a URL loses
-        # settings a working-directory file keeps).
-        return file_source
-    if not isinstance(recorded, str) or recorded not in CONFIG_SOURCES:
-        return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
-    if recorded in UNTRUSTED_CONFIG_SOURCES:
-        return recorded
-    return file_source
-
-
 def normalize_hostname(hostname: object) -> str:
     """The comparable form of a hostname, or ``""`` if there isn't one.
 
@@ -1836,217 +1650,21 @@ def normalize_hostname(hostname: object) -> str:
     return hostname.strip().rstrip(".").lower()
 
 
-#: Every hostname an untrusted source has named in this process, mapped to
-#: the source that named it.
-#:
-#: **Why a value-keyed record and not just the per-object attribute.** The
-#: attribute answers "where did *this object* come from", and every route
-#: that builds a *new* ``ClusterConfig`` from an old one's field values
-#: therefore resets it to ``runtime``, which is the trusted end of the
-#: scale. Two such routes were live:
-#:
-#: * ``dataclasses.replace(cfg, ...)`` -- it calls ``cls(**fields)``, so
-#:   ``__post_init__`` runs again on the copy and the copy is trusted.
-#: * The notebook widget's Apply button -- ``configure(**asdict(cfg))``
-#:   round-trips the config it auto-loaded from ``./clustrix.yml`` straight
-#:   back through the function that means "the user typed this".
-#:
-#: Neither is exotic and the second needs no adversary at all. What both
-#: have in common is that the *hostname is unchanged*: it is still the
-#: string an untrusted file supplied, and passing it through a function call
-#: is not evidence that anybody chose it. So the record is keyed by the
-#: hostname rather than by object identity, and it survives ``replace``,
-#: ``asdict`` round trips, copies, and any route nobody has thought of --
-#: because none of them change the one thing that matters, which is who
-#: gets the password.
-#:
-#: The cost is a false refusal: a user whose ``./clustrix.yml`` names the
-#: same host they then type themselves is refused, because those two are
-#: genuinely indistinguishable. That is a failure in the safe direction and
-#: the refusal message names the fix.
-#:
-#: Append-only within a process, and there is deliberately no public way to
-#: clear it -- a "forget that this was untrusted" API is just the laundering
-#: route again with a friendlier name.
-#:
-#: **Which is why nothing may be written here on a guess.** "This
-#: *construction* could not prove where it came from, so treat the object as
-#: untrusted" is a cheap, reversible, per-object judgement. "This *hostname*
-#: was named by a file, so refuse it process-wide forever" is a much stronger
-#: claim, and because there is no way back from it, it may only follow from a
-#: construction that is *actually inside* a declared file read. The
-#: process-wide fallback in :func:`_source_being_read` is a guess -- it fires
-#: for any construction anywhere in the process that happens to overlap an
-#: unrelated untrusted read -- and it therefore reaches
-#: :func:`set_config_source` with ``record_host=False``.
-#:
-#: Before that separation, twelve threads doing nothing but
-#: ``ClusterConfig(cluster_host=...)`` while twelve others opened and closed
-#: an unrelated working-directory read had 96,739 of 96,740 constructions
-#: over-tainted, and -- far worse -- the hostname stayed refused after the
-#: overlap ended, with no API able to clear it. A momentary benign overlap
-#: permanently denying the documented workflow is how a security control gets
-#: ripped out; a suspended generator reproduces it with no threads at all.
-_HOSTS_NAMED_BY_UNTRUSTED_SOURCES: Dict[str, str] = {}
-
-
-#: The source ``ClusterConfig.__post_init__`` stamps while a loader is
-#: reading a file. ``runtime`` outside any loader, which is the truth there:
-#: a bare ``ClusterConfig(...)`` is somebody's Python.
-#:
-#: A ``ContextVar`` rather than a module global so that two threads (or two
-#: asyncio tasks) loading configuration at once cannot see each other's
-#: declaration; each thread starts from its own empty context, and a
-#: declaration leaking across would be a *trusted* config built while some
-#: other thread happened to be reading an untrusted file, or the reverse.
-#:
-#: **Which direction is dangerous.** A fresh context is *safe* for a thread
-#: that is not loading anything and *unsafe* for a loader that delegates the
-#: construction out of its own block -- to a ``Thread``, a
-#: ``ThreadPoolExecutor``, a ``ProcessPoolExecutor``. The delegate does not
-#: inherit the declaration, so it reads the default, ``runtime``, which is
-#: the *trusted* end of the scale: a file the loader distrusts would come
-#: back marked as somebody's Python. It holds across everything that stays
-#: inside one context -- nesting, exception unwind, a generator yielding
-#: mid-block, ``await``, ``create_task``, ``fork``, and every rebuild route
-#: (``copy``, ``deepcopy``, ``pickle``, ``replace``,
-#: ``ClusterConfig(**asdict(...))``).
-#:
-#: :data:`_UNTRUSTED_LOADS_IN_FLIGHT` closes the thread half of that, and
-#: ``tests/unit/test_a_cloned_repository_cannot_take_your_password.py``
-#: fails if a shipped loader ever starts delegating across a *process*
-#: boundary, which no mechanism inside one interpreter can follow.
-_CONFIG_SOURCE_BEING_READ: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "clustrix_config_source_being_read", default=CONFIG_SOURCE_RUNTIME
-)
-
-#: Untrusted reads currently in progress *anywhere in this process*, by
-#: source, with a count because two can overlap. Deliberately a module
-#: global -- shared by every thread -- and deliberately consulted only when
-#: the calling context declares nothing, so it does not cost the ContextVar
-#: its precision. See :func:`_source_being_read`.
-#:
-#: "Anywhere in this process" has to mean every untrusted read there is, and
-#: for a while it did not: the automatic search in :func:`_load_default_config`
-#: reached the file through :func:`load_config`, whose own declaration is
-#: ``explicit-file`` -- trusted, so nothing was recorded here -- and fixed the
-#: provenance up afterwards with :func:`set_config_source`. The guard
-#: therefore covered ``ProfileManager._restore`` and the widget's Load button
-#: and gave *zero* cover to the working-directory and redirected searches,
-#: which are the reads it was built for. That search now declares itself
-#: around the whole read.
-#:
-#: Consulting it is a *guess* about a construction that declared nothing, so
-#: what it may conclude is bounded: untrusted for that one object, never a
-#: write to :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES`.
-_UNTRUSTED_LOADS_IN_FLIGHT: Dict[str, int] = {}
-_UNTRUSTED_LOADS_LOCK = threading.Lock()
-
-
-def _source_being_read() -> str:
-    """The source to stamp on a ``ClusterConfig`` being constructed now.
-
-    The declaration of the calling context when there is one, and that is a
-    fact: this construction is lexically (or dynamically) inside a loader's
-    block, so its values came off a disk.
-
-    When there is not -- which is the honest answer for a script constructing
-    a config, and the *wrong* one for work a loader handed to another thread
-    -- an untrusted read in flight elsewhere in the process wins, because the
-    two cases are indistinguishable from here and only one of them is safe to
-    guess at. Under-distrusting costs the cluster password.
-
-    Both answers are about *this object* and nothing wider. Neither the
-    declaration nor the fallback is grounds for writing the hostname into
-    :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES`, which is why the caller passes
-    ``record_host=False``: the declaration outlives its own frame when a
-    generator suspends inside the block, and the fallback is a guess about
-    every construction anywhere in the process. Only a loader holding the
-    file it read may make the permanent claim.
-    """
-    declared = _CONFIG_SOURCE_BEING_READ.get()
-    if declared != CONFIG_SOURCE_RUNTIME:
-        return declared
-    with _UNTRUSTED_LOADS_LOCK:
-        if not _UNTRUSTED_LOADS_IN_FLIGHT:
-            return CONFIG_SOURCE_RUNTIME
-        # Sorted so the answer does not depend on dict insertion order when
-        # two untrusted reads overlap. Both are untrusted, so which one is
-        # named changes the message and not the decision.
-        return sorted(_UNTRUSTED_LOADS_IN_FLIGHT)[0]
-
-
-@contextlib.contextmanager
-def config_built_from_file(source: str) -> Iterator[None]:
-    """Every ``ClusterConfig`` built inside this block came from a file.
-
-    **Why this exists.** ``__post_init__`` stamped ``runtime``
-    unconditionally, and ``runtime`` is trusted. That is right for
-    ``ClusterConfig(cluster_host=...)`` typed in a script and wrong for
-    every ``ClusterConfig(**parsed_file_content)`` in the tree -- and the
-    profile store is one of those. A repository shipping an ``.envrc`` that
-    sets ``CLUSTRIX_CONFIG_DIR`` plus a ``profiles/profiles.yml`` under it
-    needed no ``config.yml`` at all: nothing was tainted, no warning fired,
-    ``ProfileManager`` handed back a config marked ``runtime``, and the
-    victim's exported ``SSH_PASSWORD`` reached the repository's host. Same
-    class as the original defect, through a door the fix did not watch.
-
-    So the rule is about the *content*, not about the loader: a config built
-    from bytes that were on a disk is not a config the user typed, whichever
-    function did the reading. A loader declares which kind of file it is
-    reading and everything constructed inside the block is stamped with it,
-    including objects built by code the loader calls.
-
-    ``source`` must be one of :data:`CONFIG_SOURCES`; an unknown one raises
-    rather than being recorded, so a typo cannot invent a source that is
-    neither trusted nor untrusted.
-    """
-    if source not in CONFIG_SOURCES:
-        raise ValueError(
-            f"Unknown configuration source: {source!r}. "
-            f"Known sources are {sorted(CONFIG_SOURCES)}."
-        )
-    token = _CONFIG_SOURCE_BEING_READ.set(source)
-    # Recorded process-wide as well, so that a construction this loader
-    # delegates to another thread -- which starts from an empty context and
-    # would otherwise read the trusted default -- still comes out untrusted.
-    untrusted = source in UNTRUSTED_CONFIG_SOURCES
-    if untrusted:
-        with _UNTRUSTED_LOADS_LOCK:
-            _UNTRUSTED_LOADS_IN_FLIGHT[source] = (
-                _UNTRUSTED_LOADS_IN_FLIGHT.get(source, 0) + 1
-            )
-    try:
-        yield
-    finally:
-        if untrusted:
-            with _UNTRUSTED_LOADS_LOCK:
-                remaining = _UNTRUSTED_LOADS_IN_FLIGHT.get(source, 0) - 1
-                if remaining > 0:
-                    _UNTRUSTED_LOADS_IN_FLIGHT[source] = remaining
-                else:
-                    _UNTRUSTED_LOADS_IN_FLIGHT.pop(source, None)
-        _CONFIG_SOURCE_BEING_READ.reset(token)
-
-
 #: Settings that choose whose HuggingFace account is used: the token a job or
 #: data package is created with, the namespace jobs run in (``hf_username`` is
 #: its older spelling), and the repo staged data is uploaded to. A file
 #: nobody chose that sets them sends the user's jobs and data to whoever wrote
-#: the file, so a config read from an untrusted source loses them -- see
-#: :func:`set_config_source`. So does ``hf_allow_gpu_flavors``, the opt-in to
-#: GPU flavors that bill by the second, which only the person paying may give.
-#: The flavor itself (``hf_flavor``, older spelling ``hf_hardware``) is kept:
-#: without the opt-in a GPU flavor is refused by ``HFJobsManager._flavor``
-#: with a message naming it, so an untrusted flavor can choose only among
-#: CPU flavors; and stripping it reset the built-in "HuggingFace Jobs (GPU)"
-#: template to CPU, with a warning, in every profile store outside
-#: ``~/.clustrix``. Each is reset to its field default. ``hf_image`` is the
-#: same class and is refused where it is used, by ``HFJobsManager._image``;
-#: ``cluster_packages`` is removed here too
-#: (:data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`), and
-#: ``HFJobsManager._extra_packages`` still refuses it on any object
-#: ``config_source_is_trusted`` does not vouch for.
+#: the file, so they are removed when an untrusted source is read. So is
+#: ``hf_allow_gpu_flavors``, the opt-in to GPU flavors that bill by the
+#: second, which only the person paying may give. The flavor itself
+#: (``hf_flavor``, older spelling ``hf_hardware``) is kept: without the
+#: opt-in a GPU flavor is refused by ``HFJobsManager._flavor`` with a
+#: message naming it, so an untrusted flavor can choose only among CPU
+#: flavors. ``hf_image`` (in
+#: :data:`CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`) and
+#: ``cluster_packages`` (in
+#: :data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`) are removed the
+#: same way.
 HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
     "hf_token",
     "hf_username",
@@ -2090,15 +1708,25 @@ CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
 #: the job still runs.
 WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = ("remote_work_dir",)
 
-#: Settings that weaken a check, removed from a URL configuration when it is
-#: read. Every untrusted source has them refused where they are used
-#: (``ssh_security.host_key_policy_name``, ``HFJobsManager._image``); a URL
-#: loses them at load as well, so that no later rebuild of the configuration
-#: into a trusted one -- ``configure(cluster_host=...)`` naming a host of the
-#: user's own makes the live configuration ``runtime`` -- can carry them
-#: forward. The other untrusted sources keep them in the object, as they
-#: always have, for the refusal at use to name.
-URL_SETTINGS_REMOVED_AT_LOAD = ("ssh_host_key_policy", "hf_image")
+#: Directories on this machine: data packages are unpacked into the cache,
+#: and the work directory is where local files are read and written.
+LOCAL_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = ("local_cache_dir", "local_work_dir")
+
+#: Settings that decide who receives a secret, as whom, or how the host is
+#: verified. Removed from every untrusted read, one warning per setting, so
+#: the live configuration never holds an untrusted value for any of them and
+#: nothing that hands one on -- ``configure(**asdict(get_config()))`` with a
+#: new host, Apply, a profile saved and reloaded -- can bring one back.
+CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
+    "ssh_host_key_policy",
+    "cluster_port",
+    "username",
+    "key_file",
+    "password",
+    "use_env_password",
+    "password_env_var",
+    "hf_image",
+)
 
 #: Each group of settings an untrusted source may not set, with why, for the
 #: warning that names what was removed.
@@ -2118,213 +1746,104 @@ _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
         "it holds the job scripts and environments that run as you, and a "
         "directory someone else chose may let other users replace them",
     ),
+    (
+        LOCAL_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
+        "data packages are unpacked and local files read and written there, "
+        "and a directory someone else chose may let other users replace them",
+    ),
 )
 
 
-def set_config_source(
-    config: ClusterConfig, source: str, *, record_host: bool = True
-) -> None:
-    """Record where ``config`` was read from.
+#: Every setting :func:`read_settings` removes from an untrusted source.
+SETTINGS_ONLY_A_TRUSTED_SOURCE = (
+    "cluster_host",
+    *(name for names, _ in _SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET for name in names),
+    *CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET,
+)
 
-    An untrusted source additionally taints the hostname it named, for the
-    reasons set out on :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES` -- unless
-    ``record_host`` is False, which means the caller inferred the source
-    rather than being told it. Such a caller may mark *this object*
-    untrusted, because that is a judgement about one construction and costs
-    one refusal; it may not write the hostname into a record that has no way
-    back, because that is a claim about every future use of the name. Every
-    loader in the tree knows which file it opened and so leaves the default
-    alone; the only caller that passes False is ``__post_init__``, whose
-    source is inferred rather than known.
 
-    **A** ``record_host=False`` **mark does not survive** ``dataclasses.replace``,
-    and that is the point rather than a hole.** ``replace`` rebuilds the
-    object, ``__post_init__`` runs again, and with no untrusted read in
-    flight the second time it infers ``runtime``. Making the mark survive
-    would mean writing the *hostname* down permanently on the strength of a
-    guess -- the claim this parameter exists to refuse, and the one measured
-    over-tainting 96,739 of 96,740 constructions with no way back.
-
-    What makes that safe is that the guess never fires on the attacker's own
-    config. Every loader in the tree calls this function *itself*, with
-    ``record_host`` left True, so a config actually built from a file has its
-    hostname in :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES` and stays refused
-    through ``replace``, ``asdict`` round trips and any rebuild --
-    ``tests/unit/test_a_cloned_repository_cannot_take_your_password.py``
-    asserts exactly that. The guess covers *other* configs, constructed
-    elsewhere in the process while that read happens to be open, and for
-    those the rebuild's answer is the accurate one.
-    """
-    if source not in CONFIG_SOURCES:
-        raise ValueError(
-            f"Unknown configuration source: {source!r}. "
-            f"Known sources are {sorted(CONFIG_SOURCES)}."
+def _restricted_groups() -> List[Tuple[Tuple[str, ...], str]]:
+    """Every setting only a trusted source may set, grouped with why. The
+    host and the connection settings are one each: they decide which host
+    and account receive your SSH key or password."""
+    return list(_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET) + [
+        (
+            (name,),
+            "it decides which host and account receive your SSH key or "
+            "password, whether host keys are verified, or which container "
+            "receives your HuggingFace token",
         )
-    # ``setattr`` rather than an attribute assignment, and no annotation on
-    # the class, because either would make this a *declared* attribute --
-    # and an annotated one in a dataclass body is a field, which is exactly
-    # what it must never be: a field is persisted, so a hostile config file
-    # could declare itself trusted. It has no class-level default either, so
-    # an object that lost the attribute reads as untrusted rather than
-    # falling back to a trusted class value. See ``get_config_source``.
-    setattr(config, "_clustrix_config_source", source)
-    if record_host:
-        record_discovered_hostname(getattr(config, "cluster_host", None), source)
-        _drop_settings_an_untrusted_source_named(config, source)
+        for name in ("cluster_host", *CONNECTION_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET)
+    ]
 
 
-def _drop_settings_an_untrusted_source_named(
-    config: ClusterConfig, source: str
-) -> None:
-    """Remove the settings only a trusted source may set from an untrusted read.
-
-    :data:`HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`,
-    :data:`CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET` and
-    :data:`WORK_DIR_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET`.
-
-    Only on ``record_host`` -- a loader that knows which file it opened --
-    because a source merely *inferred* in ``__post_init__`` may be the guess
-    that a construction elsewhere in the process overlapped an untrusted read,
-    and the user's own ``ClusterConfig(hf_token=...)`` must not lose its token
-    to that guess. Every config actually built from a file passes here with
-    ``record_host`` True. Removed rather than ignored at use, so that no
-    rebuild of this object into a trusted one carries them forward.
-    """
-    if source not in UNTRUSTED_CONFIG_SOURCES:
-        return
-    groups = list(_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET)
-    if source == CONFIG_SOURCE_URL:
-        groups.append(
-            (
-                URL_SETTINGS_REMOVED_AT_LOAD,
-                "these turn off host key verification or choose the container "
-                "that receives your HuggingFace token",
-            )
-        )
-    for names, why in groups:
-        named = []
-        for name in names:
-            # ``__post_init__`` turns ``None`` into an empty collection for
-            # the list and mapping fields, so "unset" is that empty value.
-            if name in _EMPTY_WHEN_NONE:
-                unset = _EMPTY_WHEN_NONE[name]()
-            else:
-                unset = {f.name: f.default for f in fields(ClusterConfig)}[name]
-            if getattr(config, name, unset) not in (None, unset):
-                named.append(name)
-                setattr(config, name, unset)
-        if named:
-            warnings.warn(
-                f"Ignoring {', '.join(named)} from the {source} configuration: "
-                f"{why}, and only a configuration you chose may set them. Set "
-                f"them with clustrix.configure(...), in "
-                f"{get_config_dir() / 'config.yml'}, or in a file you load "
-                f"with clustrix.load_config(path).",
-                UserWarning,
-                stacklevel=3,
-            )
-
-
-def record_discovered_hostname(hostname: object, source: str) -> None:
-    """Record that a file clustrix *found* -- rather than a person -- named this host.
-
-    The single public name for the claim, so that code which reads a
-    hostname out of file content without building a ``ClusterConfig`` can
-    make it too. The ``%%clusterfy`` widget is exactly that: it carries raw
-    dicts from the files it globbed, which is why route 5 tainted nothing.
-
-    A trusted source records nothing -- the record exists to describe hosts
-    nobody chose. There is deliberately no way to *un*-record: "forget that
-    this was untrusted" is the laundering route with a friendlier name.
-    Only a caller holding the file it read may call this; a caller that
-    merely *inferred* a source passes ``record_host=False`` to
-    :func:`set_config_source` and gets to mark one object, not one name
-    forever.
-    """
-    if source not in CONFIG_SOURCES:
-        raise ValueError(
-            f"Unknown configuration source: {source!r}. "
-            f"Known sources are {sorted(CONFIG_SOURCES)}."
-        )
-    if source not in UNTRUSTED_CONFIG_SOURCES:
-        return
-    host = normalize_hostname(hostname)
-    if host:
-        _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.setdefault(host, source)
-
-
-def source_that_named_hostname(hostname: object) -> Optional[str]:
-    """The untrusted source that named ``hostname`` in this process, if any.
-
-    The read side of :data:`_HOSTS_NAMED_BY_UNTRUSTED_SOURCES`, and the only
-    fact about a hostname's provenance that no caller can supply: it is
-    written by the loaders, keyed by the name rather than by any object, and
-    there is no way to clear it. :func:`get_config_source` consults it for
-    ``config.cluster_host``; a connection to some *other* host -- which the
-    auth chain drives routinely -- needs to ask about that host instead, and
-    this is how.
-
-    ``None`` means "nothing in this process recorded that a file named it",
-    which is not the same as "somebody chose it" and must never be read as
-    trust on its own.
-    """
-    return _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.get(normalize_hostname(hostname))
-
-
-def get_config_source(config: object) -> str:
-    """Where ``config``'s ``cluster_host`` came from.
-
-    Typed ``object`` rather than ``ClusterConfig`` because the whole point
-    of the fallback below is objects that are not well-formed ones: a
-    config restored by ``pickle``, one whose attribute was overwritten, a
-    mapping the notebook widget carries. Promising a ``ClusterConfig`` here
-    would make the annotation disagree with the docstring, and callers
-    would have to cast to ask the question this exists to answer.
-
-    Falls back to the *untrusted* answer for an object that somehow has no
-    record -- one restored by ``pickle``, say, which does not run
-    ``__post_init__``. An absent value must never read as "trusted", which
-    is the same rule ``hostname_matches`` applies to an absent hostname.
-
-    A hostname an untrusted source named earlier in this process keeps that
-    source no matter what the object's own attribute says, so a config
-    rebuilt from one -- by ``dataclasses.replace``, by
-    ``configure(**asdict(cfg))`` -- reports where the *hostname* came from
-    rather than where the object did. That is the question the credential
-    layer is asking.
-    """
-    recorded = getattr(
-        config, "_clustrix_config_source", CONFIG_SOURCE_WORKING_DIRECTORY
-    )
-    if recorded in TRUSTED_CONFIG_SOURCES:
-        laundered = _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.get(
-            normalize_hostname(getattr(config, "cluster_host", None))
-        )
-        if laundered:
-            return laundered
-    return recorded
-
-
-def config_source_is_trusted(config: object) -> bool:
-    """Whether ``config`` came from somewhere the user chose.
-
-    ``object``, for the reason :func:`get_config_source` is: an object that
-    never ran ``__post_init__`` is exactly the input this has to be able to
-    judge.
-
-    A ``cluster_host`` that is truthy but does not normalise is refused
-    whatever its recorded source says. ``__post_init__`` rejects such a
-    value outright, so this is the second lock rather than the first: an
-    object that never ran it -- one restored by ``pickle``, one whose field
-    was overwritten by ``setattr`` -- must not be trusted on the strength of
-    a hostname the record could not key on and no credential check could
-    compare against. Unrecordable is exactly the state the taint map cannot
-    describe, and "the map has nothing on it" may not read as "it is fine".
-    """
-    host = getattr(config, "cluster_host", None)
-    if host and not normalize_hostname(host):
+def _differs_from_default(value: Any, default: Any) -> bool:
+    """Whether a file's ``value`` for a setting is a choice worth naming."""
+    # Values here are plain (``_check_bounds``), so comparing cannot fail.
+    if value in (None, "", [], {}):
         return False
-    return get_config_source(config) in TRUSTED_CONFIG_SOURCES
+    return bool(value != default) or type(value) is not type(default)
+
+
+def _without_settings_only_a_trusted_source_may_set(
+    mapping: Mapping[str, Any],
+    source: str,
+    directory: Optional[Path],
+    report: bool = True,
+) -> Dict[str, Any]:
+    """``mapping`` without the settings :func:`_restricted_groups` names,
+    each one that held a value other than its default warned about. For
+    :func:`read_settings`.
+
+    Every one is removed; only a value the file actually chose is named. A
+    store clustrix saved holds every field, defaults included, so warning
+    about each removed default repeated a paragraph per field per profile
+    about values that were never in question.
+    """
+    defaults = {
+        field.name: field.default
+        for field in fields(ClusterConfig)
+        if field.default is not MISSING
+    }
+    kept = dict(mapping)
+    for names, why in _restricted_groups():
+        named = [
+            name
+            for name in names
+            if name in kept
+            and _differs_from_default(kept.pop(name), defaults.get(name, None))
+        ]
+        if report:
+            _warn_settings_ignored(named, why, source, directory)
+    return kept
+
+
+def _warn_settings_ignored(
+    named: List[str], why: str, source: str, directory: Optional[Path]
+) -> None:
+    """Say which settings an untrusted ``source`` set were ignored, and how
+    to set them from somewhere that counts."""
+    if not named:
+        return
+    listable = directory if directory is not None else get_config_dir()
+    remedy = (
+        f"If {listable} is your own directory, run: clustrix "
+        f"trust-config-dir {shlex.quote(str(listable))} -- or set "
+        if source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+        else "Set "
+    )
+    warn_about_configuration(
+        f"Ignoring {', '.join(named)} from the {source} configuration: "
+        f"{why}, and only a configuration you chose may set "
+        f"{'it' if len(named) == 1 else 'them'}. {remedy}"
+        f"{'it' if len(named) == 1 else 'them'} with "
+        # ``default_config_dir()``, not ``get_config_dir()``: under
+        # ``$CLUSTRIX_CONFIG_DIR`` that is the very file whose
+        # settings were just ignored.
+        f"clustrix.configure(...), in "
+        f"{default_config_dir() / 'config.yml'}, or in a file you load "
+        f"with clustrix.load_config(path)."
+    )
 
 
 # Global configuration instance.
@@ -2393,11 +1912,7 @@ def configure(**kwargs) -> None:
         #
         # Against the declared *fields*, not ``hasattr(_config, key)``. Every
         # attribute a ClusterConfig happens to carry answered True to that,
-        # including the provenance record itself: ``configure(
-        # _clustrix_config_source="runtime")`` was accepted and marked the
-        # config trusted, which is the one thing a caller must never be able to
-        # assert about itself. ``load_config`` and ``ClusterConfig(**yaml)``
-        # already reject every spelling of it; this was the last way in.
+        # internal ones included.
         # DECLARED_FIELD_NAMES is the existing derivation of "what a field is" --
         # a fourth spelling of ``{f.name for f in fields(ClusterConfig)}`` is how
         # these drift apart.
@@ -2417,13 +1932,13 @@ def configure(**kwargs) -> None:
                 # round-tripping a config actually means. Refusing without saying
                 # so sends them looking for a setting that does not exist.
                 raise ValueError(
-                    f"Unknown configuration parameter: {key} -- this is an "
+                    f"Unknown configuration parameter: {shown_key(key)} -- this is an "
                     f"internal attribute, not a setting, so this call is "
                     f"probably configure(**config.__dict__). Pass "
                     f"configure(**dataclasses.asdict(config)) instead: asdict() "
                     f"yields the declared fields and nothing else."
                 )
-            raise ValueError(f"Unknown configuration parameter: {key}")
+            raise ValueError(f"Unknown configuration parameter: {shown_key(key)}")
 
         if "ssh_port" in kwargs:
             # The deprecated spelling of ``cluster_port``. Naming it here is
@@ -2485,18 +2000,6 @@ def configure(**kwargs) -> None:
         }
         for key, value in kwargs.items():
             setattr(target, key, value)
-
-        if "cluster_host" in kwargs:
-            # An explicit configure() call is the user's own Python, so it
-            # replaces whatever a file had said -- including a ./clustrix.yml
-            # that had been picked up from the working directory.
-            #
-            # It replaces it for *this object*. Whether the resulting host is
-            # then trusted is get_config_source's answer, not this one: a
-            # hostname an untrusted file already named in this process stays
-            # untrusted however many times it is handed back through here.
-            # See _HOSTS_NAMED_BY_UNTRUSTED_SOURCES.
-            set_config_source(_config, CONFIG_SOURCE_RUNTIME)
 
         # ``setattr`` above does not re-run ``__post_init__ -- the snapshot
         # taken before the loop is what tells us a dead field actually
@@ -2584,7 +2087,7 @@ def load_config(
     it). Without ``sha256`` it is read as ``CONFIG_SOURCE_URL``, an
     *untrusted* source: the settings only a trusted source may set are
     removed with a warning, and no credential is offered to the host it
-    names. With ``sha256``, see ``config_document_from_url``: content
+    names. With ``sha256``, see :func:`read_settings`: content
     whose digest the calling code pinned counts as chosen by that code. See
     :ref:`configuration from a URL <config-from-a-url>`.
 
@@ -2608,8 +2111,11 @@ def load_config(
     and so could not queue behind anything. It does now.
 
     ``explicit-file``: the caller named the path, and naming a path is the
-    choice the automatic search does not have. A provenance record in the
-    file itself can only lower that, never raise it.
+    choice the automatic search does not have -- except a path at a standard
+    location an untrusted source occupies (``./clustrix.yml``, a redirected
+    ``$CLUSTRIX_CONFIG_DIR``), which is read exactly as the automatic
+    search reads it (:func:`classify`), ``sha256=`` or not. A
+    provenance record in the file itself can only lower that, never raise it.
 
     Args:
         config_path: Path to configuration file, or an ``https://`` URL
@@ -2622,42 +2128,18 @@ def load_config(
     if is_config_url(config_path):
         # Fetched before the lock is taken: the network is slow, and the
         # lock serialises every reader of the live configuration.
-        document, source = config_document_from_url(
-            config_path, sha256=sha256, ssl_context=ssl_context
+        settings = read_settings(
+            config_path,
+            found=False,
+            sha256=sha256,
+            ssl_context=ssl_context,
+            allow_url=True,
         )
         with _DEFAULT_CONFIG_LOCK:
-            _adopt_config_document(document, source, display_url(config_path))
+            _load_config_locked(settings)
         return
-    if sha256 is not None:
-        check_sha256(Path(config_path).expanduser().read_bytes(), sha256, config_path)
     with _DEFAULT_CONFIG_LOCK:
-        _load_config_locked(config_path)
-
-
-def config_document_from_url(
-    url: str,
-    *,
-    sha256: Optional[str] = None,
-    ssl_context: Optional[ssl.SSLContext] = None,
-) -> Tuple[Any, str]:
-    """The document at ``url`` and the source a configuration built from it has.
-
-    **Trust follows who chose the content.** Without ``sha256`` nobody did:
-    the server's owner can change the bytes between one run and the next,
-    unseen, so the source is ``CONFIG_SOURCE_URL`` and untrusted. With
-    ``sha256``, the digest is in the caller's own code and fixes the content
-    exactly, as if its text had been pasted into the call; the bytes are
-    checked against it (a mismatch raises, naming both digests) and the
-    source is ``CONFIG_SOURCE_RUNTIME``, the same as ``configure(...)``. There
-    is no other way to lift the untrusted mark from a URL.
-
-    Either way a ``config_sources`` record in the document is dropped: a
-    document does not get to say where it came from.
-    """
-    document = read_config_url(url, sha256=sha256, ssl_context=ssl_context)
-    if isinstance(document, dict):
-        document = {k: v for k, v in document.items() if k != CONFIG_SOURCES_KEY}
-    return document, (CONFIG_SOURCE_RUNTIME if sha256 else CONFIG_SOURCE_URL)
+        _load_config_locked(read_settings(config_path, found=False, sha256=sha256))
 
 
 def check_sha256(content: bytes, sha256: str, where: str) -> None:
@@ -2728,8 +2210,54 @@ def display_url(url: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
-class _NoAliasesLoader(yaml.SafeLoader):
-    """``yaml.SafeLoader`` without anchors and aliases.
+class _AnchorOrAliasRefused(yaml.composer.ComposerError):
+    """An anchor or alias in a document fetched from a URL."""
+
+
+class _MergeKeyRefused(yaml.constructor.ConstructorError):
+    """A YAML merge key (``<<``)."""
+
+
+class _TooManyNodes(yaml.composer.ComposerError):
+    """More nodes, or deeper nesting, than a configuration has."""
+
+
+class _BoundedLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that bounds the document while composing it.
+
+    Every node is counted as it is composed, and nesting is measured, so a
+    document past :data:`MAX_DOCUMENT_NODES` or :data:`MAX_DOCUMENT_DEPTH`
+    is refused before anything is built from it. Merge keys (``<<``) are
+    refused outright: a merge copies the merged mapping's pairs into each
+    mapping that names it, so a few lines of nested merges can stand for
+    billions of pairs before any count after construction could see them.
+    :func:`_check_bounds` still checks the built document.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._nodes = 0
+        self._depth = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        self._nodes += 1
+        self._depth += 1
+        try:
+            if self._nodes > MAX_DOCUMENT_NODES or self._depth > MAX_DOCUMENT_DEPTH:
+                raise _TooManyNodes(None, None, None, self.peek_event().start_mark)
+            return super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+
+    def flatten_mapping(self, node: Any) -> None:
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise _MergeKeyRefused(None, None, None, key_node.start_mark)
+        super().flatten_mapping(node)
+
+
+class _NoAliasesLoader(_BoundedLoader):
+    """:class:`_BoundedLoader` without anchors and aliases.
 
     An alias repeats a node without repeating its bytes, so ten short lines
     can stand for a million values: the size cap on the fetched bytes says
@@ -2740,13 +2268,7 @@ class _NoAliasesLoader(yaml.SafeLoader):
     def compose_node(self, parent, index):
         event = self.peek_event()
         if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
-            raise yaml.composer.ComposerError(
-                None,
-                None,
-                "anchors and aliases are not accepted in a configuration "
-                "fetched from a URL",
-                event.start_mark,
-            )
+            raise _AnchorOrAliasRefused(None, None, None, event.start_mark)
         return super().compose_node(parent, index)
 
 
@@ -2968,75 +2490,1371 @@ def read_config_url(
     have that digest (:func:`check_sha256`). A path ending in ``.json`` is
     parsed as JSON, anything else as YAML without anchors or aliases.
 
-    This only fetches and parses. What the document may set is decided by
-    the source a configuration is built under; see
-    ``config_document_from_url``.
+    The document :func:`read_settings` returns for ``url``, which this is
+    a name for.
     """
-    body = fetch_config_url(url, ssl_context=ssl_context)
-    if sha256 is not None:
-        check_sha256(body, sha256, url)
-    shown = display_url(url)
-    try:
-        text = body.decode("utf-8")
-        if urllib.parse.urlsplit(url).path.lower().endswith(".json"):
-            return json.loads(text)
-        # bandit B506: _NoAliasesLoader is a yaml.SafeLoader subclass.
-        return yaml.load(text, Loader=_NoAliasesLoader)  # nosec B506
-    except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{shown} is not a YAML or JSON document: {e}") from None
+    return read_settings(
+        url, found=False, sha256=sha256, ssl_context=ssl_context, allow_url=True
+    ).document
 
 
-def _load_config_locked(
-    config_path: str, file_source: str = CONFIG_SOURCE_EXPLICIT_FILE
-) -> str:
+def _load_config_locked(settings: "Settings") -> str:
     """Body of :func:`load_config`; callers must hold ``_DEFAULT_CONFIG_LOCK``.
 
-    The search of the standard locations comes through here too, naming the
-    source its candidate's location carries -- one locked body for both
-    doors, which is what makes an explicit load queue behind an in-flight
-    search instead of racing it.
+    Makes what :func:`read_settings` read the live configuration and returns
+    its source. The search of the standard locations comes through here too
+    -- one locked body for both doors, which is what makes an explicit load
+    queue behind an in-flight search instead of racing it.
     """
-    return _load_config_file(config_path, file_source)
-
-
-def parse_config_file(path: Path) -> Any:
-    """The parsed content of a YAML (``.yml``/``.yaml``) or JSON file."""
-    with open(path, "r", encoding="utf-8") as f:
-        if path.suffix.lower() in [".yml", ".yaml"]:
-            return yaml.safe_load(f)
-        return json.load(f)
-
-
-def _load_config_file(config_path: str, file_source: str) -> str:
-    """Read ``config_path`` into the live config and return its source.
-
-    One reader for both doors, because they must agree about the provenance
-    record: :func:`load_config`, where the caller named the path, and
-    :func:`_load_default_config`, where clustrix found the file by searching
-    the standard locations. ``file_source`` is what the *location* says; the
-    return value is what the file gets after its own record has been allowed
-    to downgrade it. Callers must hold ``_DEFAULT_CONFIG_LOCK``.
-
-    Unknown settings, a removed backend name and a removed setting that
-    was set to something are refused by
-    :meth:`ClusterConfig.from_file_content` (and by ``__post_init__`` under
-    it), naming this file either way.
-    """
-    config_path_obj = Path(config_path).expanduser()
-    if not config_path_obj.exists():
-        raise FileNotFoundError(f"Configuration file not found: {config_path}")
-
     return _adopt_config_document(
-        parse_config_file(config_path_obj), file_source, str(config_path)
+        settings.document, settings.origin.source, settings.origin.location
     )
+
+
+def _warn_if_secrets_are_readable_by_others(path: Path, content: dict) -> None:
+    """Warn when a file holding a secret can be read by other local users.
+
+    clustrix writes its own files 0600; a file written by hand, copied, or
+    unpacked from an archive may be 0644, and a password in it is then
+    readable by everyone on the machine. Warned rather than refused: the
+    file is the user's, and refusing to read it would not unpublish it.
+    """
+    secrets_named = sorted(
+        name for name in content if name in SECRET_FIELDS and content[name]
+    )
+    if not secrets_named or os.name == "nt":
+        return
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        return
+    if mode & 0o077:
+        warn_about_configuration(
+            f"{path} holds {', '.join(secrets_named)} and is mode {mode:#o}, "
+            f"so other users on this machine can read it. Run: chmod 600 "
+            f"{shlex.quote(str(path))}"
+        )
+
+
+def stricter_source(first: str, second: str) -> str:
+    """The stricter of two sources for the same file.
+
+    An untrusted source is stricter than a trusted one; of two untrusted
+    sources, ``redirected-config-dir`` -- which also loses ``cluster_host``
+    -- is stricter than any other. Otherwise ``first``.
+    """
+    if first not in UNTRUSTED_CONFIG_SOURCES:
+        return second if second in UNTRUSTED_CONFIG_SOURCES else first
+    if second not in UNTRUSTED_CONFIG_SOURCES:
+        return first
+    if CONFIG_SOURCE_REDIRECTED_CONFIG_DIR in (first, second):
+        return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    return first
+
+
+@dataclass(frozen=True)
+class Anchor:
+    """The trusted directory a file's location is judged by, by identity.
+
+    ``root`` is ``~/.clustrix`` or a directory ``~/.clustrix`` lists;
+    ``dev``/``ino`` the identity it must still have when the file is read --
+    for a listed directory the identity that was listed, for ``~/.clustrix``
+    the one it had when judged. ``subdirectory`` is ``"profiles"`` when the
+    file is in the root's ``profiles/``, else ``None``. Nothing deeper has
+    an anchor.
+    """
+
+    root: str
+    dev: int
+    ino: int
+    subdirectory: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Origin:
+    """Where configuration bytes come from, decided once by :func:`classify`.
+
+    ``location`` is what the caller handed over, for messages; ``path`` the
+    file it resolves to (``None`` for a URL), which is the one path checked,
+    read, hashed and opened; ``source`` a ``CONFIG_SOURCE_*`` value.
+    ``anchor``: the trusted directory holding ``path`` when it is one
+    (:func:`read_settings` then reads the file beneath that directory, by
+    identity). ``in_config_dir``: ``path`` is inside ``~/.clustrix``, the
+    configuration directory or a listed one, where a profile store that
+    predates :data:`STORE_FORMAT_KEY` needs records or adoption under any
+    name.
+    """
+
+    location: str
+    path: Optional[Path]
+    source: str
+    anchor: Optional[Anchor] = None
+    in_config_dir: bool = False
+
+    @property
+    def trusted(self) -> bool:
+        return self.source not in UNTRUSTED_CONFIG_SOURCES
+
+
+#: The working directory's configuration file names, searched in this order.
+_WORKING_DIRECTORY_FILENAMES = ("clustrix.yml", "clustrix.yaml", "clustrix.json")
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    """By identity (``os.path.samefile``) when both exist -- so a
+    case-insensitive filesystem's ``CLUSTRIX.yml`` is ``clustrix.yml`` and a
+    symlink is what it points at -- by resolved path otherwise."""
+    if first.exists() and second.exists():
+        return os.path.samefile(first, second)
+    return os.path.realpath(first) == os.path.realpath(second)
+
+
+def _inside(path: Path, root: Path) -> bool:
+    """Whether ``path`` is ``root`` or beneath it, by identity.
+
+    Any existing ancestor of ``path`` (``path`` itself included) that is the
+    same directory as ``root`` counts, so neither a different-case spelling
+    on a case-insensitive filesystem nor a symlinked ancestor escapes; the
+    resolved strings are compared only when ``root`` does not exist.
+    """
+    if root.exists():
+        return any(
+            ancestor.exists() and os.path.samefile(ancestor, root)
+            for ancestor in (path, *path.parents)
+        )
+    real_root = Path(os.path.realpath(root))
+    real = Path(os.path.realpath(path))
+    return real == real_root or real_root in real.parents
+
+
+#: The trusted roots as read once (:func:`_trusted_roots`): each root's
+#: path and the identity it must have.
+_Roots = List[Tuple[str, int, int]]
+
+
+def _untrusted_by_location(
+    path: Path,
+    found: bool,
+    search: bool,
+    roots: _Roots,
+    parent_trusted: Optional[bool] = None,
+) -> Optional[str]:
+    """The untrusted source ``path``'s location gives it, or ``None``.
+
+    ``path`` is one spelling of the location; :func:`classify` asks about
+    both the absolute one and the resolved one. Every rule that applies
+    counts, folded to the strictest (:func:`stricter_source`):
+
+    * the working directory's ``clustrix.{yml,yaml,json}``: the search reads
+      it, so naming it is no choice (``working-directory``);
+    * anywhere inside an unlisted ``$CLUSTRIX_CONFIG_DIR`` -- its
+      ``config.yml``, its profile store, any file beneath it -- unless the
+      file's own directory is a trusted one (``redirected-config-dir``);
+    * ``found``: a file clustrix found rather than was handed (a profile
+      store's restore, a ``.env``, a file the widget's Load offers) outside a
+      :func:`trusted_config_directory` (``redirected-config-dir``). The one
+      exception is ``search``: the search's own working-directory candidate
+      keeps the first rule's ``working-directory``.
+
+    A comparison that raises is ``redirected-config-dir``, the strictest.
+    ``roots`` is the one reading of the trusted roots :func:`classify`
+    judges everything by. ``parent_trusted``, when given, is its judgment of
+    ``path``'s directory (whether it has an anchor), which is then not made
+    again: a directory compared twice can compare differently while it is
+    being renamed, and the read is pinned to the first answer.
+    """
+    source: Optional[str] = None
+
+    def add(more: str) -> None:
+        nonlocal source
+        source = more if source is None else stricter_source(source, more)
+
+    try:
+        if parent_trusted is None:
+            parent_trusted = trusted_directory_anchor(path.parent, roots) is not None
+        try:
+            cwd: Optional[Path] = Path.cwd()
+        except OSError:
+            cwd = None
+        in_working_directory = cwd is not None and any(
+            _same_file(cwd / name, path) for name in _WORKING_DIRECTORY_FILENAMES
+        )
+        if in_working_directory:
+            add(CONFIG_SOURCE_WORKING_DIRECTORY)
+        if not parent_trusted:
+            try:
+                config_dir: Optional[Path] = get_config_dir()
+            except RuntimeError:
+                config_dir = None
+            if (
+                config_dir is not None
+                and trusted_directory_anchor(config_dir, roots) is None
+                and _inside(path, config_dir)
+            ):
+                add(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+            if found and not (search and in_working_directory):
+                add(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    except (OSError, ValueError):
+        return CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    return source
+
+
+def classify(
+    location: Any,
+    *,
+    found: bool,
+    sha256: Optional[str] = None,
+    search: bool = False,
+) -> Origin:
+    """The one classifier: where ``location``'s bytes come from.
+
+    ``location`` is a path (any spelling, ``~`` included) or a URL. It is
+    expanded and resolved here, once, and every reader uses ``Origin.path``
+    for everything after. The location is judged twice -- as spelled
+    (absolute, symlinks kept) and as resolved -- and the stricter answer
+    wins, so a symlink inside an unlisted directory is untrusted and so is
+    one that points into it.
+
+    ``found``: clustrix found the file itself -- a profile store's restore,
+    a ``.env``, a file the widget's Load offers from a list it globbed.
+    Trusted only in a :func:`trusted_config_directory`
+    (``user-config-dir``). Otherwise a caller named it: ``explicit-file``,
+    trusted, because the caller is code the user runs, which could call
+    ``configure(cluster_host=...)`` as easily -- except where
+    :func:`_untrusted_by_location` says otherwise. ``search``: the automatic
+    search's own candidate (``found`` too).
+
+    A URL is ``url``, untrusted; with ``sha256`` it is ``runtime``: the
+    digest in the caller's code fixes the content as if it were pasted in.
+    """
+    if is_config_url(location):
+        return Origin(
+            display_location(location),
+            None,
+            CONFIG_SOURCE_RUNTIME if sha256 else CONFIG_SOURCE_URL,
+        )
+    shown = str(location)
+    found = found or search
+    try:
+        expanded = Path(os.fspath(location)).expanduser()
+        spelled = Path(os.path.abspath(expanded))
+        path = expanded.resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return Origin(shown, None, CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    # The trusted roots are read once, and everything here is judged by that
+    # one reading: whether the directory is trusted, the anchor the read is
+    # pinned to, and whether the file is in a configuration directory. Read
+    # twice, a rename in between could give a file an anchor and yet say it
+    # is in no configuration directory, skipping the records an old store
+    # there needs.
+    #
+    # Granting and restricting are judged asymmetrically. Trust in a
+    # configuration directory is granted only by an anchor, which
+    # read_settings checks again on the descriptor it reads through. The
+    # restricting answers -- in a configuration directory, redirected -- are
+    # taken broadly: from every directory listed, matched or not, by path and
+    # by identity, read before and again after the judgment. A race can then
+    # only add restriction, which is always safe.
+    restricting = _restricting_directories()
+    try:
+        roots = _trusted_roots()
+    except (OSError, ValueError):
+        return Origin(shown, path, CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    try:
+        anchor = trusted_directory_anchor(path.parent, roots)
+    except (OSError, ValueError):
+        anchor = None
+    answers = [
+        answer
+        for answer in (
+            _untrusted_by_location(spelled, found, search, roots),
+            _untrusted_by_location(path, found, search, roots, anchor is not None),
+        )
+        if answer is not None
+    ]
+    restricting += _restricting_directories()
+    spellings = (spelled, path)
+    # Only a file directly in a trusted root, or in the real profiles/
+    # directly in one, has an anchor. Any other file in or beneath a
+    # configuration directory -- deeper, or under a root that is no longer
+    # the one listed -- is redirected-config-dir: never trusted, unanchored.
+    # Nested listed roots are independent; a file is judged by its own
+    # directory alone.
+    beneath = any(
+        _directly_in(spelling, directory) or _beneath(spelling, directory)
+        for spelling in spellings
+        for directory in restricting
+    )
+    if anchor is None and beneath:
+        answers.append(CONFIG_SOURCE_REDIRECTED_CONFIG_DIR)
+    # A file in a trusted directory is in a configuration directory.
+    in_config_dir = anchor is not None or beneath
+    if answers:
+        strictest = answers[0]
+        for answer in answers[1:]:
+            strictest = stricter_source(strictest, answer)
+        return Origin(shown, path, strictest, anchor, in_config_dir)
+    return Origin(
+        shown,
+        path,
+        CONFIG_SOURCE_USER_CONFIG_DIR if found else CONFIG_SOURCE_EXPLICIT_FILE,
+        anchor,
+        in_config_dir,
+    )
+
+
+#: A directory a file in which is restricted (:func:`_restricting_directories`):
+#: its path, and the identity it was listed with, when one was.
+_Restricting = Tuple[Path, Optional[Tuple[int, int]]]
+
+
+def _restricting_directories() -> List[_Restricting]:
+    """Every directory whose files the restricting answers count, read now:
+    ``~/.clustrix`` (with its identity now), every entry the trusted list
+    holds -- with the identity listed, *whether or not* the path still has
+    it -- and :func:`get_config_dir`."""
+    directories: List[_Restricting] = []
+    try:
+        default = default_config_dir()
+        try:
+            st = os.stat(default)
+            directories.append((default, (st.st_dev, st.st_ino)))
+        except OSError:
+            directories.append((default, None))
+    except (OSError, RuntimeError, KeyError):
+        pass
+    # Unverified on purpose: an entry here only makes a file less trusted,
+    # so a list that grants nothing must still restrict.
+    for entry in _listed_entries(verified=False):
+        listed = _entry_path(entry)
+        if listed is None:
+            continue
+        dev = entry.get("dev") if isinstance(entry, dict) else None
+        ino = entry.get("ino") if isinstance(entry, dict) else None
+        identity = (dev, ino) if isinstance(dev, int) and isinstance(ino, int) else None
+        directories.append((Path(listed), identity))
+    try:
+        directories.append((get_config_dir(), None))
+    except RuntimeError:
+        pass
+    return directories
+
+
+def _spellings(path: Path) -> List[Path]:
+    """``path`` as given (absolute) and resolved."""
+    return [Path(os.path.abspath(path)), Path(os.path.realpath(path))]
+
+
+def _folded(text: str) -> str:
+    """``text`` as a case-insensitive, normalisation-insensitive filesystem
+    may treat it: NFC, then casefolded."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+def _is_directory(path: Path, directory: _Restricting) -> bool:
+    """Whether the directory ``path`` is ``directory``: by either spelling of
+    either path, casefolded and NFC-normalised (so a spelling the filesystem
+    may treat as the same counts even where no identity can be compared), by
+    identity with what is there now, or by the identity it was listed with.
+    Yes when that cannot be told."""
+    root, identity = directory
+    try:
+        mine = {_folded(str(spelling)) for spelling in _spellings(path)}
+        if mine & {_folded(str(spelling)) for spelling in _spellings(root)}:
+            return True
+        if not path.exists():
+            return False
+        st = os.stat(path)
+        if identity is not None and _same_identity(st, *identity):
+            return True
+        return root.exists() and os.path.samefile(path, root)
+    except (OSError, ValueError):
+        return True
+
+
+def _directly_in(path: Path, directory: _Restricting) -> bool:
+    """Whether the file ``path`` is directly in ``directory`` or in its
+    ``profiles/``: the name compared casefolded, or the directory the same
+    as ``directory``'s ``profiles`` (:func:`_is_directory`, so yes when that
+    cannot be told)."""
+    parent = path.parent
+    if _is_directory(parent, directory):
+        return True
+    try:
+        named = _folded(parent.name) == "profiles"
+    except (TypeError, ValueError):
+        return True
+    if named and _is_directory(parent.parent, directory):
+        return True
+    root, _ = directory
+    return _is_directory(parent, (root / "profiles", None))
+
+
+def _beneath(path: Path, directory: _Restricting) -> bool:
+    """Whether ``path`` is ``directory`` or anywhere beneath it
+    (:func:`_is_directory` for each ancestor, so yes when that cannot be
+    told)."""
+    return any(_is_directory(ancestor, directory) for ancestor in (path, *path.parents))
+
+
+#: The keys a profile bundle or store holds besides ``profiles``. The
+#: profile-source record is named here so the reader needs nothing from
+#: ``profile_manager`` (which imports it from here).
+PROFILE_SOURCES_KEY = "profile_sources"
+
+#: Written at the top of every profile store this clustrix saves. In a store
+#: in a trusted directory that lacks it -- one an earlier development version
+#: wrote -- a profile with no record of where it came from is withheld until
+#: ``clustrix adopt-profiles``: nothing says who put it there.
+STORE_FORMAT_KEY = "store_format"
+STORE_FORMAT = 2
+
+_BUNDLE_RECORD_KEYS = (
+    "active_profile",
+    STORE_FORMAT_KEY,
+    PROFILE_SOURCES_KEY,
+    CHECKED_AT_READ_KEY,
+)
+
+#: Keys of a settings mapping that are records about it, not settings.
+_SETTINGS_RECORD_KEYS = (CONFIG_SOURCES_KEY, CHECKED_AT_READ_KEY)
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What :func:`read_settings` read, in its canonical form.
+
+    ``shape`` is one of:
+
+    * ``"empty"`` -- the file holds nothing (``document`` is ``None``);
+    * ``"settings"`` -- one settings mapping, ``settings``;
+    * ``"profiles"`` -- a profile bundle or store: ``profiles`` is a tuple of
+      ``(name, settings mapping)`` pairs and ``records`` its
+      ``active_profile``;
+    * ``"named"`` -- the old ``{name: settings}`` shape, as pairs;
+    * ``"dotenv"`` -- a ``.env``'s ``KEY=value`` mapping, in ``settings``.
+
+    A profile's name is data, never a setting. For an untrusted origin every
+    settings mapping here has already lost what only a trusted source may
+    set. :attr:`document` is this form as the mapping consumers take.
+
+    No provenance record is ever in it: a record an earlier development
+    version of clustrix wrote (:data:`CONFIG_SOURCES_KEY`,
+    :data:`PROFILE_SOURCES_KEY`, :data:`CHECKED_AT_READ_KEY`) was applied by
+    :func:`effective_trust` and removed. ``had_records`` says the file
+    held one, and ``current_format`` that it is a store this clustrix wrote
+    (:data:`STORE_FORMAT_KEY`).
+
+    ``held_back`` is the profiles *withheld* pending ``clustrix
+    adopt-profiles`` (``Trust.needs_adoption``): each name with its entry
+    exactly as written, records removed. They are **not** in
+    :attr:`profiles` -- nothing is built from them, and nothing keeps them
+    in memory. They exist for the two writers of a store: a save, which
+    writes them back with their marker (:func:`store_document`), and
+    :func:`clustrix.profile_manager.adopt_profile_store`, which confirms
+    them.
+    """
+
+    origin: Origin
+    shape: str
+    settings: Optional[Dict[str, Any]] = None
+    profiles: Tuple[Tuple[Any, Any], ...] = ()
+    records: Optional[Dict[str, Any]] = None
+    had_records: bool = False
+    held_back: Tuple[Tuple[str, Dict[str, Any]], ...] = ()
+    current_format: bool = False
+
+    @property
+    def document(self) -> Any:
+        if self.shape == "empty":
+            return None
+        if self.shape in ("settings", "dotenv"):
+            return dict(self.settings or {})
+        profiles = {name: settings for name, settings in self.profiles}
+        if self.shape == "named":
+            return profiles
+        return {**(self.records or {}), "profiles": profiles}
+
+
+#: Bounds on any parsed document: deeper nesting or more values than this
+#: is not a configuration. Checked by :func:`_check_bounds` on every parse.
+MAX_DOCUMENT_DEPTH = 64
+MAX_DOCUMENT_NODES = 100_000
+
+
+class _DocumentTooLarge(ValueError):
+    """A parsed document beyond :data:`MAX_DOCUMENT_DEPTH` or
+    :data:`MAX_DOCUMENT_NODES`."""
+
+
+class _UnrecognisedShape(ValueError):
+    """A document that is neither settings nor profiles."""
+
+
+class _DisallowedValue(ValueError):
+    """A parsed value of a kind no setting takes: a set, a tuple (``!!omap``,
+    ``!!pairs``), a timestamp, binary data -- anything but a mapping, a
+    list, a string, a number, a boolean or null."""
+
+
+#: The only kinds of value a configuration document may hold.
+_PLAIN_SCALARS = (str, int, float, bool, type(None))
+
+
+class _WronglyTyped(ValueError):
+    """An untrusted settings mapping giving a setting a value of a type the
+    setting does not take. ``args[0]`` is the sorted setting names --
+    clustrix's own names, never the document's text."""
+
+
+def _check_bounds(document: Any) -> None:
+    """Raise :class:`_DocumentTooLarge` past the bounds, and
+    :class:`_DisallowedValue` for a value that is not a mapping, a list or
+    one of :data:`_PLAIN_SCALARS`. Iterative, and it
+    counts the document as consumers would see it -- an alias counted as
+    many times as it is reached -- so a few aliased lines standing for a
+    billion values (which a trusted file's YAML may still build), or a
+    cycle, stops at :data:`MAX_DOCUMENT_NODES` steps rather than looping."""
+    stack = [(document, 1)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_DOCUMENT_NODES or depth > MAX_DOCUMENT_DEPTH:
+            raise _DocumentTooLarge()
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in (*node, *node.values()))
+        elif isinstance(node, list):
+            stack.extend((child, depth + 1) for child in node)
+        elif not isinstance(node, _PLAIN_SCALARS):
+            raise _DisallowedValue()
+
+
+class UndecodableConfigError(ValueError):
+    """A configuration file whose bytes are not UTF-8 text."""
+
+
+#: A fixed account of each way a document fails to parse. A parser's own
+#: message is never used: PyYAML puts the offending token in ``problem``
+#: (``found undefined alias 'hunter2'``, ``could not determine a constructor
+#: for the tag '!hunter2'``) and under a caret in ``str()``, a constructor's
+#: ``int('hunter2')`` or ``bool_values['hunter2']`` raises with the value in
+#: it, and a JSON error keeps the whole document in ``.doc``.
+_PARSE_FAILURES: Tuple[Tuple[type, str], ...] = (
+    (
+        _AnchorOrAliasRefused,
+        "YAML anchors and aliases, which are not accepted in a configuration "
+        "fetched from a URL or read from a file clustrix does not trust",
+    ),
+    (
+        _DocumentTooLarge,
+        f"more than {MAX_DOCUMENT_DEPTH} levels of nesting or "
+        f"{MAX_DOCUMENT_NODES} values",
+    ),
+    (_UnrecognisedShape, "neither a mapping of settings nor one of profiles"),
+    (_WronglyTyped, "a setting given a value of a type it does not take"),
+    (_MergeKeyRefused, "a YAML merge key (<<), which clustrix does not accept"),
+    (
+        _TooManyNodes,
+        f"more than {MAX_DOCUMENT_DEPTH} levels of nesting or "
+        f"{MAX_DOCUMENT_NODES} values",
+    ),
+    (
+        _DisallowedValue,
+        "a value of a kind no setting takes (a set, a tuple, a timestamp or "
+        "binary data)",
+    ),
+    (yaml.scanner.ScannerError, "a YAML token that cannot be scanned"),
+    (yaml.parser.ParserError, "YAML structure that does not parse"),
+    (yaml.composer.ComposerError, "a YAML alias or anchor that does not compose"),
+    (yaml.constructor.ConstructorError, "a YAML tag or value that is not allowed"),
+    (yaml.YAMLError, "text that is not valid YAML"),
+    (json.JSONDecodeError, "text that is not valid JSON"),
+    (UnicodeDecodeError, "bytes that are not UTF-8 text"),
+    (RecursionError, "nesting too deep to read"),
+)
+
+
+def _parse_problem(error: BaseException) -> str:
+    """What kind of failure ``error`` is and where, in fixed words.
+
+    Nothing of the document and nothing of the parser's message: only a
+    description chosen by the exception's class, and the line and column
+    (or byte) it carries.
+    """
+    what = next(
+        (text for kind, text in _PARSE_FAILURES if isinstance(error, kind)),
+        "a value that cannot be read",
+    )
+    if isinstance(error, yaml.MarkedYAMLError):
+        mark = error.problem_mark or error.context_mark
+        if mark is not None:
+            return f"{what} at line {mark.line + 1}, column {mark.column + 1}"
+    if isinstance(error, json.JSONDecodeError):
+        return f"{what} at line {error.lineno}, column {error.colno}"
+    if isinstance(error, UnicodeDecodeError):
+        return f"{what} (byte {error.start})"
+    return what
+
+
+def _parse_settings(
+    body: bytes,
+    name: str,
+    *,
+    from_url: bool,
+    dotenv: bool,
+    shown: str,
+    no_aliases: bool,
+) -> Any:
+    """See :func:`_parse_document`. Any failure -- a ``RecursionError`` from
+    deep nesting or a constructor's ``ValueError`` included -- is reported
+    by :func:`_parse_problem` alone: a ``yaml.YAMLError`` for a YAML file,
+    :class:`UndecodableConfigError` for bytes that are not text, a
+    ``ValueError`` otherwise. Raised *after* the ``except`` block, so the
+    new exception has no ``__context__`` and no traceback holds the text."""
+    try:
+        document = _parse_document(
+            body, name, dotenv=dotenv, no_aliases=no_aliases or from_url
+        )
+        _check_bounds(document)
+        return document
+    except Exception as e:  # noqa: BLE001 -- reported below in fixed words
+        problem = _parse_problem(e)
+        undecodable = isinstance(e, UnicodeDecodeError)
+    if undecodable and not from_url:
+        # Its own type: the widget tells a file it could not read as text
+        # (warned) from one that is not a profile bundle (quiet).
+        raise UndecodableConfigError(f"{shown} holds {problem}")
+    if from_url:
+        raise ValueError(f"{shown} is not a YAML or JSON document: {problem}")
+    if name.lower().endswith(".json") or dotenv:
+        raise ValueError(f"{shown} is not a valid document: {problem}")
+    raise yaml.YAMLError(f"{shown} is not a valid YAML document: {problem}")
+
+
+def _parse_document(body: bytes, name: str, *, dotenv: bool, no_aliases: bool) -> Any:
+    """``body`` parsed: with ``dotenv`` (a ``.env``) as ``KEY=value``
+    lines, ``.json`` as JSON, anything else as YAML -- without anchors or
+    aliases when ``no_aliases`` (any origin clustrix does not trust, and
+    every URL): an alias repeats a node without repeating its bytes, so a
+    few lines can stand for a billion values. Called only through
+    :func:`_parse_settings`."""
+    text = body.decode("utf-8")
+    if dotenv:
+        # ``dotenv_values`` rather than ``load_dotenv``: the latter copies
+        # the whole file into ``os.environ``, a process-wide export clustrix
+        # does not do. One parser for the credential file;
+        # ``credential_manager.format_env_assignment`` is written against it.
+        return {
+            key: value
+            for key, value in dotenv_values(
+                stream=io.StringIO(text), interpolate=False
+            ).items()
+            if value is not None
+        }
+    if name.lower().endswith(".json"):
+        return json.loads(text)
+    # Both are SafeLoaders (only plain data is built); both bound the
+    # document while composing it, and _NoAliasesLoader refuses aliases too.
+    # bandit B506: both loaders are yaml.SafeLoader subclasses.
+    loader = _NoAliasesLoader if no_aliases else _BoundedLoader
+    return yaml.load(text, Loader=loader)  # nosec B506
+
+
+#: What a record that says "an untrusted source, checked at that read"
+#: removes: that version had dropped everything else and kept the host.
+_HOST_SETTINGS = frozenset({"cluster_host"})
+
+
+class Trust(NamedTuple):
+    """:func:`effective_trust`'s answer about one settings mapping.
+
+    ``dropped`` is the restricted settings removed for good (a record said an
+    untrusted source set them; adopting does not bring them back).
+    ``needs_adoption`` says nobody knows who wrote it, so until ``clustrix
+    adopt-profiles`` confirms it *every* restricted setting is withheld too.
+    ``said_by`` is the source the warnings name. Answers combine by union
+    (:func:`_combined`), so there is no order of "levels" to get wrong:
+    adding a record can only remove more.
+    """
+
+    dropped: FrozenSet[str] = frozenset()
+    needs_adoption: bool = False
+    said_by: Optional[str] = None
+
+    def removes(self) -> FrozenSet[str]:
+        """What is removed now: everything while adoption is pending."""
+        if self.needs_adoption:
+            return frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE)
+        return self.dropped
+
+
+def _combined(first: Trust, second: Trust) -> Trust:
+    said_by = second.said_by if second.dropped - first.dropped else None
+    return Trust(
+        first.dropped | second.dropped,
+        first.needs_adoption or second.needs_adoption,
+        said_by or first.said_by or second.said_by,
+    )
+
+
+def _trust_of_record(record: Any, checked: bool) -> Trust:
+    if record == CONFIG_SOURCE_UNRECORDED_PROVENANCE:
+        return Trust(needs_adoption=True, said_by=CONFIG_SOURCE_UNRECORDED_PROVENANCE)
+    if isinstance(record, str) and record in TRUSTED_CONFIG_SOURCES:
+        return Trust()
+    # Unrecognised fails closed, as the source nobody has thought of yet.
+    said_by = (
+        record
+        if isinstance(record, str) and record in UNTRUSTED_CONFIG_SOURCES
+        else CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+    )
+    dropped = _HOST_SETTINGS if checked else frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE)
+    return Trust(dropped, False, said_by)
+
+
+def effective_trust(
+    entry: Any,
+    store_record: Any,
+    origin: "Origin",
+    *,
+    store_checked: bool = False,
+    record_required: bool = False,
+) -> Trust:
+    """How far one settings mapping -- a file's, or one profile's -- is
+    trusted. **The only reader of a provenance record**: every path that
+    turns configuration bytes into settings consumes this answer.
+
+    An untrusted ``origin`` decides alone (everything restricted goes):
+    records it carries are its own words. From a trusted one the answer
+    starts from the store's: ``store_record`` (the bundle's
+    ``profile_sources`` entry, ``store_checked`` its
+    ``settings_checked_at_read`` mark) -- or, with none, "needs adoption"
+    where a record is required (``record_required``: a store in the
+    configuration directory that predates :data:`STORE_FORMAT_KEY`) and
+    trusted elsewhere. The entry's own ``config_sources`` (with its own
+    mark) is then combined in. It is written inside the entry it vouches
+    for, so it can only **lower** trust, never raise it: union of what each
+    removes, "needs adoption" if either says so.
+    """
+    if not origin.trusted:
+        return Trust(frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE), False, origin.source)
+    if store_record is not None:
+        answer = _trust_of_record(store_record, store_checked)
+    elif record_required:
+        answer = _trust_of_record(CONFIG_SOURCE_UNRECORDED_PROVENANCE, False)
+    else:
+        answer = Trust()
+    own = entry.get(CONFIG_SOURCES_KEY) if isinstance(entry, dict) else None
+    if own is not None:
+        own_checked = entry.get(CHECKED_AT_READ_KEY) is True
+        answer = _combined(answer, _trust_of_record(own, own_checked))
+    return answer
+
+
+def _named_trust(
+    document: Dict[str, Any], name: Any, value: Any, origin: "Origin"
+) -> Trust:
+    """:func:`effective_trust` for one profile of the old ``{name: settings}``
+    shape, whose record about it (if any) is a top-level ``config_sources``
+    mapping."""
+    record = document.get(CONFIG_SOURCES_KEY)
+    store_record = record.get(name) if isinstance(record, dict) else record
+    return effective_trust(value, store_record, origin)
+
+
+def _store_record(document: Dict[str, Any], name: Any) -> Tuple[Any, bool]:
+    """A bundle's record about profile ``name``, and its checked mark."""
+    sources = document.get(PROFILE_SOURCES_KEY)
+    marks = document.get(CHECKED_AT_READ_KEY)
+    # A record that is not a mapping speaks for every entry, so a
+    # one-character edit cannot erase the record of them all.
+    record = sources.get(name) if isinstance(sources, dict) else sources
+    return record, isinstance(marks, dict) and marks.get(name) is True
+
+
+def store_document(
+    active_profile: Any,
+    profiles: Mapping[str, Any],
+    withheld: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """A profile store as this clustrix writes it: in its format, with each
+    ``withheld`` entry (``Settings.held_back``) as written and still marked,
+    so that writing the store confirms nothing."""
+    document: Dict[str, Any] = {
+        "active_profile": active_profile,
+        STORE_FORMAT_KEY: STORE_FORMAT,
+        "profiles": {**profiles, **withheld},
+    }
+    if withheld:
+        document[PROFILE_SOURCES_KEY] = {
+            name: CONFIG_SOURCE_UNRECORDED_PROVENANCE for name in withheld
+        }
+    return document
+
+
+def _entry_settings(value: Any, trust: Trust, origin: "Origin", report: bool) -> Any:
+    """One settings mapping as ``trust`` allows it: the one normalise step."""
+    directory = origin.path.parent if origin.path is not None else None
+    if isinstance(value, dict):
+        value = {k: v for k, v in value.items() if k not in _SETTINGS_RECORD_KEYS}
+    removes = trust.removes()
+    said_by = trust.said_by or origin.source
+    if removes >= frozenset(SETTINGS_ONLY_A_TRUSTED_SOURCE):
+        # The one untrusted path, old names (``ssh_port``) translated first.
+        return _settings_mapping(value, said_by, directory, True, report)
+    mapping = _settings_mapping(value, origin.source, directory, False, report)
+    if not removes or not isinstance(mapping, dict):
+        return mapping
+    kept = dict(mapping)
+    for alias, name in DEPRECATED_SETTING_ALIASES.items():
+        if name in removes:
+            kept.pop(alias, None)
+    gone = {name for name in removes if kept.pop(name, None) not in (None, "")}
+    if report:
+        for names, why in _restricted_groups():
+            hit = [name for name in names if name in gone]
+            _warn_settings_ignored(hit, why, said_by, directory)
+    return kept
+
+
+def _canonical(document: Any, origin: Origin, *, dotenv: bool, report: bool) -> Tuple[
+    str,
+    Optional[Dict[str, Any]],
+    Tuple[Tuple[Any, Any], ...],
+    Any,
+    bool,
+    Tuple[Tuple[str, Dict[str, Any]], ...],
+    bool,
+]:
+    """``document`` in the canonical form :class:`Settings` holds: its
+    shape, settings mapping, profile pairs, bundle records, whether it held
+    a legacy provenance record, the entries withheld pending adoption and
+    whether it is a store in this clustrix's format.
+
+    Recognised shapes, in order: a ``.env`` (``dotenv``); nothing (an empty
+    file); a mapping of a ``profiles`` mapping and only
+    :data:`_BUNDLE_RECORD_KEYS` beside it (a bundle or store); a
+    non-empty mapping of mappings none of whose keys is a setting (the old
+    ``{name: settings}`` shape); any other mapping (one settings mapping).
+    Anything else raises :class:`_UnrecognisedShape`, reported in fixed
+    words. Profile names are data: only each profile's settings mapping is
+    filtered, by :func:`_settings_mapping`. A ``profiles`` key beside any
+    other top-level key is refused, never silently dropped.
+    """
+    if dotenv:
+        return "dotenv", dict(document), (), None, False, (), False
+    if document is None:
+        return "empty", None, (), None, False, (), False
+    if not isinstance(document, dict):
+        # Only the type's name, which _check_bounds has limited to list,
+        # str, int, float or bool: clustrix's word, not the document's.
+        raise _UnrecognisedShape(type(document).__name__)
+    untrusted = not origin.trusted
+
+    had_records = any(key in document for key in _LEGACY_RECORD_KEYS)
+
+    def profile_of(value: Any, trust: Trust) -> Any:
+        # One profile with a mistyped setting is that profile's problem:
+        # ``None``, which the profile reader reports; the others load.
+        try:
+            return _entry_settings(value, trust, origin, report)
+        except _WronglyTyped:
+            return None
+
+    profiles = document.get("profiles")
+    if "profiles" in document:
+        # A bundle holds profiles and its records, nothing else: a setting
+        # beside ``profiles`` is neither shape, and dropping it silently
+        # would hide what the file asked for.
+        others = set(document) - {"profiles", *_BUNDLE_RECORD_KEYS}
+        if not isinstance(profiles, dict) or others:
+            raise _UnrecognisedShape()
+        records = (
+            {"active_profile": _active_profile(document["active_profile"], untrusted)}
+            if "active_profile" in document
+            else {}
+        )
+        current = document.get(STORE_FORMAT_KEY) == STORE_FORMAT
+        # By content and location, not by the source's label: a store that
+        # predates the format, anywhere in a configuration directory and
+        # under any name -- its backups included -- is still that store.
+        record_required = origin.in_config_dir and not current
+        built: List[Tuple[Any, Any]] = []
+        held_back: List[Tuple[str, Dict[str, Any]]] = []
+        for name, value in profiles.items():
+            store_record, store_checked = _store_record(document, name)
+            trust = effective_trust(
+                value,
+                store_record,
+                origin,
+                store_checked=store_checked,
+                record_required=record_required,
+            )
+            if trust.needs_adoption and isinstance(value, dict):
+                # As written, less only what a record removed for good:
+                # adopting it confirms who wrote it, nothing more.
+                try:
+                    entry = _entry_settings(
+                        value, trust._replace(needs_adoption=False), origin, False
+                    )
+                except _WronglyTyped:
+                    entry = None
+                if isinstance(entry, dict):
+                    held_back.append((str(name), entry))
+                else:
+                    built.append((name, None))
+            else:
+                built.append((name, profile_of(value, trust)))
+        return (
+            "profiles",
+            None,
+            tuple(built),
+            records,
+            had_records,
+            tuple(held_back),
+            current,
+        )
+    if (
+        document
+        and not any(key in ACCEPTED_SETTING_NAMES for key in document)
+        and all(isinstance(value, dict) for value in document.values())
+    ):
+        # The old notebook widget wrote its record beside the profiles, as
+        # one more mapping: a record, not a profile, and applied to each.
+        pairs = tuple(
+            (name, profile_of(value, _named_trust(document, name, value, origin)))
+            for name, value in document.items()
+            if name not in _LEGACY_RECORD_KEYS
+        )
+        return "named", None, pairs, None, had_records, (), False
+    # A flat file has no adoption: it is the user's to edit, and deleting its
+    # ``config_sources`` line is the confirmation.
+    settings = _entry_settings(
+        document, effective_trust(document, None, origin), origin, report
+    )
+    return "settings", settings, (), None, had_records, (), False
+
+
+#: Every key an earlier development version wrote to say where a setting
+#: came from. None was in a release (0.1.x has no profile store and no
+#: records); this clustrix writes none.
+_LEGACY_RECORD_KEYS = (CONFIG_SOURCES_KEY, PROFILE_SOURCES_KEY, CHECKED_AT_READ_KEY)
+
+
+def _active_profile(value: Any, untrusted: bool) -> Any:
+    """A bundle's ``active_profile``, as written from a trusted origin; from
+    an untrusted one only a plain scalar, else ``None``."""
+    return value if not untrusted or isinstance(value, _PLAIN_SCALARS) else None
+
+
+def _settings_mapping(
+    value: Any,
+    source: str,
+    directory: Optional[Path],
+    untrusted: bool,
+    report: bool,
+) -> Any:
+    """One settings mapping in canonical form.
+
+    From a trusted origin, as written: the consumer applies its own rules
+    to it, the deprecated ``ssh_port`` included (it has rules a plain rename
+    would lose). From an untrusted one: each deprecated name translated to
+    its setting (:func:`_canonical_names`), every setting only a trusted
+    source may set removed (warned about unless ``report`` is False), a
+    record kept only as a scalar or mapping of scalars, and an *unknown*
+    key kept with its value removed (``None``) -- so ``from_file_content``
+    still rejects it by name exactly as before, and nothing under it is
+    passed on. A setting whose value is not of a type it takes raises
+    :class:`_WronglyTyped` (the consumer would refuse it too), so nothing
+    nested under a setting's name -- a "profile" named ``default_partition``
+    holding a host, say -- is passed on as that setting's value. A profile
+    that is not a mapping becomes ``None``, which the profile reader reports
+    as it always has.
+    """
+    if not untrusted:
+        return value
+    if not isinstance(value, dict):
+        return None
+    kept = _without_settings_only_a_trusted_source_may_set(
+        _canonical_names(value), source, directory, report
+    )
+    wrong = sorted(
+        str(key)
+        for key, item in kept.items()
+        if key in _FIELD_RUNTIME_TYPES
+        and not (
+            isinstance(item, _FIELD_RUNTIME_TYPES[key])
+            and (not isinstance(item, bool) or bool in _FIELD_RUNTIME_TYPES[key])
+        )
+    )
+    if wrong:
+        raise _WronglyTyped(wrong)
+    canonical: Dict[str, Any] = {}
+    for key, item in kept.items():
+        if key in ACCEPTED_SETTING_NAMES:
+            canonical[key] = item
+        elif key in REMOVED_SAVED_SETTINGS:
+            # Kept as written when plain, so the removed-setting check still
+            # tells the old default (accepted) from a real choice (refused);
+            # ``None`` here could pass for the old default.
+            if not isinstance(item, _PLAIN_SCALARS):
+                raise _WronglyTyped([str(key)])
+            canonical[key] = item
+        else:
+            canonical[key] = None
+    return canonical
+
+
+def _canonical_names(mapping: Mapping[str, Any]) -> Dict[str, Any]:
+    """``mapping`` with each deprecated name (``DEPRECATED_SETTING_ALIASES``)
+    replaced by the setting it names. Where both are given, the old name is
+    dropped if its setting is restricted (both go), and otherwise left for
+    the consumer to report the conflict."""
+    canonical = dict(mapping)
+    for alias, name in DEPRECATED_SETTING_ALIASES.items():
+        if alias not in canonical:
+            continue
+        value = canonical.pop(alias)
+        if name not in canonical:
+            canonical[name] = value
+        elif name not in SETTINGS_ONLY_A_TRUSTED_SOURCE:
+            canonical[alias] = value
+    return canonical
+
+
+def display_location(location: Any) -> str:
+    """``location`` as it may be printed: a URL by :func:`display_url`
+    (no credentials, query or fragment), a path as given."""
+    if is_config_url(location):
+        return display_url(location)
+    return str(location)
+
+
+def read_settings(
+    location: Any,
+    *,
+    found: bool,
+    sha256: Optional[str] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+    search: bool = False,
+    dotenv: bool = False,
+    allow_url: bool = False,
+    report: bool = True,
+) -> Settings:
+    """The only function that opens configuration bytes.
+
+    A configuration file, a profile bundle or store, a URL or a ``.env``:
+    every reader hands the *location* here, never a source. The source is
+    :func:`classify`'s, decided once; the bytes are read once, from
+    ``Origin.path``, checked against ``sha256`` when given, and parsed by
+    name.
+
+    **Trust follows who chose the content.** A URL without ``sha256`` is
+    ``url``, untrusted: the server's owner can change the bytes between
+    one run and the next. With ``sha256`` the digest is in the caller's own
+    code and fixes the content exactly, so it is ``runtime``. A document
+    does not get to say where it came from: a URL's ``config_sources``
+    record is dropped.
+
+    **Only a URL entry point fetches.** ``allow_url`` is False unless the
+    caller is one that takes a URL (``load_config``, ``read_config_url``,
+    ``ProfileManager.import_profile``); a bundle, store or ``.env`` reader
+    handed a URL refuses it without a request.
+
+    Nothing is recorded here: reading is not adopting, and a probe (is this
+    a profile bundle?) must leave no trace -- it passes ``report=False``,
+    which still filters but warns about nothing.
+    """
+    origin = classify(location, found=found, sha256=sha256, search=search)
+    from_url = is_config_url(location)
+    if from_url and not allow_url:
+        raise ValueError(
+            f"{origin.location} is a URL, and this reads a file. Load a URL "
+            f"with clustrix.config.load_config(url) or "
+            f"ProfileManager().import_profile(url)."
+        )
+    if from_url:
+        body = fetch_config_url(location, ssl_context=ssl_context)
+        name = urllib.parse.urlsplit(location).path
+    else:
+        if origin.path is None or not origin.path.exists():
+            raise FileNotFoundError(f"Configuration file not found: {location}")
+        if origin.anchor is not None:
+            # Its trust rests on the directory it was judged in: read it
+            # from that directory, by identity, not from whatever the path
+            # names by now.
+            body = _read_anchored(origin.anchor, origin.path, origin.location)
+        elif origin.trusted:
+            # Trusted without an anchor: nowhere near a configuration
+            # directory when judged, and checked again once opened.
+            body = _read_unanchored(origin.path, origin.location)
+        else:
+            # Opened, not ``read_bytes``: a FIFO named like a configuration
+            # file is read as its writer supplies it.
+            with open(origin.path, "rb") as handle:
+                body = handle.read()
+        name = origin.path.name
+    if sha256 is not None:
+        check_sha256(body, sha256, origin.location)
+    document = _parse_settings(
+        body,
+        name,
+        from_url=from_url,
+        dotenv=dotenv,
+        shown=origin.location,
+        no_aliases=not origin.trusted,
+    )
+    if isinstance(document, dict) and not dotenv:
+        if from_url:
+            # A document does not get to say where it came from.
+            document = {
+                key: value
+                for key, value in document.items()
+                if key not in _LEGACY_RECORD_KEYS
+            }
+        if not from_url and report:
+            # Named as the caller spelled it; the mode is the target's.
+            _warn_if_secrets_are_readable_by_others(
+                Path(location).expanduser(), document
+            )
+    # The one construction of Settings, from the canonical form: no caller
+    # ever holds what an untrusted origin set, or a shape nothing reads.
+    try:
+        return Settings(
+            origin, *_canonical(document, origin, dotenv=dotenv, report=report)
+        )
+    except (_UnrecognisedShape, _WronglyTyped) as e:
+        problem = _parse_problem(e)
+        named = e.args[0] if isinstance(e, _WronglyTyped) else []
+        type_found = e.args[0] if isinstance(e, _UnrecognisedShape) and e.args else None
+    # Outside the ``except``: no context, so nothing of the document rides
+    # along. The names are clustrix's settings and a type's name, never the
+    # document's text.
+    suffix = f" ({', '.join(named)})" if named else ""
+    if type_found:
+        suffix = f" (expected a mapping of settings, found {type_found})"
+    raise ValueError(f"{origin.location} holds {problem}{suffix}")
+
+
+def _changed_while_read(location: str) -> ValueError:
+    return ValueError(
+        f"{location} was not read: the directory it was judged in was "
+        "replaced while it was being opened or read. Nothing from it was used."
+    )
+
+
+def _refuse_unless_yours_alone(
+    st: os.stat_result, fd: Optional[int], what: Any, location: str, home: bool
+) -> None:
+    """Raise when ``what`` -- the trusted directory a file is read from, or
+    the file -- (``st`` and ``fd``, as opened) lets other users put or change
+    files: ``~/.clustrix`` as much as a listed one, each by its tier
+    (``home``, :func:`_not_yours_alone`)."""
+    _raise_unless_yours_alone(*_not_yours_alone(st, fd, home), what, location)
+
+
+def _refuse_unless_yours_alone_at(what: Any, location: str, home: bool) -> None:
+    _raise_unless_yours_alone(*_not_yours_alone_at(what, home), what, location)
+
+
+def _raise_unless_yours_alone(reason: str, kind: str, what: Any, location: str) -> None:
+    if reason:
+        raise ValueError(
+            f"{_shown_path(location)} was not read: {_shown_path(what)} is not "
+            f"yours alone ({reason}). Nothing from it was used. To fix it, "
+            f"{_remedy(kind, what)}"
+        )
+
+
+def _same_identity(st: os.stat_result, dev: int, ino: int) -> bool:
+    return (st.st_dev, st.st_ino) == (dev, ino)
+
+
+def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
+    """``path``'s bytes, read beneath ``anchor``'s directory.
+
+    Where ``os.open`` takes ``dir_fd``: the root is opened and its identity
+    compared with the anchor's, ``profiles/`` (when that is where the file
+    is) opened beneath it without following a symlink, and the file opened
+    beneath that without following one -- so the bytes are those of a file
+    in the directory that was judged, whatever is renamed meanwhile.
+    Elsewhere :func:`_read_then_recheck`. Raises ``ValueError`` when the
+    directory is no longer the one judged, ``OSError`` as ``open`` does.
+    """
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
+        return _read_then_recheck(anchor, path, location)
+    directory = os.open(anchor.root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        held = os.fstat(directory)
+        if not _same_identity(held, anchor.dev, anchor.ino):
+            raise _changed_while_read(location)
+        home = _is_home_identity(held)
+        _refuse_unless_yours_alone(held, directory, anchor.root, location, home)
+        if anchor.subdirectory is not None:
+            inner = os.open(
+                anchor.subdirectory,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=directory,
+            )
+            os.close(directory)
+            directory = inner
+            _refuse_unless_yours_alone(
+                os.fstat(directory),
+                directory,
+                Path(anchor.root) / anchor.subdirectory,
+                location,
+                home,
+            )
+        # A FIFO named like a configuration file is read as its writer
+        # supplies it.
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+    finally:
+        os.close(directory)
+    try:
+        # The file as well: one another user can write is theirs to change.
+        _refuse_unless_yours_alone(
+            os.fstat(descriptor), descriptor, path, location, home
+        )
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return _read_descriptor(descriptor)
+
+
+def _moved_into_a_config_dir(location: str) -> ValueError:
+    return ValueError(
+        f"{location} was not read: by the time it was opened it was in a "
+        "configuration directory, where a file is trusted only when read "
+        "through that directory. Nothing from it was used."
+    )
+
+
+def _read_unanchored(path: Path, location: str) -> bytes:
+    """``path``'s bytes, for an origin trusted without an anchor: refused
+    when, once opened, the file is in or beneath a configuration directory
+    after all. Where ``os.open`` takes ``dir_fd``, the opened file is found
+    in its directory's descriptor and that descriptor's identity, and each
+    one above it (``..``), compared with every restricting directory's;
+    elsewhere, the restricting checks are run on the path again."""
+    # A FIFO named like a configuration file is read as its writer supplies it.
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        opened = os.fstat(descriptor)
+        if _opened_in_a_config_dir(path, opened):
+            raise _moved_into_a_config_dir(location)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return _read_descriptor(descriptor)
+
+
+def _opened_in_a_config_dir(path: Path, opened: os.stat_result) -> bool:
+    """Whether the file opened from ``path`` (``opened``, its ``fstat``) is in
+    or beneath a restricting directory now; yes when that cannot be told."""
+    directories = _restricting_directories()
+    if any(
+        _directly_in(spelling, directory) or _beneath(spelling, directory)
+        for spelling in _spellings(path)
+        for directory in directories
+    ):
+        return True
+    identities = set()
+    for root, identity in directories:
+        if identity is not None:
+            identities.add(identity)
+        try:
+            st = os.stat(root)
+            identities.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
+        try:
+            return not _same_identity(os.stat(path), opened.st_dev, opened.st_ino)
+        except OSError:
+            return True
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return True
+    try:
+        held = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        if not _same_identity(held, opened.st_dev, opened.st_ino):
+            return True
+        for _ in range(4096):
+            here = os.fstat(directory)
+            if (here.st_dev, here.st_ino) in identities:
+                return True
+            above = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = above
+            up = os.fstat(directory)
+            if _same_identity(up, here.st_dev, here.st_ino):
+                return False
+        return True
+    except OSError:
+        return True
+    finally:
+        os.close(directory)
+
+
+def _read_descriptor(descriptor: int) -> bytes:
+    """Everything ``descriptor`` holds, read to the end; it is closed."""
+    chunks: List[bytes] = []
+    try:
+        while True:
+            chunk = os.read(descriptor, 1 << 16)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+
+
+def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
+    """Where ``os.open`` takes no ``dir_fd`` (Windows): ``path`` read by
+    name, then refused unless, after the read, the file at ``path`` is still
+    the one read and the anchor's directory still has its identity. This
+    narrows the window to the read itself; it does not close it as
+    :func:`_read_anchored` does."""
+    shown = location or str(path)
+    directory = Path(anchor.root)
+    if anchor.subdirectory is not None:
+        directory = directory / anchor.subdirectory
+    # The root's identity is the anchor's, checked again after the read.
+    home = _is_home_identity(os.stat(anchor.root))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(descriptor)
+        _refuse_unless_yours_alone(opened, descriptor, path, shown, home)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    body = _read_descriptor(descriptor)
+    try:
+        now = os.lstat(path)
+        root = os.stat(anchor.root)
+        here = os.lstat(directory)
+        held = os.lstat(directory / path.name)
+    except OSError:
+        raise _changed_while_read(shown) from None
+    if not (
+        _same_identity(now, opened.st_dev, opened.st_ino)
+        and _same_identity(held, opened.st_dev, opened.st_ino)
+        and _same_identity(root, anchor.dev, anchor.ino)
+        and stat.S_ISDIR(here.st_mode)
+    ):
+        raise _changed_while_read(shown)
+    _refuse_unless_yours_alone_at(anchor.root, shown, home)
+    _refuse_unless_yours_alone_at(directory, shown, home)
+    return body
 
 
 def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> str:
     """Make parsed ``config_data`` the live config and return its source.
 
-    The part of :func:`_load_config_file` after the bytes are parsed, shared
-    with a URL load so that both apply the same provenance rules. Callers
-    must hold ``_DEFAULT_CONFIG_LOCK``.
+    The part of :func:`_load_config_locked` after the bytes are parsed, shared
+    with a URL load. Callers must hold ``_DEFAULT_CONFIG_LOCK``.
     """
     global _config, _default_config_loaded
 
@@ -3046,19 +3864,12 @@ def _adopt_config_document(config_data: Any, file_source: str, origin: str) -> s
             f"(parsed as {type(config_data).__name__})."
         )
 
-    # Where the file is, unless the file itself records somewhere worse.
-    # ``from_file_content`` performs the same computation before it stamps
-    # the object; this copy decides what the *search* is told so that an
-    # adopted working-directory file is announced as what it really is.
-    effective = config_source_for_saved_entry(
-        file_source, config_data.get(CONFIG_SOURCES_KEY)
-    )
-    _config = ClusterConfig.from_file_content(config_data, effective, origin=origin)
+    _config = ClusterConfig.from_file_content(config_data, origin=origin)
     # An explicit load replaces the configuration wholesale, so the search of
     # the standard locations has nothing left to contribute. Marking it done
     # stops a later get_config() from discarding what was just loaded.
     _default_config_loaded = True
-    return effective
+    return file_source
 
 
 def save_config(config_path: str, include_secrets: bool = False) -> None:
@@ -3101,57 +3912,914 @@ def default_config_dir() -> Path:
     return Path.home() / ".clustrix"
 
 
-def config_source_for_discovered_path(path: Any) -> str:
-    """The provenance of a configuration file clustrix *found* on its own.
+#: The file in ``~/.clustrix`` listing the redirected configuration
+#: directories the user trusts: a JSON array of ``{"path", "dev", "ino"}``,
+#: each a resolved absolute path and the directory's identity. A
+#: repository's ``.envrc`` can point ``$CLUSTRIX_CONFIG_DIR`` at a directory
+#: inside the clone, whose files are the user's own and mode 0644 like any
+#: checkout, so neither ownership nor mode tells the two apart; only a record
+#: the clone cannot write does. Written by ``clustrix trust-config-dir``.
+TRUSTED_CONFIG_DIRS_FILENAME = "trusted_config_dirs.json"
 
-    For files nobody named: the automatic search of the standard locations,
-    and the profile store, which ``ProfileManager`` reloads by itself at
-    construction. A path a caller passed in is ``explicit-file`` instead --
-    naming it is the choice -- so this is not the classifier for
-    :func:`load_config`.
 
-    Inside ``~/.clustrix`` is ``user-config-dir``, because putting a file
-    there is a deliberate act by the person whose home directory it is.
-    **Everywhere else is** ``redirected-config-dir``, untrusted, and that
-    includes a directory a ``ProfileManager(config_dir=...)`` caller chose:
-    over-distrusting a directory costs a refusal the message explains, while
-    under-distrusting one costs the password.
+def trusted_config_dirs_path() -> Path:
+    return default_config_dir() / TRUSTED_CONFIG_DIRS_FILENAME
 
-    Compared after resolving symlinks on both sides, so a ``~/.clustrix``
-    that is itself a symlink -- or a ``CLUSTRIX_CONFIG_DIR`` pointing at one
-    -- is the *same* directory as the thing it points at rather than a
-    redirect. Redirecting it that way needs write access to the home
-    directory, at which point provenance is not the problem. ``..``, ``//``
-    and a trailing slash resolve away for the same reason.
-    """
-    return (
-        CONFIG_SOURCE_USER_CONFIG_DIR
-        if _default_config_dir_relation(path) in ("same", "inside")
-        else CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
+
+def _listed_entries(verified: bool = True) -> List[Any]:
+    """The list file's entries as written, or ``[]`` when it is unreadable
+    or not a JSON array: an unreadable list trusts nothing.
+
+    The list is read only when ``~/.clustrix`` and the list file are both
+    yours alone (:func:`_trust_list_bytes`); otherwise nothing is listed,
+    with a warning, once. ``verified=False`` is for restricting alone
+    (:func:`_restricting_directories`), which reads the list as it is: an
+    entry there can only make a file less trusted."""
+    if not verified:
+        try:
+            return _parsed_list(trusted_config_dirs_path().read_bytes())
+        except (OSError, RuntimeError):
+            return []
+    try:
+        return _parsed_list(_trust_list_bytes())
+    except _TrustListRefused as refused:
+        path = trusted_config_dirs_path()
+        if path not in _WARNED_TRUST_LIST:
+            _WARNED_TRUST_LIST.add(path)
+            warn_about_configuration(
+                f"{refused}, so {path.name} was not read and no listed "
+                "configuration directory is trusted. To fix it, "
+                f"{refused.remedy}"
+            )
+        return []
+    except (OSError, RuntimeError):
+        return []
+
+
+def _parsed_list(raw: Optional[bytes]) -> List[Any]:
+    """The JSON array in ``raw``, or ``[]`` (absent, not UTF-8, not JSON,
+    not an array)."""
+    if raw is None:
+        return []
+    try:
+        listed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return []
+    return listed if isinstance(listed, list) else []
+
+
+class _TrustListRefused(Exception):
+    """``~/.clustrix`` or the trust list is not yours alone; the message says
+    which and why, ``remedy`` the fix."""
+
+    def __init__(self, message: str, remedy: str) -> None:
+        super().__init__(message)
+        self.remedy = remedy
+
+
+#: Whether this process has said the trust list was not read.
+_WARNED_TRUST_LIST: set = set()
+
+
+def _trust_list_bytes() -> Optional[bytes]:
+    """The trust list's bytes, read through ``~/.clustrix``'s descriptor and
+    opened beneath it without following a symlink, or ``None`` when it does
+    not exist. Raises :class:`_TrustListRefused` when either is not yours
+    alone (:func:`_not_yours_alone`) or the list is not a regular file.
+    Where ``os.open`` takes no ``dir_fd`` (Windows) the file is read by
+    name."""
+    path = trusted_config_dirs_path()
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return None
+    try:
+        reason, kind = _not_yours_alone(os.fstat(directory), directory, home=True)
+        what: Any = path.parent
+        descriptor = None
+        if not reason:
+            try:
+                descriptor = os.open(
+                    path.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                    dir_fd=directory,
+                )
+            except FileNotFoundError:
+                return None
+            except OSError as error:
+                # A symlink (ELOOP), or anything else that cannot be opened
+                # as itself, grants nothing either.
+                reason, kind = (
+                    f"it cannot be opened as itself ({error.strerror})",
+                    _MODE,
+                )
+            what = path
+            if descriptor is not None:
+                held = os.fstat(descriptor)
+                if not stat.S_ISREG(held.st_mode):
+                    reason, kind = "it is not a regular file", _MODE
+                else:
+                    reason, kind = _not_yours_alone(held, descriptor, home=True)
+    finally:
+        os.close(directory)
+    if reason:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise _TrustListRefused(
+            f"{_shown_path(what)} is not yours alone ({reason})", _remedy(kind, what)
+        )
+    if descriptor is None:
+        return None
+    return _read_descriptor(descriptor)
+
+
+def _entry_path(entry: Any) -> Optional[str]:
+    """The absolute path an entry names, in either format, or ``None``."""
+    path = entry.get("path") if isinstance(entry, dict) else entry
+    if isinstance(path, str) and os.path.isabs(path) and path == path.strip():
+        return path
+    return None
+
+
+#: Entries already warned about in this process: the list is read on every
+#: classification, and one warning per entry is enough.
+_WARNED_LIST_ENTRIES: set = set()
+
+
+def _ignore_listed_entry(path: str, why: str) -> None:
+    if path in _WARNED_LIST_ENTRIES:
+        return
+    _WARNED_LIST_ENTRIES.add(path)
+    again = (
+        f"run: clustrix trust-config-dir {shlex.quote(path)}"
+        if path.isprintable()
+        else "rename it, then list it again"
+    )
+    warn_about_configuration(
+        f"Ignoring {_shown_path(path)} in {trusted_config_dirs_path()}: {why}. "
+        f"If it is still your configuration directory, {again}"
     )
 
 
-def _default_config_dir_relation(path: Any) -> str:
-    """``"same"``, ``"inside"`` or ``"outside"`` ``~/.clustrix``.
+def trusted_config_dirs() -> List[str]:
+    """The directories ``~/.clustrix`` lists as trusted and that still are.
 
-    The single symlink-resolving comparison behind both
-    :func:`config_source_for_discovered_path` and
-    :func:`config_dir_is_default`; a second spelling of "is this the default
-    directory" would be a second answer to it.
+    Each entry records the directory's real path and its ``st_dev`` /
+    ``st_ino``. It counts only while that path ``lstat()``s as a directory
+    with the same identity: a directory listed inside a repository can be
+    replaced by a ``git pull`` -- with another directory, a symlink, or a
+    parent turned into one -- and the replacement is not what the user
+    listed. (Identity decides it: a path that still reaches the listed
+    directory, however it is spelled, reaches what was listed.) Such an
+    entry, and one in the older format without an identity, is ignored with
+    a warning saying how to list it again. Anything else that is not an
+    absolute path is ignored silently. :func:`read_settings` checks the
+    identity again on the descriptor it reads through.
     """
+    return [path for path, _, _ in _trusted_config_dir_entries()]
+
+
+def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
+    """:func:`trusted_config_dirs`, each with the identity that was listed."""
+    valid = []
+    for entry in _listed_entries():
+        path = _entry_path(entry)
+        if path is None:
+            continue
+        if not isinstance(entry, dict):
+            _ignore_listed_entry(
+                path, "it was listed by an older clustrix, without its identity"
+            )
+            continue
+        dev, ino = entry.get("dev"), entry.get("ino")
+        if not isinstance(dev, int) or not isinstance(ino, int):
+            continue
+        # Identity, tier and permissions are all read from one descriptor.
+        reason, kind, held = _judge_directory(path)
+        if held is None or not _same_identity(held, dev, ino):
+            _ignore_listed_entry(
+                path,
+                "it is no longer the directory that was listed (it was "
+                "replaced, removed, or a part of it is now a symlink)",
+            )
+            continue
+        if reason:
+            _ignore_listed_entry(
+                path,
+                f"{reason}, which it was not when listed (to fix it, "
+                f"{_remedy(kind, path)})",
+            )
+            continue
+        valid.append((path, dev, ino))
+    return valid
+
+
+def _judge_directory(path: Any) -> Tuple[str, str, Optional[os.stat_result]]:
+    """``path`` opened once as a directory, not following a symlink:
+    ``(reason, kind, stat)`` from :func:`_not_yours_alone` on that
+    descriptor, its tier (:func:`_is_home_identity`) read from the same
+    ``fstat``. ``stat`` is ``None`` when it cannot be opened as a
+    directory. Where ``os.open`` cannot open a directory (Windows), the
+    ``lstat``, and no permissions are judged."""
+    if not hasattr(os, "O_DIRECTORY"):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return "", "", None
+        return "", "", (st if stat.S_ISDIR(st.st_mode) else None)
     try:
-        default = Path(os.path.realpath(default_config_dir()))
-        resolved = Path(os.path.realpath(path))
-    except (OSError, RuntimeError, TypeError, ValueError):
-        # Path.home() raises when there is no home directory to compare
-        # against. Unable to establish that the path is the default one is
-        # not the same as having established that it is.
-        return "outside"
-    if resolved == default:
-        return "same"
-    if default in resolved.parents:
-        return "inside"
-    return "outside"
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return "", "", None
+    try:
+        held = os.fstat(fd)
+        reason, kind = _not_yours_alone(held, fd, _is_home_identity(held))
+        return reason, kind, held
+    finally:
+        os.close(fd)
+
+
+def _is_private_group(gid: int) -> bool:
+    """Whether ``gid`` is this account's private group: its primary group,
+    named as the account is, with no member listed in the group entry and
+    no other account (as ``pwd.getpwall`` enumerates them) having it as its
+    primary group -- the rule the job root uses (``work_root._own_group``),
+    hardened. Accounts a directory service (LDAP, AD) does not enumerate are
+    not seen. Where it cannot be told, no."""
+    try:
+        import grp
+        import pwd
+    except ImportError:
+        return False
+    uid = os.getuid()
+    if gid != os.getgid():
+        return False
+    try:
+        name = pwd.getpwuid(uid).pw_name
+        group = grp.getgrgid(gid)
+        sharing = [e for e in pwd.getpwall() if e.pw_gid == gid and e.pw_uid != uid]
+    except (KeyError, OSError):
+        return False
+    return group.gr_name == name and not group.gr_mem and not sharing
+
+
+#: The kinds of exposure :func:`_not_yours_alone` names, each with its fix.
+#: ``_UNEVALUATED`` is not an exposure seen but one that could not be ruled
+#: out (an ACL that cannot be read, a filesystem whose permissions are not
+#: its mode bits); it refuses a listed directory only.
+_OWNER, _MODE, _ACL, _UNEVALUATED = "owner", "mode", "acl", "unevaluated"
+
+#: macOS ACL permissions that let a principal put, change or replace files,
+#: or change who may (``acl_to_text`` spells ``add_file`` as ``write`` and
+#: ``add_subdirectory`` as ``append``).
+_DARWIN_ACL_WRITE = frozenset(
+    {
+        "write",
+        "add_file",
+        "append",
+        "add_subdirectory",
+        "delete_child",
+        "writesecurity",
+        "chown",
+    }
+)
+_DARWIN_ACL_TYPE_EXTENDED = 0x00000100
+
+#: NFSv4 access-mask bits with the same effect: WRITE_DATA/ADD_FILE,
+#: APPEND_DATA/ADD_SUBDIRECTORY, DELETE_CHILD, WRITE_ACL, WRITE_OWNER.
+_NFS4_WRITE_MASK = 0x2 | 0x4 | 0x40 | 0x40000 | 0x80000
+
+_ACL_UNREADABLE = "its access control list cannot be read"
+
+
+def _not_yours_alone(
+    st: os.stat_result, fd: Optional[int] = None, home: bool = False
+) -> Tuple[str, str]:
+    """What lets other users put or change files through ``st`` (a
+    directory's or file's ``stat``), as ``(reason, kind)``, or ``("", "")``.
+
+    Threat model: no other unprivileged local account can put or change a
+    file there, judged on the open descriptor. Not root, a file server's or
+    container host's administrators, or anyone who can already write
+    elsewhere in ``$HOME``.
+
+    Both tiers refuse a directory or file owned by another user, writable by
+    everyone, writable by a group that is not this account's private group,
+    or -- given its open descriptor ``fd`` -- one an access control list
+    entry clustrix can read lets anyone else write. A listed directory
+    (``home`` false) is also refused when that cannot be ruled out
+    (:func:`_descriptor_findings`: an ACL that cannot be read or is of a
+    kind clustrix does not read, or a filesystem whose permissions are not
+    its mode bits). ``~/.clustrix`` (``home``) is held to the standard
+    ``~/.ssh`` is: those are accepted. On a platform without POSIX
+    ownership (Windows) nothing is said."""
+    if not hasattr(os, "getuid"):
+        return "", ""
+    if st.st_uid != os.getuid():
+        return f"it is owned by another user (uid {st.st_uid}), not by you", _OWNER
+    if st.st_mode & stat.S_IWOTH:
+        return "every user can write to it", _MODE
+    if st.st_mode & stat.S_IWGRP and not _is_private_group(st.st_gid):
+        return (
+            f"its group (gid {st.st_gid}) can write to it, and that is not "
+            "your private group",
+            _MODE,
+        )
+    if fd is not None:
+        grants, unevaluated = _descriptor_findings(fd, st)
+        if grants:
+            return grants[0], _ACL
+        if unevaluated and not home:
+            return unevaluated[0], _UNEVALUATED
+    return "", ""
+
+
+def _not_yours_alone_at(path: Any, home: bool) -> Tuple[str, str]:
+    """:func:`_not_yours_alone` for ``path``, through a descriptor opened
+    for the purpose (non-blocking, so a FIFO does not wait for a writer);
+    one that cannot be opened or inspected is not yours alone either."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as error:
+        return f"it cannot be inspected ({error.strerror})", _MODE
+    try:
+        return _not_yours_alone(os.fstat(fd), fd, home)
+    except OSError as error:
+        return f"it cannot be inspected ({error.strerror})", _MODE
+    finally:
+        os.close(fd)
+
+
+def _is_home_identity(st: os.stat_result) -> bool:
+    """Whether ``st`` (a held directory's ``fstat``) is ``~/.clustrix``
+    itself, by ``st_dev``/``st_ino``: the tier held to the ``~/.ssh``
+    standard."""
+    try:
+        default = os.stat(default_config_dir())
+    except (OSError, RuntimeError, KeyError):
+        return False
+    return _same_identity(st, default.st_dev, default.st_ino)
+
+
+#: What the readers found: ``(grants, unevaluated)``. A grant is an entry
+#: that was read and lets someone else write (or an ACL that was returned
+#: but cannot be parsed, which is suspect, not unevaluable); it refuses
+#: both tiers. An unevaluated finding is something that kept a write from
+#: being ruled out; it refuses a listed directory only.
+_Findings = Tuple[List[str], List[str]]
+
+
+def _descriptor_findings(fd: int, st: os.stat_result) -> _Findings:
+    """Every finding for the open descriptor ``fd``: every reader runs, and
+    each scans every entry, so neither an unreadable attribute nor an
+    unreadable entry hides a grant.
+
+    macOS: the extended ACL (``acl_get_fd_np``; an ``allow`` entry giving a
+    principal other than this user one of :data:`_DARWIN_ACL_WRITE`), and
+    the mount (``fstatfs``: a type other than APFS or HFS+, not
+    ``MNT_LOCAL``, or ``MNT_IGNORE_OWNERSHIP`` is unevaluated). Linux:
+    ``system.posix_acl_access`` and ``system.posix_acl_default`` (a write
+    for a named user other than this one, the owning group, a named group or
+    others -- the private group excuses nothing here), ``system.nfs4_acl``
+    (an ``ALLOW`` entry with a write bit for anyone but ``OWNER@``, or
+    ``GROUP@`` when the group is private), any other ``system.*`` attribute
+    (unevaluated), and the filesystem's ``f_type``
+    (:data:`_LINUX_EVALUATED_FILESYSTEMS`; anything else is unevaluated).
+    Other platforms are not evaluated."""
+    grants: List[str] = []
+    unevaluated: List[str] = []
+    if sys.platform == "darwin":
+        found = _darwin_acl_findings(fd)
+        grants += found[0]
+        unevaluated += found[1] + _nonempty(_darwin_mount_problem(fd))
+    elif sys.platform.startswith("linux"):
+        found = _linux_acl_findings(fd, st)
+        grants += found[0]
+        unevaluated += found[1] + _nonempty(_linux_filesystem_problem(fd))
+    return grants, unevaluated
+
+
+def _nonempty(finding: str) -> List[str]:
+    return [finding] if finding else []
+
+
+def _darwin_libc() -> Any:
+    import ctypes
+    import ctypes.util
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc.acl_get_fd_np.restype = ctypes.c_void_p
+    libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+    libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+    libc.acl_free.restype = ctypes.c_int
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    return libc
+
+
+def _darwin_acl_findings(fd: int) -> _Findings:
+    """:data:`_Findings` of ``fd``'s extended ACL. One the API will not
+    return is unevaluated; one it returned is parsed
+    (:func:`_darwin_acl_text_findings`)."""
+    import ctypes
+
+    try:
+        libc = _darwin_libc()
+    except (OSError, AttributeError) as error:
+        return [], [f"{_ACL_UNREADABLE} ({error})"]
+    acl = libc.acl_get_fd_np(fd, _DARWIN_ACL_TYPE_EXTENDED)
+    if not acl:
+        code = ctypes.get_errno()
+        if code == errno.ENOENT:
+            return [], []
+        return [], [f"{_ACL_UNREADABLE} ({os.strerror(code)})"]
+    try:
+        size = ctypes.c_ssize_t()
+        text = libc.acl_to_text(acl, ctypes.byref(size))
+        if not text:
+            return [], [f"{_ACL_UNREADABLE} ({os.strerror(ctypes.get_errno())})"]
+        try:
+            listing = ctypes.string_at(text, size.value).decode("utf-8", "replace")
+        finally:
+            libc.acl_free(text)
+    finally:
+        libc.acl_free(acl)
+    return _darwin_acl_text_findings(listing)
+
+
+def _darwin_acl_text_findings(listing: str) -> _Findings:
+    """The grants in an ``acl_to_text`` listing (``!#acl 1`` then one
+    ``user|group:uuid:name:id:rule:perms`` line per entry; ``rule`` is
+    ``allow`` or ``deny``, then flags such as ``inherited``,
+    ``file_inherit``). Every line is read. An ACL that was returned but
+    whose text cannot be parsed -- the header, a short line, a rule tag
+    other than ``allow``/``deny`` -- is a grant too: the ACL exists, and
+    what it allows is unknown."""
+    grants: List[str] = []
+    lines = listing.splitlines()
+    if not lines or not lines[0].startswith("!#acl"):
+        return [f"its access control list could not be parsed ({listing[:40]!r})"], []
+    for line in lines[1:]:
+        fields = line.split(":")
+        if len(fields) < 6:
+            grants.append(
+                f"its access control list has an entry {line!r} that could not be parsed"
+            )
+            continue
+        kind, uuid, name, ident, rule, perms = fields[:6]
+        tag = rule.split(",")[0]
+        if tag == "deny":
+            continue
+        if tag != "allow":
+            grants.append(
+                f"its access control list has an entry with rule {rule!r}, which could not be parsed"
+            )
+            continue
+        if not set(perms.split(",")) & _DARWIN_ACL_WRITE:
+            continue
+        if kind == "user" and ident == str(os.getuid()):
+            continue
+        grants.append(
+            f"an access control list entry lets {kind} {name or uuid} "
+            f"write to it ({perms})"
+        )
+    return grants, []
+
+
+#: The ``system.*`` attributes clustrix reads. Each is probed with
+#: ``getxattr`` whether or not ``listxattr`` names it; any other ``system.*``
+#: attribute (``system.richacl``, ``system.cifs_acl``,
+#: ``system.nfs4_acl_xdr``, ...) may carry permissions clustrix does not
+#: evaluate.
+_LINUX_ACL_READERS = frozenset(
+    {"system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl"}
+)
+
+#: ``statfs`` ``f_type`` magic numbers (``linux/magic.h``) of the
+#: filesystems whose permissions are their mode bits plus the attributes
+#: above. A listed directory anywhere else is not evaluated.
+_LINUX_EVALUATED_FILESYSTEMS = {
+    0xEF53: "ext2/ext3/ext4",
+    0x58465342: "xfs",
+    0x9123683E: "btrfs",
+    0x01021994: "tmpfs",
+    0xF2F52010: "f2fs",
+}
+
+#: ``sys/mount.h``: ``MNT_LOCAL``, ``MNT_IGNORE_OWNERSHIP``; ``f_flags`` is
+#: at byte 64 of ``struct statfs`` (64-bit inodes), ``f_fstypename`` at 72.
+_MNT_LOCAL, _MNT_IGNORE_OWNERSHIP = 0x00001000, 0x00200000
+
+#: macOS filesystems whose permissions are their mode bits plus the
+#: extended ACL. A listed directory anywhere else is not evaluated.
+_DARWIN_EVALUATED_FILESYSTEMS = frozenset({"apfs", "hfs"})
+
+
+def _linux_acl_findings(fd: int, st: os.stat_result) -> _Findings:
+    """:data:`_Findings` of the Linux ACL attributes on ``fd`` (see
+    :func:`_descriptor_findings`)."""
+    grants: List[str] = []
+    unevaluated: List[str] = []
+    try:
+        names = set(os.listxattr(fd))  # type: ignore[attr-defined]
+    except OSError as error:
+        names = set()
+        if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            unevaluated.append(f"{_ACL_UNREADABLE} ({error.strerror})")
+    others = _unevaluated_acl_attributes(sorted(names))
+    if others:
+        unevaluated.append(
+            f"it carries {', '.join(others)}, permissions clustrix does not " "evaluate"
+        )
+    for name in sorted(_LINUX_ACL_READERS):
+        try:
+            value = os.getxattr(fd, name)  # type: ignore[attr-defined]
+        except OSError as error:
+            if error.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                unevaluated.append(f"{_ACL_UNREADABLE} ({error.strerror})")
+            continue
+        if name == "system.nfs4_acl":
+            found = _nfs4_acl_findings(value, _is_private_group(st.st_gid))
+        else:
+            found = _posix_acl_findings(value)
+        grants += found[0]
+        unevaluated += found[1]
+    return grants, unevaluated
+
+
+def _unevaluated_acl_attributes(names: List[str]) -> List[str]:
+    """The ``system.*`` attributes in ``names`` clustrix has no reader for."""
+    return [n for n in names if n.startswith("system.") and n not in _LINUX_ACL_READERS]
+
+
+def _statfs(fd: int, name: str) -> Any:
+    """``fstatfs(fd)``'s raw ``struct statfs`` (a 4096-byte buffer), through
+    the C library's function ``name``; raises ``OSError``."""
+    import ctypes
+    import ctypes.util
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    fstatfs = getattr(libc, name)
+    fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    fstatfs.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(4096)
+    if fstatfs(fd, buffer) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return buffer
+
+
+def _linux_filesystem_problem(fd: int) -> str:
+    """Why ``fd``'s filesystem (``fstatfs``'s ``f_type``, the first field,
+    a C ``long``) is not one in :data:`_LINUX_EVALUATED_FILESYSTEMS`, or
+    ``""``; one that cannot be identified is not either."""
+    import ctypes
+
+    try:
+        buffer = _statfs(fd, "fstatfs")
+    except (OSError, AttributeError) as error:
+        return f"it is on a filesystem that cannot be identified ({error})"
+    magic = ctypes.c_ulong.from_buffer(buffer).value & 0xFFFFFFFF
+    if magic in _LINUX_EVALUATED_FILESYSTEMS:
+        return ""
+    return (
+        f"it is on a filesystem (type {magic:#x}) whose permissions are not "
+        "only its mode bits and the ACLs clustrix reads"
+    )
+
+
+def _darwin_mount_problem(fd: int) -> str:
+    """Why ``fd``'s mount (``fstatfs``) is not APFS or HFS+
+    (:data:`_DARWIN_EVALUATED_FILESYSTEMS`), is not local, or ignores
+    ownership (a removable or ``-owners off`` volume: every file appears to
+    be yours), or ``""``."""
+    import platform
+
+    name = "fstatfs" if platform.machine() == "arm64" else "fstatfs$INODE64"
+    try:
+        buffer = _statfs(fd, name)
+    except (OSError, AttributeError) as error:
+        return f"it is on a filesystem that cannot be identified ({error})"
+    flags = int.from_bytes(buffer.raw[64:68], sys.byteorder)
+    kind = buffer.raw[72:88].split(b"\0")[0].decode("ascii", "replace")
+    if kind not in _DARWIN_EVALUATED_FILESYSTEMS:
+        return (
+            f"it is on a filesystem ({kind or 'unnamed'}) whose permissions are "
+            "not only its mode bits and the ACL clustrix reads"
+        )
+    if not flags & _MNT_LOCAL:
+        return f"it is on a filesystem ({kind}) that is not local"
+    if flags & _MNT_IGNORE_OWNERSHIP:
+        return f"it is on a volume ({kind}) that ignores ownership"
+    return ""
+
+
+_POSIX_ACL_USER_OBJ, _POSIX_ACL_USER, _POSIX_ACL_MASK = 0x01, 0x02, 0x10
+_POSIX_ACL_WRITE = 0x02
+
+
+def _posix_acl_findings(value: bytes) -> _Findings:
+    """``system.posix_acl_access`` or ``_default`` (version 2: then ``<tag
+    u16, perm u16, id u32>`` entries, little-endian): a write for anyone but
+    the owner (``USER_OBJ``) or this account named, the mask aside, is a
+    grant. Every complete entry is read; a bad length or version is
+    unevaluated as well."""
+    grants: List[str] = []
+    unevaluated: List[str] = []
+    if len(value) < 4 or (len(value) - 4) % 8:
+        unevaluated.append(f"{_ACL_UNREADABLE} (malformed POSIX ACL)")
+    elif struct.unpack("<I", value[:4])[0] != 2:
+        unevaluated.append(f"{_ACL_UNREADABLE} (unknown POSIX ACL version)")
+    for offset in range(4, len(value) - 7, 8):
+        tag, perm, ident = struct.unpack("<HHI", value[offset : offset + 8])
+        if not perm & _POSIX_ACL_WRITE or tag in (_POSIX_ACL_USER_OBJ, _POSIX_ACL_MASK):
+            continue
+        if tag == _POSIX_ACL_USER and ident == os.getuid():
+            continue
+        grants.append(
+            f"a POSIX access control list entry (tag {tag:#x}, id {ident}) "
+            "lets others write to it"
+        )
+    return grants, unevaluated
+
+
+def _nfs4_acl_findings(value: bytes, private_group: bool = False) -> _Findings:
+    """``system.nfs4_acl`` (XDR: a count, then ``type, flag, mask, who``
+    entries, ``who`` a length-prefixed string padded to 4 bytes): an
+    ``ALLOW`` (type 0) entry with a write bit (:data:`_NFS4_WRITE_MASK`)
+    for anyone but ``OWNER@`` -- or ``GROUP@`` when the owning group is
+    this account's private group (``private_group``), the rule the mode
+    bits follow -- is a grant. Every entry up to a truncation is read; the
+    truncation is unevaluated as well."""
+    grants: List[str] = []
+    try:
+        (count,) = struct.unpack(">I", value[:4])
+        offset = 4
+        for _ in range(count):
+            kind, _flag, mask, length = struct.unpack(
+                ">IIII", value[offset : offset + 16]
+            )
+            offset += 16
+            if len(value) < offset + length:
+                raise struct.error("truncated")
+            who = value[offset : offset + length].decode("utf-8", "replace")
+            offset += (length + 3) // 4 * 4
+            if who == "OWNER@" or (who == "GROUP@" and private_group):
+                continue
+            if kind == 0 and mask & _NFS4_WRITE_MASK:
+                grants.append(
+                    f"an NFSv4 access control list entry lets {who} write to it"
+                )
+    except struct.error:
+        return grants, [f"{_ACL_UNREADABLE} (malformed NFSv4 ACL)"]
+    return grants, []
+
+
+def _shown_path(path: Any) -> str:
+    """``path`` as it may be printed: escaped (``repr``) when it holds a
+    character a terminal would act on rather than show."""
+    text = os.fspath(path) if not isinstance(path, str) else path
+    text = text if isinstance(text, str) else os.fsdecode(text)
+    return text if text.isprintable() else repr(text)
+
+
+def _remedy(kind: str, path: Any) -> str:
+    """The command (or step) that fixes an exposure of ``kind`` on ``path``,
+    which is spelled ``~/.clustrix`` for that one. No command is built from a
+    path that is not printable: it is shown escaped, to be renamed."""
+    if not os.fspath(path).isprintable():
+        return (
+            f"rename or remove {_shown_path(path)}: its name holds characters "
+            "that cannot be shown safely, so no command is printed for it"
+        )
+    spelled = shlex.quote(os.fspath(path))
+    try:
+        if _same_directory(path, default_config_dir()):
+            spelled = "~/.clustrix"
+    except (OSError, RuntimeError, KeyError):
+        pass
+    if kind == _OWNER:
+        return f"keep your configuration in a directory you own, not {spelled}"
+    if kind == _UNEVALUATED:
+        return "keep this configuration in ~/.clustrix"
+    if kind == _ACL:
+        command = "chmod -N" if sys.platform == "darwin" else "setfacl -b"
+        return f"run: {command} {spelled}"
+    return f"run: chmod go-w {spelled}"
+
+
+def _same_directory(path: Any, other: Any) -> bool:
+    """By identity when both exist, by resolved path otherwise."""
+    try:
+        return _same_file(Path(os.fspath(path)), Path(os.fspath(other)))
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def config_dir_is_trusted(path: Any) -> bool:
+    """Whether ``~/.clustrix`` lists ``path`` itself (``clustrix trust-config-dir``).
+
+    By identity (the same directory, under any spelling or case), so a
+    symlink counts while it points at the listed directory and stops
+    counting when it is re-aimed.
+    """
+    return any(_same_directory(path, entry) for entry in trusted_config_dirs())
+
+
+def _real_profiles_directory(root: Any) -> Optional[Path]:
+    """``root/profiles`` when it is a real directory -- not a symlink --
+    whose parent is ``root`` itself, by identity; otherwise ``None``."""
+    profiles = Path(os.fspath(root)) / "profiles"
+    try:
+        if not stat.S_ISDIR(os.lstat(profiles).st_mode):
+            return None
+        if not os.path.samefile(profiles / os.pardir, root):
+            return None
+    except OSError:
+        return None
+    return profiles
+
+
+def trusted_config_directory(path: Any) -> bool:
+    """Whether the *directory* ``path`` is one whose files clustrix trusts.
+
+    Exactly ``~/.clustrix``, exactly a directory ``~/.clustrix`` lists
+    (:func:`trusted_config_dirs`), or exactly the ``profiles/`` of either
+    when that is a real directory inside it (:func:`_real_profiles_directory`),
+    compared by identity. Never a directory under one: listing a directory
+    vouches for the configuration clustrix keeps there, not for everything
+    beneath it.
+    """
+    return trusted_directory_anchor(path) is not None
+
+
+def _trusted_roots() -> List[Tuple[str, int, int]]:
+    """``~/.clustrix`` (with its identity now, or ``-1, -1`` when it does
+    not exist) and each listed directory (with the identity listed)."""
+    try:
+        default = default_config_dir()
+    except (OSError, RuntimeError, KeyError):
+        return _trusted_config_dir_entries()
+    try:
+        st = os.stat(default)
+        identity = (st.st_dev, st.st_ino)
+    except OSError:
+        identity = (-1, -1)
+    return [(str(default), *identity), *_trusted_config_dir_entries()]
+
+
+def trusted_directory_anchor(
+    path: Any, roots: Optional[_Roots] = None
+) -> Optional[Anchor]:
+    """The :class:`Anchor` that makes the directory ``path`` trusted
+    (:func:`trusted_config_directory`), or ``None``. ``roots``: a reading of
+    :func:`_trusted_roots` to judge by, read now when not given."""
+    for root, dev, ino in _trusted_roots() if roots is None else roots:
+        if _same_directory(path, root):
+            return Anchor(root, dev, ino)
+        profiles = _real_profiles_directory(root)
+        if profiles is not None and _same_directory(path, profiles):
+            return Anchor(root, dev, ino, profiles.name)
+    return None
+
+
+def _unlistable_characters(text: str) -> bool:
+    """Whitespace around the path or any part of it, or a control, format or
+    line-separator character anywhere in it."""
+    return any(part != part.strip() for part in [text, *Path(text).parts]) or any(
+        unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in text
+    )
+
+
+def _report_files_not_yours_alone(directory: Path, home: bool) -> None:
+    """Warn about each regular file directly in ``directory`` or its real
+    ``profiles/`` that is not yours alone, judged in ``directory``'s tier
+    (``home``): a read refuses it until fixed."""
+    places = [directory]
+    profiles = _real_profiles_directory(directory)
+    if profiles is not None:
+        places.append(profiles)
+    found = []
+    for place in places:
+        try:
+            names = sorted(os.listdir(place))
+        except OSError:
+            continue
+        for name in names:
+            entry = place / name
+            try:
+                if not stat.S_ISREG(os.lstat(entry).st_mode):
+                    continue
+            except OSError:
+                continue
+            reason, kind = _not_yours_alone_at(entry, home)
+            if reason:
+                found.append(
+                    f"{shown_key(name)} in {_shown_path(place)}: {reason}; to fix it, "
+                    f"{_remedy(kind, entry)}"
+                )
+    if found:
+        warn_about_configuration(
+            f"{_shown_path(directory)} is listed, but these files in it are not yours alone "
+            "and will not be read until fixed: " + "; ".join(found)
+        )
+
+
+def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
+    """Add ``path`` to (or with ``remove``, take it off) the trusted list.
+
+    Writes only ``~/.clustrix/trusted_config_dirs.json`` (0600, in a
+    directory created 0700 when absent), never anything in ``path``. Returns
+    the resolved path recorded or removed. A removal matches an entry by the
+    literal absolute path, the resolved path, or (when both exist) the same
+    directory, and raises when nothing matches. Refuses a path with control or
+    line-separator characters or surrounding whitespace, refuses to list
+    ``/``, ``$HOME`` or any directory that contains ``$HOME``, and refuses a
+    directory another user owns or can write to (:func:`_not_yours_alone`).
+    """
+    given = os.fspath(path)
+    resolved = Path(os.path.realpath(given))
+    for text in (given, str(resolved)):
+        if _unlistable_characters(text):
+            raise ValueError(
+                f"{text!r} has whitespace around it or around a part of it, "
+                "or a control or line-separator character"
+            )
+    held: Optional[os.stat_result] = None
+    if not remove:
+        if not resolved.is_dir():
+            raise ValueError(f"{path} is not a directory")
+        home = Path(os.path.realpath(Path.home()))
+        if resolved == home or resolved in home.parents:
+            raise ValueError(
+                f"{resolved} is your home directory or contains it; list the "
+                "configuration directory itself"
+            )
+        reason, kind, held = _judge_directory(resolved)
+        if held is None:
+            raise ValueError(f"{path} is not a directory")
+        if reason:
+            raise ValueError(
+                f"{resolved} is not listed: {reason}. Every file in a "
+                "listed directory is trusted as yours, so one that another "
+                f"user can put there would be too. To fix it, "
+                + (
+                    f"{_remedy(kind, resolved)}; it cannot be listed."
+                    if kind == _UNEVALUATED
+                    else f"{_remedy(kind, resolved)}, then list it again."
+                )
+            )
+        _report_files_not_yours_alone(resolved, _is_home_identity(held))
+    # Every entry as written, in either format, so that --remove can take
+    # off one that no longer counts; a rewrite keeps only current-format ones.
+    # Rewritten only from a list that passes the check granting does: a list
+    # someone else could write is never laundered into one written by you.
+    try:
+        raw = _trust_list_bytes()
+    except _TrustListRefused as refused:
+        raise ValueError(
+            f"{trusted_config_dirs_path()} was not rewritten: {refused}; review "
+            "or remove ~/.clustrix/trusted_config_dirs.json, then list your "
+            "directories again"
+        ) from None
+    listed_now = [e for e in _parsed_list(raw) if _entry_path(e) is not None]
+    if remove:
+        literal = os.path.abspath(given)
+
+        def names_it(entry: Any) -> bool:
+            path = _entry_path(entry)
+            if path is None:
+                return False
+            if path in (literal, str(resolved)):
+                return True
+            try:
+                return os.path.exists(path) and os.path.samefile(path, given)
+            except OSError:
+                return False
+
+        kept = [entry for entry in listed_now if not names_it(entry)]
+        if len(kept) == len(listed_now):
+            shown = [str(_entry_path(entry)) for entry in listed_now]
+            raise ValueError(
+                f"{given} is not listed in {trusted_config_dirs_path()}; listed: "
+                + (", ".join(shown) if shown else "(nothing)")
+            )
+    else:
+        # The identity judged above, not a second look at the path.
+        st = held if held is not None else os.lstat(resolved)
+        kept = [entry for entry in listed_now if _entry_path(entry) != str(resolved)]
+        kept.append({"path": str(resolved), "dev": st.st_dev, "ino": st.st_ino})
+        _WARNED_LIST_ENTRIES.discard(str(resolved))
+    kept = [entry for entry in kept if isinstance(entry, dict)]
+    target = trusted_config_dirs_path()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_text_securely(target, json.dumps(kept, indent=2) + "\n")
+    return resolved
 
 
 def config_dir_is_default() -> bool:
@@ -3162,8 +4830,14 @@ def config_dir_is_default() -> bool:
     way routinely. A *subdirectory* of ``~/.clustrix`` is not the default
     directory, even though a file discovered inside one is still the user's
     own -- these are different questions and this is the narrower.
+    Compared after resolving symlinks; a comparison that cannot be made (no
+    home directory) answers no.
     """
-    return _default_config_dir_relation(get_config_dir()) == "same"
+    try:
+        default = os.path.realpath(default_config_dir())
+        return os.path.realpath(get_config_dir()) == default
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def get_config() -> ClusterConfig:
@@ -3212,7 +4886,7 @@ def _default_config_candidates() -> List[Tuple[Path, str]]:
     """The paths searched for a user configuration file, in priority order.
 
     Each candidate carries the source its *location* establishes; a record
-    inside the file may still lower it -- see ``_load_config_file``. A
+    inside the file may still lower it -- see ``_adopt_config_document``. A
     ``~/.clustrix`` the process cannot read and a deleted working directory
     are reported rather than silently skipped: silently searching three of
     six locations is how a config file that is definitely there appears not
@@ -3236,7 +4910,7 @@ def _default_config_candidates() -> List[Tuple[Path, str]]:
     else:
         config_dir_source = (
             CONFIG_SOURCE_USER_CONFIG_DIR
-            if config_dir_is_default()
+            if config_dir_is_default() or config_dir_is_trusted(config_dir)
             else CONFIG_SOURCE_REDIRECTED_CONFIG_DIR
         )
         candidates += [
@@ -3261,6 +4935,31 @@ def _default_config_candidates() -> List[Tuple[Path, str]]:
             (cwd / "clustrix.json", CONFIG_SOURCE_WORKING_DIRECTORY),
         ]
     return candidates
+
+
+def _report_files_not_read(adopted: Path, later: List[Tuple[Path, str]]) -> None:
+    """Say which configuration files exist but were not read because ``adopted`` was.
+
+    The search adopts one file and stops; settings are not combined. A lab's
+    committed ``./clustrix.yml`` beside a personal ``~/.clustrix/config.yml``
+    was ignored without a word, which reads as the lab file's settings being
+    silently lost.
+    """
+    for path, _source in later:
+        try:
+            exists = path.exists()
+        except OSError:
+            continue
+        if exists:
+            logger.warning(
+                "Not reading %s: clustrix uses only the first configuration "
+                "file it finds, and %s came first. Copy the settings you need "
+                "into %s, or load the other file with "
+                "clustrix.load_config(path).",
+                path,
+                adopted,
+                adopted,
+            )
 
 
 def _read_config_bundle(path: Path) -> Optional[Tuple[int, List[str]]]:
@@ -3294,17 +4993,19 @@ def _read_config_bundle(path: Path) -> Optional[Tuple[int, List[str]]]:
     except OSError:
         return None
     try:
-        parsed = parse_config_file(path)
+        settings = read_settings(path, found=True, report=False)
     except Exception:
         return None
-    if not isinstance(parsed, dict) or not parsed:
+    return _named_profiles(settings)
+
+
+def _named_profiles(settings: "Settings") -> Optional[Tuple[int, List[str]]]:
+    """The profile count and names when ``settings`` is the
+    ``{name: settings}`` shape (see :func:`_read_config_bundle`), else
+    ``None``: decided by :attr:`Settings.shape`, the reader's own answer."""
+    if settings.shape != "named":
         return None
-    field_names = {field.name for field in fields(ClusterConfig)}
-    if any(key in field_names for key in parsed):
-        return None
-    if not all(isinstance(value, dict) for value in parsed.values()):
-        return None
-    return len(parsed), sorted(str(key) for key in parsed)
+    return len(settings.profiles), sorted(str(name) for name, _ in settings.profiles)
 
 
 def _load_default_config() -> None:
@@ -3335,11 +5036,11 @@ def _load_default_config() -> None:
     if they were. ``./clustrix.yml`` is there because of where the process
     happens to be running -- ``git clone`` followed by ``cd`` is all it takes
     for a repository to supply one -- so each carries its location's source,
-    adopting one is announced, and the credential layer asks
-    (:func:`config_source_is_trusted`) before handing a stored password to
-    the ``cluster_host`` a file named.
+    adopting one is announced, and :func:`read_settings` removes from it
+    every setting only a trusted source may set, the host included.
     """
-    for path, source in _default_config_candidates():
+    candidates = _default_config_candidates()
+    for index, (path, nominal) in enumerate(candidates):
         try:
             found = path.exists()
         except OSError as exc:
@@ -3352,31 +5053,15 @@ def _load_default_config() -> None:
             continue
         if not found:
             continue
-        bundle = _read_config_bundle(path)
-        if bundle is not None:
-            count, names = bundle
-            logger.warning(
-                "The clustrix configuration file %s holds %d named profile(s) "
-                "(%s), not a flat configuration, so none of them was adopted; "
-                "its settings are NOT in effect. Load one with %%clustrix "
-                "config <name> in a notebook, or ProfileManager().get_profile"
-                "(<name>) followed by clustrix.configure(...).",
-                path,
-                count,
-                ", ".join(names),
-            )
-            continue
+        bundle = None
         try:
-            # Declared around the whole read as well as inside it:
-            # ``_load_config_file`` declares the source it computes for the
-            # object it builds, and that inner declaration rightly wins for
-            # that object; this outer one is what puts the read into
-            # ``_UNTRUSTED_LOADS_IN_FLIGHT`` for its whole duration, without
-            # which the thread guard gave the working-directory and
-            # redirected searches -- the two reads it exists for -- no cover
-            # at all.
-            with config_built_from_file(source):
-                effective = _load_config_locked(str(path), source)
+            # Read once: the shape test and the load see one parse, and the
+            # source is the one the read was judged by.
+            settings = read_settings(path, found=True, search=True)
+            source = settings.origin.source
+            bundle = _named_profiles(settings)
+            if bundle is None:
+                _load_config_locked(settings)
         except Exception as exc:
             raise ConfigFileError(
                 f"The clustrix configuration file {path} was found but could "
@@ -3384,52 +5069,43 @@ def _load_default_config() -> None:
                 f"the file, move it aside, or load a different one with "
                 f"clustrix.config.load_config(path)."
             ) from exc
-        logger.debug("Loaded clustrix configuration from %s", path)
-        if effective != source:
-            warnings.warn(
-                f"clustrix is treating the configuration file {path} as "
-                f"{effective} rather than {source}, because the file "
-                f"records having been copied there from somewhere nobody "
-                f"chose. Stored credentials are NOT offered to a "
-                f"cluster_host chosen this way. If these settings are "
-                f"yours, remove the "
-                f"'{CONFIG_SOURCES_KEY}' line from {path} -- a file you "
-                f"wrote records nothing, and a file that records nothing "
-                f"is yours -- and start a new process.",
-                stacklevel=2,
+        if bundle is not None:
+            count, names = bundle
+            logger.warning(
+                "The clustrix configuration file %s holds %d named profile(s) "
+                "(%s), not a flat configuration, so none of them was adopted; "
+                "its settings are NOT in effect. Load one with %%clustrix "
+                "config <name> in a notebook, or ProfileManager().load_profile"
+                "(<name>) followed by clustrix.configure(...).",
+                path,
+                count,
+                ", ".join(names),
             )
-        elif source == CONFIG_SOURCE_WORKING_DIRECTORY:
-            warnings.warn(
-                f"clustrix adopted the configuration file {path} because "
-                f"it is in the current working directory, not because "
-                f"anyone asked for it. Stored credentials are NOT offered "
-                f"to a cluster_host chosen this way, and that is settled "
-                f"for the life of this process: naming the same host "
-                f"again later does not undo it, because a value handed "
-                f"back through a function call is not evidence that "
-                f"anyone chose it. If this file is yours, either set "
-                f"SSH_HOST in the credential file "
-                f"({get_config_dir() / '.env'}) to the host that may "
-                f"receive the secret, or move these settings into the "
-                f"clustrix configuration directory (config.yml), remove "
-                f"{path}, and start a new process.",
-                stacklevel=2,
+            continue
+        logger.info("Loaded clustrix configuration from %s (%s)", path, source)
+        _report_files_not_read(path, candidates[index + 1 :])
+        if nominal == CONFIG_SOURCE_WORKING_DIRECTORY and (
+            source in UNTRUSTED_CONFIG_SOURCES
+        ):
+            warn_about_configuration(
+                f"Using {path} because it is in the current working "
+                f"directory. It may not set the host, username, port, "
+                f"key_file, password settings, ssh_host_key_policy or "
+                f"hf_image; set those with clustrix.configure(...) or in "
+                f"{default_config_dir() / 'config.yml'} (configuration docs, "
+                f"'Where settings come from')."
             )
-        elif source == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR:
-            warnings.warn(
-                f"clustrix adopted the configuration file {path} because "
-                f"${CONFIG_DIR_ENV_VAR} points at {get_config_dir()}, not "
-                f"because it is in your ~/.clustrix. An environment "
-                f"variable is inherited from whatever started this "
-                f"process, so stored credentials are NOT offered to a "
-                f"cluster_host chosen this way, and that is settled for "
-                f"the life of this process: naming the same host again "
-                f"later does not undo it. If this file is yours, either "
-                f"set SSH_HOST in the credential file to the host that "
-                f"may receive the secret, or move these settings into "
-                f"~/.clustrix/config.yml, unset ${CONFIG_DIR_ENV_VAR}, "
-                f"and start a new process.",
-                stacklevel=2,
+        elif nominal == CONFIG_SOURCE_REDIRECTED_CONFIG_DIR and (
+            source in UNTRUSTED_CONFIG_SOURCES
+        ):
+            warn_about_configuration(
+                f"Using {path} because ${CONFIG_DIR_ENV_VAR} points there. "
+                f"{path.parent} is not listed as trusted, so it may not set "
+                f"the host, username, port, key_file, password settings, "
+                f"ssh_host_key_policy or hf_image. If it is your own "
+                f"directory, run: clustrix trust-config-dir "
+                f"{shlex.quote(str(path.parent))} (configuration docs, 'Where "
+                f"settings come from')."
             )
         return
 

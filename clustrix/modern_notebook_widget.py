@@ -48,12 +48,15 @@ from .config import (
     ClusterConfig,
     SUPPORTED_CLUSTER_TYPES,
     config_document,
-    config_source_for_discovered_path,
+    UndecodableConfigError,
+    display_location,
+    read_settings,
     configure,
     default_cores_were_given,
     display_url,
     get_config,
     get_config_dir,
+    shown_key,
     split_config_kwargs,
     split_plain_environment_variable,
 )
@@ -62,7 +65,6 @@ from .profile_manager import (
     NOT_APPLIED_FROM_A_PROFILE,
     ProfileManager,
     _mkdir_private,
-    carry_profile_provenance,
 )
 from .hf_jobs import DEFAULT_FLAVOR as HF_DEFAULT_FLAVOR
 from .hf_jobs import job_namespace
@@ -1455,12 +1457,8 @@ class ModernClustrixWidget:
             # ceiling let a 1.7MB YAML cost eight seconds of startup.
             if not path.is_file() or path.stat().st_size > 256_000:
                 return False
-            with open(path, encoding="utf-8") as handle:
-                if path.suffix.lower() == ".json":
-                    data = json.load(handle)
-                else:
-                    data = yaml.safe_load(handle)
-        except (OSError, UnicodeDecodeError) as exc:
+            data = read_settings(path, found=True, report=False).document
+        except (OSError, UndecodableConfigError) as exc:
             # Not the same answer as the one below, and the difference is the
             # whole point. This file was never read, so "it is not a profile
             # bundle" is a guess: it may be exactly the profile store the user
@@ -1476,7 +1474,7 @@ class ModernClustrixWidget:
                 exc,
             )
             return False
-        except (yaml.YAMLError, json.JSONDecodeError) as exc:
+        except (yaml.YAMLError, ValueError) as exc:
             # Read in full and it is not parseable, so it is genuinely not a
             # profile bundle. A real answer, and a quiet one: a working tree
             # is full of YAML that has nothing to do with clustrix.
@@ -1544,13 +1542,10 @@ class ModernClustrixWidget:
                 )
                 # The picker is populated by globbing the working directory,
                 # so a bundle that a cloned repository ships is *offered* by
-                # the widget rather than named by the user. Its provenance is
-                # therefore where it was found, exactly as
-                # ``ProfileManager._restore`` records it -- calling it the
-                # user's explicit choice would hand it the cluster password.
-                self.profile_manager.load_from_file(
-                    filename, source=config_source_for_discovered_path(filename)
-                )
+                # the widget rather than named by the user: ``found=True``,
+                # so it is classified as ``ProfileManager._restore``'s store
+                # is, not as the user's explicit choice.
+                self.profile_manager.load_from_file(filename, found=True)
             except (ValueError, OSError, yaml.YAMLError, json.JSONDecodeError) as e:
                 print(f"Could not import: {e}")
                 self.set_status("error", "import failed")
@@ -1558,7 +1553,10 @@ class ModernClustrixWidget:
             self._drafts.clear()
             names = self.profile_manager.get_profile_names()
             self._show_profile(self.profile_manager.active_profile or names[0])
-            print(f"Imported {len(names)} profile(s) from {filename}:")
+            print(
+                f"Imported {len(names)} profile(s) from "
+                f"{display_location(filename)}:"
+            )
             print("  " + ", ".join(names))
             self.set_status("ok", "imported")
 
@@ -1635,12 +1633,6 @@ class ModernClustrixWidget:
                         settings[field] = defaults[field]
                 configure(**settings)
                 self._carried_by_last_apply = carried
-                if name:
-                    carry_profile_provenance(
-                        get_config(),
-                        self.profile_manager.load_profile(name),
-                        reset_weakening=False,
-                    )
             except (ValueError, TypeError, OSError) as e:
                 print(f"Not applied: {e}")
                 self.set_status("error", "not applied")
@@ -1678,7 +1670,10 @@ class ModernClustrixWidget:
             for overlap in self._environment_overlap_notes():
                 print(overlap)
             if unrecognised:
-                print("Ignored, not a clustrix setting: " + ", ".join(unrecognised))
+                print(
+                    "Ignored, not a clustrix setting: "
+                    + ", ".join(shown_key(name) for name in unrecognised)
+                )
             self.set_status("ok", "applied")
         return True
 
@@ -2253,38 +2248,30 @@ class ModernClustrixWidget:
             if field not in WIDGET_MANAGED_FIELDS and field != "hf_hardware"
         }
 
-    def _with_the_profiles_provenance(self, config: ClusterConfig) -> ClusterConfig:
-        """``config``, marked untrusted when the selected profile is.
-
-        Both rebuilds below are fresh objects, and a fresh object is trusted:
-        without this a repository's ``hf_image`` or ``auto_add`` was honoured
-        by the test buttons, and Save wrote the profile back as the user's.
-        """
-        name = self.widgets["profile_dropdown"].value
-        if name in self.profile_manager.get_profile_names():
-            carry_profile_provenance(config, self.profile_manager.load_profile(name))
-        return config
-
     def _config_for_backend(self) -> ClusterConfig:
-        """The configuration a test or a job started from this form uses."""
-        return self._with_the_profiles_provenance(
-            ClusterConfig(
-                **{
-                    **self._settings_without_a_control(),
-                    **self._config_data_for_backend(),
-                }
-            )
+        """The configuration a test or a job started from this form uses.
+
+        The settings in ``NOT_APPLIED_FROM_A_PROFILE`` (host-key checking,
+        the HuggingFace image) are the live configuration's, never the
+        profile's: a profile does not apply them, and nothing checks them at
+        use. "Test connection", "Run test job" and key setup all start here.
+        """
+        live = get_config()
+        return ClusterConfig(
+            **{
+                **self._settings_without_a_control(),
+                **self._config_data_for_backend(),
+                **{field: getattr(live, field) for field in NOT_APPLIED_FROM_A_PROFILE},
+            }
         )
 
     def _get_config_from_widgets(self) -> ClusterConfig:
         """The profile as it would be saved: the form over what it cannot show."""
-        return self._with_the_profiles_provenance(
-            ClusterConfig(
-                **{
-                    **self._settings_without_a_control(),
-                    **self._config_data_from_widgets(),
-                }
-            )
+        return ClusterConfig(
+            **{
+                **self._settings_without_a_control(),
+                **self._config_data_from_widgets(),
+            }
         )
 
     def _cores_on_screen(self) -> Any:

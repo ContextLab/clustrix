@@ -47,7 +47,8 @@ ALWAYS_BUILDS = "clustrix always builds the environment itself"
 
 #: ``local_parallel_threshold`` was read by nothing, and is removed by the
 #: same mechanism; every file saved before the removal carries it at 1000.
-NEVER_READ_DEFAULT = {"local_parallel_threshold": 1000}
+#: ``venv_info`` likewise: a field nothing read, saved at ``None``.
+NEVER_READ_DEFAULT = {"local_parallel_threshold": 1000, "venv_info": None}
 
 
 def test_the_old_defaults_are_the_ones_recorded():

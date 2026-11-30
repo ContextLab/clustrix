@@ -162,12 +162,31 @@ class TestConfigFileOperations:
 
         # Reset config and load defaults
         configure(cluster_type="ssh")  # Set to different value
-        _load_default_config()
+        with pytest.warns(UserWarning) as said:
+            _load_default_config()
 
         config = get_config()
         assert config.cluster_type == "huggingface"
-        assert config.cluster_host == "default.test.com"
-        assert config.username == "defaultuser"
+        # A working-directory file may not choose the host or the account:
+        # neither is applied (the host used to be kept, tainted), and the
+        # warnings name them and where to set them.
+        assert config.cluster_host is None
+        assert any(
+            str(w.message).startswith(
+                "Ignoring cluster_host from the working-directory configuration"
+            )
+            for w in said
+        )
+        assert config.username is None
+        naming = [
+            str(w.message)
+            for w in said
+            if str(w.message).startswith(
+                "Ignoring username from the working-directory configuration"
+            )
+        ]
+        assert len(naming) == 1, [str(w.message) for w in said]
+        assert "clustrix.configure(...)" in naming[0]
 
 
 class TestConfigContent:
@@ -480,11 +499,16 @@ class TestPlainEnvironmentVariables:
         assert "OMP_NUM_THREADS=4" in text and "MODE=fast run" in text
         assert "s3cret-value" not in text and "API_TOKEN" not in text
         assert ClusterConfig.from_file_content(
-            yaml.safe_load(text), "explicit-file"
+            yaml.safe_load(text), origin="explicit-file"
         ).plain_environment_variables == ["OMP_NUM_THREADS=4", "MODE=fast run"]
 
     def test_a_job_gets_both_and_the_hidden_value_wins(self):
-        from clustrix.utils import environment_setup_lines, job_environment_variables
+        from clustrix.utils import (
+            environment_setup_lines,
+            job_environment_variables,
+            secret_environment_file,
+            secret_environment_load_line,
+        )
 
         config = ClusterConfig(
             plain_environment_variables=["A=1", "SHARED=plain", "EMPTY="],
@@ -497,12 +521,18 @@ class TestPlainEnvironmentVariables:
             "EMPTY": "",
             "B": "2",
         }
-        assert environment_setup_lines(config) == [
+        # The mapping may hold secrets, so its entries are not inline in
+        # job.sh: they are in the 0600 file the last line sources and deletes.
+        # This asserted them inline before that was fixed.
+        assert environment_setup_lines(config, "/jobs/j1") == [
             "export A=1",
-            "export SHARED=hidden",
             "export EMPTY=''",
-            "export B=2",
+            secret_environment_load_line("/jobs/j1"),
         ]
+        # Each line ends the sourcing at its own failure.
+        assert secret_environment_file(config) == (
+            "export SHARED=hidden || return 1\nexport B=2 || return 1\n"
+        )
 
     @pytest.mark.parametrize("line", ["NOEQUALS", "1BAD=x", "A B=x", "=x", 7])
     def test_an_entry_that_is_not_name_equals_value_is_refused(self, line):

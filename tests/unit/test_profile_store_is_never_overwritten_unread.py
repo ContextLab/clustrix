@@ -15,12 +15,16 @@ import warnings
 import pytest
 import yaml
 
-from clustrix.config import ClusterConfig
+from clustrix.config import ClusterConfig, trust_config_dir
 from clustrix.profile_manager import ProfileManager
 
 
 def _saved_store(directory):
-    """A store holding two user profiles, written by the real manager."""
+    """A store holding two user profiles, written by the real manager.
+
+    The directory is the user's own, so it is listed as trusted.
+    """
+    trust_config_dir(directory)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         manager = ProfileManager(str(directory))

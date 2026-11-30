@@ -268,15 +268,6 @@ def reset_config():
     for name, value in before.items():
         setattr(config_object, name, value)
 
-    # The record of which hostnames an untrusted configuration file has
-    # named is process-global and deliberately append-only -- a public "this
-    # host is fine now" call would be the laundering route it exists to
-    # close. It is still per-*process* state that one test can leave behind
-    # for another, exactly like the singleton above, so the fixture that
-    # already undoes process state reaches in and clears it. There is no
-    # production caller of this and there must not be one.
-    config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES.clear()
-
     # Lazily-created module singletons cache the config directory at the moment
     # they are first constructed. With a per-test config directory, one built
     # during an earlier test hands a stale path to every test after it. Any new

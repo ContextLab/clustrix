@@ -15,7 +15,7 @@ from .config import (
     default_config_file,
     default_cores_were_given,
     load_config,
-    parse_config_file,
+    read_settings,
     withheld_settings,
     save_config_document,
     get_config,
@@ -23,6 +23,11 @@ from .config import (
     SUPPORTED_CLUSTER_TYPES,
 )
 from .executor import ClusterExecutor
+from .credential_release import (
+    CredentialTarget,
+    hostname_matches,
+    release_credential,
+)
 from .executor_core import terminal_safe
 from .ssh_utils import setup_ssh_keys, detect_working_ssh_key
 from .cli_credentials import (
@@ -113,7 +118,7 @@ def _withheld_settings_in(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        content = parse_config_file(path)
+        content = read_settings(path, found=False).document
     except (OSError, ValueError, yaml.YAMLError):
         return {}
     return withheld_settings(content) if isinstance(content, dict) else {}
@@ -143,7 +148,14 @@ def _refuse_to_lose_withheld_settings(destination: Path, kept: dict, held: dict)
     help="Type of cluster scheduler",
 )
 @click.option("--cluster-host", help="Cluster hostname")
+@click.option("--port", "cluster_port", type=int, help="SSH port (default 22)")
 @click.option("--username", help="Username for cluster access")
+@click.option("--key-file", help="Private key used to log in to the cluster")
+@click.option("--partition", help="Default SLURM partition")
+@click.option(
+    "--remote-work-dir",
+    help="Directory on the cluster for job files (default ~/.clustrix/jobs)",
+)
 @click.option(
     "--cores", type=int, help="Default number of cores (-1 for every core available)"
 )
@@ -157,7 +169,11 @@ def _refuse_to_lose_withheld_settings(destination: Path, kept: dict, held: dict)
 def config(
     cluster_type,
     cluster_host,
+    cluster_port,
     username,
+    key_file,
+    partition,
+    remote_work_dir,
     cores,
     memory,
     time,
@@ -173,7 +189,11 @@ def config(
         for name, value in (
             ("cluster_type", cluster_type),
             ("cluster_host", cluster_host),
+            ("cluster_port", cluster_port),
             ("username", username),
+            ("key_file", key_file),
+            ("default_partition", partition),
+            ("remote_work_dir", remote_work_dir),
             ("default_cores", cores),
             ("default_memory", memory),
             ("default_time", time),
@@ -204,7 +224,11 @@ def config(
         click.echo("Current Clustrix Configuration:")
         click.echo(f"  cluster_type: {current_config.cluster_type}")
         click.echo(f"  cluster_host: {current_config.cluster_host}")
+        click.echo(f"  cluster_port: {current_config.cluster_port}")
         click.echo(f"  username: {current_config.username}")
+        click.echo(f"  key_file: {current_config.key_file}")
+        click.echo(f"  default_partition: {current_config.default_partition}")
+        click.echo(f"  remote_work_dir: {current_config.remote_work_dir}")
         cores = current_config.default_cores
         if not default_cores_were_given(current_config):
             cores = f"not set ({cores} per ssh or slurm job; every CPU locally)"
@@ -228,6 +252,60 @@ def load(config_file):
     destination = _save_configuration()
     click.echo(f"Configuration loaded from {config_file}")
     click.echo(f"Configuration saved to {destination}")
+
+
+@cli.command(name="trust-config-dir")
+@click.argument("path", type=click.Path())
+@click.option("--remove", is_flag=True, help="Take PATH off the list instead.")
+def trust_config_dir_command(path, remove):
+    """List PATH as a $CLUSTRIX_CONFIG_DIR you trust, in ~/.clustrix.
+
+    An unlisted redirected directory still loads, without the settings that
+    decide who receives a secret. Writes only ~/.clustrix/trusted_config_dirs.json,
+    never anything in PATH.
+    """
+    from .config import trust_config_dir, trusted_config_dirs_path
+
+    try:
+        resolved = trust_config_dir(path, remove=remove)
+    except ValueError as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    verb = "Removed" if remove else "Trusted"
+    click.echo(f"{verb} {resolved} (list: {trusted_config_dirs_path()})")
+
+
+@cli.command(name="adopt-profiles")
+@click.option(
+    "--store",
+    type=click.Path(),
+    help="The profile store to adopt (default: the one ProfileManager uses).",
+)
+def adopt_profiles_command(store):
+    """Confirm the withheld profiles in your profile store are yours.
+
+    A store an earlier development version of clustrix wrote may hold
+    profiles with no record of where they came from; their host, account,
+    key, commands and directories are not used until you run this. Check
+    that you recognise every profile first. The store as it was is kept
+    beside it as profiles.yml.before-adoption.bak.
+    """
+    from .profile_manager import adopt_profile_store
+
+    try:
+        adopted = adopt_profile_store(store)
+    except (OSError, ValueError) as e:
+        click.echo(f"Error: {e}", err=True)
+        raise SystemExit(1)
+    if adopted:
+        from .config import shown_key
+
+        click.echo(
+            f"Adopted {len(adopted)} profile(s): "
+            + ", ".join(shown_key(name) for name in adopted)
+        )
+    else:
+        click.echo("Nothing to adopt: no profile in the store is withheld.")
 
 
 def _when(stamp) -> str:
@@ -343,6 +421,7 @@ def status(key):
     click.echo("Cluster Status:")
     click.echo(f"  Type: {current_config.cluster_type}")
     click.echo(f"  Host: {current_config.cluster_host}")
+    click.echo(f"  Port: {current_config.cluster_port}")
     click.echo(f"  User: {current_config.username}")
 
     # Try to connect and get status
@@ -398,7 +477,12 @@ def cancel(key):
     help="SSH key type",
 )
 @click.option("--force-refresh", is_flag=True, help="Force generation of new SSH keys")
-def ssh_setup(host, user, port, alias, key_type, force_refresh):
+@click.option(
+    "--key-file",
+    help="A key to check first (default: the configured key_file, when the "
+    "configuration names this host)",
+)
+def ssh_setup(host, user, port, alias, key_type, force_refresh, key_file):
     """Set up SSH keys for cluster authentication."""
 
     click.echo(f"🔐 Setting up SSH keys for {host}")
@@ -421,7 +505,27 @@ def ssh_setup(host, user, port, alias, key_type, force_refresh):
     # Check for existing keys first (unless force refresh)
     if not force_refresh:
         click.echo("🔍 Checking for existing SSH keys...")
-        existing_key = detect_working_ssh_key(host, user, port)
+        # The configured key_file is a key, wherever it lives: checking only
+        # ~/.ssh reported "No existing working SSH keys found" for a key that
+        # worked. A key named with --key-file is used as given; the
+        # configured one only when the configuration names this host and the
+        # credential gate releases it to that host -- a cloned repository's
+        # clustrix.yml can name key_file too.
+        if key_file is None:
+            configured = get_config()
+            if hostname_matches(host, configured.cluster_host):
+                release = release_credential(
+                    CredentialTarget.for_config(configured),
+                    config=configured,
+                    sources=("config-field",),
+                )
+                # Only a released key path: a refusal (or a password the
+                # gate releases instead) leaves the search to ~/.ssh.
+                if release.key_path:
+                    key_file = release.key_path
+        existing_key = detect_working_ssh_key(
+            host, user, port, key_files=[key_file] if key_file else ()
+        )
 
         if existing_key:
             click.echo(f"✅ Found working SSH key: {existing_key}")

@@ -168,6 +168,15 @@ trust.
 **Found.** F2 (a crash, not a trust failure). No generated document from
 an untrusted source kept a trusted-only setting.
 
+*Later:* when trust moved to the read (`config.read_settings` removes every
+setting in `SETTINGS_ONLY_A_TRUSTED_SOURCE` from an untrusted origin, and a
+configuration carries no source), the test was ported: documents go through
+`config._canonical` and `ClusterConfig.from_file_content`, the file case is
+read back by `read_settings`, and the properties are that every setting in
+`SETTINGS_ONLY_A_TRUSTED_SOURCE` is at its default with `host_key_policy_name`
+`reject`, and that a `config_sources` record removes what
+`config.effective_trust` says and never adds.
+
 **Found by reading.** F5.
 
 **Not tested.** File modes under a hostile umask, beyond the job

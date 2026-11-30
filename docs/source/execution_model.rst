@@ -895,6 +895,24 @@ stage left. Stage 3 runs whether or not the earlier stages succeeded, and the
 script ends with the failed stage's exit status. What this leaves open is in
 :doc:`limitations`.
 
+``environment_variables`` travel the same way, because their values may be
+secrets: they are written as the 0600 file ``.clustrix_environment`` in the
+0700 job directory (created exclusively, ``chmod`` before the first byte),
+never into ``job.sh``. The script sources the file and deletes it before
+the pre-execution commands run, whether or not every export succeeded; then
+a failed export (a read-only variable, say) stops the job. The script's EXIT
+trap deletes the file too, so a script that ends before reaching that line
+-- a module load that fails, say -- does not leave it behind.
+``plain_environment_variables`` are declared not secret and stay inline.
+
+Two consequences. A job that never starts at all -- cancelled while
+pending, or refused by ``sbatch`` -- leaves the file in its job directory,
+readable only by your account, until you delete the directory; nothing
+deletes it automatically. And the values cannot be given to the same script
+twice: a SLURM job carrying them is submitted with ``#SBATCH --no-requeue``,
+and a rerun of the script by any other means fails at the start, saying the
+file is gone and to resubmit.
+
 
 Polling, verification, and the result
 -------------------------------------
