@@ -393,6 +393,28 @@ def test_an_unread_trust_list_still_restricts(tmp_path):
     assert origin.source == "redirected-config-dir" and not origin.trusted
 
 
+def test_a_trust_list_others_can_write_is_not_rewritten(tmp_path):
+    """Rewriting the list re-signed whatever was in it as yours: an entry
+    another user added would have been kept, written by you."""
+    _list_then(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    other.chmod(0o700)
+    listed = config_module.trusted_config_dirs_path()
+    listed.chmod(0o666)
+    before = listed.read_bytes()
+    for remove in (False, True):
+        with pytest.raises(ValueError, match="was not rewritten") as refused:
+            config_module.trust_config_dir(other, remove=remove)
+        print(refused.value)
+        assert (
+            "review or remove ~/.clustrix/trusted_config_dirs.json, then list "
+            "your directories again" in str(refused.value)
+        )
+        assert listed.read_bytes() == before
+    assert stat.S_IMODE(listed.stat().st_mode) == 0o666
+
+
 # -- what is printed from a name ------------------------------------------------
 
 
@@ -523,33 +545,85 @@ def test_an_acl_attribute_clustrix_does_not_read_is_named():
     ]
 
 
+#: Lines in /proc/self/mountinfo's format (proc(5)): an Ubuntu host's root
+#: and /var/lib/docker, a container overlay on it and one whose upper layer
+#: is on NFS, and mounts whose permissions are not their mode bits.
 MOUNTINFO = (
-    "26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n"
-    "40 26 0:45 / /home/lab\\040share rw shared:20 - nfs4 srv:/home rw,vers=4.2\n"
-    "41 26 0:46 / /mnt/smb rw - cifs //srv/data rw,vers=3.1.1\n"
-    "42 26 0:47 / /tank rw - zfs tank rw,xattr,nfs4acl\n"
-    "43 26 0:48 / /pool rw - zfs pool rw,xattr,posixacl\n"
-    "44 26 0:49 / /gpfs rw - gpfs gpfs0 rw\n"
+    "29 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,discard,errors=remount-ro\n"
+    "31 29 8:2 / /var/lib/docker rw,relatime shared:5 - xfs /dev/sda2 rw,attr2,inode64\n"
+    "33 29 0:27 / /tmp rw,nosuid,nodev shared:9 - tmpfs tmpfs rw,size=8G,inode64\n"
+    "1100 29 0:62 / /srv/app rw,relatime - overlay overlay "
+    "rw,lowerdir=/var/lib/docker/overlay2/l/A:/var/lib/docker/overlay2/l/B,"
+    "upperdir=/var/lib/docker/overlay2/abc/diff,"
+    "workdir=/var/lib/docker/overlay2/abc/work\n"
+    "40 29 0:45 / /home/lab\\040share rw shared:20 - nfs4 srv:/home "
+    "rw,vers=4.2,sec=sys\n"
+    "1101 29 0:63 / /srv/nfs-app rw - overlay overlay "
+    "rw,lowerdir=/l,upperdir=/home/lab\\040share/upper,workdir=/home/lab\\040share/w\n"
+    "41 29 0:46 / /mnt/smb rw - cifs //srv/data rw,vers=3.1.1\n"
+    "42 29 0:47 / /tank rw - zfs tank rw,xattr,nfs4acl\n"
+    "43 29 0:48 / /pool rw - zfs pool rw,xattr,posixacl\n"
+    "44 29 0:49 / /gpfs rw - gpfs gpfs0 rw\n"
+    "45 29 0:50 / /mnt/remote rw,nosuid - fuse.sshfs lab:/ rw,user_id=1000\n"
+    "46 29 0:51 / /mnt/odd rw - ntfs3 /dev/sdb1 rw\n"
 )
 
 
 def test_mountinfo_is_read_as_proc5_describes_it():
     mounts = config_module._parse_mountinfo(MOUNTINFO)
     print(mounts)
-    assert mounts[0] == ("259:2", "/", "ext4", ["rw"])
-    assert mounts[1][:3] == ("0:45", "/home/lab share", "nfs4")
-    judged = {
-        point: config_module._unevaluated_filesystem(fstype, options)
-        for _, point, fstype, options in mounts
-    }
+    assert mounts[0] == (
+        "8:1",
+        "/",
+        "ext4",
+        ["rw", "discard", "errors=remount-ro"],
+    )
+    assert mounts[4][:3] == ("0:45", "/home/lab share", "nfs4")
+    assert "upperdir=/home/lab share/upper" in mounts[5][3]
+
+
+def test_only_allowlisted_filesystems_are_evaluated():
+    """An allowlist: ext2/3/4, xfs, btrfs, tmpfs, f2fs, ZFS without NFSv4
+    ACLs, and overlay on one of those. Everything else refuses."""
+    mounts = config_module._parse_mountinfo(MOUNTINFO)
+    judged = {m[1]: config_module._evaluated_filesystem(m, mounts) for m in mounts}
+    print(judged)
     assert judged == {
-        "/": False,
-        "/home/lab share": True,
-        "/mnt/smb": True,
-        "/tank": True,
-        "/pool": False,
-        "/gpfs": True,
+        "/": True,
+        "/var/lib/docker": True,
+        "/tmp": True,
+        "/srv/app": True,
+        "/home/lab share": False,
+        "/srv/nfs-app": False,
+        "/mnt/smb": False,
+        "/tank": False,
+        "/pool": True,
+        "/gpfs": False,
+        "/mnt/remote": False,
+        "/mnt/odd": False,
     }
+    # An overlay whose upper layer cannot be found (a container's own view:
+    # the upper path is on the host) is not judged safe.
+    alone = [("0:62", "/", "overlay", ["rw", "upperdir=/var/lib/docker/x/diff"])]
+    assert not config_module._evaluated_filesystem(alone[0], alone)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS fstatfs")
+def test_the_macos_filesystem_is_read_from_the_descriptor(tmp_path):
+    """Real ``fstatfs``: the test's own APFS directory passes, and devfs
+    (``/dev``), which is not on the allowlist, is refused."""
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        assert config_module._darwin_filesystem_problem(fd) == ""
+    finally:
+        os.close(fd)
+    fd = os.open("/dev", os.O_RDONLY)
+    try:
+        problem = config_module._darwin_filesystem_problem(fd)
+    finally:
+        os.close(fd)
+    print(problem)
+    assert "devfs filesystem" in problem
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mountinfo")

@@ -166,11 +166,17 @@ another is tracked in
    other. An ACL that cannot be read is refused, and so is anything
    clustrix does not evaluate: on Linux any other ``system.*`` attribute
    (``system.richacl``, ``system.cifs_acl``, ``system.nfs4_acl_xdr``, ...),
-   ``system.posix_acl_default`` being judged like the access ACL; and a
-   directory or file on a filesystem whose permissions the mode bits do not
-   fully describe -- CIFS/SMB, NFS, GPFS, or ZFS with NFSv4 ACLs (read from
-   ``/proc/self/mountinfo``; a filesystem that cannot be identified is
-   refused too). Keep a listed directory on a local disk. ACLs on other
+   ``system.posix_acl_default`` being judged like the access ACL (the three
+   ACL attributes are read directly, whether or not ``listxattr`` names
+   them); and a directory or file on a filesystem not on the allowlist. On
+   Linux (from ``/proc/self/mountinfo``) that is ext2, ext3, ext4, xfs,
+   btrfs, tmpfs, f2fs, ZFS without NFSv4 ACLs, and overlay whose upper layer
+   is on one of those; on macOS (``fstatfs``) APFS and HFS+. Every other
+   filesystem is refused -- NFS, CIFS/SMB, GPFS, FUSE mounts such as sshfs,
+   and one that cannot be identified -- because there the mode bits do not
+   tell the whole story. This includes ``~/.clustrix`` itself, so a home
+   directory on NFS cannot hold a trusted configuration; keep it on a local
+   disk. ACLs on other
    platforms, and the ACLs of directories *above* the listed one, are not
    evaluated; on Windows none of this is checked.
 
@@ -179,7 +185,10 @@ another is tracked in
    read through ``~/.clustrix``'s descriptor without following a symlink,
    and otherwise no listed directory is trusted, with a warning naming the
    fix. (Files in the listed directories are still not trusted as ordinary
-   files elsewhere.) A fix is printed as a command only when the path can be
+   files elsewhere.) ``clustrix trust-config-dir``, adding or removing,
+   refuses to rewrite such a list, so what another user put in it is never
+   rewritten as yours: review or remove the file, then list your
+   directories again. A fix is printed as a command only when the path can be
    shown as it is; a name with a control character is shown escaped, with
    the advice to rename or remove it.
 

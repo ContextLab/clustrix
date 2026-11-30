@@ -72,7 +72,11 @@ INVENTORY = {
     (
         "config.py",
         "_listed_entries",
-    ): "~/.clustrix/trusted_config_dirs.json, the trust list",
+    ): (
+        "~/.clustrix/trusted_config_dirs.json, the trust list: verified by "
+        "default, as it is only for _restricting_directories"
+    ),
+    ("config.py", "_parsed_list"): "the trust list's JSON array",
     ("config.py", "_trust_list_bytes"): (
         "the trust list, opened beneath ~/.clustrix's descriptor (O_NOFOLLOW) "
         "and read only when both are yours alone"
@@ -217,11 +221,14 @@ def test_only_read_settings_reaches_the_configuration_parser_and_fetcher():
         ("config.py", "_read_then_recheck"),
         ("config.py", "_read_unanchored"),
         # The trust list (JSON, not configuration), whose bytes only
-        # _listed_entries parses.
+        # _parsed_list parses.
         ("config.py", "_trust_list_bytes"),
     }
+    # Granting (_listed_entries) and rewriting (trust_config_dir) read the
+    # list only through the check.
     assert set(_functions_calling({"_trust_list_bytes"})) == {
-        ("config.py", "_listed_entries")
+        ("config.py", "_listed_entries"),
+        ("config.py", "trust_config_dir"),
     }
 
 
@@ -245,7 +252,13 @@ def test_nothing_outside_read_settings_parses_a_configuration_format():
     print(in_configuration_modules)
     assert in_configuration_modules == {
         ("config.py", "_parse_document"),
+        ("config.py", "_parsed_list"),
+    }
+    # The trust list's JSON is parsed only from what _listed_entries and
+    # trust_config_dir read.
+    assert set(_functions_calling({"_parsed_list"})) == {
         ("config.py", "_listed_entries"),
+        ("config.py", "trust_config_dir"),
     }
 
 

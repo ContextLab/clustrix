@@ -2823,7 +2823,9 @@ def _restricting_directories() -> List[_Restricting]:
             directories.append((default, None))
     except (OSError, RuntimeError, KeyError):
         pass
-    for entry in _listed_entries():
+    # Unverified on purpose: an entry here only makes a file less trusted,
+    # so a list that grants nothing must still restrict.
+    for entry in _listed_entries(verified=False):
         listed = _entry_path(entry)
         if listed is None:
             continue
@@ -3917,26 +3919,55 @@ def trusted_config_dirs_path() -> Path:
     return default_config_dir() / TRUSTED_CONFIG_DIRS_FILENAME
 
 
-def _listed_entries(verified: bool = False) -> List[Any]:
+def _listed_entries(verified: bool = True) -> List[Any]:
     """The list file's entries as written, or ``[]`` when it is unreadable
     or not a JSON array: an unreadable list trusts nothing.
 
-    ``verified``: for granting. The list is read only when ``~/.clustrix``
-    and the list file are both yours alone (:func:`_trust_list_bytes`);
-    otherwise nothing is listed, with a warning. Restricting reads it as it
-    is: an entry there can only make a file less trusted."""
+    The list is read only when ``~/.clustrix`` and the list file are both
+    yours alone (:func:`_trust_list_bytes`); otherwise nothing is listed,
+    with a warning, once. ``verified=False`` is for restricting alone
+    (:func:`_restricting_directories`), which reads the list as it is: an
+    entry there can only make a file less trusted."""
+    if not verified:
+        try:
+            return _parsed_list(trusted_config_dirs_path().read_bytes())
+        except (OSError, RuntimeError):
+            return []
     try:
-        if verified:
-            raw = _trust_list_bytes()
-            if raw is None:
-                return []
-            text = raw.decode("utf-8")
-        else:
-            text = trusted_config_dirs_path().read_text(encoding="utf-8")
-        listed = json.loads(text)
-    except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
+        return _parsed_list(_trust_list_bytes())
+    except _TrustListRefused as refused:
+        path = trusted_config_dirs_path()
+        if path not in _WARNED_TRUST_LIST:
+            _WARNED_TRUST_LIST.add(path)
+            warn_about_configuration(
+                f"{refused}, so {path.name} was not read and no listed "
+                "configuration directory is trusted. To fix it, "
+                f"{refused.remedy}"
+            )
+        return []
+    except (OSError, RuntimeError):
+        return []
+
+
+def _parsed_list(raw: Optional[bytes]) -> List[Any]:
+    """The JSON array in ``raw``, or ``[]`` (absent, not UTF-8, not JSON,
+    not an array)."""
+    if raw is None:
+        return []
+    try:
+        listed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return []
     return listed if isinstance(listed, list) else []
+
+
+class _TrustListRefused(Exception):
+    """``~/.clustrix`` or the trust list is not yours alone; the message says
+    which and why, ``remedy`` the fix."""
+
+    def __init__(self, message: str, remedy: str) -> None:
+        super().__init__(message)
+        self.remedy = remedy
 
 
 #: Whether this process has said the trust list was not read.
@@ -3945,11 +3976,11 @@ _WARNED_TRUST_LIST: set = set()
 
 def _trust_list_bytes() -> Optional[bytes]:
     """The trust list's bytes, read through ``~/.clustrix``'s descriptor and
-    opened beneath it without following a symlink, or ``None`` -- with a
-    warning, once -- when either is not yours alone
-    (:func:`_not_yours_alone`). Where ``os.open`` takes no ``dir_fd``
-    (Windows) the file is read by name. A list that does not exist is
-    ``None`` without a warning."""
+    opened beneath it without following a symlink, or ``None`` when it does
+    not exist. Raises :class:`_TrustListRefused` when either is not yours
+    alone (:func:`_not_yours_alone`) or the list is not a regular file.
+    Where ``os.open`` takes no ``dir_fd`` (Windows) the file is read by
+    name."""
     path = trusted_config_dirs_path()
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
         try:
@@ -3992,14 +4023,9 @@ def _trust_list_bytes() -> Optional[bytes]:
     if reason:
         if descriptor is not None:
             os.close(descriptor)
-        if path not in _WARNED_TRUST_LIST:
-            _WARNED_TRUST_LIST.add(path)
-            warn_about_configuration(
-                f"{_shown_path(what)} is not yours alone ({reason}), so "
-                f"{path.name} was not read and no listed configuration "
-                f"directory is trusted. To fix it, {_remedy(kind, what)}"
-            )
-        return None
+        raise _TrustListRefused(
+            f"{_shown_path(what)} is not yours alone ({reason})", _remedy(kind, what)
+        )
     if descriptor is None:
         return None
     return _read_descriptor(descriptor)
@@ -4054,7 +4080,7 @@ def trusted_config_dirs() -> List[str]:
 def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
     """:func:`trusted_config_dirs`, each with the identity that was listed."""
     valid = []
-    for entry in _listed_entries(verified=True):
+    for entry in _listed_entries():
         path = _entry_path(entry)
         if path is None:
             continue
@@ -4192,10 +4218,12 @@ def _acl_problem(fd: int) -> str:
     when a named user other than this one, the owning group, a named group or
     other may write -- the private group excuses nothing here) and
     ``system.nfs4_acl`` (refused when an ``ALLOW`` entry for anyone but
-    ``OWNER@`` has a write bit). An ACL that cannot be read is refused. Other
-    platforms' ACLs are not evaluated."""
+    ``OWNER@`` has a write bit). An ACL that cannot be read is refused, as
+    is a filesystem not on the allowlist (:data:`_LINUX_EVALUATED_FILESYSTEMS`,
+    :data:`_DARWIN_EVALUATED_FILESYSTEMS`). Other platforms' ACLs are not
+    evaluated."""
     if sys.platform == "darwin":
-        return _darwin_acl_problem(fd)
+        return _darwin_filesystem_problem(fd) or _darwin_acl_problem(fd)
     if sys.platform.startswith("linux"):
         return _linux_acl_problem(fd)
     return ""
@@ -4272,19 +4300,23 @@ def _darwin_acl_text_problem(listing: str) -> str:
     return ""
 
 
-#: The ``system.*`` attributes clustrix reads, each with its reader. Any
-#: other ``system.*`` attribute (``system.richacl``, ``system.cifs_acl``,
+#: The ``system.*`` attributes clustrix reads. Each is probed with
+#: ``getxattr`` whether or not ``listxattr`` names it; any other ``system.*``
+#: attribute (``system.richacl``, ``system.cifs_acl``,
 #: ``system.nfs4_acl_xdr``, ...) may carry permissions clustrix does not
 #: evaluate, so it refuses: what is not evaluated does not grant.
 _LINUX_ACL_READERS = frozenset(
     {"system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl"}
 )
 
-#: Filesystems whose permissions the mode bits and the attributes above do
-#: not fully describe (server-side ACLs, NFSv4 ACLs held by the server).
-_LINUX_UNEVALUATED_FILESYSTEMS = frozenset(
-    {"cifs", "smb3", "smbfs", "nfs", "nfs4", "gpfs"}
+#: The filesystems whose permissions are their mode bits plus the attributes
+#: above. Every other type refuses (NFS, CIFS/SMB, GPFS, FUSE, ...). ZFS
+#: counts only without NFSv4 ACLs, overlay only when its upper layer is on
+#: one of these.
+_LINUX_EVALUATED_FILESYSTEMS = frozenset(
+    {"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs", "f2fs", "zfs"}
 )
+_DARWIN_EVALUATED_FILESYSTEMS = frozenset({"apfs", "hfs"})
 
 
 def _linux_acl_problem(fd: int) -> str:
@@ -4292,24 +4324,22 @@ def _linux_acl_problem(fd: int) -> str:
     if problem:
         return problem
     try:
-        names = os.listxattr(fd)  # type: ignore[attr-defined]
+        names = set(os.listxattr(fd))  # type: ignore[attr-defined]
     except OSError as error:
-        if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
-            return ""
-        return f"{_ACL_UNREADABLE} ({error.strerror})"
-    unevaluated = _unevaluated_acl_attributes(names)
+        if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return f"{_ACL_UNREADABLE} ({error.strerror})"
+        names = set()
+    unevaluated = _unevaluated_acl_attributes(sorted(names))
     if unevaluated:
         return (
-            f"it carries {', '.join(sorted(unevaluated))}, permissions clustrix "
+            f"it carries {', '.join(unevaluated)}, permissions clustrix "
             "does not evaluate"
         )
-    for name in names:
-        if name not in _LINUX_ACL_READERS:
-            continue
+    for name in sorted(_LINUX_ACL_READERS):
         try:
             value = os.getxattr(fd, name)  # type: ignore[attr-defined]
         except OSError as error:
-            if error.errno == errno.ENODATA:
+            if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
                 continue
             return f"{_ACL_UNREADABLE} ({error.strerror})"
         judge = _nfs4_acl_problem if name == "system.nfs4_acl" else _posix_acl_problem
@@ -4324,12 +4354,15 @@ def _unevaluated_acl_attributes(names: List[str]) -> List[str]:
     return [n for n in names if n.startswith("system.") and n not in _LINUX_ACL_READERS]
 
 
+_Mount = Tuple[str, str, str, List[str]]
+
+
 def _linux_filesystem_problem(fd: int) -> str:
-    """Why the filesystem ``fd`` is on is one whose permissions clustrix
-    cannot judge from mode bits and ACL attributes, or ``""``: CIFS/SMB,
-    NFS, GPFS, and ZFS with NFSv4 ACLs. Found in ``/proc/self/mountinfo`` by
-    ``st_dev``, or else by the longest mount point above the descriptor's
-    path; a filesystem that cannot be found is not judged safe."""
+    """Why the filesystem ``fd`` is on is not one clustrix evaluates
+    (:func:`_evaluated_filesystem`), or ``""``. Found in
+    ``/proc/self/mountinfo`` by ``st_dev`` (every mount of that device must
+    pass), or else by the longest mount point above the descriptor's path; a
+    filesystem that cannot be identified is refused."""
     try:
         st = os.fstat(fd)
         with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as handle:
@@ -4340,52 +4373,102 @@ def _linux_filesystem_problem(fd: int) -> str:
     found = [m for m in mounts if m[0] == device]
     if not found:
         try:
-            where = os.readlink(f"/proc/self/fd/{fd}")
+            found = _mounts_holding(mounts, os.readlink(f"/proc/self/fd/{fd}"))
         except OSError:
-            where = ""
-        above = [
-            m
-            for m in mounts
-            if where == m[1] or where.startswith(m[1].rstrip("/") + "/")
-        ]
-        if above:
-            longest = max(len(m[1]) for m in above)
-            found = [m for m in above if len(m[1]) == longest]
+            found = []
     if not found:
         return "its filesystem cannot be identified"
-    for _, point, fstype, options in found:
-        if _unevaluated_filesystem(fstype, options):
+    for mount in found:
+        if not _evaluated_filesystem(mount, mounts):
             return (
-                f"it is on a {fstype} filesystem ({point}), whose permissions "
-                "clustrix does not evaluate"
+                f"it is on a {mount[2]} filesystem ({mount[1]}), whose permissions "
+                "clustrix does not evaluate; keep it on a local disk"
             )
     return ""
 
 
-def _unevaluated_filesystem(fstype: str, options: List[str]) -> bool:
-    """Whether a filesystem of ``fstype`` mounted with super ``options`` holds
-    permissions that neither mode bits nor the ACL attributes clustrix reads
-    describe: CIFS/SMB, NFS, GPFS, and ZFS with NFSv4 ACLs (``acltype=nfsv4``,
-    shown as ``nfs4acl``)."""
-    if fstype in _LINUX_UNEVALUATED_FILESYSTEMS:
-        return True
-    return fstype == "zfs" and bool({"nfs4acl", "acltype=nfsv4"} & set(options))
+def _mounts_holding(mounts: List[_Mount], path: str) -> List[_Mount]:
+    """The mounts at the longest mount point that ``path`` is at or under."""
+    above = [
+        m for m in mounts if path == m[1] or path.startswith(m[1].rstrip("/") + "/")
+    ]
+    if not above:
+        return []
+    longest = max(len(m[1]) for m in above)
+    return [m for m in above if len(m[1]) == longest]
 
 
-def _parse_mountinfo(text: str) -> List[Tuple[str, str, str, List[str]]]:
+def _evaluated_filesystem(mount: _Mount, mounts: List[_Mount], depth: int = 0) -> bool:
+    """Whether ``mount``'s permissions are its mode bits and the ACL
+    attributes clustrix reads: a type in :data:`_LINUX_EVALUATED_FILESYSTEMS`
+    (ZFS without NFSv4 ACLs, ``acltype=nfsv4`` shown as ``nfs4acl``), or
+    overlay whose ``upperdir`` is on one (found in ``mounts``)."""
+    _, _, fstype, options = mount
+    if fstype == "overlay":
+        upper = [o[len("upperdir=") :] for o in options if o.startswith("upperdir=")]
+        if len(upper) != 1 or depth > 4:
+            return False
+        holding = _mounts_holding(mounts, upper[0])
+        return bool(holding) and all(
+            _evaluated_filesystem(m, mounts, depth + 1) for m in holding
+        )
+    if fstype not in _LINUX_EVALUATED_FILESYSTEMS:
+        return False
+    return not (fstype == "zfs" and {"nfs4acl", "acltype=nfsv4"} & set(options))
+
+
+def _parse_mountinfo(text: str) -> List[_Mount]:
     """``(major:minor, mount point, filesystem type, super options)`` for
     each line of ``/proc/self/mountinfo`` (proc(5): optional fields end at
-    ``-``; the mount point's spaces are ``\\040``)."""
+    ``-``; a space, tab, newline or backslash in a path is ``\\ooo``)."""
     mounts = []
     for line in text.splitlines():
         left, _, right = line.partition(" - ")
         fields, tail = left.split(), right.split()
         if len(fields) < 5 or len(tail) < 1:
             continue
-        point = fields[4].replace("\\040", " ").replace("\\011", "\t")
         options = tail[2].split(",") if len(tail) > 2 else []
-        mounts.append((fields[2], point, tail[0], options))
+        mounts.append(
+            (
+                fields[2],
+                _mountinfo_unescaped(fields[4]),
+                tail[0],
+                [_mountinfo_unescaped(o) for o in options],
+            )
+        )
     return mounts
+
+
+def _mountinfo_unescaped(text: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
+
+
+def _darwin_filesystem_problem(fd: int) -> str:
+    """Why ``fd``'s filesystem (``fstatfs``'s ``f_fstypename``) is not APFS
+    or HFS+, or ``""``. ``struct statfs`` (64-bit inodes) holds the name at
+    byte 72, 16 bytes long."""
+    import ctypes
+    import platform
+
+    try:
+        libc = _darwin_libc()
+        name = "fstatfs" if platform.machine() == "arm64" else "fstatfs$INODE64"
+        fstatfs = getattr(libc, name)
+        fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        fstatfs.restype = ctypes.c_int
+        buffer = ctypes.create_string_buffer(4096)
+        if fstatfs(fd, buffer) != 0:
+            code = ctypes.get_errno()
+            return f"its filesystem cannot be identified ({os.strerror(code)})"
+    except (OSError, AttributeError) as error:
+        return f"its filesystem cannot be identified ({error})"
+    fstype = buffer.raw[72:88].split(b"\0")[0].decode("ascii", "replace")
+    if fstype in _DARWIN_EVALUATED_FILESYSTEMS:
+        return ""
+    return (
+        f"it is on a {fstype or 'unnamed'} filesystem, whose permissions clustrix "
+        "does not evaluate; keep it on a local disk"
+    )
 
 
 _POSIX_ACL_USER_OBJ, _POSIX_ACL_USER, _POSIX_ACL_MASK = 0x01, 0x02, 0x10
@@ -4621,7 +4704,17 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
         _report_files_not_yours_alone(resolved)
     # Every entry as written, in either format, so that --remove can take
     # off one that no longer counts; a rewrite keeps only current-format ones.
-    listed_now = [e for e in _listed_entries() if _entry_path(e) is not None]
+    # Rewritten only from a list that passes the check granting does: a list
+    # someone else could write is never laundered into one written by you.
+    try:
+        raw = _trust_list_bytes()
+    except _TrustListRefused as refused:
+        raise ValueError(
+            f"{trusted_config_dirs_path()} was not rewritten: {refused}; review "
+            "or remove ~/.clustrix/trusted_config_dirs.json, then list your "
+            "directories again"
+        ) from None
+    listed_now = [e for e in _parsed_list(raw) if _entry_path(e) is not None]
     if remove:
         literal = os.path.abspath(given)
 

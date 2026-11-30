@@ -971,11 +971,17 @@ The test suite and CI:
   - A macOS rule written `allow,file_inherit` (or `inherited`,
     `directory_inherit`) was skipped; now only `deny` is skipped, and an
     unknown tag refuses.
-  - On Linux any `system.*` attribute without a reader refuses, as does a
-    filesystem whose mode bits do not tell the whole story (CIFS/SMB, NFS,
-    GPFS, ZFS with NFSv4 ACLs, from `/proc/self/mountinfo`).
+  - On Linux any `system.*` attribute without a reader refuses. The ACL
+    attributes are probed directly, whatever `listxattr` says.
+  - Filesystems are an allowlist. On Linux (`/proc/self/mountinfo`) that is
+    ext2/3/4, xfs, btrfs, tmpfs, f2fs, ZFS without NFSv4 ACLs, and overlay
+    on one of those. On macOS (`fstatfs`) it is APFS and HFS+. Everything
+    else refuses, `~/.clustrix` on an NFS home included.
   - The trust list grants only while it and `~/.clustrix` are yours alone.
     It is opened beneath `~/.clustrix`'s descriptor with `O_NOFOLLOW`.
+    `trust-config-dir` used to rebuild and rewrite the list from an
+    unverified read, which laundered a tampered list into one written by
+    you. It now refuses to rewrite a list that fails the check.
   - A fix is printed as a command only for a printable path.
 - **A `.env`'s trust is the trust of the read that returned its secrets.**
   `DotEnvCredentialSource` classified the file a second time, apart from
