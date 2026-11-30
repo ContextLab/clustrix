@@ -246,6 +246,23 @@ def calls_nothing_it_is_handed(library: str) -> bool:
     return library in _table().calls_nothing_it_is_handed
 
 
+#: The stateful calls that only seed or set a process-wide generator. Made
+#: before the loop, they need not keep it in order (see
+#: :meth:`Calls.why_not_divided_after`).
+RESEEDS = frozenset(
+    {
+        "random.seed",
+        "random.setstate",
+        "numpy.random.seed",
+        "numpy.random.set_state",
+        "numpy.random.mtrand.seed",
+        "numpy.random.mtrand.set_state",
+        "torch.manual_seed",
+        "torch.seed",
+    }
+)
+
+
 @dataclass
 class Calls:
     """Each list holds ``"line N: name()"`` entries."""
@@ -275,6 +292,24 @@ class Calls:
                 "arguments and reaches nothing outside the process, say so with "
                 f"@cluster(trust=[{package!r}])"
             )
+        return None
+
+    def why_not_divided_after(self) -> Optional[str]:
+        """For the calls of the code *before* the loop, which runs once,
+        in the caller: why the loop must run in order, or None. A setting
+        it changes there (``pd.set_option``, ``np.seterr``) is not the
+        pieces': they run in other processes. Seeding a global generator
+        (``RESEEDS``) is the exception: what a piece draws from one is
+        caught (statically, or by the generators' states compared around
+        each piece) whatever it was seeded with."""
+        for entry in self.stateful:
+            called = entry.rsplit(": ", 1)[-1].rstrip("()")
+            if called not in RESEEDS:
+                return (
+                    f"{entry}, before the loop, changes state of the process "
+                    "that the pieces would not have: they run in other "
+                    "processes"
+                )
         return None
 
     def why_not_witnessed(self) -> Optional[str]:
@@ -778,6 +813,10 @@ def _generated(func: types.FunctionType, owner: type, name: str) -> Optional[str
     return None
 
 
+#: The descriptor ``collections.namedtuple`` makes for each field.
+_TUPLE_FIELD = type(__import__("collections").namedtuple("_Field", "item").item)
+
+
 def _plain_attribute(value: Any) -> bool:
     """What ``getattr_static`` found is what a call reaches, not a
     descriptor that computes something else on access."""
@@ -1108,6 +1147,9 @@ class _Reader:
             attribute,
             (types.FunctionType, staticmethod, classmethod, types.BuiltinFunctionType),
         ) or not hasattr(type(attribute), "__get__"):
+            return
+        if operator[0] == "." and isinstance(attribute, _TUPLE_FIELD):
+            # A namedtuple's field: reading it reads an item of the tuple.
             return
         method = {".": "__get__", "=": "__set__", "~": "__delete__"}[operator[0]]
         owner, function = _mro_lookup(type(attribute), method)

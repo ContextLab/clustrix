@@ -6,6 +6,7 @@ the report so a failure shows what was found.
 """
 
 import ast
+import collections
 import dataclasses
 import functools
 import inspect
@@ -882,3 +883,20 @@ def _loop_arguments(body, env):
         loop_calls.local_definitions(loop.body),
         loop_calls.local_imports(loop.body),
     )
+
+
+class NamedPair(collections.namedtuple("NamedPair", "first second")):
+    """A namedtuple subclass whose repr reads its fields."""
+
+    def __repr__(self):
+        return f"NamedPair({self.first})"
+
+
+def test_reading_a_namedtuple_field_is_reading_a_tuple_item():
+    """``self.first`` on a namedtuple is ``collections``' field descriptor,
+    which only reads an item of the tuple. Found by the corpus: ``str(x)``
+    in a loop, with such a class in reach, was refused as
+    "NamedPair.first() is not in clustrix's table"."""
+    calls = body_report("y = str(x)\n", {"NamedPair": NamedPair})
+
+    assert calls == loop_calls.Calls()

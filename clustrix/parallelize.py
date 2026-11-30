@@ -249,6 +249,17 @@ _STALE = (
     "a value it collected, after the write that collected it (a split "
     "makes the write after the loop, so it would see the later value)"
 )
+#: A logged call handed a value that can change and that the loop reads
+#: again (``rng.shuffle(deck)``): the mark ``__cx_note_handed`` leaves.
+_HANDED_MARK = f"{_P}handed"
+_HANDED = (
+    "a method a split makes after the loop (as rng.shuffle(deck) would be) "
+    "was handed a value that can change and that the loop reads again; if "
+    "the method changes it, those reads would not see the change. That was "
+    "found after the loop had been run in pieces, so anything it does "
+    "besides computing (writing a file, calling a service) happened in that "
+    "attempt as well"
+)
 
 #: What a name the function does not define may be when the loop calls a
 #: method on it or assigns through it: code. ``np.save(...)`` and
@@ -357,6 +368,10 @@ class ParallelPlan:
     loop_locals: FrozenSet[str] = frozenset()
     loop_definitions: FrozenSet[str] = frozenset()
     loop_imports: Tuple[Tuple[str, Tuple[str, Optional[str]]], ...] = ()
+    #: The calls the code before the loop makes, and the names it binds by
+    #: importing: a setting it changes is the caller's, not the pieces'.
+    before_call_sites: Tuple[Any, ...] = ()
+    before_imports: Tuple[Tuple[str, Tuple[str, Optional[str]]], ...] = ()
 
     @property
     def parallelizable(self) -> bool:
@@ -718,6 +733,15 @@ class _Site:
     #: Inside ``try`` or ``with``: made later only if the collector is of a
     #: kind the write cannot raise on (:func:`_conditional_kind`).
     guarded: bool = False
+    #: A method call handed an object the loop reads again elsewhere: made
+    #: later only if the collector is of this kind, "container" or
+    #: "logger", whose methods leave their arguments as they were
+    #: (:func:`_passes_what_is_read`, ``_CONTAINER_METHODS``).
+    leaves_arguments: Optional[str] = None
+    #: Any other method call handed an object the loop reads again: the
+    #: piece checks, as it logs it, that what the call was handed is
+    #: immutable (``__cx_note_handed``), and the loop runs in order if not.
+    handed_must_be_immutable: bool = False
 
 
 def _slice_as_expression(node: ast.expr) -> ast.expr:
@@ -1058,6 +1082,41 @@ def _global_rng_blockers(body: Sequence[ast.stmt]) -> List[Blocker]:
         return []
     line, _, name, _ = calls[0]
     return [Blocker(line, f"{name}() {_shared_generator_advice(name)}")]
+
+
+_APPEND_MODE = re.compile(r"^[rwxbt+]*a[rwxbt+]*$")
+
+
+def _appending_blockers(body: Sequence[ast.stmt]) -> List[Blocker]:
+    """A file opened for appending in the loop (``open(p, "a")``,
+    ``path.open("a")``, ``df.to_csv(p, mode="a")``). Divided, every piece
+    appends to it at once, so its lines come in the order the pieces ran,
+    which no check reads: found by the corpus, a CSV log whose rows came
+    back out of order."""
+    for stmt in body:
+        for node in _in_scope(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            modes = [k.value for k in node.keywords if k.arg == "mode"]
+            name = _dotted(node.func) or ""
+            if name.split(".")[-1] == "open":
+                position = 0 if isinstance(node.func, ast.Attribute) else 1
+                if name in ("io.open", "codecs.open", "gzip.open", "bz2.open"):
+                    position = 1
+                if len(node.args) > position:
+                    modes.append(node.args[position])
+            for mode in modes:
+                if isinstance(mode, ast.Constant) and isinstance(mode.value, str):
+                    if _APPEND_MODE.match(mode.value):
+                        return [
+                            Blocker(
+                                node.lineno,
+                                f"{ast.unparse(node.func)}(...) opens a file for "
+                                "appending; divided, the pieces would append "
+                                "to it in the order they ran, not the loop's",
+                            )
+                        ]
+    return []
 
 
 def _shared_generator_advice(name: str) -> str:
@@ -1599,6 +1658,75 @@ def _guarded_statements(body: Sequence[ast.stmt]) -> Dict[int, str]:
     return found
 
 
+#: Methods known to leave what they are handed as it was, by the kind of
+#: collector they are called on: the public methods of the built-in
+#: containers (``out.append(row)`` leaves ``row`` as it was) and a logger's
+#: logging methods. Postponing one cannot change what the iteration reads
+#: after it; ``__cx_kinds`` checks the collector's type before any chunk
+#: runs. (A logger formats its message when the call is replayed; a value
+#: changed after it was logged is caught by the late-changes check.)
+_CONTAINER_METHODS = frozenset(
+    name
+    for kind in (list, dict, set, __import__("collections").deque)
+    for name in dir(kind)
+    if not name.startswith("_")
+)
+_LOGGING_METHODS = frozenset(
+    "debug info warning warn error exception critical fatal log".split()
+)
+
+
+def _passed_objects(call: ast.Call) -> Set[str]:
+    """The names whose objects (or parts of them) ``call`` is handed
+    itself: ``m(x)``, ``m(x.a[0])``, ``m([x, y])``, ``m(*xs, k=v)`` -- not
+    ``m(f(x))`` or ``m(x + 1)``, which hand it a new value."""
+    found: Set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Starred):
+            visit(node.value)
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for element in node.elts:
+                visit(element)
+        elif isinstance(node, ast.Dict):
+            for part in [*node.keys, *node.values]:
+                if part is not None:
+                    visit(part)
+        else:
+            root = _chain_root(node)
+            if root is not None:
+                found.add(root)
+
+    for argument in [*call.args, *(keyword.value for keyword in call.keywords)]:
+        visit(argument)
+    return found
+
+
+def _passes_what_is_read(site: "_Site", body: Sequence[ast.stmt]) -> Set[str]:
+    """The names ``site``'s method call is handed whose objects the loop
+    also reads somewhere else. A split makes the call after the loop, so a
+    method that changes its argument (``rng.shuffle(deck)``) would change
+    it only after every read had seen it unchanged."""
+    if not (isinstance(site.stmt, ast.Expr) and isinstance(site.stmt.value, ast.Call)):
+        return set()
+    call = site.stmt.value
+    inside = {
+        id(node)
+        for argument in [*call.args, *(k.value for k in call.keywords)]
+        for node in ast.walk(argument)
+    }
+    passed = _passed_objects(call)
+    return {
+        node.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id in passed
+        and id(node) not in inside
+    }
+
+
 def _may_be_deferred(stmt: ast.stmt, guard: Optional[str]) -> bool:
     """Whether a write to a collector may be made after the loop instead.
 
@@ -1699,6 +1827,7 @@ def _analyse_loop(
         )
 
     block.extend(_global_rng_blockers(body))
+    block.extend(_appending_blockers(body))
 
     # -- classify names -------------------------------------------------------
     defined_before = parameters | _stored(before)
@@ -1819,6 +1948,25 @@ def _analyse_loop(
         accumulators.add(name)
         sites.extend(name_sites)
 
+    for site in sites:
+        read_again = _passes_what_is_read(site, body)
+        if not read_again:
+            continue
+        function = site.stmt.value.func  # type: ignore[attr-defined]
+        method = function.attr
+        # Only on the collector itself: the type of ``groups[k]`` in
+        # ``groups[k].append(row)`` is not known before the loop runs.
+        on_the_collector = isinstance(function.value, ast.Name)
+        if on_the_collector and method in _CONTAINER_METHODS:
+            site.leaves_arguments = "container"
+            continue
+        if on_the_collector and method in _LOGGING_METHODS:
+            site.leaves_arguments = "logger"
+            continue
+        # Any other method may change what it is handed: the piece checks,
+        # as it logs the call, that what it was handed cannot be changed.
+        site.handed_must_be_immutable = True
+
     for name, line in sorted(mutated.items()):
         if name in accumulators:
             continue
@@ -1924,9 +2072,10 @@ class _LogWrites(ast.NodeTransformer):
                 keywords=[],
             )
         record = ast.Tuple(elts=[ast.Constant(value=number), *payloads], ctx=ast.Load())
+        note = "note_handed" if site.handed_must_be_immutable else "note"
         logged = ast.Expr(
             value=ast.Call(
-                func=ast.Name(id=f"{_P}note", ctx=ast.Load()),
+                func=ast.Name(id=f"{_P}{note}", ctx=ast.Load()),
                 args=[
                     ast.Name(id=f"{_P}log", ctx=ast.Load()),
                     ast.Name(id=f"{_P}marks", ctx=ast.Load()),
@@ -3381,10 +3530,30 @@ def {_P}note({_P}log, {_P}marks, {_P}known, {_P}record):
     {_P}marks.append({_P}seal({_P}record, {_P}known))
 
 
+def {_P}note_handed({_P}log, {_P}marks, {_P}known, {_P}record):
+    # A method call that may change what it is handed, which the loop
+    # reads again: made after the loop, it would change it too late. Its
+    # arguments (the record's last two payloads) must be immutable; if not,
+    # the mark says so and the loop runs in order.
+    atomic = (int, float, complex, str, bytes, bool, type(None), range)
+
+    def fixed(value):
+        if isinstance(value, (tuple, frozenset)) and type(value) in (tuple, frozenset):
+            return all(fixed(part) for part in value)
+        return type(value) in atomic
+
+    positional, keywords = {_P}record[-2], {_P}record[-1]
+    if all(map(fixed, positional)) and all(map(fixed, keywords.values())):
+        {_P}note({_P}log, {_P}marks, {_P}known, {_P}record)
+        return
+    {_P}log.append({_P}record)
+    {_P}marks.append({_HANDED_MARK!r})
+
+
 def {_P}stale({_P}log, {_P}marks, {_P}known):
     # Whether a record changed after its write was logged.
     for record, mark in zip({_P}log, {_P}marks):
-        if mark and {_P}seal(record, {_P}known) != mark:
+        if mark and mark != {_HANDED_MARK!r} and {_P}seal(record, {_P}known) != mark:
             return True
     return False
 
@@ -3436,14 +3605,30 @@ def {_P}whole({_P}func, {_P}args, {_P}kwargs):
 def {_P}kinds({_P}env, {_P}required):
     # Why a write the split would postpone could raise, or None. Each of
     # ``required`` is (collector, kind); the write cannot raise only on an
-    # exact list or deque ("sequence") or dict ("mapping").
+    # exact list or deque ("sequence") or dict ("mapping"). A method call
+    # handed a value the loop reads again leaves it as it was only on a
+    # built-in container ("container") or a logger ("logger").
     import collections
+    import logging
     allowed = {{
         "sequence": (list, collections.deque),
         "mapping": (dict,),
+        "container": (
+            list, collections.deque, dict, set, collections.defaultdict,
+            collections.OrderedDict, collections.Counter,
+        ),
+        "logger": (logging.Logger, logging.RootLogger, logging.LoggerAdapter),
     }}
     for name, kind in {_P}required:
         if name in {_P}env and type({_P}env[name]) not in allowed[kind]:
+            if kind in ("container", "logger"):
+                return (
+                    "%s is a %s, and the loop hands its methods values it "
+                    "reads again; a split makes those calls after the loop, "
+                    "and only a built-in container's methods and a logger's "
+                    "are known to leave what they are handed as it was"
+                    % (name, type({_P}env[name]).__name__)
+                )
             return (
                 "%s is a %s, and a change the loop makes to it could raise; "
                 "only appending to a list or deque, or setting an item of a "
@@ -3515,6 +3700,11 @@ def _generate(
                 if site.guarded
                 for kind in [_conditional_kind(site.stmt)]
                 if kind is not None
+            }
+            | {
+                (site.root, site.leaves_arguments)
+                for site in sites
+                if site.leaves_arguments is not None
             }
         )
     )
@@ -3672,6 +3862,8 @@ def _generate(
             )
             if {_P}stale({_P}log, {_P}marks, {_P}known):
                 {_P}changed.append({_STALE!r})
+            if {_HANDED_MARK!r} in {_P}marks:
+                {_P}changed.append({_HANDED!r})
             {_P}blob, {_P}used, {_P}problem = {_P}dump(
                 {_P}log, {_P}known, {_P}env, {_P}items, {_P}outer
             )
@@ -4357,6 +4549,10 @@ def plan(func: Callable) -> ParallelPlan:
         result.loop_locals = frozenset(_stored([stmt]))
         result.loop_definitions = frozenset(loop_calls.local_definitions(stmt.body))
         result.loop_imports = tuple(sorted(loop_calls.local_imports(stmt.body).items()))
+        result.before_call_sites = loop_calls.sites(list(before))
+        result.before_imports = tuple(
+            sorted(loop_calls.local_imports(list(before)).items())
+        )
     return result
 
 
@@ -4390,6 +4586,16 @@ def explain(func: Callable) -> str:
         trust,
     )
     why = calls.why_not_divided()
+    if why is None:
+        why = loop_calls.classify_calls(
+            found.before_call_sites,
+            func,
+            {},
+            set(),
+            set(),
+            imports,
+            trust,
+        ).why_not_divided_after()
     if why is None:
         verdict = "  its calls: nothing found that keeps the loop in order"
         if calls.unresolved:
@@ -4825,6 +5031,16 @@ def run(
         items,
     )
     undivided = calls.why_not_divided()
+    if undivided is None:
+        undivided = loop_calls.classify_calls(
+            parallel_plan.before_call_sites,
+            func,
+            env,
+            set(),
+            set(),
+            dict(parallel_plan.before_imports),
+            tuple(trust),
+        ).why_not_divided_after()
     if undivided is not None:
         return unsplit(undivided)
     body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
@@ -4907,6 +5123,8 @@ def run(
         named.update(used)
         unlike.update(extra["unlike"])
     witnessed = _witness_disagrees(chunks, [result[4] for result in results])
+    if _HANDED in modified:
+        return unsplit(_HANDED)
     if unlike and not modified:
         # What the loop changed is the likelier cause when there is any: an
         # earlier piece in the same process leaves a later one a different

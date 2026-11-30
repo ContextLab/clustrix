@@ -2673,11 +2673,15 @@ def test_a_library_clustrix_does_not_list_runs_in_order_unless_trusted(caplog):
     assert "unrecognised" not in caplog.text
 
 
-def appends_to_a_file(values, seconds, path):
+def writes_a_file_per_value(values, seconds, directory):
+    # It used to append every value to one file, and the test accepted the
+    # lines in any order: divided, the pieces appended in the order they
+    # ran, which is not what a direct call writes. Appending now keeps a
+    # loop in order (test_parallelize: a file opened for appending).
     out = []
     for value in values:
         time.sleep(seconds)
-        with open(path, "a") as handle:
+        with open(os.path.join(directory, f"{value}.txt"), "w") as handle:
             handle.write(f"{value}\n")
         out.append((value, os.getpid()))
     return out
@@ -2705,12 +2709,13 @@ def test_a_loop_whose_calls_are_safe_have_effects_or_are_unresolved_is_divided(
     if tier == "safe":
         func, extra = labelled, ()
     elif tier == "effects":
-        func, extra = appends_to_a_file, (tmp_path / "lines.txt",)
+        func, extra = writes_a_file_per_value, (str(tmp_path),)
     else:
         func, extra = made_by_a_project_object, ()
     expected = func(values, 0.0, *extra)
     if tier == "effects":
-        (tmp_path / "lines.txt").unlink()
+        for written_file in tmp_path.iterdir():
+            written_file.unlink()
 
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
         result = cluster(cores=4)(func)(values, 0.05, *extra)
@@ -2720,8 +2725,8 @@ def test_a_loop_whose_calls_are_safe_have_effects_or_are_unresolved_is_divided(
     assert os.getpid() not in pids_of(result)
     assert "not split" not in caplog.text
     if tier == "effects":
-        written = (tmp_path / "lines.txt").read_text().split()
-        assert sorted(written, key=int) == [str(v) for v in values]
+        written = {p.name: p.read_text() for p in tmp_path.iterdir()}
+        assert written == {f"{v}.txt": f"{v}\n" for v in values}
 
 
 @pytest.mark.parametrize(

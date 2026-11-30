@@ -23,6 +23,7 @@ any loop was wrong.
 
 import argparse
 import importlib
+import os
 import re
 import sys
 import tempfile
@@ -80,8 +81,17 @@ def main() -> int:
         for outcome in outcomes:
             (directory / f"{outcome.case.name}.py").write_text(outcome.case.source)
         sys.path.insert(0, str(directory))
-        statics = {o.case.name: static_reason(o.case, options.code) for o in outcomes}
-        sys.path.remove(str(directory))
+        # Importing a loop's module may write files (its inputs) by a
+        # relative path: there, not in the working directory.
+        here = os.getcwd()
+        os.chdir(directory)
+        try:
+            statics = {
+                o.case.name: static_reason(o.case, options.code) for o in outcomes
+            }
+        finally:
+            os.chdir(here)
+            sys.path.remove(str(directory))
 
     tally = Counter()
     reasons = Counter()

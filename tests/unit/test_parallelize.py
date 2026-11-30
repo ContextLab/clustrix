@@ -3106,3 +3106,320 @@ def test_a_piece_left_state_by_an_earlier_one_in_its_process_is_caught_by_each_p
     assert any(extra for _, extra in per_piece[1:]), "later pieces unlike the caller"
     assert len(reasons) == 1 and "the loop changed" in reasons[0]
     assert "_reachable_state_model" in reasons[0]
+
+
+# -- a postponed call that changes what it is handed -------------------------
+#
+# A split logs a collector's discarded-result method call and makes it after
+# the loop. Found by the tutorial-loop corpus (scripts/loop_corpus.py):
+# ``rng.shuffle(deck)`` was postponed, so every iteration read its deck
+# unshuffled and the divided run returned the decks in their first order.
+
+
+def shuffles_a_copy_of_each_deck(decks):
+    import random
+
+    rng = random.Random(7)
+    hands = []
+    for deck in decks:
+        deck = list(deck)
+        rng.shuffle(deck)
+        hands.append(deck[:3])
+    return hands
+
+
+def shuffles_one_deck_again_and_again(n_hands):
+    import numpy as np
+
+    rng = np.random.default_rng(5)
+    deck = np.arange(52)
+    hands = []
+    for _ in range(n_hands):
+        rng.shuffle(deck)
+        hands.append(deck[:5].tolist())
+    return hands
+
+
+def test_a_call_that_may_change_a_value_the_iteration_reads_is_not_postponed():
+    decks = [list(range(i, i + 10)) for i in range(10)]
+    expected = shuffles_a_copy_of_each_deck(decks)
+
+    how, result = outcome_of(shuffles_a_copy_of_each_deck, decks)
+    print(how, result)
+
+    assert (how, result) == ("fallback", expected)
+
+
+def test_a_call_that_may_change_a_value_later_iterations_read_is_not_postponed():
+    pytest.importorskip("numpy")
+    expected = shuffles_one_deck_again_and_again(10)
+
+    how, result = outcome_of(shuffles_one_deck_again_and_again, 10)
+    print(how, result)
+
+    assert (how, result) == ("fallback", expected)
+    assert expected != [list(range(5))] * 10
+
+
+def test_the_reason_names_the_postponed_call_that_was_handed_a_value():
+    reasons = []
+    decks = [list(range(i, i + 10)) for i in range(10)]
+    plan = parallelize.plan(shuffles_a_copy_of_each_deck)
+    parallelize.run(
+        plan,
+        shuffles_a_copy_of_each_deck,
+        (decks,),
+        {},
+        in_process,
+        3,
+        on_fallback=reasons.append,
+    )
+
+    assert len(reasons) == 1
+    assert "was handed a value that can change and that the loop reads" in reasons[0]
+
+
+def shuffles_a_number_it_reads_again(seeds):
+    import random
+
+    rng = random.Random(3)
+    out = []
+    for seed in seeds:
+        rng.seed(seed)
+        out.append(seed * 2)
+    return out
+
+
+def test_a_postponed_call_handed_only_numbers_is_still_split():
+    """``rng.seed(seed)`` may change what it is handed, but an int cannot
+    change: the loop is still split, and the call made after it, in order."""
+    expected = shuffles_a_number_it_reads_again(list(range(9)))
+
+    how, result = outcome_of(shuffles_a_number_it_reads_again, list(range(9)))
+
+    assert (how, result) == ("split", expected)
+
+
+def appends_each_row_and_reads_it(rows):
+    out = []
+    sizes = []
+    for r in rows:
+        row = list(r)
+        out.append(row)
+        sizes.append(len(row))
+    return out, sizes
+
+
+def test_a_built_in_container_method_given_a_value_read_again_is_postponed():
+    """``out.append(row)`` on a list leaves ``row`` as it was, so the read
+    after it sees what it would have seen: still split."""
+    rows = [range(k) for k in range(9)]
+    expected = appends_each_row_and_reads_it(rows)
+
+    how, result = outcome_of(appends_each_row_and_reads_it, rows)
+
+    assert (how, result) == ("split", expected)
+
+
+class _TakesItsArgument:
+    """A collector whose ``append`` empties what it is given."""
+
+    def __init__(self):
+        self.kept = []
+
+    def append(self, row):
+        self.kept.append(list(row))
+        row.clear()
+
+
+def appends_to_a_collector_that_changes_its_argument(rows, out):
+    sizes = []
+    for r in rows:
+        row = list(r)
+        out.append(row)
+        sizes.append(len(row))
+    return sizes
+
+
+def test_a_container_method_name_on_another_type_is_checked_before_dividing():
+    rows = [range(k) for k in range(9)]
+    direct = _TakesItsArgument()
+    expected = appends_to_a_collector_that_changes_its_argument(rows, direct)
+    assert expected == [0] * 9
+
+    how, result = outcome_of(
+        appends_to_a_collector_that_changes_its_argument, rows, _TakesItsArgument()
+    )
+    print(how, result)
+
+    assert (how, result) == ("fallback", expected)
+
+
+# -- a setting changed before the loop ---------------------------------------
+#
+# The code before the loop runs once, in the caller; the pieces run in other
+# processes, which do not have what it set. Found by the corpus:
+# ``pd.set_option("display.precision", 2)`` before the loop, and the workers
+# formatted every Series with the default precision.
+
+
+def prints_at_a_precision_it_sets(rows):
+    import numpy as np
+
+    np.set_printoptions(precision=2)
+    shown = []
+    for row in rows:
+        shown.append(np.array2string(np.divide(row, 3.0)))
+    return shown
+
+
+def seeds_before_a_loop_that_draws_nothing(n):
+    import numpy as np
+
+    np.random.seed(0)
+    data = np.random.rand(n)
+    out = []
+    for value in data:
+        out.append(float(value) * 2)
+    return out
+
+
+def test_a_setting_made_before_the_loop_keeps_it_in_order():
+    np = pytest.importorskip("numpy")
+    saved = np.get_printoptions()
+    reasons = []
+    rows = [[k, k + 1] for k in range(8)]
+    try:
+        plan = parallelize.plan(prints_at_a_precision_it_sets)
+        result = parallelize.run(
+            plan,
+            prints_at_a_precision_it_sets,
+            (rows,),
+            {},
+            in_process,
+            4,
+            on_fallback=reasons.append,
+        )
+        explained = parallelize.explain(prints_at_a_precision_it_sets)
+    finally:
+        np.set_printoptions(**saved)
+    print(reasons, explained)
+
+    assert result[1] == "[0.33 0.67]"
+    assert len(reasons) == 1 and "numpy.set_printoptions()" in reasons[0]
+    assert "before the loop" in reasons[0]
+    assert "numpy.set_printoptions()" in explained
+
+
+def test_seeding_a_generator_before_the_loop_does_not_keep_it_in_order():
+    pytest.importorskip("numpy")
+    expected = seeds_before_a_loop_that_draws_nothing(8)
+
+    how, result = outcome_of(seeds_before_a_loop_that_draws_nothing, 8)
+
+    assert (how, result) == ("split", expected)
+
+
+# -- a file opened for appending ---------------------------------------------
+#
+# Divided, every piece appends to the file at once, in the order the pieces
+# ran. Found by the corpus: ``row.to_csv(LOG, mode="a")`` per run, and the
+# divided run's CSV had its rows in another order.
+
+
+def appends_a_line_per_item(path, items):
+    sizes = []
+    for item in items:
+        with open(path, "a") as handle:
+            handle.write(f"{item}\n")
+        sizes.append(len(str(item)))
+    return sizes
+
+
+def appends_through_a_mode_keyword(path, items):
+    for item in items:
+        with open(path, mode="a+") as handle:
+            handle.write(f"{item}\n")
+
+
+def appends_through_a_path(path, items):
+    for item in items:
+        with path.open("a") as handle:
+            handle.write(f"{item}\n")
+
+
+def writes_a_file_of_its_own_per_item(directory, items):
+    for item in items:
+        with open(f"{directory}/{item}.txt", "w") as handle:
+            handle.write(str(item))
+
+
+@pytest.mark.parametrize(
+    "func, line",
+    [
+        (appends_a_line_per_item, "open(...) opens a file for appending"),
+        (appends_through_a_mode_keyword, "open(...) opens a file for appending"),
+        (appends_through_a_path, "path.open(...) opens a file for appending"),
+    ],
+)
+def test_a_loop_that_appends_to_a_file_runs_in_order(tmp_path, func, line):
+    how, result = outcome_of(func, tmp_path / "log.txt", list(range(8)))
+    print(how, result)
+
+    assert how == "refused"
+    assert line in result
+    assert (tmp_path / "log.txt").exists() is False
+
+
+def test_a_loop_that_writes_its_own_file_per_item_is_still_split(tmp_path):
+    how, result = outcome_of(writes_a_file_of_its_own_per_item, tmp_path, range(8))
+
+    assert how == "split", result
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"{k}.txt" for k in range(8)]
+
+
+def logs_each_item_with_its_own_logger(items):
+    import logging
+
+    logger = logging.getLogger("clustrix_test_logs_each_item")
+    doubled = []
+    for item in items:
+        logger.info("item %s", item)
+        doubled.append(item * 2)
+    return doubled
+
+
+def test_a_logger_handed_a_value_read_again_is_still_postponed():
+    """A logger's ``info`` leaves its arguments as they were: the call is
+    made after the loop, in order, and the loop is still split."""
+    expected = logs_each_item_with_its_own_logger(list(range(9)))
+
+    how, result = outcome_of(logs_each_item_with_its_own_logger, list(range(9)))
+
+    assert (how, result) == ("split", expected)
+
+
+def groups_rows_and_counts_them(words):
+    import collections
+
+    groups = collections.defaultdict(list)
+    sizes = []
+    for word in words:
+        row = [word]
+        groups[word[0]].append(row)
+        sizes.append(len(row))
+    return groups, sizes
+
+
+def test_a_method_of_a_collectors_item_handed_a_list_read_again_runs_in_order():
+    """``groups[k]`` could be anything, and its ``append`` anything: its
+    type is not known before the loop runs, and ``row`` is a list, which a
+    method could change. The loop runs in order, though here ``groups[k]``
+    is a list (a false refusal, kept until the item's type is checked)."""
+    words = ["ab", "ac", "bd"] * 3
+    expected = groups_rows_and_counts_them(words)
+
+    how, result = outcome_of(groups_rows_and_counts_them, words)
+    print(how, result)
+
+    assert (how, result) == ("fallback", expected)
