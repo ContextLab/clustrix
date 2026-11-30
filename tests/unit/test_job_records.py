@@ -1118,6 +1118,28 @@ def test_a_tree_too_linked_to_fingerprint_is_unkeyable(tmp_path):
     print(e.value)
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX permissions, which root ignores",
+)
+def test_a_tree_the_system_will_not_walk_is_unkeyable_not_an_error(tmp_path):
+    """An inputs directory the operating system refuses to walk -- here an
+    unreadable subdirectory; on Linux also a path through more than 40
+    symlinks (ELOOP) -- used to raise OSError out of the call. It gives no
+    key instead, and the call runs without a record."""
+    data = tmp_path / "data"
+    locked = data / "locked"
+    locked.mkdir(parents=True)
+    (locked / "x.csv").write_text("1\n")
+    locked.chmod(0)
+    try:
+        with pytest.raises(job_records.Unkeyable, match="could not be walked") as e:
+            job_records.path_digest(data)
+        print(e.value)
+    finally:
+        locked.chmod(0o700)
+
+
 def test_a_tree_that_takes_too_long_to_fingerprint_is_unkeyable(tmp_path, monkeypatch):
     """The entry cap is not the only bound: a slow filesystem walking a
     linked tree must not hold the call for minutes before refusing. With no
