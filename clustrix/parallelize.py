@@ -2148,6 +2148,32 @@ _LISTABLE = loop_calls.listable_iterables()
 #: module as ``pre``/``body``/``post`` rather than imported, so a worker
 #: without clustrix can still run them.
 _HELPERS_SOURCE = f"""
+def {_P}cls({_P}kind, {_P}name):
+    # An attribute of a class, read through ``type``'s own slot for it, so
+    # that a metaclass ``__getattribute__`` of the user's does not run: one
+    # that raised escaped from the checks as the call's error.
+    return type.__dict__[{_P}name].__get__({_P}kind)
+
+
+def {_P}isa({_P}obj, {_P}kinds):
+    # ``isinstance``, told by the object's own type: ``isinstance`` asks an
+    # object whose type is not among ``kinds`` for its ``__class__``, which
+    # runs a ``__getattribute__`` of the user's (a metaclass's, for a class)
+    # and can raise, or name a class the object is not.
+    return issubclass(type({_P}obj), {_P}kinds)
+
+
+def {_P}module_space({_P}module):
+    # A module's namespace, read through ``ModuleType``'s own ``__dict__``
+    # slot: ``torch.classes.<name>`` raises RuntimeError for ``__file__``.
+    # An object that only claims to be a module (``isinstance`` asks its
+    # ``__class__``: cffi's ``Lib`` does) holds no globals of the project's.
+    import types
+    if not issubclass(type({_P}module), types.ModuleType):
+        return {{}}
+    return vars(types.ModuleType)["__dict__"].__get__({_P}module)
+
+
 def {_P}fingerprint({_P}env, {_P}names, {_P}known=None):
     # A digest of each value's pickle and of its state (``state``): a value
     # whose pickle leaves its state out changes unseen by its pickle. With
@@ -2198,6 +2224,7 @@ def {_P}libraries():
         return found[1]
     import site
     import sysconfig
+    from importlib.machinery import ModuleSpec
     paths = sysconfig.get_paths()
     roots = {{paths.get(k) for k in ("stdlib", "platstdlib", "purelib", "platlib")}}
     try:
@@ -2229,14 +2256,27 @@ def {_P}libraries():
         return verdicts[filename]
 
     def library_class(cls):
-        if cls.__module__ in ("__main__", "builtins"):
-            return cls.__module__ == "builtins"
-        module = sys.modules.get(cls.__module__)
-        origin = getattr(getattr(module, "__spec__", None), "origin", None)
+        # Read through type's and ModuleType's own slots (``cls``,
+        # ``module_space``). A class whose module cannot be read so is the
+        # project's: the checks then enter it.
+        try:
+            name = {_P}cls(cls, "__module__")
+        except AttributeError:
+            return False
+        if type(name) is not str:
+            return False
+        if name in ("__main__", "builtins"):
+            return name == "builtins"
+        module = sys.modules.get(name)
+        if not {_P}isa(module, type(sys)):
+            return False
+        space = {_P}module_space(module)
+        spec = space.get("__spec__")
+        origin = spec.origin if type(spec) is ModuleSpec else None
         if origin in ("frozen", "built-in"):
             return True
-        filename = getattr(module, "__file__", None)
-        return bool(filename) and library(filename)
+        filename = space.get("__file__")
+        return type(filename) is str and bool(filename) and library(filename)
 
     sys._clustrix_libraries = (os.getpid(), (library, library_class))
     return library, library_class
@@ -2255,16 +2295,20 @@ def {_P}digest_pickler({_P}file):
     except ImportError:
         from pickle import Pickler
     torch = sys.modules.get("torch")
+    # Bound here: a name with two leading underscores is mangled inside a
+    # class body, so the method could not reach the helper by its own name.
+    class_attribute = {_P}cls
+    is_a = {_P}isa
 
     class DigestPickler(Pickler):
         def reducer_override(self, obj):
-            if torch is not None and isinstance(obj, torch.Tensor):
+            if torch is not None and is_a(obj, torch.Tensor):
                 try:
                     data = obj.detach().cpu().contiguous()
                     raw = data.view(-1).view(torch.uint8).numpy().tobytes()
                     return (
                         tuple,
-                        ((type(obj).__qualname__, str(data.dtype),
+                        ((class_attribute(type(obj), "__qualname__"), str(data.dtype),
                           tuple(data.shape), obj.requires_grad, raw),),
                     )
                 except Exception:
@@ -2324,8 +2368,9 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
         # (``collections.deque``, ``_random.Random``: heap types since
         # 3.12), whose methods are C descriptors. A class statement's
         # methods are functions.
-        return not (klass.__flags__ & 512) or any(
-            type(member) in c_methods for member in vars(klass).values()
+        return not ({_P}cls(klass, "__flags__") & 512) or any(
+            type(member) in c_methods
+            for member in {_P}cls(klass, "__dict__").values()
         )
 
     class TooBig(Exception):
@@ -2341,30 +2386,30 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
         budget[0] -= 1
         if budget[0] < 0:
             raise TooBig
-        h = hashlib.sha1(kind.__qualname__.encode())
-        if isinstance(v, code):
+        h = hashlib.sha1({_P}cls(kind, "__qualname__").encode())
+        if {_P}isa(v, code):
             h.update(str(getattr(v, "__qualname__", getattr(v, "__name__", ""))).encode())
             return h.hexdigest()
         container = True
-        if isinstance(v, (list, tuple)):
+        if {_P}isa(v, (list, tuple)):
             for e in v:
                 h.update(one(e).encode())
-        elif isinstance(v, (set, frozenset)):
+        elif {_P}isa(v, (set, frozenset)):
             for d in sorted(one(e) for e in v):
                 h.update(d.encode())
-        elif isinstance(v, dict):
+        elif {_P}isa(v, dict):
             for k, e in v.items():
                 h.update(one(k).encode())
                 h.update(one(e).encode())
             h.update(one(getattr(v, "default_factory", None)).encode())
-        elif ndarray and isinstance(v, ndarray):
+        elif ndarray and {_P}isa(v, ndarray):
             h.update(repr((v.dtype.str, v.shape)).encode())
             if v.dtype.hasobject:
                 for e in v.flat:
                     h.update(one(e).encode())
             else:
                 h.update(numpy.ascontiguousarray(v).tobytes())
-        elif tensor and isinstance(v, tensor):
+        elif tensor and {_P}isa(v, tensor):
             data = v.detach().cpu()
             h.update(repr((str(data.dtype), tuple(data.shape), v.requires_grad)).encode())
             h.update(data.contiguous().view(-1).view(torch.uint8).numpy().tobytes())
@@ -2375,30 +2420,30 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
             container = False
         if container:
             own = getattr(v, "__dict__", None)
-            if kind.__flags__ & 512 and type(own) is dict:
+            if {_P}cls(kind, "__flags__") & 512 and type(own) is dict:
                 h.update(one(own).encode())
-        elif torch is not None and isinstance(v, torch.nn.Module):
+        elif torch is not None and {_P}isa(v, torch.nn.Module):
             h.update(one(v._parameters).encode())
             h.update(one(v._buffers).encode())
             h.update(one(v._modules).encode())
             if not library_class(kind):
                 own = {{k: e for k, e in vars(v).items() if k not in module_base}}
                 h.update(one(own).encode())
-        elif torch is not None and isinstance(v, torch.optim.Optimizer):
+        elif torch is not None and {_P}isa(v, torch.optim.Optimizer):
             h.update(one(v.state_dict()).encode())
-        elif not (kind.__flags__ & 512) or library_class(kind):
+        elif not ({_P}cls(kind, "__flags__") & 512) or library_class(kind):
             h.update(dumps(v))
         else:
             own = getattr(v, "__dict__", None)
             if type(own) is dict:
                 h.update(one(own).encode())
-            for cls in kind.__mro__:
-                slots = cls.__dict__.get("__slots__", ())
-                for slot in (slots,) if isinstance(slots, str) else slots:
+            for cls in {_P}cls(kind, "__mro__"):
+                slots = {_P}cls(cls, "__dict__").get("__slots__", ())
+                for slot in (slots,) if {_P}isa(slots, str) else slots:
                     if slot not in ("__dict__", "__weakref__") and hasattr(v, slot):
                         h.update(slot.encode())
                         h.update(one(getattr(v, slot)).encode())
-            for base in kind.__mro__[1:]:
+            for base in {_P}cls(kind, "__mro__")[1:]:
                 if base is not object and written_in_c(base):
                     # Built on a C type (a Random, a dict subclass): that
                     # part of its state is only in its pickle.
@@ -2432,7 +2477,7 @@ def {_P}unkept({_P}values, {_P}reached=(), {_P}grads=False, {_P}pieces=()):
     # a piece digests them before and after its iterations.
     for items in {_P}pieces:
         why = []
-        if not isinstance(items, range) and {_P}state(items, {_P}why=why) is None:
+        if not {_P}isa(items, range) and {_P}state(items, {_P}why=why) is None:
             if why[0] != "cannot be read":
                 return (
                     "the items of a piece %s, so a change to them could not be seen"
@@ -2452,7 +2497,7 @@ def {_P}unkept({_P}values, {_P}reached=(), {_P}grads=False, {_P}pieces=()):
             reached or why[0] != "cannot be read"
         ):
             return "%s (a %s) %s, so a change to it in a piece could not be seen" % (
-                label, type(value).__name__, why[0]
+                label, {_P}cls(type(value), "__name__"), why[0]
             )
     for label, value in [*{_P}values, *{_P}reached]:
         try:
@@ -2534,14 +2579,14 @@ def {_P}walk({_P}roots, {_P}through_code, {_P}seen, {_P}stop):
                 stack.extend(obj.values())
             if not atomic.issuperset(map(type, obj)):
                 stack.extend(obj)
-        elif isinstance(obj, types.ModuleType):
+        elif {_P}isa(obj, types.ModuleType):
             pass
-        elif isinstance(obj, type):
+        elif {_P}isa(obj, type):
             # A class written in Python: its attributes are values too.
-            if {_P}through_code and obj.__flags__ & 512:
-                stack.extend(vars(obj).values())
-                stack.extend(obj.__bases__)
-        elif isinstance(obj, types.FunctionType):
+            if {_P}through_code and {_P}cls(obj, "__flags__") & 512:
+                stack.extend({_P}cls(obj, "__dict__").values())
+                stack.extend({_P}cls(obj, "__bases__"))
+        elif {_P}isa(obj, types.FunctionType):
             if {_P}through_code:
                 # Not its globals: that is the whole module.
                 for cell in obj.__closure__ or ():
@@ -2551,12 +2596,12 @@ def {_P}walk({_P}roots, {_P}through_code, {_P}seen, {_P}stop):
                         pass
                 stack.extend(obj.__defaults__ or ())
                 stack.extend((obj.__kwdefaults__ or {{}}).values())
-        elif isinstance(obj, methods):
+        elif {_P}isa(obj, methods):
             # ``out.__len__`` holds ``out``.
             stack.append(obj.__self__)
-            if isinstance(obj, types.MethodType):
+            if {_P}isa(obj, types.MethodType):
                 stack.append(obj.__func__)
-        elif isinstance(obj, ndarray):
+        elif {_P}isa(obj, ndarray):
             # The garbage collector does not look inside an array.
             if obj.dtype.hasobject:
                 stack.extend(obj.flat)
@@ -2579,13 +2624,13 @@ def {_P}memory(objects):
     ranges = []
     for obj in objects:
         try:
-            if numpy is not None and isinstance(obj, numpy.ndarray):
+            if numpy is not None and {_P}isa(obj, numpy.ndarray):
                 if obj.nbytes:
                     bounds = getattr(numpy, "byte_bounds", None)
                     if bounds is None:
                         from numpy.lib.array_utils import byte_bounds as bounds
                     ranges.append(bounds(obj))
-            elif torch is not None and isinstance(obj, torch.Tensor):
+            elif torch is not None and {_P}isa(obj, torch.Tensor):
                 storage = obj.untyped_storage()
                 start = storage.data_ptr()
                 if start and storage.nbytes():
@@ -2614,7 +2659,7 @@ def {_P}aliases({_P}env, {_P}written, {_P}read, {_P}items=None):
                 {_P}walk([{_P}env[name]], False, reached, None)
                 owned[name] = list(reached.values())
                 for key, obj in reached.items():
-                    if not isinstance(obj, never_written):
+                    if not {_P}isa(obj, never_written):
                         targets.setdefault(key, name)
         if not targets:
             return []
@@ -2650,7 +2695,9 @@ def {_P}aliases({_P}env, {_P}written, {_P}read, {_P}items=None):
 
 def {_P}outside({_P}names, {_P}env):
     # The data the loop body reads from outside the function: module-level
-    # values and the variables of an enclosing function. Code is left out.
+    # values and the variables of an enclosing function. Code is left out,
+    # told by its type: ``isinstance`` would ask a class for its
+    # ``__class__``, running its metaclass.
     import types
     code = (types.ModuleType, types.FunctionType, types.BuiltinFunctionType, type)
     scope = globals()
@@ -2658,7 +2705,7 @@ def {_P}outside({_P}names, {_P}env):
         name: scope[name]
         for name in {_P}names
         if name in scope and name not in {_P}env
-        and not isinstance(scope[name], code)
+        and not issubclass(type(scope[name]), code)
     }}
 
 
@@ -2672,15 +2719,15 @@ def {_P}listed({_P}items, {_P}source):
     table = {_LISTABLE!r}
 
     def name_of(kind):
-        return kind.__module__ + "." + kind.__qualname__
+        return {_P}cls(kind, "__module__") + "." + {_P}cls(kind, "__qualname__")
 
     def top(kind):
-        return kind.__module__.split(".")[0]
+        return {_P}cls(kind, "__module__").split(".")[0]
 
     for obj in ({_P}source, {_P}items):
         if obj is None:
             continue
-        if isinstance(obj, types.GeneratorType):
+        if {_P}isa(obj, types.GeneratorType):
             frame = obj.gi_frame
             if frame is None:
                 continue
@@ -2694,7 +2741,12 @@ def {_P}listed({_P}items, {_P}source):
                 return "%s is a %s" % (key, name_of(type(owner))), ()
         else:
             definer = next(
-                (c for c in type(obj).__mro__ if "__iter__" in c.__dict__), None
+                (
+                    c
+                    for c in {_P}cls(type(obj), "__mro__")
+                    if "__iter__" in {_P}cls(c, "__dict__")
+                ),
+                None,
             )
             if (
                 definer is None
@@ -2705,7 +2757,11 @@ def {_P}listed({_P}items, {_P}source):
             key = name_of(definer)
             package = key.split(".")[0]
             owner = obj
+            # The object, and the array a numpy iterator walks (``a.flat``
+            # reads ``a`` as it goes; the iterator is not among a's referents).
             held = [obj]
+            if getattr(obj, "base", None) is not None:
+                held.append(obj.base)
             if top(type(obj)) != package:
                 return "it is a %s" % name_of(type(obj)), ()
             for value in getattr(obj, "__dict__", {{}}).values():
@@ -2717,7 +2773,8 @@ def {_P}listed({_P}items, {_P}source):
         if owner is not None:
             held.extend(getattr(owner, "__dict__", {{}}).values())
         if table[key]["reads_at_start"] or any(
-            table.get(name_of(c), {{}}).get("immutable") for c in type(obj).__mro__
+            table.get(name_of(c), {{}}).get("immutable")
+            for c in {_P}cls(type(obj), "__mro__")
         ):
             # It cannot change, or what it reads is read as the first item
             # is produced, as listing produces it: the body may reach it.
@@ -2746,15 +2803,15 @@ def {_P}pure_map({_P}mapped):
             continue
         if (
             numpy is not None
-            and isinstance(function, types.BuiltinMethodType)
+            and {_P}isa(function, types.BuiltinMethodType)
             and type(getattr(function, "__self__", None)) is numpy.ndarray
             and function.__name__ == "item"
         ):
             return True
         owner = getattr(function, "__self__", None)
         return (
-            isinstance(function, types.MethodType)
-            and isinstance(owner, type)
+            {_P}isa(function, types.MethodType)
+            and {_P}isa(owner, type)
             and issubclass(owner, tuple)
             and hasattr(owner, "_fields")
             and function.__func__.__module__ == "collections"
@@ -2799,8 +2856,8 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
         # generator inside either.
         if obj is {_P}items and {_P}source is not None and {_P}source is not obj:
             obj = {_P}source
-        kind = type(obj).__name__
-        if isinstance(obj, types.GeneratorType):
+        kind = {_P}cls(type(obj), "__name__")
+        if {_P}isa(obj, types.GeneratorType):
             library, _ = {_P}libraries()
             if library(obj.gi_code.co_filename):
                 return "%s(), a generator" % obj.__qualname__
@@ -2812,9 +2869,10 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
     # or the iterable given to ``from_iterable``), so those are sources
     # too; a generator or any other object there is pulled lazily, and its
     # side effects (or an error half way) would move before the loop.
+    views = (type({{}}.keys()), type({{}}.values()), type({{}}.items()))
+    unchanging = (tuple, range, str, bytes, frozenset)
     plain = (
-        list, tuple, range, str, bytes, bytearray, dict, set, frozenset,
-        type({{}}.keys()), type({{}}.values()), type({{}}.items()),
+        list, tuple, range, str, bytes, bytearray, dict, set, frozenset, *views,
     )
     atoms = (int, float, complex, bool, type(None), str, bytes)
     container_iterators = {{
@@ -2833,7 +2891,7 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
         if (id(obj), elements_are_sources) in seen:
             continue
         seen.add((id(obj), elements_are_sources))
-        if isinstance(obj, type) or type(obj) in atoms:
+        if {_P}isa(obj, type) or type(obj) in atoms:
             # From Python 3.12 the itertools classes are heap types, so an
             # iterator's class is among its referents -- and a class has a
             # ``__next__`` attribute without being an iterator itself.
@@ -2845,18 +2903,28 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
             if kind in container_iterators:
                 pending.extend(
                     (r, True) for r in gc.get_referents(obj)
-                    if not isinstance(r, type)
+                    if not {_P}isa(r, type)
                 )
             elif kind in plain:
+                if kind not in unchanging:
+                    held.append(obj)
                 pending.extend((element, False) for element in obj)  # a dict: its keys
             else:
                 return reason % named(obj)
         elif kind in plain:
-            continue  # iterating it runs nothing; its elements are items
+            # Iterating it runs nothing; its elements are items. It is what
+            # they are read from as the loop goes (a list the loop appends
+            # to, the dict behind a view), so the body must not reach it.
+            # One that cannot change (a tuple, a str) is safe to reach.
+            if kind not in unchanging:
+                held.append(obj)
+            if kind in views:
+                held.extend(gc.get_referents(obj))
+            continue
         elif kind in walkers:
             sources = kind is itertools.chain
             for r in gc.get_referents(obj):
-                if isinstance(r, type):
+                if {_P}isa(r, type):
                     continue
                 if (
                     type(r) in (tuple, list)
@@ -2870,7 +2938,7 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
                     # Anything else there is an item, or a pool of them.
                     pending.extend(
                         (e, False) for e in r
-                        if hasattr(type(e), "__next__") and not isinstance(e, type)
+                        if hasattr(type(e), "__next__") and not {_P}isa(e, type)
                     )
                 else:
                     pending.append((r, sources))
@@ -2881,6 +2949,8 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
             for r in gc.get_referents(obj):
                 if type(r) is tuple:
                     pending.extend((e, False) for e in r)
+                elif not {_P}isa(getattr(r, "__self__", None), (type, type(None))):
+                    held.append(r.__self__)  # the array ``item`` reads
         else:
             # A library producer the table lists (``enumerate(df.iterrows())``).
             refused, found = {_P}listed(obj, None)
@@ -2893,15 +2963,43 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
     # Listable -- unless the body can reach the iterator and advance it, or
     # reach what a listed library producer reads its items from and change
     # it before a later item is produced.
+    # An array is reached by its memory too: the body may change a view of
+    # it, or the array a Series was made over. np.may_share_memory errs
+    # towards "may", which can only refuse more.
+    import sys
+    numpy = sys.modules.get("numpy")
+    atoms_ = (int, float, complex, bool, str, bytes, type(None))
+    held = [obj for obj in held if type(obj) not in atoms_]
     stop = {{id({_P}items): None}}
-    stop.update(
-        (id(obj), None)
-        for obj in held
-        if type(obj) not in (int, float, complex, bool, str, bytes, type(None))
-    )
+    stop.update((id(obj), None) for obj in held)
+    held_arrays = []
+    if numpy is not None and held:
+        inside = {{}}
+        try:
+            {_P}walk(held, False, inside, None)
+        except OverflowError:
+            return (
+                "what %s produces its items from holds too many objects to "
+                "check" % named({_P}items)
+            )
+        held_arrays = [o for o in inside.values() if {_P}isa(o, numpy.ndarray)]
     for name in {_P}read:
         if name in {_P}env:
-            found = {_P}walk([{_P}env[name]], True, {{}}, stop)
+            reached = {{}}
+            try:
+                found = {_P}walk([{_P}env[name]], True, reached, stop)
+            except OverflowError:
+                return (
+                    "the loop body reaches too many objects through %s to "
+                    "check that none is what %s produces its items from"
+                    % (name, named({_P}items))
+                )
+            if found is None and held_arrays and any(
+                {_P}isa(o, numpy.ndarray)
+                and any(numpy.may_share_memory(o, h) for h in held_arrays)
+                for o in reached.values()
+            ):
+                found = -1
             if found == id({_P}items):
                 return (
                     "the loop body can reach the iterator it runs over (%s), "
@@ -2944,32 +3042,32 @@ def {_P}index({_P}env, {_P}items, {_P}outer=None):
         if type(obj) in atomic or id(obj) in table:
             continue
         table[id(obj)] = entry
-        if isinstance(obj, list):
+        if {_P}isa(obj, list):
             if not atomic.issuperset(map(type, list.__iter__(obj))):
                 for k, e in enumerate(list.__iter__(obj)):
                     if type(e) not in atomic:
                         stack.append((entry, ("s", k), e))
-        elif isinstance(obj, tuple):
+        elif {_P}isa(obj, tuple):
             if not atomic.issuperset(map(type, tuple.__iter__(obj))):
                 for k, e in enumerate(tuple.__iter__(obj)):
                     if type(e) not in atomic:
                         stack.append((entry, ("s", k), e))
-        elif isinstance(obj, dict):
+        elif {_P}isa(obj, dict):
             if not atomic.issuperset(map(type, dict.values(obj))):
                 for k, e in enumerate(dict.values(obj)):
                     if type(e) not in atomic:
                         stack.append((entry, ("v", k), e))
-        if not isinstance(obj, opaque):
+        if not {_P}isa(obj, opaque):
             attributes = getattr(obj, "__dict__", None)
             if type(attributes) is dict:
                 for name, e in attributes.items():
                     if type(name) is str and type(e) not in atomic:
                         stack.append((entry, ("a", name), e))
             # ``__slots__`` attributes live in the object, not its __dict__.
-            for klass in type(obj).__mro__:
-                if not klass.__flags__ & 512:
+            for klass in {_P}cls(type(obj), "__mro__"):
+                if not {_P}cls(klass, "__flags__") & 512:
                     continue  # a built-in type
-                for name, member in vars(klass).items():
+                for name, member in {_P}cls(klass, "__dict__").items():
                     if type(member) is not types.MemberDescriptorType:
                         continue
                     try:
@@ -3028,11 +3126,14 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
     def plain_frame(obj):
         if not frames or type(obj) not in frames or id(obj) in known:
             return False
-        dtypes = [obj.dtype] if isinstance(obj, pandas.Series) else list(obj.dtypes)
+        dtypes = [obj.dtype] if {_P}isa(obj, pandas.Series) else list(obj.dtypes)
         return not any(dtype == object for dtype in dtypes) and (
             obj.index.dtype != object
         )
 
+    # Bound here: a name with two leading underscores is mangled inside a
+    # class body.
+    is_a = {_P}isa
     class Tokens(base):
         def persistent_id(self, obj):
             kind = type(obj)
@@ -3040,7 +3141,7 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
                 return None
             if plain_frame(obj):
                 return whole(obj)
-            if isinstance(obj, ndarray):
+            if is_a(obj, ndarray):
                 # Sent by value unless it turns out to be one of ``known``.
                 arrays[id(obj)] = obj
             if id(obj) in known:
@@ -3073,7 +3174,7 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
     except Exception as error:
         return None, [], (
             "a value it collects, which cannot be copied between processes "
-            "(%s: %s)" % (type(error).__name__, error)
+            "(%s: %s)" % ({_P}cls(type(error), "__name__"), error)
         )
     view = {_P}shared_view(arrays, known) if arrays else None
     if view is not None:
@@ -3103,7 +3204,7 @@ def {_P}load({_P}blobs, {_P}env, {_P}items):
             obj = {_P}items[start + path[0][1]]
         for kind, key in path[1:]:
             if kind == "s":
-                obj = (list if isinstance(obj, list) else tuple).__getitem__(obj, key)
+                obj = (list if {_P}isa(obj, list) else tuple).__getitem__(obj, key)
             elif kind == "v":
                 if id(obj) not in values:
                     values[id(obj)] = (obj, list(dict.values(obj)))
@@ -3119,20 +3220,23 @@ def {_P}load({_P}blobs, {_P}env, {_P}items):
         attributes = getattr(obj, "__dict__", None)
         if type(attributes) is dict and key in attributes:
             return attributes[key]
-        for klass in type(obj).__mro__:
-            member = vars(klass).get(key)
+        for klass in {_P}cls(type(obj), "__mro__"):
+            member = {_P}cls(klass, "__dict__").get(key)
             if type(member) is types.MemberDescriptorType:
                 return member.__get__(obj, type(obj))
         raise LookupError(
             "clustrix could not find %r on a %s that existed before the loop"
-            % (key, type(obj).__name__)
+            % (key, {_P}cls(type(obj), "__name__"))
         )
 
+    # Bound here: a name with two leading underscores is mangled inside a
+    # class body.
+    is_a = {_P}isa
     class Tokens(pickle.Unpickler):
         start = 0
 
         def persistent_load(self, path):
-            if isinstance(path, bytes):
+            if is_a(path, bytes):
                 # A pandas object pickled on its own (``dump``), inside the
                 # same blob as the rest of the log, which reached here only
                 # after its job's result passed HMAC verification.
@@ -3158,13 +3262,13 @@ def {_P}shared_view({_P}arrays, {_P}known):
     numpy = sys.modules["numpy"]
 
     def root(array):
-        while isinstance(getattr(array, "base", None), numpy.ndarray):
+        while {_P}isa(getattr(array, "base", None), numpy.ndarray):
             array = array.base
         return array if array.base is None else array.base
 
     handed = {{}}
     for _, obj in {_P}known.values():
-        if isinstance(obj, numpy.ndarray):
+        if {_P}isa(obj, numpy.ndarray):
             handed.setdefault(id(root(obj)), obj)
     groups = {{}}
     for array in {_P}arrays.values():
@@ -3176,7 +3280,7 @@ def {_P}shared_view({_P}arrays, {_P}known):
         if key in handed:
             return (
                 "a view of an array the loop was handed (%s), which would "
-                "come back as a copy" % type(handed[key]).__name__
+                "come back as a copy" % {_P}cls(type(handed[key]), "__name__")
             )
         for view in views:
             for other in members:
@@ -3293,7 +3397,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     here = globals()
 
     def data(v):
-        return not isinstance(v, code) and type(v).__module__ != "functools"
+        return not {_P}isa(v, code) and {_P}cls(type(v), "__module__") != "functools"
 
     def hold(label, v):
         if shared is not None and data(v):
@@ -3302,7 +3406,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     def used(code):
         names = set(code.co_names)
         for const in code.co_consts:
-            if isinstance(const, types.CodeType):
+            if {_P}isa(const, types.CodeType):
                 names |= used(const)
         return names
 
@@ -3326,12 +3430,12 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             return True
         import ast
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "getattr":
-                if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
+            if {_P}isa(node, ast.Call) and getattr(node.func, "id", None) == "getattr":
+                if len(node.args) < 2 or not {_P}isa(node.args[1], ast.Constant):
                     return True
-            elif isinstance(node, ast.Name) and node.id in dynamic - {{"getattr"}}:
+            elif {_P}isa(node, ast.Name) and node.id in dynamic - {{"getattr"}}:
                 return True
-            elif isinstance(node, ast.Attribute) and node.attr == "__dict__":
+            elif {_P}isa(node, ast.Attribute) and node.attr == "__dict__":
                 return True
         return False
 
@@ -3346,7 +3450,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                 if instruction.opname == "IMPORT_NAME":
                     found.add(instruction.argval)
             for const in code.co_consts:
-                if isinstance(const, types.CodeType):
+                if {_P}isa(const, types.CodeType):
                     statements(const)
 
         statements(function.__code__)
@@ -3355,12 +3459,12 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             tree = source_tree(function)
             for node in ast.walk(tree) if tree is not None else ():
                 if (
-                    isinstance(node, ast.Call)
+                    {_P}isa(node, ast.Call)
                     and getattr(node.func, "attr", getattr(node.func, "id", None))
                     == "import_module"
                     and node.args
-                    and isinstance(node.args[0], ast.Constant)
-                    and isinstance(node.args[0].value, str)
+                    and {_P}isa(node.args[0], ast.Constant)
+                    and {_P}isa(node.args[0].value, str)
                 ):
                     found.add(node.args[0].value)
         return found
@@ -3405,7 +3509,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
         seen.add(id(obj))
         if len(seen) > {_WALK_LIMIT}:
             return None
-        if isinstance(obj, kinds):
+        if {_P}isa(obj, kinds):
             found[id(obj)] = (label, obj)
         elif kind in sequences:
             if not atomic.issuperset(map(type, obj)):
@@ -3416,10 +3520,12 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                 stack.extend((label, e, None) for e in obj.values())
             if not atomic.issuperset(map(type, obj)):
                 stack.extend((label, e, None) for e in obj)
-        elif isinstance(obj, types.ModuleType):
-            filename = getattr(obj, "__file__", None)
-            project = bool(filename) and not library(filename)
-            space = vars(obj)
+        elif {_P}isa(obj, types.ModuleType):
+            space = {_P}module_space(obj)
+            filename = space.get("__file__")
+            project = type(filename) is str and bool(filename) and not library(
+                filename
+            )
             if names is True:
                 reached = list(space) if project else []
             elif names:
@@ -3429,8 +3535,8 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             stack.extend((label, space[n], names) for n in reached)
             if project:
                 for n in reached:
-                    hold("the global %s of %s" % (n, obj.__name__), space[n])
-        elif isinstance(obj, types.FunctionType):
+                    hold("the global %s of %s" % (n, space.get("__name__")), space[n])
+        elif {_P}isa(obj, types.FunctionType):
             if not library(obj.__code__.co_filename):
                 names = used(obj.__code__)
                 space = obj.__globals__
@@ -3471,24 +3577,28 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                     module = project_module(name)
                     if module is not None:
                         stack.append((label, module, True))
-        elif isinstance(obj, types.MethodType):
+        elif {_P}isa(obj, types.MethodType):
             stack.append((label, obj.__func__, names))
             stack.append((label, obj.__self__, None))
-        elif isinstance(obj, (types.BuiltinFunctionType, types.MethodWrapperType)):
+        elif {_P}isa(obj, (types.BuiltinFunctionType, types.MethodWrapperType)):
             # ``rng.normal`` holds ``rng``; ``random.random`` the module's own.
             stack.append((label, obj.__self__, None))
-        elif isinstance(obj, type):
-            if obj.__flags__ & 512 and not library_class(obj):
-                stack.extend((label, e, None) for e in vars(obj).values())
-                stack.extend((label, e, None) for e in obj.__bases__)
-                for key, value in vars(obj).items():
+        elif {_P}isa(obj, type):
+            if {_P}cls(obj, "__flags__") & 512 and not library_class(obj):
+                space = {_P}cls(obj, "__dict__")
+                stack.extend((label, e, None) for e in space.values())
+                stack.extend((label, e, None) for e in {_P}cls(obj, "__bases__"))
+                for key, value in space.items():
                     if not (key.startswith("__") and key.endswith("__")):
-                        hold("the class attribute %s of %s" % (key, obj.__qualname__),
-                             value)
-        elif isinstance(obj, ndarray):
+                        hold(
+                            "the class attribute %s of %s"
+                            % (key, {_P}cls(obj, "__qualname__")),
+                            value,
+                        )
+        elif {_P}isa(obj, ndarray):
             if obj.dtype.hasobject:
                 stack.extend((label, e, None) for e in obj.flat)
-        elif isinstance(obj, weakref.ref):
+        elif {_P}isa(obj, weakref.ref):
             # A weak reference (a WeakValueDictionary's values among them)
             # does not report what it refers to as a referent.
             stack.append((label, obj(), None))
@@ -3504,14 +3614,14 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             stack.extend((label, e, None) for e in gc.get_referents(obj))
 
     def add(digest, value):
-        if isinstance(value, dict):
+        if {_P}isa(value, dict):
             for key in sorted(value, key=repr):
                 digest.update(repr(key).encode())
                 add(digest, value[key])
-        elif isinstance(value, (tuple, list)):
+        elif {_P}isa(value, (tuple, list)):
             for item in value:
                 add(digest, item)
-        elif ndarray and isinstance(value, ndarray):
+        elif ndarray and {_P}isa(value, ndarray):
             digest.update(value.tobytes())
         else:
             digest.update(repr(value).encode())
@@ -3520,18 +3630,18 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     for key, (label, obj) in found.items():
         digest = hashlib.sha1()
         try:
-            if isinstance(obj, random.Random):
+            if {_P}isa(obj, random.Random):
                 add(digest, obj.getstate())
-            elif numpy is not None and isinstance(obj, numpy.random.SeedSequence):
+            elif numpy is not None and {_P}isa(obj, numpy.random.SeedSequence):
                 add(digest, obj.n_children_spawned)
-            elif numpy is not None and isinstance(
+            elif numpy is not None and {_P}isa(
                 obj, (numpy.random.Generator, numpy.random.BitGenerator)
             ):
                 bits = getattr(obj, "bit_generator", obj)
                 add(digest, bits.state)
                 # ``rng.spawn(n)`` moves the seed sequence, not the state.
                 add(digest, getattr(bits.seed_seq, "n_children_spawned", None))
-            elif numpy is not None and isinstance(obj, numpy.random.RandomState):
+            elif numpy is not None and {_P}isa(obj, numpy.random.RandomState):
                 add(digest, obj.get_state())
             else:
                 digest.update(bytes(obj.get_state().tolist()))
@@ -3545,7 +3655,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             # SystemRandom keeps no state. Anything else unreadable gets a
             # digest that never matches, so it counts as moved rather than
             # being taken as unchanged.
-            if not isinstance(obj, random.SystemRandom):
+            if not {_P}isa(obj, random.SystemRandom):
                 digest.update(os.urandom(16))
         states[key] = (label, digest.hexdigest())
     return states
@@ -3717,7 +3827,7 @@ def {_P}note_handed({_P}log, {_P}marks, {_P}known, {_P}record):
     atomic = (int, float, complex, str, bytes, bool, type(None), range)
 
     def fixed(value):
-        if isinstance(value, (tuple, frozenset)) and type(value) in (tuple, frozenset):
+        if {_P}isa(value, (tuple, frozenset)) and type(value) in (tuple, frozenset):
             return all(fixed(part) for part in value)
         return type(value) in atomic
 
@@ -3806,12 +3916,13 @@ def {_P}kinds({_P}env, {_P}required):
                     "reads again; a split makes those calls after the loop, "
                     "and only a built-in container's methods and a logger's "
                     "are known to leave what they are handed as it was"
-                    % (name, type({_P}env[name]).__name__)
+                    % (name, {_P}cls(type({_P}env[name]), "__name__"))
                 )
             return (
                 "%s is a %s, and a change the loop makes to it could raise; "
                 "only appending to a list or deque, or setting an item of a "
-                "dict, is known not to" % (name, type({_P}env[name]).__name__)
+                "dict, is known not to"
+                % (name, {_P}cls(type({_P}env[name]), "__name__"))
             )
     return None
 
@@ -3827,12 +3938,39 @@ def {_P}opened({_P}items):
     if hasattr(kind, "__next__"):
         return {_P}items
     method = getattr(kind, "__iter__", None)
-    if isinstance(method, types.FunctionType) or (
+    if {_P}isa(method, types.FunctionType) or (
         method is None
-        and isinstance(getattr(kind, "__getitem__", None), types.FunctionType)
+        and {_P}isa(getattr(kind, "__getitem__", None), types.FunctionType)
     ):
         return iter({_P}items)
     return {_P}items
+
+
+def {_P}again({_P}source, {_P}items):
+    # What a loop run in order iterates, when it is not the list the items
+    # were copied into: the object the loop runs over, if iterating it again
+    # runs exactly what a direct call's loop would. A direct call reads each
+    # item as it reaches it, after the iterations before it have run -- an
+    # array a helper changes, a dict that grows and raises. That holds for
+    # an object that is not itself an iterator (one is used up by listing)
+    # whose classes are all written in C (a list, a dict, its views, an
+    # ndarray, a deque): iterating it runs no code of the project's. A class
+    # made by a class statement anywhere among its classes -- an ndarray
+    # subclass, with or without its own ``__iter__`` or
+    # ``__array_finalize__``; a Series -- makes it None, and the list is
+    # used: listing must then have been shown to give the items a direct
+    # call gets (``lazy``). A class statement makes a heap type that can be
+    # changed (no Py_TPFLAGS_IMMUTABLETYPE, 1 << 8); a C module's heap types
+    # are immutable, and static types are not heap types (1 << 9).
+    if {_P}items is not {_P}source or hasattr(type({_P}source), "__next__"):
+        return None
+    for klass in {_P}cls(type({_P}source), "__mro__"):
+        flags = {_P}cls(klass, "__flags__")
+        if flags & 512 and not flags & 256:
+            return None
+    return {_P}source
+
+
 """
 
 
@@ -3890,6 +4028,7 @@ def _generate(
     pre_body.extend(_parse_statements(f"""
             {_P}source = {ast.unparse(loop.iter)}
             {_P}items = {_P}opened({_P}source)
+            {_P}ordered = {_P}again({_P}source, {_P}items)
             {_P}scope = locals()
             {_P}found = {{{_P}n: {_P}scope[{_P}n] for {_P}n in {env_names!r} if {_P}n in {_P}scope}}
             {_P}outer = {_P}outside({outer_names!r}, {_P}found)
@@ -3909,7 +4048,7 @@ def _generate(
                 {_P}shared = {_P}aliases({_P}readable, {written!r}, (), {_P}items)
             if {_P}shared and {_P}inline:
                 return ("fallback", {_P}shared, {_P}rest({_P}found, {_P}items))
-            return ("env", {_P}found, {_P}items, {_P}shared)
+            return ("env", {_P}found, {_P}items, {_P}shared, {_P}ordered)
             """))
     pre = _function(f"{_P}pre", [f"{_P}args", f"{_P}inline=False"], pre_body)
 
@@ -5166,12 +5305,17 @@ def run(
     if outcome[0] == "fallback":
         tell(shared(outcome[1]))
         return outcome[2]
-    _, env, items, aliases = outcome
+    _, env, items, aliases, again = outcome
+    # What every in-order run below iterates: the object the loop runs over
+    # when it can run over it again as a direct call does (``again``), so
+    # each item is read when the loop reaches it; else the listed items,
+    # which ``lazy`` has shown are the ones a direct call gets.
+    in_order = items if again is None else again
 
     def unsplit(reason: str) -> Any:
         tell(reason)
         try:
-            return invoke(split.rest, env, items)
+            return invoke(split.rest, env, in_order)
         except CannotShip as error:
             return whole(str(error))
 
@@ -5192,49 +5336,68 @@ def run(
     if len(items) < 2 or (should_split is not None and not should_split(len(items))):
         started = time.perf_counter()
         try:
-            result = invoke(split.rest, env, items)
+            result = invoke(split.rest, env, in_order)
         except CannotShip as error:
             return whole(str(error))
         if on_unsplit is not None:
             on_unsplit(len(items), time.perf_counter() - started)
         return result
 
-    calls = loop_calls.classify_calls(
-        parallel_plan.call_sites,
-        func,
-        env,
-        set(parallel_plan.loop_locals),
-        set(parallel_plan.loop_definitions),
-        dict(parallel_plan.loop_imports),
-        tuple(trust),
-        items,
-    )
-    undivided = calls.why_not_divided()
-    if undivided is None:
-        undivided = loop_calls.classify_calls(
-            parallel_plan.before_call_sites,
+    def checked() -> Tuple[Optional[str], Dict[str, Any], List[Sequence[Any]]]:
+        """(why the loop is not divided or None, the pieces' environment,
+        the pieces). Only clustrix's checks run here, no code of the loop's,
+        so whatever raises is a check that failed."""
+        calls = loop_calls.classify_calls(
+            parallel_plan.call_sites,
             func,
             env,
-            set(),
-            set(),
-            dict(parallel_plan.before_imports),
+            set(parallel_plan.loop_locals),
+            set(parallel_plan.loop_definitions),
+            dict(parallel_plan.loop_imports),
             tuple(trust),
-        ).why_not_divided_after()
+            items,
+        )
+        undivided = calls.why_not_divided()
+        if undivided is None:
+            undivided = loop_calls.classify_calls(
+                parallel_plan.before_call_sites,
+                func,
+                env,
+                set(),
+                set(),
+                dict(parallel_plan.before_imports),
+                tuple(trust),
+            ).why_not_divided_after()
+        if undivided is not None:
+            return undivided, {}, []
+        body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
+        chunks = chunk(items, jobs)
+        unkept, caller_states = split.keeps(body_env, chunks)
+        if unkept is not None:
+            return unkept, {}, []
+        body_env[_HERE] = caller_states
+        unwitnessed = calls.why_not_witnessed()
+        if unwitnessed is None:
+            body_env[_WITNESS] = _witness_table(
+                chunks, split.body.__globals__[f"{_P}item_digest"]
+            )
+        else:
+            logger.debug("%s: no overlap witness: %s", name, unwitnessed)
+        return None, body_env, chunks
+
+    try:
+        undivided, body_env, chunks = checked()
+    except Exception as error:
+        # A metaclass, a property or a pickle's ``__reduce__`` of the
+        # user's raised while a check read it. The loop runs in order, as
+        # a direct call runs it; the error's type alone is said, since its
+        # text can hold a value.
+        undivided = (
+            "clustrix could not check what the loop reads "
+            f"({type(error).__name__} was raised while it looked)"
+        )
     if undivided is not None:
         return unsplit(undivided)
-    body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
-    chunks = chunk(items, jobs)
-    unkept, caller_states = split.keeps(body_env, chunks)
-    if unkept is not None:
-        return unsplit(unkept)
-    body_env[_HERE] = caller_states
-    unwitnessed = calls.why_not_witnessed()
-    if unwitnessed is None:
-        body_env[_WITNESS] = _witness_table(
-            chunks, split.body.__globals__[f"{_P}item_digest"]
-        )
-    else:
-        logger.debug("%s: no overlap witness: %s", name, unwitnessed)
     try:
         results = map_chunks(split.body, body_env, chunks)
     except CannotShip as error:
@@ -5263,12 +5426,12 @@ def run(
             # error did. Running the loop in order here settles both, and
             # raises what a direct call raises. Not a failed check, so
             # nobody is told.
-            return split.rest(env, items)
+            return split.rest(env, in_order)
         if may_raise:
             # Away from here the caller's objects are copies either way, but
             # which error comes first is still only known by running the
             # loop in order -- where the rest of the work runs.
-            return invoke(split.rest, env, items)
+            return invoke(split.rest, env, in_order)
         # A job that could not be set up, or one that outlasted its
         # timeout, is ``NotFromAnIteration`` and passed through above; an
         # error that lost the piece's mark on the way back came from an

@@ -1,0 +1,42 @@
+Loop corpus: what the producer fix costs
+========================================
+
+Date: 2026-11-30. Branch fix/loop-correctness, Python 3.12.14, macOS.
+Command: python scripts/loop_corpus.py --shards 3 (tests/property/corpus/,
+355 loops, each labelled divisible or not by its author). "Before" is the
+tree at 0e8bdbe (--code), "after" adds the producer fix:
+an in-order run iterates the object the loop runs over when it is a C type
+and not an iterator (__cx_again), and __cx_lazy does not list an iterator
+whose source the body can reach (the array behind a.flat, the list behind
+a list iterator, the dict behind a view, arrays that np.may_share_memory
+says may overlap).
+
+Before
+  355 loops run (0 skipped: an import missing): 149 divided, 206 refused, 0 wrong
+  divisible 229: 146 divided, 83 refused -- false-refusal rate 36.2%
+  dependent 126: 3 divided (and equal), 123 refused
+
+After
+  355 loops run (0 skipped: an import missing): 147 divided, 208 refused, 0 wrong
+  divisible 229: 144 divided, 85 refused -- false-refusal rate 37.1%
+  dependent 126: 3 divided (and equal), 123 refused
+
+The two divisible loops now refused (loop_corpus.py --verbose --only NAME):
+  stdlib_print_progress   for i, x in enumerate(items), len(items) read in
+                          the body: "the loop body can reach what an
+                          enumerate produces its items from (items), so a
+                          change it made could reach a later item"
+  nx_set_node_attributes  for n in G.nodes, writing G.nodes[n]["score"]:
+                          "the loop body can reach what a NodeView produces
+                          its items from (G), ..."
+
+Why it is kept: a helper with no source could append to the list (or add a
+node) as the loop goes, and a direct call would then iterate the longer
+source; nothing today proves the body cannot. What would lift it (not
+done): skip the refusal when every call in the body has analysable source
+that the static check cleared.
+
+Rerun with the class-read hardening in the same commit (the checks read a
+class's attributes through type's slots and decide on type(x), not
+isinstance): 355 run, 147 divided, 208 refused, 0 wrong; divisible 229:
+144 divided, 85 refused (37.1%). The same as "After" above.

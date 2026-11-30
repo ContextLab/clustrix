@@ -708,6 +708,13 @@ JUSTIFIED_SWALLOWS = {
         "fingerprinted, generators compared) stand behind the loop as for "
         "any other such call. Nothing is answered wrongly by not saying why."
     ),
+    ("utils.py", "_module_namespace"): (
+        "Only for an object that stands in a module's place and is not a "
+        "ModuleType, whose vars() lookup raised: it holds no namespace the "
+        "walk could name, so it is neither a project module nor a source of "
+        "one, and the walk goes on. A real module's namespace is read from "
+        "its __dict__ slot and never reaches the handler."
+    ),
     ("parallelize.py", "_shown_item"): (
         "It only describes an item in a note on an error already being "
         "raised: an item whose len() raises is named by its type alone, "

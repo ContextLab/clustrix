@@ -3027,3 +3027,329 @@ def test_a_loop_logging_through_a_logger_bound_before_it_is_divided(
     assert os.getpid() not in pids_of(result)
     assert kept_records == [f"value {v}" for v in values]
     assert "not split" not in caplog.text
+
+
+# --------------------------------------------------------------------------
+# What the checks read of the user's objects runs none of their code, and
+# what they must run (a pickle's __reduce__) cannot crash the call
+# --------------------------------------------------------------------------
+
+
+class MetaRefusingItsAttributes(type):
+    def __getattribute__(cls, name):
+        if name in ("__flags__", "__mro__", "__dict__", "__module__", "__qualname__"):
+            raise RuntimeError(f"{name} is not to be read through the metaclass")
+        return super().__getattribute__(name)
+
+
+class Scaled(metaclass=MetaRefusingItsAttributes):
+    def __init__(self, factor):
+        self.factor = factor
+
+
+def scales_each(values, scaled):
+    out = []
+    for v in values:
+        out.append(v * scaled.factor)
+    return out
+
+
+@needs_two_cpus
+def test_a_loop_reading_an_object_whose_metaclass_raises_gives_the_direct_answer(
+    rounds,
+):
+    values = list(range(8))
+    direct = scales_each(values, Scaled(3))
+
+    assert cluster(cores=4)(scales_each)(values, Scaled(3)) == direct
+
+
+class MetaRefusingEveryDunder(type):
+    """Raises for ``__class__`` too: ``isinstance(cls, X)`` asks a class
+    for its ``__class__`` when its metaclass is not ``X``, so the checks
+    that walk what the loop reads meet the error themselves. Hostile only
+    while ``refusing`` is set: any other test that scans ``gc.get_objects()``
+    with ``isinstance`` would meet it too."""
+
+    refusing = False
+
+    def __getattribute__(cls, name):
+        if (
+            type.__getattribute__(MetaRefusingEveryDunder, "refusing")
+            and name.startswith("__")
+            and name.endswith("__")
+        ):
+            raise RuntimeError(f"{name} is not to be read through the metaclass")
+        return super().__getattribute__(name)
+
+
+class Offset(metaclass=MetaRefusingEveryDunder):
+    amount = 5
+
+
+def offsets_each(values):
+    out = []
+    for v in values:
+        out.append(v + Offset.amount)
+    return out
+
+
+@needs_two_cpus
+def test_a_loop_whose_checks_meet_an_error_runs_in_order_with_the_direct_answer(
+    caplog,
+):
+    values = list(range(8))
+    direct = offsets_each(values)
+
+    MetaRefusingEveryDunder.refusing = True
+    try:
+        with caplog.at_level(logging.WARNING, logger="clustrix"):
+            result = cluster(cores=4)(offsets_each)(values)
+    finally:
+        MetaRefusingEveryDunder.refusing = False
+    print(caplog.text)
+
+    assert result == direct
+    assert "could not check what the loop reads (RuntimeError" in caplog.text
+
+
+class RefusesItsClass:
+    """``for v in obj`` asks only the type for ``__iter__``; ``isinstance``
+    asks the object for ``__class__``, which this raises for."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def __getattribute__(self, name):
+        if name == "__class__":
+            raise RuntimeError("__class__ is not to be read")
+        return super().__getattribute__(name)
+
+    def __iter__(self):
+        return iter(object.__getattribute__(self, "values"))
+
+
+def doubles_each(values):
+    out = []
+    for v in values:
+        out.append(v * 2)
+    return out
+
+
+@needs_two_cpus
+def test_a_loop_over_an_object_refusing_its_class_gives_the_direct_answer():
+    direct = doubles_each(RefusesItsClass(list(range(8))))
+
+    assert cluster(cores=4)(doubles_each)(RefusesItsClass(list(range(8)))) == direct
+
+
+def scales_each_by_its_factor(values, scaled):
+    """``scales_each`` under its own name: clustrix remembers a fallback by
+    the function's code, and the test above leaves one."""
+    out = []
+    for v in values:
+        out.append(v * scaled.factor)
+    return out
+
+
+class RefusesToBePickled:
+    reduced = 0
+
+    def __init__(self, factor):
+        self.factor = factor
+
+    def __reduce__(self):
+        type(self).reduced += 1
+        raise RuntimeError("this object cannot be pickled")
+
+
+@needs_two_cpus
+def test_a_loop_reaching_an_object_whose_reduce_raises_gives_the_direct_answer(
+    caplog,
+):
+    """The checks pickle what the loop reads to fingerprint it; a
+    ``__reduce__`` that raises must make the loop run in order, with the
+    direct answer, never the call raise."""
+    values = list(range(8))
+    direct = scales_each_by_its_factor(values, RefusesToBePickled(2))
+
+    with caplog.at_level(logging.WARNING, logger="clustrix"):
+        result = cluster(cores=4)(scales_each_by_its_factor)(
+            values, RefusesToBePickled(2)
+        )
+    print(caplog.text)
+
+    assert result == direct
+    assert RefusesToBePickled.reduced > 0  # the checks did try
+
+
+# --------------------------------------------------------------------------
+# A loop over what a helper changes: run in order, it is the user's loop
+# --------------------------------------------------------------------------
+
+# Compiled from strings, as ``bump`` above: no source, so no static check sees
+# the change, and the run-time checks and the in-order run behind them are
+# what is tested. A direct call reads each item when it reaches it, after the
+# helper changed the array; an in-order run over a list made beforehand would
+# read them as they were.
+exec(  # nosec B102
+    "def bump_all(a):\n" "    a += 1\n" "def add_a_key(d):\n" "    d[len(d)] = 0\n"
+)
+
+
+def over_an_array(a):
+    out = []
+    for v in a:
+        out.append(float(v))
+        bump_all(a)  # noqa: F821 -- defined by the exec above
+    return out
+
+
+def over_its_flat_iterator(a):
+    out = []
+    for v in a.flat:
+        out.append(float(v))
+        bump_all(a)  # noqa: F821
+    return out
+
+
+def over_a_series_over_values(series, values):
+    out = []
+    for v in series:
+        out.append(float(v))
+        bump_all(values)  # noqa: F821
+    return out
+
+
+def over_a_view(a, view):
+    out = []
+    for v in view:
+        out.append(float(v))
+        bump_all(a)  # noqa: F821
+    return out
+
+
+def over_an_array_and_stops_at_three(a):
+    out = []
+    for v in a:
+        out.append(float(v))
+        bump_all(a)  # noqa: F821
+        if v >= 3:
+            raise ValueError(f"stopped at {v}")
+    return out
+
+
+def over_a_dict_that_grows(d):
+    out = []
+    for key in d:
+        out.append(key)
+        add_a_key(d)  # noqa: F821
+    return out
+
+
+def over_an_array_logging_its_level(a):
+    out = []
+    for v in a:
+        out.append(float(v))
+        SHARED_LOGGER.setLevel(logging.INFO)
+        bump_all(a)  # noqa: F821
+    return out
+
+
+def _numpy_cases():
+    np = pytest.importorskip("numpy")
+    pandas = pytest.importorskip("pandas")
+
+    def series_case():
+        values = np.zeros(8)
+        return (pandas.Series(values, copy=False), values), values
+
+    def view_case():
+        a = np.zeros(8)
+        return (a, a[:]), a
+
+    return {
+        "array": (over_an_array, lambda: ((lambda a: ((a,), a))(np.zeros(8)))),
+        "flat": (over_its_flat_iterator, lambda: ((lambda a: ((a,), a))(np.zeros(8)))),
+        "series": (over_a_series_over_values, series_case),
+        "view": (over_a_view, view_case),
+        "logging": (
+            over_an_array_logging_its_level,
+            lambda: ((lambda a: ((a,), a))(np.zeros(8))),
+        ),
+    }
+
+
+@needs_two_cpus
+@pytest.mark.parametrize("kind", ["array", "flat", "series", "view", "logging"])
+def test_a_loop_over_what_a_helper_changes_gives_the_direct_answer(kind, caplog):
+    function, case = _numpy_cases()[kind]
+    arguments, watched = case()
+    direct = function(*arguments)
+    state_after_direct = repr(watched)
+
+    arguments, watched = case()
+    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+        result = cluster(cores=4)(function)(*arguments)
+    print(caplog.text)
+
+    assert result == direct
+    assert repr(watched) == state_after_direct
+
+
+@needs_two_cpus
+def test_a_loop_that_raises_after_a_piece_ran_raises_and_leaves_the_array_as_a_direct_call():
+    """One piece stops at 3; the others ran. Nothing they did reaches the
+    caller's array: it is left as a direct call leaves it, bumped four
+    times, and the same error is raised."""
+    np = pytest.importorskip("numpy")
+    a = np.zeros(8)
+    with pytest.raises(ValueError) as direct:
+        over_an_array_and_stops_at_three(a)
+    after_direct = repr(a)
+
+    b = np.zeros(8)
+    with pytest.raises(ValueError) as divided:
+        cluster(cores=4)(over_an_array_and_stops_at_three)(b)
+
+    assert str(divided.value) == str(direct.value)
+    assert repr(b) == after_direct
+
+
+@needs_two_cpus
+def test_a_dict_that_grows_while_looped_over_raises_as_in_a_direct_call():
+    with pytest.raises(RuntimeError) as direct:
+        over_a_dict_that_grows({0: 0, 1: 0, 2: 0, 3: 0})
+
+    with pytest.raises(RuntimeError) as divided:
+        cluster(cores=4)(over_a_dict_that_grows)({0: 0, 1: 0, 2: 0, 3: 0})
+
+    assert type(divided.value) is type(direct.value)
+    assert str(divided.value) == str(direct.value)
+
+
+def make_an_array_with_its_own_iteration(np, size):
+    class Counted(np.ndarray):
+        iterations = 0
+
+        def __iter__(self):
+            type(self).iterations += 1
+            return np.ndarray.__iter__(self)
+
+    return Counted, np.zeros(size).view(Counted)
+
+
+@needs_two_cpus
+def test_an_array_subclass_with_its_own_iteration_is_iterated_once_as_in_a_direct_call():
+    np = pytest.importorskip("numpy")
+    kind, a = make_an_array_with_its_own_iteration(np, 8)
+    direct = over_an_array(a)
+    direct_iterations = kind.iterations
+    after_direct = repr(np.asarray(a))
+
+    kind, b = make_an_array_with_its_own_iteration(np, 8)
+    result = cluster(cores=4)(over_an_array)(b)
+
+    assert result == direct
+    assert repr(np.asarray(b)) == after_direct
+    assert kind.iterations == direct_iterations

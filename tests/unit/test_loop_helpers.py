@@ -1019,3 +1019,160 @@ def test_the_state_budget_counts_objects_not_atoms():
     assert state([[] for _ in range(9)], __cx_limit=10) is not None
     assert state([[] for _ in range(10)], __cx_limit=10) is None
     assert state(list(range(50)), __cx_limit=10) is not None
+
+
+# -- what a loop run in order iterates, and what its items are read from -----
+
+
+class AnArraySubclass(np.ndarray):
+    pass
+
+
+class AnArraySubclassWithItsOwnIteration(np.ndarray):
+    def __iter__(self):
+        return np.ndarray.__iter__(self)
+
+
+def _again_cases():
+    pandas = pytest.importorskip("pandas")
+    return [
+        ("ndarray", np.zeros(2), True),
+        ("list", [1], True),
+        ("dict", {1: 2}, True),
+        ("dict view", {1: 2}.values(), True),
+        ("deque", collections.deque([1]), True),
+        ("subclass", np.zeros(2).view(AnArraySubclass), False),
+        (
+            "subclass with __iter__",
+            np.zeros(2).view(AnArraySubclassWithItsOwnIteration),
+            False,
+        ),
+        ("Series", pandas.Series([1.0]), False),
+        ("list iterator", iter([1]), False),
+        ("flat iterator", np.zeros(2).flat, False),
+    ]
+
+
+@pytest.mark.parametrize("index", range(10))
+def test_only_an_object_written_in_c_that_is_not_an_iterator_is_iterated_again(index):
+    name, source, again = _again_cases()[index]
+
+    assert (helper("again")(source, source) is source) is again, name
+
+
+def test_an_object_that_was_asked_for_its_iterator_is_not_iterated_again():
+    source = [1]
+
+    assert helper("again")(source, iter(source)) is None
+
+
+def _reach(items, env, source=None):
+    return helper("lazy")(items, env, list(env), source)
+
+
+def test_the_body_reaching_what_an_iterator_reads_keeps_it_from_being_listed():
+    a, values, d = np.zeros(3), [1, 2], {1: 2}
+
+    assert "produces its items from (a)" in _reach(a.flat, {"a": a})
+    assert "produces its items from (b)" in _reach(a.flat, {"b": a[1:]})
+    assert "produces its items from (v)" in _reach(enumerate(values), {"v": values})
+    assert "produces its items from (d)" in _reach(iter(d.values()), {"d": d})
+
+
+def test_a_series_is_not_listed_when_the_body_reaches_the_array_it_was_made_over():
+    pandas = pytest.importorskip("pandas")
+    values, other = np.zeros(3), np.zeros(3)
+    series = pandas.Series(values, copy=False)
+
+    assert "produces its items from (v)" in _reach(iter(series), {"v": values}, series)
+    assert _reach(iter(series), {"w": other}, series) is None
+
+
+def test_what_cannot_change_may_be_reached():
+    pair = (1, 2)
+
+    assert _reach(enumerate(pair), {"t": pair}) is None
+
+
+# -- classes whose metaclass runs code on every attribute read ----------------
+#
+# The checks read a class's flags, MRO, namespace, module and names. Read
+# through ``getattr``, each ran the metaclass's ``__getattribute__``; one that
+# raised escaped from the analysis as the call's error, which a direct call
+# never raises. They are read through ``type``'s own slots.
+
+_CLASS_SLOTS = frozenset(
+    {
+        "__flags__",
+        "__mro__",
+        "__dict__",
+        "__module__",
+        "__qualname__",
+        "__name__",
+        "__bases__",
+    }
+)
+
+
+class MetaThatRaises(type):
+    def __getattribute__(cls, name):
+        if name in _CLASS_SLOTS:
+            raise RuntimeError(f"{name} is not to be read through the metaclass")
+        return super().__getattribute__(name)
+
+
+class Guarded(metaclass=MetaThatRaises):
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+def reads_guarded(x):
+    return Guarded
+
+
+def test_no_class_in_the_helpers_names_a_helper_it_cannot_reach():
+    """Inside a class body ``__cx_cls`` is compiled as ``_Tokens__cx_cls``:
+    the digest pickler's tensor branch raised NameError, which its own
+    ``except`` took for a tensor torch must pickle, and a failing item went
+    unnamed. A class reaches a helper through a name bound outside it."""
+    tree = ast.parse(parallelize._HELPERS_SOURCE)
+    mangled = {
+        (node.name, name.id)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        for name in ast.walk(node)
+        if isinstance(name, ast.Name)
+        and name.id.startswith("__")
+        and not name.id.endswith("__")
+    }
+
+    assert mangled == set()
+
+
+def test_a_guarded_class_is_a_project_class_and_digested_by_its_slots():
+    _, library_class = helper("libraries")()
+
+    assert library_class(Guarded) is False
+    assert state(Guarded(3)) != state(Guarded(4))
+    assert state(Guarded(3)) == state(Guarded(3))
+
+
+def test_the_generator_walk_passes_a_guarded_class():
+    assert id(RNG_BY_NAME) in found_ids({"f": reads_by_a_computed_name})
+    assert found_ids({"f": reads_guarded, "g": Guarded}) == set()
+
+
+def test_a_guarded_object_is_not_iterated_again_and_is_named_by_its_class():
+    held = Guarded(1)
+
+    assert helper("again")(held, held) is None
+    assert helper("lazy")(iter([held]), {}, [], None) is None
+
+
+def test_an_object_of_a_guarded_class_is_dumped_as_a_path():
+    held = Guarded(5)
+    blob, used, problem = helper("dump")([held], {id(held)}, {"h": held}, [], None)
+
+    assert problem is None, problem

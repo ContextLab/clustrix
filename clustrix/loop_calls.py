@@ -95,6 +95,7 @@ from typing import (
     Dict,
     FrozenSet,
     List,
+    Mapping,
     NamedTuple,
     Optional,
     Set,
@@ -746,7 +747,32 @@ def _is_project(value: Any) -> bool:
 
 
 def _type_name(kind: type) -> str:
-    return f"{kind.__module__}.{kind.__qualname__}"
+    # Read through ``type``'s own slots: a metaclass ``__getattribute__``
+    # of the user's does not run (``utils._class_module``).
+    from .utils import _class_module, _class_qualname
+
+    return f"{_class_module(kind)}.{_class_qualname(kind)}"
+
+
+def _module_of(kind: type) -> Optional[str]:
+    """``kind.__module__``, read without running its metaclass's code."""
+    from .utils import _class_module
+
+    return _class_module(kind)
+
+
+def _mro(kind: type) -> Tuple[type, ...]:
+    """``kind.__mro__``, read without running its metaclass's code."""
+    from .utils import _class_mro
+
+    return _class_mro(kind)
+
+
+def _own(kind: type) -> Mapping[str, Any]:
+    """``vars(kind)``, read without running its metaclass's code."""
+    from .utils import _class_namespace
+
+    return _class_namespace(kind)
 
 
 def _defining_class(owner: Any, method: Optional[str]) -> Optional[type]:
@@ -758,8 +784,8 @@ def _defining_class(owner: Any, method: Optional[str]) -> Optional[type]:
     if not isinstance(owner, type) and method in getattr(owner, "__dict__", {}):
         return None
     kind = owner if isinstance(owner, type) else type(owner)
-    for cls in kind.__mro__:
-        if method in cls.__dict__:
+    for cls in _mro(kind):
+        if method in _own(cls):
             return cls
     return None
 
@@ -792,27 +818,27 @@ class _Scope:
 def _mro_lookup(kind: type, name: str) -> Tuple[Optional[type], Any]:
     """The class along ``kind``'s line of bases that defines ``name``, and
     what it stores there (a staticmethod is not unwrapped)."""
-    for base in kind.__mro__:
-        if name in base.__dict__:
-            return base, base.__dict__[name]
+    for base in _mro(kind):
+        if name in _own(base):
+            return base, _own(base)[name]
     return None, None
 
 
 def _after(kind: type, defining: type, name: str) -> Tuple[Optional[type], Any]:
     """What ``super().name`` finds, in a method ``defining`` defines, on an
     object of class ``kind``."""
-    mro = kind.__mro__
+    mro = _mro(kind)
     start = mro.index(defining) + 1 if defining in mro else len(mro)
     for base in mro[start:]:
-        if name in base.__dict__:
-            return base, base.__dict__[name]
+        if name in _own(base):
+            return base, _own(base)[name]
     return None, None
 
 
 def _is_functools_wrapper(value: Any) -> bool:
     return (
         getattr(value, "__wrapped__", None) is not None
-        and type(value).__module__ == "functools"
+        and _module_of(type(value)) == "functools"
     )
 
 
@@ -953,7 +979,7 @@ class _Reader:
     def value_of_class(self, kind: type, where: str) -> None:
         """A value of ``kind`` reaches the loop: a library class's operators
         must be listed (see :meth:`untyped_operands`)."""
-        if kind.__module__ != "builtins" and not _is_project(kind):
+        if _module_of(kind) != "builtins" and not _is_project(kind):
             self.sources.setdefault(_type_name(kind), where)
 
     def tier(self, name: str, where: str, constructor: bool = False) -> None:
@@ -1147,7 +1173,7 @@ class _Reader:
                 self.descriptor(kind, operator, entry, where, depth, library)
                 continue
             defining, attribute = _mro_lookup(kind, operator)
-            if defining is None or defining.__module__ == "builtins":
+            if defining is None or _module_of(defining) == "builtins":
                 continue
             if attribute is None:
                 # ``__hash__ = None``: the operator raises TypeError.
@@ -1171,7 +1197,7 @@ class _Reader:
         ``__delete__``. A function stored on the class is only looked up."""
         name = operator[1:]
         defining, attribute = _mro_lookup(kind, name)
-        if defining is None or defining.__module__ == "builtins":
+        if defining is None or _module_of(defining) == "builtins":
             return
         if isinstance(attribute, property):
             function = {".": attribute.fget, "=": attribute.fset, "~": attribute.fdel}[
@@ -1194,7 +1220,7 @@ class _Reader:
             return
         method = {".": "__get__", "=": "__set__", "~": "__delete__"}[operator[0]]
         owner, function = _mro_lookup(type(attribute), method)
-        if owner is None or owner.__module__ == "builtins":
+        if owner is None or _module_of(owner) == "builtins":
             return
         if _is_project(owner):
             self.attribute(
@@ -1313,7 +1339,7 @@ class _Reader:
                 kind = owner if isinstance(owner, type) else type(owner)
                 if _is_project(defining):
                     self.attribute(
-                        defining.__dict__[method],
+                        _own(defining)[method],
                         kind,
                         defining,
                         method,
@@ -1408,7 +1434,7 @@ class _Reader:
                 self.attribute(attribute, cls, defining, name, entry, where, depth)
             else:
                 self.tier(f"{_type_name(defining)}.{name}", where)
-        for base in cls.__mro__[1:]:
+        for base in _mro(cls)[1:]:
             if base is not object and not _is_project(base):
                 self.tier(_type_name(base), where)
         return None
@@ -1671,16 +1697,18 @@ def _project_classes_in(values: Any) -> Set[type]:
     """The project classes among ``values``: a class, an instance's class,
     the classes a project module defines, and the classes of what a list,
     tuple, set or dict there holds."""
-    from .utils import _is_local_module
+    from .utils import _is_local_module, _module_namespace
 
     found: Set[type] = set()
     for value in list(values):
-        if isinstance(value, types.ModuleType):
+        if issubclass(type(value), types.ModuleType):
             if _is_local_module(value):
+                space = _module_namespace(value)
                 found |= {
                     member
-                    for member in vars(value).values()
-                    if isinstance(member, type) and member.__module__ == value.__name__
+                    for member in space.values()
+                    if isinstance(member, type)
+                    and _module_of(member) == space.get("__name__")
                 }
             continue
         if isinstance(value, type):
@@ -1702,7 +1730,8 @@ def _with_subclasses(classes: Set[type]) -> Set[type]:
     while pending:
         kind = pending.pop()
         try:
-            below: List[type] = kind.__subclasses__()
+            # ``type``'s own method: no metaclass code runs.
+            below: List[type] = type.__subclasses__(kind)
         except TypeError:
             continue
         for sub in below:

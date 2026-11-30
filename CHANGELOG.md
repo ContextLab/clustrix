@@ -653,6 +653,27 @@ Remote jobs:
 
 ### Fixed
 
+- **A loop over what a helper changes gives the direct call's answer.** A
+  loop over an array (or its `.flat`, a view of it, a Series over it) whose
+  body changed it through a helper the analysis cannot read returned stale
+  values: every in-order run iterated the items listed before the loop, and
+  the check of what the body can reach missed the array behind a flat
+  iterator, a dict behind its view, and arrays sharing memory. An in-order
+  run now iterates the object itself when every class of it is written in C
+  and it is not an iterator (an ndarray subclass or a Series is not), and
+  what a producer reads is not listed when the body can reach it
+  (`np.may_share_memory` for arrays).
+
+- **Clustrix's checks run none of the user's code when they read an
+  object.** A module whose `__getattr__` raises (`torch.classes` once
+  anything looked up `torch.classes.<name>`), a class whose metaclass
+  `__getattribute__` raises, or a property over a slot stopped the job, or
+  a divided loop, with an error a direct call never raises. A module's and
+  a class's attributes are now read through `ModuleType`'s and `type`'s own
+  slots, and types are told by `type(x)`, not `isinstance`. Where a check
+  still meets an error (`inspect.getattr_static` on such a class), the loop
+  runs in order and gives the direct answer.
+
 - **Dividing a loop no longer slows a hundredfold after a notebook
   traceback.** IPython's traceback display sets a ``parent`` attribute on
   every syntax node it reads, including the ``Load``/``Store`` objects that

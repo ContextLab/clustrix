@@ -14,10 +14,12 @@ import pathlib
 import subprocess
 import sys
 import textwrap
+import types
 
 import pytest
 
 from clustrix.utils import (
+    _dumps_by_value,
     _is_local_module,
     _referenced_local_modules,
     serialize_function,
@@ -281,3 +283,134 @@ class TestRegistryHygiene:
         # An embedded module is several hundred bytes; a bare reference is ~300.
         assert min(sizes) == max(sizes), f"payload sizes diverged: {sizes}"
         assert min(sizes) > 500, f"payload dropped to by-reference: {sizes}"
+
+
+# -- a module whose attribute lookup runs code ----------------------------
+#
+# ``torch.classes.<anything>`` is a ModuleType whose ``__getattr__`` raises
+# RuntimeError for any name it was not registered with, ``__file__``
+# included. Once one sat in a namespace the walk reached, every job that
+# walk ran for failed (24 tests in one full run, in whatever order put one
+# there first). A module's ``__file__`` is read from its ``__dict__``,
+# which runs none of its code.
+
+
+class RaisesOnEveryAttribute(types.ModuleType):
+    looked_up: list = []
+
+    def __getattr__(self, name):
+        type(self).looked_up.append(name)
+        raise RuntimeError(f"no attribute {name} here")
+
+
+def test_a_module_whose_getattr_raises_is_not_local_and_runs_no_code():
+    module = RaisesOnEveryAttribute("raises_on_every_attribute")
+    RaisesOnEveryAttribute.looked_up.clear()
+
+    assert _is_local_module(module) is False
+    assert RaisesOnEveryAttribute.looked_up == []
+
+
+def test_a_function_whose_globals_hold_such_a_module_still_serializes():
+    import dill
+
+    namespace = {"odd": RaisesOnEveryAttribute("odd_namespace")}
+    exec("def made_here(x):\n    return x + 1\n", namespace)
+    RaisesOnEveryAttribute.looked_up.clear()
+
+    payload = _dumps_by_value(namespace["made_here"])
+
+    assert dill.loads(payload)(41) == 42
+    print(RaisesOnEveryAttribute.looked_up)
+
+
+def test_a_torch_class_namespace_in_reach_still_serializes():
+    torch = pytest.importorskip("torch")
+    import dill
+
+    namespace = {"make": torch.classes.make}
+    exec("def made_here(x):\n    return x + 1\n", namespace)
+
+    assert _is_local_module(torch.classes.make) is False
+    assert dill.loads(_dumps_by_value(namespace["made_here"]))(41) == 42
+
+
+# -- a class or an instance whose attribute lookup raises -------------------
+#
+# Finding what a payload needs reads a class's ``__module__``, an instance's
+# ``__dict__`` and its slots. Each read through ``getattr`` runs the
+# metaclass's or the class's own code; an error other than AttributeError
+# from it stopped the job from being sent at all. Each is read from where
+# Python keeps it, so nothing of the user's runs.
+
+
+class MetaRaisingOnModule(type):
+    def __getattribute__(cls, name):
+        if name == "__module__":
+            raise RuntimeError("no __module__ through the metaclass")
+        return super().__getattribute__(name)
+
+
+class MadeByMetaRaisingOnModule(metaclass=MetaRaisingOnModule):
+    def __init__(self):
+        self.widget = Widget(2)
+
+
+class RaisesOnEveryLookup:
+    def __init__(self):
+        self.widget = Widget(3)
+
+    def __getattribute__(self, name):
+        raise RuntimeError(f"no {name} through __getattribute__")
+
+
+class HoldsASlot:
+    __slots__ = ("held", "__private")
+
+    def __init__(self, held):
+        self.held = held
+        self.__private = Widget(5)
+
+
+class ASlotBehindAProperty(HoldsASlot):
+    __slots__ = ()
+
+    def __init__(self, held):
+        # The property hides the slot from ``self.held = ...``; set it
+        # through the slot's own descriptor.
+        vars(HoldsASlot)["held"].__set__(self, held)
+
+    @property
+    def held(self):
+        raise RuntimeError("held is not to be read")
+
+
+def _reached_as_an_argument(value):
+    # Arguments arrive as the args tuple; instances are followed from there.
+    return {m.__name__ for m in _referenced_local_modules((value,))}
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        MadeByMetaRaisingOnModule,
+        RaisesOnEveryLookup,
+        lambda: ASlotBehindAProperty(Widget(4)),
+    ],
+    ids=["metaclass-module", "instance-getattribute", "slot-behind-property"],
+)
+def test_what_an_object_holds_is_found_without_running_its_lookups(make):
+    """Each holds a ``Widget`` from the local ``mypkg.mathutils``, which the
+    payload needs; finding it must neither raise nor miss it."""
+    assert "mypkg.mathutils" in _reached_as_an_argument(make())
+
+
+def test_a_private_slot_is_read_by_its_mangled_name():
+    """``__private`` is stored as ``_HoldsASlot__private``: reading the slot
+    by the name written in ``__slots__`` found nothing."""
+    from clustrix.utils import _attribute_values
+
+    values = _attribute_values(HoldsASlot(1))
+
+    assert 1 in values
+    assert any(isinstance(v, Widget) and v.n == 5 for v in values), values

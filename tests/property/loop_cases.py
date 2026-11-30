@@ -550,6 +550,30 @@ ITERABLES: Dict[str, Tuple[str, str, str, str]] = {
 #: ``ARGS`` and ``observe``; ``{sibling}`` is a project module beside it
 #: whose source is in :data:`SIBLINGS`.
 WHOLE_CASES: Dict[str, Tuple[str, str, str, Optional[str]]] = {
+    # A loop over an argument that a helper with no source changes as the
+    # loop goes: a direct call reads each item after the iterations before
+    # it ran. The in-order run used to iterate the items listed before the
+    # loop, and the reach check missed what a flat iterator reads.
+    "producer_a_helper_changes": (
+        "V",
+        "-",
+        "import numpy as np\n"
+        "exec('def bump_all(a):\\n    a += 1\\n')\n"
+        "def f(a):\n    out = []\n    for v in a:\n        out.append(float(v))\n"
+        "        bump_all(a)\n    return out, a.tolist()\n"
+        "ARGS = lambda: (np.zeros(N_ITEMS),)\nobserve = lambda: None\n",
+        "numpy",
+    ),
+    "producer_flat_a_helper_changes": (
+        "V",
+        "-",
+        "import numpy as np\n"
+        "exec('def bump_all(a):\\n    a += 1\\n')\n"
+        "def f(a):\n    out = []\n    for v in a.flat:\n        out.append(float(v))\n"
+        "        bump_all(a)\n    return out, a.tolist()\n"
+        "ARGS = lambda: (np.zeros(N_ITEMS),)\nobserve = lambda: None\n",
+        "numpy",
+    ),
     "torch_view_of_collector": (
         "M",
         "26",
