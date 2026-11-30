@@ -56,7 +56,6 @@ import warnings
 import pytest
 
 import sys
-import sys
 
 if sys.platform == "win32":
     pytest.skip(
