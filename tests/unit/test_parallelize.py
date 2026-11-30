@@ -3576,3 +3576,229 @@ def test_a_loop_over_sympy_expressions_is_split():
     how, result = outcome_of(derivative_of_each, 8)
 
     assert (how, result) == ("split", expected)
+
+
+# -- found by scripts/mutate_loop_helpers.py ----------------------------------
+#
+# Each test below failed on a mutant of the generated helpers that every
+# other test passed: the check it names was not exercised.
+
+
+def fallback_reasons(func, *args):
+    reasons = []
+    result = parallelize.run(
+        parallelize.plan(func),
+        func,
+        args,
+        {},
+        in_process,
+        3,
+        on_fallback=reasons.append,
+    )
+    print(reasons)
+    return result, reasons
+
+
+def collects_closures(n):
+    fns = []
+    for i in range(n):
+        fns.append(lambda: i)
+    return [g() for g in fns]
+
+
+def test_closures_made_in_the_loop_body_are_not_sent_back_as_copies():
+    """Every closure shares the loop's one ``i``: all return the last."""
+    expected = collects_closures(6)
+
+    how, result = outcome_of(collects_closures, 6)
+
+    assert expected == [5] * 6
+    assert result == expected and how != "split"
+
+
+def keeps_rows_of(data):
+    rows = []
+    for i in range(len(data)):
+        rows.append(data[i])
+    data[:] = 0
+    return [r.tolist() for r in rows]
+
+
+def test_views_of_a_handed_array_still_see_it_after_the_loop():
+    np = pytest.importorskip("numpy")
+    expected = keeps_rows_of(np.arange(12).reshape(4, 3))
+
+    result, reasons = fallback_reasons(keeps_rows_of, np.arange(12).reshape(4, 3))
+
+    assert expected == [[0, 0, 0]] * 4
+    assert result == expected
+    assert reasons and "a view of an array the loop was handed" in reasons[0]
+
+
+def keeps_two_views(n):
+    import numpy as np
+
+    out = []
+    for i in range(n):
+        a = np.arange(4) * (i + 1)
+        out.append(a[:2])
+        out.append(a[1:3])
+    out[0][1] = 99
+    return [v.tolist() for v in out]
+
+
+def test_two_collected_views_of_one_array_still_share_it():
+    pytest.importorskip("numpy")
+    expected = keeps_two_views(4)
+
+    result, reasons = fallback_reasons(keeps_two_views, 4)
+
+    assert expected[1][0] == 99
+    assert result == expected
+    assert reasons and "share memory" in reasons[0]
+
+
+def keeps_a_view_of_its_own(n):
+    import numpy as np
+
+    out = []
+    for i in range(n):
+        a = np.arange(4) * i
+        out.append(a[:2])
+    return [v.tolist() for v in out]
+
+
+def test_a_view_of_an_array_made_in_the_iteration_is_divided():
+    pytest.importorskip("numpy")
+    expected = keeps_a_view_of_its_own(6)
+
+    how, result = outcome_of(keeps_a_view_of_its_own, 6)
+
+    assert (how, result) == ("split", expected)
+
+
+def appends_its_rows(rows):
+    out = []
+    for row in rows:
+        out.append(row)
+    return out
+
+
+def test_handed_arrays_come_back_as_themselves():
+    """Each row is a view of one array; the log names it by its place in
+    the items, so the result holds the caller's rows, not copies."""
+    np = pytest.importorskip("numpy")
+    rows = list(np.arange(12).reshape(4, 3))
+
+    how, result = outcome_of(appends_its_rows, rows)
+
+    assert how == "split"
+    assert all(a is b for a, b in zip(result, rows))
+
+
+def zips_a_generator(n):
+    out = []
+    for a, b in zip((k * 2 for k in range(n)), range(n)):
+        out.append(a + b)
+    return out
+
+
+def chains_a_generator_of_rows(n):
+    out = []
+    for x in itertools.chain.from_iterable([k, k] for k in range(n)):
+        out.append(x * 2)
+    return out
+
+
+def test_a_generator_inside_a_zip_or_a_chain_is_named_and_refused():
+    for func in (zips_a_generator, chains_a_generator_of_rows):
+        expected = func(6)
+        result, reasons = fallback_reasons(func, 6)
+        assert result == expected
+        assert len(reasons) == 1 and "it runs over a generator" in reasons[0]
+
+
+def sums_a_series(s):
+    out = []
+    for v in s:
+        out.append(float(v) * 2)
+    return out
+
+
+def sums_a_series_reading_it(s):
+    out = []
+    for v in s:
+        out.append(float(v) + float(s.iloc[0]))
+    return out
+
+
+def test_a_series_is_listed_unless_the_body_reaches_it_or_it_is_a_subclass():
+    pd = pytest.importorskip("pandas")
+
+    class Own(pd.Series):
+        pass
+
+    values = [1.0, 2.0, 3.0, 4.0, 5.0]
+    result, reasons = fallback_reasons(sums_a_series, pd.Series(values))
+    assert (result, reasons) == (sums_a_series(pd.Series(values)), [])
+
+    result, reasons = fallback_reasons(sums_a_series_reading_it, pd.Series(values))
+    assert result == sums_a_series_reading_it(pd.Series(values))
+    assert len(reasons) == 1 and "the loop body can reach what" in reasons[0]
+
+    result, reasons = fallback_reasons(sums_a_series, Own(values))
+    assert result == sums_a_series(Own(values))
+    assert len(reasons) == 1 and "(it is a " in reasons[0]
+
+
+def sums_reading_the_first(values):
+    out = []
+    for v in values:
+        out.append(str(v) + str(values[0]))
+    return out
+
+
+def test_a_pandas_extension_array_the_body_reaches_runs_in_order():
+    pd = pytest.importorskip("pandas")
+    values = pd.array(["a", "b", "c", "d"], dtype="string")
+
+    result, reasons = fallback_reasons(sums_reading_the_first, values)
+
+    assert result == sums_reading_the_first(values)
+    assert len(reasons) == 1 and "the loop body can reach what" in reasons[0]
+
+
+def names_each_record(df):
+    out = []
+    for row in df.itertuples():
+        out.append((row.Index, row.a * 2))
+    return out
+
+
+def test_itertuples_is_listed_and_the_loop_divided():
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
+
+    result, reasons = fallback_reasons(names_each_record, df)
+
+    assert (result, reasons) == (names_each_record(df), [])
+
+
+def scores_leave_one_out(X, splitter):
+    out = []
+    for train, test in splitter.split(X):
+        out.append((test.tolist(), float(X[train].sum())))
+    return out
+
+
+def test_leave_one_out_reads_x_at_its_first_fold_so_the_body_may_reach_it():
+    np = pytest.importorskip("numpy")
+    selection = pytest.importorskip("sklearn.model_selection")
+    X = np.arange(12.0).reshape(6, 2)
+
+    result, reasons = fallback_reasons(scores_leave_one_out, X, selection.LeaveOneOut())
+
+    assert (result, reasons) == (
+        scores_leave_one_out(X, selection.LeaveOneOut()),
+        [],
+    )
