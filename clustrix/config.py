@@ -3811,6 +3811,30 @@ def _read_descriptor(descriptor: int) -> bytes:
         os.close(descriptor)
 
 
+def _is_reparse_point(st: os.stat_result) -> bool:
+    """A Windows junction, symlink or other reparse point (``lstat``)."""
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & flag)
+
+
+def _redirected_directory(directory: Any, location: str) -> ValueError:
+    return ValueError(
+        f"{location} was not read: {_shown_path(directory)} is a junction or "
+        "other reparse point, not a directory of its own. Nothing from it "
+        "was used. Replace it with a real directory."
+    )
+
+
+def _refuse_a_redirected_directory(directory: Path, location: str) -> None:
+    """Raise unless ``directory`` (not followed) is a real directory."""
+    try:
+        st = os.lstat(directory)
+    except OSError:
+        raise _changed_while_read(location) from None
+    if _is_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+        raise _redirected_directory(directory, location)
+
+
 def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     """Where ``os.open`` takes no ``dir_fd`` (Windows): ``path`` read by
     name, then refused unless, after the read, the file at ``path`` is still
@@ -3821,6 +3845,14 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     directory = Path(anchor.root)
     if anchor.subdirectory is not None:
         directory = directory / anchor.subdirectory
+    # O_NOFOLLOW does not cover a junction: each directory the read relies
+    # on must be a real one, and profiles/ must be in the root itself.
+    for each in (Path(anchor.root), directory):
+        _refuse_a_redirected_directory(each, shown)
+    real_root = Path(os.path.realpath(anchor.root))
+    expected = real_root / anchor.subdirectory if anchor.subdirectory else real_root
+    if os.path.normcase(os.path.realpath(directory)) != os.path.normcase(expected):
+        raise _redirected_directory(directory, shown)
     # The root's identity is the anchor's, checked again after the read.
     home = _is_home_identity(os.stat(anchor.root))
     descriptor = os.open(
@@ -3845,6 +3877,8 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
         and _same_identity(held, opened.st_dev, opened.st_ino)
         and _same_identity(root, anchor.dev, anchor.ino)
         and stat.S_ISDIR(here.st_mode)
+        and not _is_reparse_point(here)
+        and not _is_reparse_point(os.lstat(anchor.root))
     ):
         raise _changed_while_read(shown)
     _refuse_unless_yours_alone_at(anchor.root, shown, home)

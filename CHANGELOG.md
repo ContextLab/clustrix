@@ -985,7 +985,9 @@ The test suite and CI:
     `directory_inherit`) used to be skipped. Now only `deny` is skipped.
   - The ACL attributes are read directly, whatever `listxattr` says.
   - On Windows nothing is evaluated: `~/.clustrix` is trusted, and a
-    directory cannot be listed.
+    directory cannot be listed. A junction (or other reparse point) at
+    `~/.clustrix` or its `profiles/` is refused, as is a `profiles/`
+    that resolves outside `~/.clustrix`.
   - The trust list grants only while it and `~/.clustrix` are yours alone.
     It is opened beneath `~/.clustrix`'s descriptor with `O_NOFOLLOW`.
     `trust-config-dir` used to rebuild and rewrite the list from an

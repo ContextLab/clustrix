@@ -217,6 +217,7 @@ another is tracked in
    are not evaluated. On Windows nothing is evaluated: ``~/.clustrix`` is
    trusted, and a directory cannot be listed ("its permissions are not
    evaluated on Windows; keep this configuration in ~/.clustrix").
+   ``~/.clustrix`` or its ``profiles/`` being a junction is refused.
 
    The list itself, ``~/.clustrix/trusted_config_dirs.json``, grants only
    while it and ``~/.clustrix`` are yours alone by ``~/.clustrix``'s rule: it is
