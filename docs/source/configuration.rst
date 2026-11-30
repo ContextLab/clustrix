@@ -175,6 +175,23 @@ another is tracked in
    root, the administrators of a file server or container host, or anyone
    who can already write elsewhere in your home directory.
 
+   .. list-table:: Out of scope
+      :header-rows: 1
+      :widths: 40 60
+
+      * - Not checked
+        - Why
+      * - root, and a file server's or container host's administrators
+        - They can change any file; no check made from your account stops them.
+      * - Anyone who can write elsewhere in ``$HOME``
+        - They can already change your shell start-up files.
+      * - The filesystem and mount flags of ``~/.clustrix``
+        - clustrix does not claim to be stronger than the home directory it
+          lives in (the ``~/.ssh`` standard): an NFS home or a container's
+          root holds a trusted configuration.
+      * - ACLs of directories above the trusted one
+        - Only the directory and the file read are judged.
+
    *Two tiers.* ``~/.clustrix`` (by identity) is held to the standard
    ``~/.ssh`` is: refused for another owner, for the mode bits, or for an
    access control list entry clustrix reads that grants someone else a
@@ -187,10 +204,15 @@ another is tracked in
    only its mode bits. On Linux the filesystem must be ext2/ext3/ext4, xfs,
    btrfs, tmpfs or f2fs (``fstatfs``' ``f_type``); NFS, CIFS/SMB, GPFS, ZFS,
    overlay (a container's root), FUSE, vfat and anything that cannot be
-   identified are refused. On macOS a volume that is not local, or that
-   ignores ownership (a removable or ``-owners off`` volume, on which every
-   file appears to be yours), is refused. The message says to keep that
-   configuration in ``~/.clustrix``. ACLs on other platforms, and the ACLs
+   identified are refused. On macOS the filesystem must be APFS or HFS+,
+   local, and must not ignore ownership (a removable or ``-owners off``
+   volume, on which every file appears to be yours). The message says to
+   keep that configuration in ``~/.clustrix``. Every entry of every access
+   control list is read, so an entry that cannot be read never hides a
+   later grant; and a macOS ACL that was returned but cannot be parsed is
+   refused in both tiers, since it exists and what it allows is unknown.
+   The tier is decided from the directory as opened (its device and inode
+   against ``~/.clustrix``'s), not from how its path is spelled. ACLs on other platforms, and the ACLs
    of directories *above* the trusted one, are not evaluated; on Windows
    none of this is checked.
 

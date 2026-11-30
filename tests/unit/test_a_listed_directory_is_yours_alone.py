@@ -309,15 +309,39 @@ def test_an_inherited_acl_grant_is_refused(tmp_path):
         config_module.trust_config_dir(child)
 
 
+HEAD = "!#acl 1\n"
+EVERYONE = "group:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12"
+
+
 def test_the_macos_acl_text_reader_reads_the_rule_tag_alone():
-    head = "!#acl 1\n"
-    who = "group:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12"
-    problem = config_module._darwin_acl_text_problem
+    findings = config_module._darwin_acl_text_findings
     for rule in ("allow", "allow,inherited", "allow,file_inherit,only_inherit"):
-        assert "lets group everyone write" in problem(f"{head}{who}:{rule}:write\n")
-    assert problem(f"{head}{who}:deny,inherited,file_inherit:write\n") == ""
-    assert problem(f"{head}{who}:allow,inherited:read,search\n") == ""
-    assert "cannot be read" in problem(f"{head}{who}:audit:write\n")
+        grants, unevaluated = findings(f"{HEAD}{EVERYONE}:{rule}:write\n")
+        assert unevaluated == [] and "lets group everyone write" in grants[0]
+    assert findings(f"{HEAD}{EVERYONE}:deny,inherited,file_inherit:write\n") == ([], [])
+    assert findings(f"{HEAD}{EVERYONE}:allow,inherited:read,search\n") == ([], [])
+
+
+def test_a_macos_acl_that_was_returned_but_cannot_be_parsed_refuses_both_tiers():
+    """The ACL exists and what it allows is unknown: suspect, not
+    unevaluable -- a grant, which ~/.clustrix refuses too."""
+    findings = config_module._darwin_acl_text_findings
+    for listing in (
+        "no header\n",
+        f"{HEAD}{EVERYONE}:audit:write\n",
+        f"{HEAD}short:line\n",
+    ):
+        grants, unevaluated = findings(listing)
+        print(listing, grants)
+        assert grants and "could not be parsed" in grants[0] and unevaluated == []
+
+
+def test_every_macos_acl_entry_is_read_past_one_that_cannot_be_parsed():
+    grants, _ = config_module._darwin_acl_text_findings(
+        f"{HEAD}short:line\n{EVERYONE}:allow:add_file\n"
+    )
+    print(grants)
+    assert len(grants) == 2 and "lets group everyone write" in grants[1]
 
 
 # -- the trust list itself ----------------------------------------------------
@@ -495,13 +519,24 @@ def test_the_posix_acl_reader():
     """The bytes the kernel returns for ``system.posix_acl_access``."""
     me = os.getuid()
     owner_only = _posix_acl((0x01, 7, 0), (0x04, 5, 0), (0x10, 5, 0), (0x20, 5, 0))
-    assert config_module._posix_acl_problem(owner_only) == ""
+    findings = config_module._posix_acl_findings
+    assert findings(owner_only) == ([], [])
     named_me = _posix_acl((0x01, 7, 0), (0x02, 7, me), (0x20, 5, 0))
-    assert config_module._posix_acl_problem(named_me) == ""
+    assert findings(named_me) == ([], [])
     for entry in ((0x02, 7, me + 1), (0x04, 7, 0), (0x08, 6, 4242), (0x20, 2, 0)):
-        problem = config_module._posix_acl_problem(_posix_acl((0x01, 7, 0), entry))
-        assert "lets others write" in problem, entry
-    assert "cannot be read" in config_module._posix_acl_problem(b"\x02\x00\x00")
+        grants, unevaluated = findings(_posix_acl((0x01, 7, 0), entry))
+        assert unevaluated == [] and "lets others write" in grants[0], entry
+    grants, unevaluated = findings(b"\x02\x00\x00")
+    assert grants == [] and "cannot be read" in unevaluated[0]
+
+
+def test_a_malformed_posix_acl_does_not_hide_its_grants():
+    """A trailing partial entry is unevaluated, and every complete entry
+    before it is still read: the grant refuses ~/.clustrix as well."""
+    value = _posix_acl((0x01, 7, 0), (0x20, 7, 0)) + b"\x00\x00"
+    grants, unevaluated = config_module._posix_acl_findings(value)
+    print(grants, unevaluated)
+    assert "tag 0x20" in grants[0] and "malformed" in unevaluated[0]
 
 
 def _nfs4_ace(kind: int, mask: int, who: str) -> bytes:
@@ -515,21 +550,27 @@ def test_the_nfs4_acl_reader():
     def acl(*aces):
         return struct.pack(">I", len(aces)) + b"".join(aces)
 
-    assert config_module._nfs4_acl_problem(acl(_nfs4_ace(0, 0x6, "OWNER@"))) == ""
-    assert config_module._nfs4_acl_problem(acl(_nfs4_ace(1, 0x6, "EVERYONE@"))) == ""
-    assert config_module._nfs4_acl_problem(acl(_nfs4_ace(0, 0x1, "EVERYONE@"))) == ""
+    findings = config_module._nfs4_acl_findings
+    assert findings(acl(_nfs4_ace(0, 0x6, "OWNER@"))) == ([], [])
+    assert findings(acl(_nfs4_ace(1, 0x6, "EVERYONE@"))) == ([], [])
+    assert findings(acl(_nfs4_ace(0, 0x1, "EVERYONE@"))) == ([], [])
     for who, mask in (("EVERYONE@", 0x2), ("GROUP@", 0x40), ("eve@lab", 0x40000)):
-        problem = config_module._nfs4_acl_problem(acl(_nfs4_ace(0, mask, who)))
-        assert who in problem, (who, problem)
+        grants, _ = findings(acl(_nfs4_ace(0, mask, who)))
+        assert who in grants[0], (who, grants)
     # GROUP@ follows the private-group rule, as the mode bits do; nobody
     # else is excused by it.
     group = acl(_nfs4_ace(0, 0x6, "GROUP@"))
-    assert config_module._nfs4_acl_problem(group, private_group=True) == ""
-    assert "GROUP@" in config_module._nfs4_acl_problem(group, private_group=False)
+    assert findings(group, private_group=True) == ([], [])
+    assert "GROUP@" in findings(group, private_group=False)[0][0]
     everyone = acl(_nfs4_ace(0, 0x6, "EVERYONE@"))
-    assert "EVERYONE@" in config_module._nfs4_acl_problem(everyone, private_group=True)
+    assert "EVERYONE@" in findings(everyone, private_group=True)[0][0]
     truncated = acl(_nfs4_ace(0, 0x2, "EVERYONE@"))[:-6]
-    assert "cannot be read" in config_module._nfs4_acl_problem(truncated)
+    assert "cannot be read" in findings(truncated)[1][0]
+    # A grant before the truncation is kept: it refuses both tiers.
+    granted = acl(_nfs4_ace(0, 0x2, "eve@lab"), _nfs4_ace(0, 0x2, "EVERYONE@"))[:-6]
+    grants, unevaluated = findings(granted)
+    print(grants, unevaluated)
+    assert "eve@lab" in grants[0] and "malformed" in unevaluated[0]
 
 
 # -- Linux: attributes and filesystems clustrix does not evaluate -------------
@@ -715,7 +756,7 @@ def test_the_local_linux_filesystem_here_is_evaluated(tmp_path):
     fd = os.open(tmp_path, os.O_RDONLY)
     try:
         print(os.listxattr(fd), config_module._linux_filesystem_problem(fd))
-        assert config_module._descriptor_findings(fd, os.fstat(fd)) == ("", "")
+        assert config_module._descriptor_findings(fd, os.fstat(fd)) == ([], [])
     finally:
         os.close(fd)
 
@@ -737,14 +778,19 @@ def test_a_listed_directory_on_a_volume_ignoring_ownership_is_refused(
     tmp_path, filesystem
 ):
     """``-owners off`` (``MNT_IGNORE_OWNERSHIP``): every file appears to be
-    yours, whoever wrote it."""
+    yours, whoever wrote it. FAT is refused first for its type, which is
+    not on the allowlist (APFS, HFS+)."""
     with _disk_image(
         tmp_path / "scratch", filesystem, "off", tmp_path / "mnt"
     ) as mounted:
         directory = mounted / "lab-config"
         directory.mkdir(mode=0o755)
-        kind = "apfs" if filesystem == "APFS" else "msdos"
-        _refused_for_listing(directory, f"volume ({kind}) that ignores ownership")
+        said = (
+            "volume (apfs) that ignores ownership"
+            if filesystem == "APFS"
+            else "filesystem (msdos) whose permissions are not only"
+        )
+        _refused_for_listing(directory, said)
 
 
 @pytest.mark.parametrize("filesystem", ["APFS", "MS-DOS FAT32"])
@@ -769,13 +815,61 @@ def test_a_macos_acl_grant_on_clustrix_home_is_refused():
     assert "chmod -N ~/.clustrix" in str(refused.value)
 
 
-def test_a_grant_is_reported_before_what_could_not_be_evaluated():
-    """A grant clustrix read refuses even ~/.clustrix, so it must not hide
-    behind an unreadable finding that ~/.clustrix would accept."""
-    unreadable = config_module._ACL_UNREADABLE + " (malformed POSIX ACL)"
-    assert config_module._is_unevaluated(unreadable)
-    assert config_module._is_unevaluated("it carries system.richacl, ...")
-    assert config_module._is_unevaluated("it is on a filesystem (type 0x4d44) ...")
-    assert not config_module._is_unevaluated(
-        "an access control list entry lets group everyone write to it (write)"
-    )
+def test_the_tier_is_the_held_directory_s_identity(tmp_path):
+    """``~/.clustrix`` by ``st_dev``/``st_ino`` of the descriptor held, not by
+    how its path is spelled: a symlink to it is home, a copy is not."""
+    home = Path.home() / ".clustrix"
+    home.mkdir(mode=0o700, exist_ok=True)
+    spelled = tmp_path / "another-name"
+    spelled.symlink_to(home)
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    for path, expected in ((home, True), (spelled, True), (copy, False)):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            assert config_module._is_home_identity(os.fstat(fd)) is expected, path
+        finally:
+            os.close(fd)
+
+
+def test_a_listed_directory_is_judged_on_the_descriptor_it_was_identified_by(
+    tmp_path,
+):
+    """Opened once, without following a symlink: a listed path that is
+    now a symlink -- even to the very directory listed -- is dropped, and
+    the identity the list records is that descriptor's."""
+    directory = _list_then(tmp_path)
+    listed = config_module._listed_entries()
+    held = os.stat(directory)
+    assert (listed[0]["dev"], listed[0]["ino"]) == (held.st_dev, held.st_ino)
+    moved = tmp_path / "moved"
+    directory.rename(moved)
+    directory.symlink_to(moved)
+    with pytest.warns(UserWarning, match="no longer the directory that was listed"):
+        assert config_module.trusted_config_dirs() == []
+
+
+def test_a_macos_filesystem_off_the_allowlist_is_not_evaluated(tmp_path):
+    """Real ``fstatfs``: devfs (``/dev``) is local and honours ownership,
+    and still refuses, by type. The test's own APFS directory passes."""
+    _require(sys.platform == "darwin", "macOS")
+    fd = os.open("/dev", os.O_RDONLY)
+    try:
+        problem = config_module._darwin_mount_problem(fd)
+    finally:
+        os.close(fd)
+    print(problem)
+    assert "filesystem (devfs) whose permissions are not only" in problem
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        assert config_module._darwin_mount_problem(fd) == ""
+    finally:
+        os.close(fd)
+
+
+def test_an_hfs_volume_that_honours_ownership_can_be_listed(tmp_path):
+    with _disk_image(tmp_path / "scratch", "HFS+", "on", tmp_path / "mnt") as mounted:
+        directory = mounted / "lab-config"
+        directory.mkdir(mode=0o755)
+        (directory / "config.yml").write_text(GOOD)
+        assert config_module.trust_config_dir(directory) == directory.resolve()

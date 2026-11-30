@@ -974,9 +974,13 @@ The test suite and CI:
     write out. That covers an unreadable ACL, an unknown macOS rule tag,
     and any other Linux `system.*` attribute. It also covers a Linux
     filesystem other than ext2/3/4, xfs, btrfs, tmpfs or f2fs (by
-    `fstatfs` `f_type`), and on macOS a volume that is not local or that
-    ignores ownership. The message says to keep that configuration in
-    `~/.clustrix`.
+    `fstatfs` `f_type`), and on macOS a filesystem other than APFS or HFS+,
+    one not local, or one that ignores ownership. The message says to keep
+    that configuration in `~/.clustrix`. The tier comes from the opened
+    directory's device and inode.
+  - Every entry of every ACL is read, so an unreadable entry never hides a
+    later grant. A macOS ACL that was returned but cannot be parsed refuses
+    both tiers.
   - A macOS rule written `allow,file_inherit` (or `inherited`,
     `directory_inherit`) used to be skipped. Now only `deny` is skipped.
   - The ACL attributes are read directly, whatever `listxattr` says.

@@ -3684,12 +3684,12 @@ def _read_anchored(anchor: Anchor, path: Path, location: str) -> bytes:
     """
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
         return _read_then_recheck(anchor, path, location)
-    home = _is_home(anchor.root)
     directory = os.open(anchor.root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         held = os.fstat(directory)
         if not _same_identity(held, anchor.dev, anchor.ino):
             raise _changed_while_read(location)
+        home = _is_home_identity(held)
         _refuse_unless_yours_alone(held, directory, anchor.root, location, home)
         if anchor.subdirectory is not None:
             inner = os.open(
@@ -3821,7 +3821,8 @@ def _read_then_recheck(anchor: Anchor, path: Path, location: str = "") -> bytes:
     directory = Path(anchor.root)
     if anchor.subdirectory is not None:
         directory = directory / anchor.subdirectory
-    home = _is_home(anchor.root)
+    # The root's identity is the anchor's, checked again after the read.
+    home = _is_home_identity(os.stat(anchor.root))
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         opened = os.fstat(descriptor)
@@ -4098,19 +4099,15 @@ def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
         dev, ino = entry.get("dev"), entry.get("ino")
         if not isinstance(dev, int) or not isinstance(ino, int):
             continue
-        try:
-            st = os.lstat(path)
-            same = stat.S_ISDIR(st.st_mode) and _same_identity(st, dev, ino)
-        except OSError:
-            same = False
-        if not same:
+        # Identity, tier and permissions are all read from one descriptor.
+        reason, kind, held = _judge_directory(path)
+        if held is None or not _same_identity(held, dev, ino):
             _ignore_listed_entry(
                 path,
                 "it is no longer the directory that was listed (it was "
                 "replaced, removed, or a part of it is now a symlink)",
             )
             continue
-        reason, kind = _not_yours_alone_at(path, _is_home(path))
         if reason:
             _ignore_listed_entry(
                 path,
@@ -4120,6 +4117,31 @@ def _trusted_config_dir_entries() -> List[Tuple[str, int, int]]:
             continue
         valid.append((path, dev, ino))
     return valid
+
+
+def _judge_directory(path: Any) -> Tuple[str, str, Optional[os.stat_result]]:
+    """``path`` opened once as a directory, not following a symlink:
+    ``(reason, kind, stat)`` from :func:`_not_yours_alone` on that
+    descriptor, its tier (:func:`_is_home_identity`) read from the same
+    ``fstat``. ``stat`` is ``None`` when it cannot be opened as a
+    directory. Where ``os.open`` cannot open a directory (Windows), the
+    ``lstat``, and no permissions are judged."""
+    if not hasattr(os, "O_DIRECTORY"):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return "", "", None
+        return "", "", (st if stat.S_ISDIR(st.st_mode) else None)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return "", "", None
+    try:
+        held = os.fstat(fd)
+        reason, kind = _not_yours_alone(held, fd, _is_home_identity(held))
+        return reason, kind, held
+    finally:
+        os.close(fd)
 
 
 def _is_private_group(gid: int) -> bool:
@@ -4209,11 +4231,11 @@ def _not_yours_alone(
             _MODE,
         )
     if fd is not None:
-        grant, unevaluated = _descriptor_findings(fd, st)
-        if grant:
-            return grant, _ACL
+        grants, unevaluated = _descriptor_findings(fd, st)
+        if grants:
+            return grants[0], _ACL
         if unevaluated and not home:
-            return unevaluated, _UNEVALUATED
+            return unevaluated[0], _UNEVALUATED
     return "", ""
 
 
@@ -4233,50 +4255,57 @@ def _not_yours_alone_at(path: Any, home: bool) -> Tuple[str, str]:
         os.close(fd)
 
 
-def _is_home(path: Any) -> bool:
-    """Whether ``path`` is ``~/.clustrix`` itself (by identity), the tier
-    held to the ``~/.ssh`` standard."""
+def _is_home_identity(st: os.stat_result) -> bool:
+    """Whether ``st`` (a held directory's ``fstat``) is ``~/.clustrix``
+    itself, by ``st_dev``/``st_ino``: the tier held to the ``~/.ssh``
+    standard."""
     try:
-        return _same_directory(path, default_config_dir())
+        default = os.stat(default_config_dir())
     except (OSError, RuntimeError, KeyError):
         return False
+    return _same_identity(st, default.st_dev, default.st_ino)
 
 
-def _descriptor_findings(fd: int, st: os.stat_result) -> Tuple[str, str]:
-    """``(grant, unevaluated)`` for the open descriptor ``fd``: the first
-    access control list entry clustrix read that lets someone else write,
-    and the first thing that kept it from ruling that out. Every reader runs
-    before either is returned, so a grant is never hidden behind an
-    unreadable attribute.
+#: What the readers found: ``(grants, unevaluated)``. A grant is an entry
+#: that was read and lets someone else write (or an ACL that was returned
+#: but cannot be parsed, which is suspect, not unevaluable); it refuses
+#: both tiers. An unevaluated finding is something that kept a write from
+#: being ruled out; it refuses a listed directory only.
+_Findings = Tuple[List[str], List[str]]
+
+
+def _descriptor_findings(fd: int, st: os.stat_result) -> _Findings:
+    """Every finding for the open descriptor ``fd``: every reader runs, and
+    each scans every entry, so neither an unreadable attribute nor an
+    unreadable entry hides a grant.
 
     macOS: the extended ACL (``acl_get_fd_np``; an ``allow`` entry giving a
     principal other than this user one of :data:`_DARWIN_ACL_WRITE`), and
-    the mount (``fstatfs``: not ``MNT_LOCAL``, or ``MNT_IGNORE_OWNERSHIP``,
-    is unevaluated). Linux: ``system.posix_acl_access`` and
-    ``system.posix_acl_default`` (a write for a named user other than this
-    one, the owning group, a named group or others -- the private group
-    excuses nothing here), ``system.nfs4_acl`` (an ``ALLOW`` entry with a
-    write bit for anyone but ``OWNER@``, or ``GROUP@`` when the group is
-    private), any other ``system.*`` attribute (unevaluated), and the
-    filesystem's ``f_type`` (:data:`_LINUX_EVALUATED_FILESYSTEMS`; anything
-    else is unevaluated). Other platforms are not evaluated."""
-    findings: List[str] = []
+    the mount (``fstatfs``: a type other than APFS or HFS+, not
+    ``MNT_LOCAL``, or ``MNT_IGNORE_OWNERSHIP`` is unevaluated). Linux:
+    ``system.posix_acl_access`` and ``system.posix_acl_default`` (a write
+    for a named user other than this one, the owning group, a named group or
+    others -- the private group excuses nothing here), ``system.nfs4_acl``
+    (an ``ALLOW`` entry with a write bit for anyone but ``OWNER@``, or
+    ``GROUP@`` when the group is private), any other ``system.*`` attribute
+    (unevaluated), and the filesystem's ``f_type``
+    (:data:`_LINUX_EVALUATED_FILESYSTEMS`; anything else is unevaluated).
+    Other platforms are not evaluated."""
+    grants: List[str] = []
+    unevaluated: List[str] = []
     if sys.platform == "darwin":
-        findings = [_darwin_acl_problem(fd), _darwin_mount_problem(fd)]
+        found = _darwin_acl_findings(fd)
+        grants += found[0]
+        unevaluated += found[1] + _nonempty(_darwin_mount_problem(fd))
     elif sys.platform.startswith("linux"):
-        findings = _linux_acl_problems(fd, st) + [_linux_filesystem_problem(fd)]
-    grants = [f for f in findings if f and not _is_unevaluated(f)]
-    unevaluated = [f for f in findings if f and _is_unevaluated(f)]
-    return (grants[0] if grants else ""), (unevaluated[0] if unevaluated else "")
+        found = _linux_acl_findings(fd, st)
+        grants += found[0]
+        unevaluated += found[1] + _nonempty(_linux_filesystem_problem(fd))
+    return grants, unevaluated
 
 
-#: The prefixes of a finding that could not rule a write out, as opposed
-#: to one that saw a write granted.
-_UNEVALUATED_PREFIXES = (_ACL_UNREADABLE, "it carries ", "it is on ")
-
-
-def _is_unevaluated(finding: str) -> bool:
-    return finding.startswith(_UNEVALUATED_PREFIXES)
+def _nonempty(finding: str) -> List[str]:
+    return [finding] if finding else []
 
 
 def _darwin_libc() -> Any:
@@ -4293,61 +4322,73 @@ def _darwin_libc() -> Any:
     return libc
 
 
-def _darwin_acl_problem(fd: int) -> str:
+def _darwin_acl_findings(fd: int) -> _Findings:
+    """:data:`_Findings` of ``fd``'s extended ACL. One the API will not
+    return is unevaluated; one it returned is parsed
+    (:func:`_darwin_acl_text_findings`)."""
     import ctypes
 
     try:
         libc = _darwin_libc()
     except (OSError, AttributeError) as error:
-        return f"{_ACL_UNREADABLE} ({error})"
+        return [], [f"{_ACL_UNREADABLE} ({error})"]
     acl = libc.acl_get_fd_np(fd, _DARWIN_ACL_TYPE_EXTENDED)
     if not acl:
         code = ctypes.get_errno()
         if code == errno.ENOENT:
-            return ""
-        return f"{_ACL_UNREADABLE} ({os.strerror(code)})"
+            return [], []
+        return [], [f"{_ACL_UNREADABLE} ({os.strerror(code)})"]
     try:
         size = ctypes.c_ssize_t()
         text = libc.acl_to_text(acl, ctypes.byref(size))
         if not text:
-            return f"{_ACL_UNREADABLE} ({os.strerror(ctypes.get_errno())})"
+            return [], [f"{_ACL_UNREADABLE} ({os.strerror(ctypes.get_errno())})"]
         try:
             listing = ctypes.string_at(text, size.value).decode("utf-8", "replace")
         finally:
             libc.acl_free(text)
     finally:
         libc.acl_free(acl)
-    return _darwin_acl_text_problem(listing)
+    return _darwin_acl_text_findings(listing)
 
 
-def _darwin_acl_text_problem(listing: str) -> str:
-    """The problem in an ``acl_to_text`` listing (``!#acl 1`` then one
-    ``user|group:uuid:name:id:allow|deny:perms`` line per entry), or ``""``."""
+def _darwin_acl_text_findings(listing: str) -> _Findings:
+    """The grants in an ``acl_to_text`` listing (``!#acl 1`` then one
+    ``user|group:uuid:name:id:rule:perms`` line per entry; ``rule`` is
+    ``allow`` or ``deny``, then flags such as ``inherited``,
+    ``file_inherit``). Every line is read. An ACL that was returned but
+    whose text cannot be parsed -- the header, a short line, a rule tag
+    other than ``allow``/``deny`` -- is a grant too: the ACL exists, and
+    what it allows is unknown."""
+    grants: List[str] = []
     lines = listing.splitlines()
     if not lines or not lines[0].startswith("!#acl"):
-        return f"{_ACL_UNREADABLE} (unexpected format)"
+        return [f"its access control list could not be parsed ({listing[:40]!r})"], []
     for line in lines[1:]:
         fields = line.split(":")
         if len(fields) < 6:
-            return f"{_ACL_UNREADABLE} (unexpected entry {line!r})"
+            grants.append(
+                f"its access control list has an entry {line!r} that could not be parsed"
+            )
+            continue
         kind, uuid, name, ident, rule, perms = fields[:6]
-        # "allow" or "deny", then flags: "allow,inherited,file_inherit",
-        # "allow,directory_inherit,only_inherit". An inheritable grant is
-        # judged like any other (it is how files placed there get it).
         tag = rule.split(",")[0]
         if tag == "deny":
             continue
         if tag != "allow":
-            return f"{_ACL_UNREADABLE} (unexpected rule {rule!r})"
+            grants.append(
+                f"its access control list has an entry with rule {rule!r}, which could not be parsed"
+            )
+            continue
         if not set(perms.split(",")) & _DARWIN_ACL_WRITE:
             continue
         if kind == "user" and ident == str(os.getuid()):
             continue
-        return (
+        grants.append(
             f"an access control list entry lets {kind} {name or uuid} "
             f"write to it ({perms})"
         )
-    return ""
+    return grants, []
 
 
 #: The ``system.*`` attributes clustrix reads. Each is probed with
@@ -4371,38 +4412,44 @@ _LINUX_EVALUATED_FILESYSTEMS = {
 }
 
 #: ``sys/mount.h``: ``MNT_LOCAL``, ``MNT_IGNORE_OWNERSHIP``; ``f_flags`` is
-#: at byte 64 of ``struct statfs`` (64-bit inodes).
+#: at byte 64 of ``struct statfs`` (64-bit inodes), ``f_fstypename`` at 72.
 _MNT_LOCAL, _MNT_IGNORE_OWNERSHIP = 0x00001000, 0x00200000
 
+#: macOS filesystems whose permissions are their mode bits plus the
+#: extended ACL. A listed directory anywhere else is not evaluated.
+_DARWIN_EVALUATED_FILESYSTEMS = frozenset({"apfs", "hfs"})
 
-def _linux_acl_problems(fd: int, st: os.stat_result) -> List[str]:
-    """Every finding of the Linux ACL attributes on ``fd`` (see
+
+def _linux_acl_findings(fd: int, st: os.stat_result) -> _Findings:
+    """:data:`_Findings` of the Linux ACL attributes on ``fd`` (see
     :func:`_descriptor_findings`)."""
-    findings = []
+    grants: List[str] = []
+    unevaluated: List[str] = []
     try:
         names = set(os.listxattr(fd))  # type: ignore[attr-defined]
     except OSError as error:
         names = set()
         if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
-            findings.append(f"{_ACL_UNREADABLE} ({error.strerror})")
-    unevaluated = _unevaluated_acl_attributes(sorted(names))
-    if unevaluated:
-        findings.append(
-            f"it carries {', '.join(unevaluated)}, permissions clustrix "
-            "does not evaluate"
+            unevaluated.append(f"{_ACL_UNREADABLE} ({error.strerror})")
+    others = _unevaluated_acl_attributes(sorted(names))
+    if others:
+        unevaluated.append(
+            f"it carries {', '.join(others)}, permissions clustrix does not " "evaluate"
         )
     for name in sorted(_LINUX_ACL_READERS):
         try:
             value = os.getxattr(fd, name)  # type: ignore[attr-defined]
         except OSError as error:
             if error.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
-                findings.append(f"{_ACL_UNREADABLE} ({error.strerror})")
+                unevaluated.append(f"{_ACL_UNREADABLE} ({error.strerror})")
             continue
         if name == "system.nfs4_acl":
-            findings.append(_nfs4_acl_problem(value, _is_private_group(st.st_gid)))
+            found = _nfs4_acl_findings(value, _is_private_group(st.st_gid))
         else:
-            findings.append(_posix_acl_problem(value))
-    return findings
+            found = _posix_acl_findings(value)
+        grants += found[0]
+        unevaluated += found[1]
+    return grants, unevaluated
 
 
 def _unevaluated_acl_attributes(names: List[str]) -> List[str]:
@@ -4447,9 +4494,10 @@ def _linux_filesystem_problem(fd: int) -> str:
 
 
 def _darwin_mount_problem(fd: int) -> str:
-    """Why ``fd``'s mount (``fstatfs``'s ``f_flags``) is not local, or
-    ignores ownership (a removable or ``-owners off`` volume: every file
-    appears to be yours), or ``""``."""
+    """Why ``fd``'s mount (``fstatfs``) is not APFS or HFS+
+    (:data:`_DARWIN_EVALUATED_FILESYSTEMS`), is not local, or ignores
+    ownership (a removable or ``-owners off`` volume: every file appears to
+    be yours), or ``""``."""
     import platform
 
     name = "fstatfs" if platform.machine() == "arm64" else "fstatfs$INODE64"
@@ -4459,6 +4507,11 @@ def _darwin_mount_problem(fd: int) -> str:
         return f"it is on a filesystem that cannot be identified ({error})"
     flags = int.from_bytes(buffer.raw[64:68], sys.byteorder)
     kind = buffer.raw[72:88].split(b"\0")[0].decode("ascii", "replace")
+    if kind not in _DARWIN_EVALUATED_FILESYSTEMS:
+        return (
+            f"it is on a filesystem ({kind or 'unnamed'}) whose permissions are "
+            "not only its mode bits and the ACL clustrix reads"
+        )
     if not flags & _MNT_LOCAL:
         return f"it is on a filesystem ({kind}) that is not local"
     if flags & _MNT_IGNORE_OWNERSHIP:
@@ -4470,31 +4523,40 @@ _POSIX_ACL_USER_OBJ, _POSIX_ACL_USER, _POSIX_ACL_MASK = 0x01, 0x02, 0x10
 _POSIX_ACL_WRITE = 0x02
 
 
-def _posix_acl_problem(value: bytes) -> str:
-    """``system.posix_acl_access`` (version 2: then ``<tag u16, perm u16,
-    id u32>`` entries, little-endian): a write for anyone but the owner
-    (``USER_OBJ``) or this account named, the mask aside, is refused."""
+def _posix_acl_findings(value: bytes) -> _Findings:
+    """``system.posix_acl_access`` or ``_default`` (version 2: then ``<tag
+    u16, perm u16, id u32>`` entries, little-endian): a write for anyone but
+    the owner (``USER_OBJ``) or this account named, the mask aside, is a
+    grant. Every complete entry is read; a bad length or version is
+    unevaluated as well."""
+    grants: List[str] = []
+    unevaluated: List[str] = []
     if len(value) < 4 or (len(value) - 4) % 8:
-        return f"{_ACL_UNREADABLE} (malformed POSIX ACL)"
-    if struct.unpack("<I", value[:4])[0] != 2:
-        return f"{_ACL_UNREADABLE} (unknown POSIX ACL version)"
-    for offset in range(4, len(value), 8):
+        unevaluated.append(f"{_ACL_UNREADABLE} (malformed POSIX ACL)")
+    elif struct.unpack("<I", value[:4])[0] != 2:
+        unevaluated.append(f"{_ACL_UNREADABLE} (unknown POSIX ACL version)")
+    for offset in range(4, len(value) - 7, 8):
         tag, perm, ident = struct.unpack("<HHI", value[offset : offset + 8])
         if not perm & _POSIX_ACL_WRITE or tag in (_POSIX_ACL_USER_OBJ, _POSIX_ACL_MASK):
             continue
         if tag == _POSIX_ACL_USER and ident == os.getuid():
             continue
-        return f"a POSIX access control list entry (tag {tag:#x}, id {ident}) lets others write to it"
-    return ""
+        grants.append(
+            f"a POSIX access control list entry (tag {tag:#x}, id {ident}) "
+            "lets others write to it"
+        )
+    return grants, unevaluated
 
 
-def _nfs4_acl_problem(value: bytes, private_group: bool = False) -> str:
+def _nfs4_acl_findings(value: bytes, private_group: bool = False) -> _Findings:
     """``system.nfs4_acl`` (XDR: a count, then ``type, flag, mask, who``
     entries, ``who`` a length-prefixed string padded to 4 bytes): an
     ``ALLOW`` (type 0) entry with a write bit (:data:`_NFS4_WRITE_MASK`)
     for anyone but ``OWNER@`` -- or ``GROUP@`` when the owning group is
     this account's private group (``private_group``), the rule the mode
-    bits follow -- is refused."""
+    bits follow -- is a grant. Every entry up to a truncation is read; the
+    truncation is unevaluated as well."""
+    grants: List[str] = []
     try:
         (count,) = struct.unpack(">I", value[:4])
         offset = 4
@@ -4503,17 +4565,19 @@ def _nfs4_acl_problem(value: bytes, private_group: bool = False) -> str:
                 ">IIII", value[offset : offset + 16]
             )
             offset += 16
-            who = value[offset : offset + length].decode("utf-8", "replace")
             if len(value) < offset + length:
                 raise struct.error("truncated")
+            who = value[offset : offset + length].decode("utf-8", "replace")
             offset += (length + 3) // 4 * 4
             if who == "OWNER@" or (who == "GROUP@" and private_group):
                 continue
             if kind == 0 and mask & _NFS4_WRITE_MASK:
-                return f"an NFSv4 access control list entry lets {who} write to it"
+                grants.append(
+                    f"an NFSv4 access control list entry lets {who} write to it"
+                )
     except struct.error:
-        return f"{_ACL_UNREADABLE} (malformed NFSv4 ACL)"
-    return ""
+        return grants, [f"{_ACL_UNREADABLE} (malformed NFSv4 ACL)"]
+    return grants, []
 
 
 def _shown_path(path: Any) -> str:
@@ -4632,9 +4696,10 @@ def _unlistable_characters(text: str) -> bool:
     )
 
 
-def _report_files_not_yours_alone(directory: Path) -> None:
+def _report_files_not_yours_alone(directory: Path, home: bool) -> None:
     """Warn about each regular file directly in ``directory`` or its real
-    ``profiles/`` that is not yours alone: a read refuses it until fixed."""
+    ``profiles/`` that is not yours alone, judged in ``directory``'s tier
+    (``home``): a read refuses it until fixed."""
     places = [directory]
     profiles = _real_profiles_directory(directory)
     if profiles is not None:
@@ -4652,7 +4717,7 @@ def _report_files_not_yours_alone(directory: Path) -> None:
                     continue
             except OSError:
                 continue
-            reason, kind = _not_yours_alone_at(entry, _is_home(directory))
+            reason, kind = _not_yours_alone_at(entry, home)
             if reason:
                 found.append(
                     f"{shown_key(name)} in {_shown_path(place)}: {reason}; to fix it, "
@@ -4685,6 +4750,7 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
                 f"{text!r} has whitespace around it or around a part of it, "
                 "or a control or line-separator character"
             )
+    held: Optional[os.stat_result] = None
     if not remove:
         if not resolved.is_dir():
             raise ValueError(f"{path} is not a directory")
@@ -4694,7 +4760,9 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
                 f"{resolved} is your home directory or contains it; list the "
                 "configuration directory itself"
             )
-        reason, kind = _not_yours_alone_at(resolved, _is_home(resolved))
+        reason, kind, held = _judge_directory(resolved)
+        if held is None:
+            raise ValueError(f"{path} is not a directory")
         if reason:
             raise ValueError(
                 f"{resolved} is not listed: {reason}. Every file in a "
@@ -4706,7 +4774,7 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
                     else f"{_remedy(kind, resolved)}, then list it again."
                 )
             )
-        _report_files_not_yours_alone(resolved)
+        _report_files_not_yours_alone(resolved, _is_home_identity(held))
     # Every entry as written, in either format, so that --remove can take
     # off one that no longer counts; a rewrite keeps only current-format ones.
     # Rewritten only from a list that passes the check granting does: a list
@@ -4742,7 +4810,8 @@ def trust_config_dir(path: Any, *, remove: bool = False) -> Path:
                 + (", ".join(shown) if shown else "(nothing)")
             )
     else:
-        st = os.lstat(resolved)
+        # The identity judged above, not a second look at the path.
+        st = held if held is not None else os.lstat(resolved)
         kept = [entry for entry in listed_now if _entry_path(entry) != str(resolved)]
         kept.append({"path": str(resolved), "dev": st.st_dev, "ino": st.st_ino})
         _WARNED_LIST_ENTRIES.discard(str(resolved))

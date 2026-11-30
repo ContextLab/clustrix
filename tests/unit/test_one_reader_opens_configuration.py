@@ -66,6 +66,10 @@ INVENTORY = {
     ("config.py", "_not_yours_alone_at"): (
         "opens a directory or file only to fstat it and read its ACL; no bytes"
     ),
+    ("config.py", "_judge_directory"): (
+        "opens a directory (O_DIRECTORY, O_NOFOLLOW) only to fstat it and read "
+        "its ACL; no bytes"
+    ),
     ("config.py", "_opened_in_a_config_dir"): (
         "opens directories only (O_DIRECTORY), to compare their identities"
     ),
