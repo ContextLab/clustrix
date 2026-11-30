@@ -1354,10 +1354,15 @@ def _clone(tree: Any, copies: Optional[Dict[int, Any]] = None) -> Any:
         return [_clone(item, copies) for item in tree]
     if not isinstance(tree, ast.AST):
         return tree  # str, int, None, bytes...: immutable leaves
-    node = type(tree)()
-    for name in (*tree._fields, *tree._attributes):
-        if hasattr(tree, name):
-            setattr(node, name, _clone(getattr(tree, name), copies))
+    # Fields passed to the constructor: ``type(tree)()`` and setattr warns
+    # on Python 3.13 and is an error from 3.15.
+    node = type(tree)(
+        **{
+            name: _clone(getattr(tree, name), copies)
+            for name in (*tree._fields, *tree._attributes)
+            if hasattr(tree, name)
+        }
+    )
     if copies is not None:
         copies[id(tree)] = node
     return node
