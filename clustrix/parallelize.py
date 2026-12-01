@@ -6934,8 +6934,6 @@ def _exact_reads(
             current = codes.pop()
             codes.extend(c for c in current.co_consts if isinstance(c, types.CodeType))
             instructions = list(dis.get_instructions(current))
-            # ``findlabels`` takes the raw bytecode; typeshed says otherwise.
-            targets = set(dis.findlabels(current.co_code))  # type: ignore[arg-type]
             for at, instruction in enumerate(instructions):
                 if instruction.opname == "LOAD_DEREF" and instruction.argval in cells:
                     stack.append(cells[instruction.argval])
@@ -6959,7 +6957,6 @@ def _exact_reads(
                         step.opname not in _ATTRIBUTE_LOADS
                         or not isinstance(step.argval, str)
                         or getattr(step, "is_jump_target", True)
-                        or step.offset in targets
                     ):
                         break
                     found = attribute(held, step.argval)

@@ -54,3 +54,17 @@ def boosted(value):
     import _boost_target_model as target
 
     return value * getattr(target, "BOOST", 1)
+
+
+def reads_scale():
+    return SCALE
+
+
+def never_loads_its_default(value, helper=reads_scale):
+    # ``helper``'s default is a function that reads ``SCALE``; this code
+    # never loads ``helper``.
+    return value
+
+
+def loads_its_default(value, helper=reads_scale):
+    return helper() + value

@@ -4815,3 +4815,68 @@ def test_a_global_the_caller_added_after_import_is_found_after_the_job_ran(
 
     assert result == boosted_all([1, 2, 3, 4], holder.boosted) == [10, 20, 30, 40]
     assert any("BOOST" in reason for reason in reasons), reasons
+
+
+# -- _exact_reads on code it is handed (found by hand mutants of bd00885) ---
+
+
+def _exact(body, func=None, env=None):
+    namespace = {}
+    module = ast.Module(body=list(parallelize._helper_statements()), type_ignores=[])
+    exec(compile(module, "<clustrix helpers>", "exec"), namespace)
+    library = namespace[parallelize._P + "libraries"]()[0]
+    return parallelize._exact_reads(body, func or body, env or {}, library)
+
+
+def _reads_past_a_missing_attribute():
+    # Never run: ``missing`` is not an attribute of ``Settings``.
+    return holder.Settings.missing.SECRET
+
+
+def test_an_attribute_chain_stops_at_an_attribute_it_cannot_resolve():
+    """``holder.Settings.missing.SECRET``: ``missing`` is not found on
+    ``Settings``, so what ``.SECRET`` is read from is unknown. A chain that
+    went on reading on ``Settings`` took it for ``Settings.SECRET``."""
+    reads = _exact(_reads_past_a_missing_attribute)
+
+    assert (holder.__name__, ("Settings",)) in reads
+    assert (holder.__name__, ("Settings", "SECRET")) not in reads
+    assert not any(path[-1] == "SECRET" for _, path in reads), reads
+
+
+def test_a_closure_value_the_split_reads_as_a_global_is_not_the_module_s():
+    """The split binds a function's closure variables as globals of its
+    own; a closure variable ``SECRET`` read there is the cell, not
+    ``holder.SECRET``. Reading the name as a global sent the module's."""
+    SECRET = "a cell, not the module's"
+
+    def outer(values):
+        return [SECRET for _ in values]
+
+    namespace = {"SECRET": None}
+    exec("def body():\n    return SECRET\n", namespace)
+    body = types.FunctionType(namespace["body"].__code__, holder.__dict__)
+    # ``outer`` as if defined in ``holder``: the split's globals are its.
+    func = types.FunctionType(
+        outer.__code__, holder.__dict__, "outer", None, outer.__closure__
+    )
+
+    reads = _exact(body, func)
+
+    assert (holder.__name__, ("SECRET",)) not in reads, reads
+
+
+def _nothing():
+    return None
+
+
+def test_a_default_is_followed_only_where_the_code_loads_its_parameter():
+    """``never_loads_its_default`` has a default (``reads_scale``) its code
+    never loads; ``loads_its_default`` loads it. Only the second reads
+    ``SCALE``."""
+    # Handed to the loop, as a helper is.
+    unread = _exact(_nothing, env={"by": holder.never_loads_its_default})
+    read = _exact(_nothing, env={"by": holder.loads_its_default})
+
+    assert (holder.__name__, ("SCALE",)) not in unread, unread
+    assert (holder.__name__, ("SCALE",)) in read, read
