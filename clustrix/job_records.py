@@ -71,6 +71,7 @@ inputs are named by content). A run whose result was never delivered is
 resumed on the strength of the key alone, so such a change is not noticed.
 """
 
+import copyreg
 import hashlib
 import json
 import logging
@@ -356,7 +357,9 @@ class _Digester:
             yield from (self.digest(item) for item in obj)
         elif isinstance(obj, (set, frozenset)):
             yield from sorted(self.digest(item) for item in obj)
-        elif isinstance(obj, dict):
+        elif isinstance(obj, (dict, types.MappingProxyType)):
+            # A mappingproxy (a dataclass field's ``metadata``) as the
+            # mapping it shows; its type is already part of the digest.
             for k, v in obj.items():
                 yield self.digest(k)
                 yield self.digest(v)
@@ -387,7 +390,10 @@ class _Digester:
         else:
             # Whatever pickle would record for it: the reconstructor, its
             # arguments and its state, digested canonically.
-            reduced = obj.__reduce_ex__(4)
+            # A type registered with ``copyreg`` (``re.Pattern``: its
+            # pattern and flags) is reduced as pickle reduces it.
+            reducer = copyreg.dispatch_table.get(kind)
+            reduced = reducer(obj) if reducer is not None else obj.__reduce_ex__(4)
             if isinstance(reduced, str):  # a global, named
                 yield reduced.encode()
             else:

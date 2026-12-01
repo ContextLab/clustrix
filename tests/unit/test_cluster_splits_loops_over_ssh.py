@@ -952,3 +952,226 @@ def test_a_helper_that_imports_a_project_module_in_its_body_runs_divided(
         list(range(9)), imports_lazily.by
     )
     assert result == undivided == [v * 7 for v in range(9)]
+
+
+def test_a_loop_calling_a_function_imported_from_a_project_module_runs_divided(
+    ssh, tmp_path, monkeypatch
+):
+    """The loop's own module does ``from imported_helper import scale, Box``
+    and calls ``scale`` and ``Box``: globals the loop reads, sent to each
+    job by value.
+    fac6b45 pickled it before the backend embeds project modules, so by
+    reference, and every piece raised ``ModuleNotFoundError: No module
+    named 'imported_helper'`` on the host, where the undivided job (whose
+    payload embeds the module) returns (review of fac6b45, F1)."""
+    (tmp_path / "imported_helper.py").write_text(
+        "def scale(value, by=3):\n"
+        "    return value * by\n"
+        "class Box:\n"
+        "    def __init__(self, value):\n"
+        "        self.value = value + 1\n"
+    )
+    (tmp_path / "calls_imported_helper.py").write_text(
+        "from imported_helper import scale, Box\n"
+        "def scaled(values):\n"
+        "    out = []\n"
+        "    for value in values:\n"
+        "        out.append(scale(value) + Box(value).value)\n"
+        "    return out\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import calls_imported_helper
+    import imported_helper
+
+    monkeypatch.setitem(sys.modules, "imported_helper", imported_helper)
+    monkeypatch.setitem(sys.modules, "calls_imported_helper", calls_imported_helper)
+
+    configure(max_parallel_jobs=3)
+    before = len(ssh.commands)
+
+    result = cluster(cores=1)(calls_imported_helper.scaled)(list(range(9)))
+
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
+    undivided = cluster(cores=1, parallel=False)(calls_imported_helper.scaled)(
+        list(range(9))
+    )
+    assert result == undivided == [v * 4 + 1 for v in range(9)]
+
+
+def test_a_divided_call_under_a_message_filter_with_a_dataclass_keeps_its_record(
+    ssh, caplog, tmp_path, monkeypatch
+):
+    """A warning filter with a message pattern (the pieces carry the
+    caller's filters) and a dataclass handed in made every job of the call
+    log "keeps no job record" -- ``re.Pattern`` and ``mappingproxy`` could
+    not be described for its key -- so the call could not be resumed
+    (#183; review of fac6b45, F2)."""
+    import warnings
+
+    (tmp_path / "holds_a_record_type.py").write_text(
+        "import dataclasses\n"
+        "@dataclasses.dataclass\n"
+        "class Rec:\n"
+        "    n: int = 1\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import holds_a_record_type
+
+    monkeypatch.setitem(sys.modules, "holds_a_record_type", holds_a_record_type)
+
+    def built(values, Rec):
+        out = []
+        for value in values:
+            out.append(Rec(n=value).n * 2)
+        return out
+
+    configure(max_parallel_jobs=3)
+    before = len(ssh.commands)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*not this one.*")
+        with caplog.at_level(logging.WARNING, logger="clustrix"):
+            result = cluster(cores=1)(built)(list(range(9)), holds_a_record_type.Rec)
+
+    assert result == [v * 2 for v in range(9)]
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
+    unkept = [
+        r.getMessage() for r in caplog.records if "no job record" in r.getMessage()
+    ]
+    assert not unkept, unkept
+
+
+def test_a_project_warning_category_is_matched_by_name_not_sent_with_its_class(
+    ssh, tmp_path, monkeypatch
+):
+    """Each piece runs under the caller's warning filters. fac6b45 sent a
+    filter's category as the class, by value, with every attribute it holds
+    -- here a token -- to every job, though the loop never touches that
+    class (review of fac6b45, F3). A project category is now sent as its
+    name, and matched by name where the piece runs: the filter that turns
+    ``RaisedWarning`` into an error still does, as in a direct call."""
+    import warnings
+
+    secret = "hunter" + "2"
+    monkeypatch.setenv("CLUSTRIX_TEST_WARNING_TOKEN", secret)
+    (tmp_path / "warning_kinds.py").write_text(
+        "import os\n"
+        "import warnings\n"
+        "class ProbeWarning(UserWarning):\n"
+        "    TOKEN = os.environ.get('CLUSTRIX_TEST_WARNING_TOKEN', '')\n"
+        "class RaisedWarning(UserWarning):\n"
+        "    pass\n"
+        "def check(value):\n"
+        "    try:\n"
+        "        warnings.warn('odd', RaisedWarning)\n"
+        "    except RaisedWarning:\n"
+        "        return value * 10\n"
+        "    return value\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import warning_kinds
+
+    monkeypatch.setitem(sys.modules, "warning_kinds", warning_kinds)
+
+    def checked(values, check):
+        out = []
+        for value in values:
+            out.append(check(value))
+        return out
+
+    keys = record_random_keys(monkeypatch)
+    configure(max_parallel_jobs=3, cleanup_on_success=False)
+    before = len(ssh.commands)
+    existing = set(glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True))
+    with warnings.catch_warnings():
+        # The "ignore" filter comes first: were a category matched by
+        # anything less than its name, it would hide RaisedWarning too.
+        warnings.filterwarnings("error", category=warning_kinds.RaisedWarning)
+        warnings.filterwarnings("ignore", category=warning_kinds.ProbeWarning)
+        direct = checked(list(range(9)), warning_kinds.check)
+        result = cluster(cores=1)(checked)(list(range(9)), warning_kinds.check)
+
+    assert result == direct == [v * 10 for v in range(9)]
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
+    assert_never_sent(ssh, before, existing, secret, keys)
+
+
+def test_a_job_s_overlap_witness_runs_under_the_callers_warning_filters(ssh):
+    """Each piece runs the next piece's first iteration again (the overlap
+    witness) after its own. In a job fac6b45 ran it after putting the
+    process's own filters back, so under the caller's "error" filter the
+    witness's iteration did not raise where the piece's had: the loop was
+    taken for one that depends on hidden state and run again as a fourth,
+    undivided job -- which runs under the host's filters, and so returned
+    what a direct call does not (found by the F3 test of the fac6b45
+    review). A local worker holds the caller's filters for its whole task,
+    so only a job showed it."""
+    import warnings
+
+    def catches(values):
+        import warnings
+
+        out = []
+        for value in values:
+            try:
+                warnings.warn("each %d" % value)
+                out.append("ok")
+            except UserWarning:
+                out.append("raised")
+        return out
+
+    configure(max_parallel_jobs=3)
+    before = len(ssh.commands)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        direct = catches(list(range(9)))
+        result = cluster(cores=1)(catches)(list(range(9)))
+
+    assert result == direct == ["raised"] * 9
+    assert jobs_submitted(ssh, before) == 3, "divided, and not run again"
+
+
+def test_a_numpy_formatter_function_keeps_the_loop_one_job(
+    ssh, caplog, tmp_path, monkeypatch
+):
+    """Each piece runs under the caller's NumPy print options. fac6b45
+    sent them whole, so a formatter function set with
+    ``numpy.set_printoptions(formatter=...)`` went to every job with what
+    it holds -- here a token in an unused default (review of fac6b45, F4).
+    Only plain option values are sent; with a formatter function set, the
+    loop is not divided over a remote backend, and says why."""
+    np = pytest.importorskip("numpy")
+
+    secret = "hunter" + "2"
+    monkeypatch.setenv("CLUSTRIX_TEST_FORMATTER_TOKEN", secret)
+    (tmp_path / "formats_floats.py").write_text(
+        "import os\n"
+        "def fmt(x, _token=os.environ.get('CLUSTRIX_TEST_FORMATTER_TOKEN')):\n"
+        "    return '%.1f' % x\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import formats_floats
+
+    monkeypatch.setitem(sys.modules, "formats_floats", formats_floats)
+
+    def doubled(values):
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    keys = record_random_keys(monkeypatch)
+    configure(max_parallel_jobs=3, cleanup_on_success=False)
+    before = len(ssh.commands)
+    existing = set(glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True))
+    saved = np.get_printoptions()
+    np.set_printoptions(formatter={"float": formats_floats.fmt})
+    try:
+        with caplog.at_level(logging.INFO, logger="clustrix"):
+            result = cluster(cores=1)(doubled)(list(range(9)))
+    finally:
+        np.set_printoptions(**saved)
+
+    assert result == [v * 2 for v in range(9)]
+    assert jobs_submitted(ssh, before) == 1
+    assert "formatter" in caplog.text
+    assert_never_sent(ssh, before, existing, secret, keys)

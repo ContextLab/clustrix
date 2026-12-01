@@ -3378,13 +3378,41 @@ def {_P}watch_warnings({_P}sent):
     # the filters are not headed by a catch-all "always", "error" or
     # "ignore" (which consult no registry). A library entering
     # ``catch_warnings()`` to silence its own warnings is not flagged.
+    import builtins
     import warnings
     saved = (warnings.filters[:], warnings.defaultaction)
+
+    class Named(type):
+        # A category a job was sent by name (``_named_categories``): a
+        # warning's class matches it when that name is in its MRO, whatever
+        # copy of the class the piece's code raises.
+        def __subclasscheck__(cls, other):
+            try:
+                mro = type.__getattribute__(other, "__mro__")
+            except TypeError:
+                return False
+            return cls.clustrix_name in {{
+                "%s.%s" % (k.__module__, k.__qualname__) for k in mro
+            }}
+
+    def category(sent):
+        if type(sent) is not tuple:
+            return sent
+        _, name, mro = sent
+        # Its nearest builtin base, which every warning category has.
+        base = next(
+            getattr(builtins, entry[len("builtins."):]) for entry in mro
+            if entry.startswith("builtins.")
+        )
+        return Named(name.rpartition(".")[2], (base,), {{"clustrix_name": name}})
+
     if {_P}sent is not None:
         # resetwarnings() tells the machinery the filters changed, so a
         # registry an earlier task of this process filled is stale.
         warnings.resetwarnings()
-        warnings.filters[:] = {_P}sent[0]
+        warnings.filters[:] = [
+            entry[:2] + (category(entry[2]),) + entry[3:] for entry in {_P}sent[0]
+        ]
         warnings.defaultaction = {_P}sent[1]
     reasons = []
     original = warnings.catch_warnings
@@ -3819,7 +3847,7 @@ def {_P}module_globals(
 
 def {_P}packing(
     {_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None, {_P}reads=None,
-    {_P}local=True,
+    {_P}local=True, {_P}embedding=None,
 ):
     # What the pieces are sent in place of ``env`` and each chunk, so that
     # an object a module's global holds here (``hm.MISSING``, a class's
@@ -3850,7 +3878,10 @@ def {_P}packing(
     # project modules' globals (``uncovered``), compared here after it ran.
     # A local worker, this machine and user, is sent every covered global,
     # its digests keyed with a key made for this call (``keyed``), through
-    # its pipe.
+    # its pipe. ``embedding(obj)``, for a job: a context in which pickling
+    # ``obj`` embeds the project modules it reaches, as the job's own
+    # payload does (``utils._pickled_by_value``), for a host that cannot
+    # import them.
     import io
     import os
     import pickle
@@ -4040,7 +4071,8 @@ def {_P}packing(
             # value stands for, which it reports (``uncovered``, ``unlike``)
             # for the caller to compare after it ran.
             try:
-                by_value = dumps(obj, obj)
+                with {_P}embedding(obj):
+                    by_value = dumps(obj, obj)
             except Exception:
                 by_value = None
             if by_value is None or len(by_value) > {_SHIP_LIMIT}:
@@ -5855,7 +5887,8 @@ def _generate(
     # caller compares what it wrote with what that iteration wrote as the
     # first of its own piece: different, and an iteration depends on what
     # earlier ones left in state no check reads (a cache, a module reached
-    # by name, a library's internals).
+    # by name, a library's internals). It runs under the caller's warning
+    # filters and library settings, as the piece's own iterations did.
     witness_copies: Dict[int, Any] = {}
     witness_body = _clone(loop.body, witness_copies)
     witness_numbers = {
@@ -5865,6 +5898,8 @@ def _generate(
     witness_loop = _parse_statements(f"""
             if {_P}again is not None:
                 {_P}log, {_P}marks, {_P}known = [], [], {{}}
+                {_P}warnings_done = {_P}watch_warnings({_P}filters)
+                {_P}settings_done = {_P}apply_settings({_P}settings)
                 {_P}quiet = {_P}silence()
                 try:
                     pass
@@ -5875,11 +5910,13 @@ def _generate(
                     {_P}log.append((-1, type({_P}error).__qualname__))
                 finally:
                     {_P}speak({_P}quiet)
+                    {_P}settings_done()
+                    {_P}warnings_done()
                 {_P}witnessed = {_P}state({_P}log)
             """)
     witness_if = witness_loop[0]
     assert isinstance(witness_if, ast.If)  # nosec B101 -- parsed just above
-    attempt = witness_if.body[2]
+    attempt = witness_if.body[4]
     assert isinstance(attempt, ast.Try)  # nosec B101 -- parsed just above
     attempt.body = [
         ast.For(
@@ -6842,6 +6879,17 @@ _ATTRIBUTE_LOADS = frozenset(("LOAD_ATTR", "LOAD_METHOD"))
 _VARIABLE_LOADS = frozenset(("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF"))
 
 
+def _embedding(obj: Any) -> Any:
+    """A context in which cloudpickle embeds the project modules ``obj``
+    reaches, as a job's payload is pickled (``utils._encode_by_value``): a
+    value a job is sent by itself (``__cx_packing``) is then loadable on a
+    host that cannot import its module, wherever the payload's own walk
+    did not see it."""
+    from .utils import _pickled_by_value, _referenced_local_modules
+
+    return _pickled_by_value(_referenced_local_modules(obj))
+
+
 def _exact_reads(
     body: Callable,
     func: Callable,
@@ -7093,6 +7141,54 @@ def _settle_uncovered(
                 reasons.append("the globals of the modules it had, unreadable")
     reasons.extend(_uncovered_differ(module_globals, reports, local))
     return mark[:3] + (tuple(reasons),)
+
+
+def _named_categories(filters: List[Any]) -> List[Any]:
+    """Warning filters for a job: a category other than a builtin one as
+    ("clustrix-category", its name, the names of its MRO), matched by name
+    where the piece runs (``__cx_watch_warnings``). The class itself would
+    be sent by value with every attribute it holds, and a copy of it there
+    is not the class the piece's code raises."""
+
+    def named(cls: Any) -> str:
+        return f"{cls.__module__}.{cls.__qualname__}"
+
+    sent = []
+    for entry in filters:
+        category = entry[2]
+        if isinstance(category, type) and category.__module__ != "builtins":
+            entry = (
+                entry[:2]
+                + (
+                    (
+                        "clustrix-category",
+                        named(category),
+                        tuple(named(k) for k in category.__mro__),
+                    ),
+                )
+                + entry[3:]
+            )
+        sent.append(entry)
+    return sent
+
+
+def _unsendable_settings(settings: Dict[str, Any]) -> Optional[str]:
+    """Why ``settings`` (``_library_settings``) are not sent to a job, or
+    None: a NumPy print option that is a function (a ``formatter``, an
+    ``override_repr``) would go to every job with all it holds, so the loop
+    is not divided over a remote backend."""
+    if "numpy" not in settings:
+        return None
+    plain = (int, float, str, bool, type(None))
+    for name, value in sorted(settings["numpy"][1].items()):
+        if not isinstance(value, plain):
+            return (
+                f"NumPy's print option {name!r} is set to a "
+                f"{type(value).__name__} (numpy.set_printoptions({name}=...)), "
+                "which the pieces would be sent; only plain option values "
+                "are sent to a job"
+            )
+    return None
 
 
 def _library_settings() -> Dict[str, Any]:
@@ -7438,8 +7534,16 @@ def run(
         body_env[_HERE] = caller_states if local else None
         # The filters a direct call's iterations would run under, for a
         # piece wherever it runs (a job's process starts with its own).
-        body_env[_WARNINGS] = (list(warnings.filters), warnings.defaultaction)  # type: ignore[attr-defined]
-        body_env[_SETTINGS] = _library_settings()
+        filters = list(warnings.filters)  # type: ignore[attr-defined]
+        body_env[_WARNINGS] = (
+            filters if local else _named_categories(filters),
+            warnings.defaultaction,  # type: ignore[attr-defined]
+        )
+        settings = _library_settings()
+        unsendable = None if local else _unsendable_settings(settings)
+        if unsendable is not None:
+            return unsendable, {}, []
+        body_env[_SETTINGS] = settings
         body_env[_GLOBALS] = _body_globals(split.body)
         unwitnessed = calls.why_not_witnessed()
         if unwitnessed is None:
@@ -7476,7 +7580,13 @@ def run(
             )
         )
         sent_env, sent_chunks, unpacked = helpers[f"{_P}packing"](
-            body_env, chunks, reached, covered, reads, local
+            body_env,
+            chunks,
+            reached,
+            covered,
+            reads,
+            local,
+            None if local else _embedding,
         )
         if unpacked is not None:
             return unpacked, {}, []

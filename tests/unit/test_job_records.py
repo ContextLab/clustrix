@@ -381,6 +381,38 @@ def test_an_object_that_cannot_be_described_is_reported_as_unkeyable():
         job_records.canonical_digest(threading.Lock())
 
 
+def test_a_compiled_pattern_and_a_dataclass_are_described_by_what_they_hold():
+    """A warning filter's message pattern (a divided loop's pieces carry
+    the caller's filters) and a dataclass handed in (its fields' metadata
+    is a ``mappingproxy``) were Unkeyable -- ``__reduce_ex__`` refuses
+    both -- so every such call kept no job record and could not be resumed
+    (#183; review of fac6b45, F2). Each is described by what it holds: the
+    same value gives the same digest, a different one another."""
+    import dataclasses
+    import re
+    import types
+
+    def make(default):
+        @dataclasses.dataclass
+        class Rec:
+            n: int = default
+
+        Rec.__module__ = __name__
+        Rec.__qualname__ = "Rec"
+        return Rec
+
+    digest = job_records.canonical_digest
+    patterns = [digest(re.compile(p, f)) for p, f in (("a.*", 0), ("a.*", 0))]
+    print("patterns:", patterns)
+    assert patterns[0] == patterns[1]
+    assert digest(re.compile("a.*")) != digest(re.compile("b.*"))
+    assert digest(re.compile("a.*")) != digest(re.compile("a.*", re.I))
+    assert digest(make(1)) == digest(make(1))
+    assert digest(make(1)) != digest(make(2))
+    proxies = [digest(types.MappingProxyType(d)) for d in ({"k": 1}, {"k": 2})]
+    assert proxies[0] != proxies[1]
+
+
 @requires_job_records
 def test_jobs_lists_records_without_their_hmac_keys():
     import clustrix

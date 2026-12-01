@@ -836,7 +836,10 @@ lives anywhere else:
 * a GPU's random state,
 * process-wide settings made before the loop other than NumPy's error
   handling and print options (``np.seterr``, ``np.set_printoptions``) and
-  the ``decimal`` context, which every piece is given as the caller's: an
+  the ``decimal`` context, which every piece is given as the caller's (on
+  ``ssh``, ``slurm`` or HuggingFace, a print option set to a function, such
+  as ``np.set_printoptions(formatter=...)``, keeps the loop in one job: the
+  function would be sent to every job with what it holds): an
   environment variable assigned, or a setting changed by an unlisted or
   trusted library, is not seen, and a worker process does not have it,
 * a module attribute assigned at run time is seen in part. Each global of
@@ -943,7 +946,9 @@ the caller's warning filters and ``defaultaction``, wherever the piece
 runs: a warning the caller has made an error
 (``warnings.simplefilter("error")``) is raised in the iteration that
 warns, as in a direct call (a filter by module matches the loop's own
-module), and one it ignores is ignored. A job on ``ssh`` or ``slurm`` that
+module), and one it ignores is ignored. A job is sent a filter's warning
+category, other than a builtin one, by its name, and matches it by name.
+A job on ``ssh`` or ``slurm`` that
 is not a piece of a divided loop runs under its own filters. A local
 piece's warnings that the filters let through are issued again in the
 calling process, under its filters: as many as a direct call shows under

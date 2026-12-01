@@ -582,6 +582,44 @@ def test_a_loop_is_divided_into_jobs_and_returns_the_direct_answer(backend):
     ), f"sacct -X does not show four completed jobs: {states}"
 
 
+def test_a_loop_calling_what_its_module_imported_from_a_project_module_divides(
+    backend, tmp_path, monkeypatch
+):
+    """The loop's module does ``from imported_helper import scale, Box``,
+    a project module the host cannot import. fac6b45 sent those globals
+    pickled by reference, and every piece raised ``ModuleNotFoundError``
+    there while the undivided job returned (review of fac6b45, F1)."""
+    (tmp_path / "imported_helper.py").write_text(
+        "def scale(value, by=3):\n"
+        "    return value * by\n"
+        "class Box:\n"
+        "    def __init__(self, value):\n"
+        "        self.value = value + 1\n"
+    )
+    (tmp_path / "calls_imported_helper.py").write_text(
+        "import os\n"
+        "from imported_helper import scale, Box\n"
+        "def scaled(values):\n"
+        "    out = []\n"
+        "    for value in values:\n"
+        "        out.append((scale(value) + Box(value).value, os.getpid()))\n"
+        "    return out\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import calls_imported_helper
+    import imported_helper
+
+    monkeypatch.setitem(sys.modules, "imported_helper", imported_helper)
+    monkeypatch.setitem(sys.modules, "calls_imported_helper", calls_imported_helper)
+    configure(max_parallel_jobs=3)
+
+    result = cluster(**RESOURCES)(calls_imported_helper.scaled)(list(range(6)))
+
+    assert [v for v, _ in result] == [v * 4 + 1 for v in range(6)]
+    pids = {pid for _, pid in result}
+    assert len(pids) == 3 and os.getpid() not in pids, "three pieces, three jobs"
+
+
 def test_a_loop_that_cannot_be_divided_is_one_job(backend):
     @cluster(**RESOURCES)
     def running_total(values):

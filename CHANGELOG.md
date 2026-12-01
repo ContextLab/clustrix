@@ -687,7 +687,18 @@ Remote jobs:
   module inside its body now runs divided on a host (the module is sent
   with each piece, as with an undivided job; each piece raised
   ``ModuleNotFoundError`` before), and a module's ``__builtins__`` is no
-  longer taken for a difference. A class or builtin
+  longer taken for a difference. A loop that calls a function or class
+  its module imported from a project module (``from helpers import
+  scale``) runs divided on a host too. A job's pieces get the caller's
+  warning filters with a project warning category as its name, matched by
+  name there, never the class with what it holds; the next piece's first
+  iteration, run again to check for hidden state, runs under those filters
+  too (outside them, a loop under an ``"error"`` filter was run again as an
+  undivided job, under the host's filters). NumPy print options are sent
+  as plain values; with a ``formatter`` or ``override_repr`` function set,
+  a loop is not divided on a remote backend. A warning filter with a
+  message pattern, or a dataclass handed in, no longer leaves a call
+  without a job record. A class or builtin
   function the caller bound to a global (`hm.MODE = dict`) is compared by
   name, two globals the caller holds apart stay apart, and an
   `async_submit` call computes under the caller's `decimal` context. A
