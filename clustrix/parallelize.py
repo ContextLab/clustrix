@@ -3847,7 +3847,7 @@ def {_P}module_globals(
 
 def {_P}packing(
     {_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None, {_P}reads=None,
-    {_P}local=True, {_P}embedding=None,
+    {_P}local=True,
 ):
     # What the pieces are sent in place of ``env`` and each chunk, so that
     # an object a module's global holds here (``hm.MISSING``, a class's
@@ -3878,10 +3878,7 @@ def {_P}packing(
     # project modules' globals (``uncovered``), compared here after it ran.
     # A local worker, this machine and user, is sent every covered global,
     # its digests keyed with a key made for this call (``keyed``), through
-    # its pipe. ``embedding(obj)``, for a job: a context in which pickling
-    # ``obj`` embeds the project modules it reaches, as the job's own
-    # payload does (``utils._pickled_by_value``), for a host that cannot
-    # import them.
+    # its pipe.
     import io
     import os
     import pickle
@@ -4071,8 +4068,7 @@ def {_P}packing(
             # value stands for, which it reports (``uncovered``, ``unlike``)
             # for the caller to compare after it ran.
             try:
-                with {_P}embedding(obj):
-                    by_value = dumps(obj, obj)
+                by_value = dumps(obj, obj)
             except Exception:
                 by_value = None
             if by_value is None or len(by_value) > {_SHIP_LIMIT}:
@@ -4097,17 +4093,24 @@ def {_P}packing(
     # caller's warnings. An object the values sent hold is pickled again
     # when they are, under what the backend pickles with (a job's project
     # modules by value): where its module is missing, that copy is the one
-    # the piece uses.
+    # the piece uses. A job's every row is made then: a function or class
+    # it is sent from a project module the host cannot import is pickled
+    # as the job's own payload pickles that module -- embedded where the
+    # payload embeds it, by name where the payload names it -- never more.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        rows = [row(*entry) for entry in found]
+        rows = [row(*entry) for entry in found] if {_P}local else []
 
     def table():
         if not made:
-            made.append((key, tuple(
-                row(*entry) if entry[3] == "sent" else rows[number]
-                for number, entry in enumerate(found)
-            )))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                made.append((key, tuple(
+                    row(*entry)
+                    if entry[3] == "sent" or not {_P}local
+                    else rows[number]
+                    for number, entry in enumerate(found)
+                )))
         return made[0]
 
     # One dict for every part of a piece: a piece's env and items are
@@ -6879,17 +6882,6 @@ _ATTRIBUTE_LOADS = frozenset(("LOAD_ATTR", "LOAD_METHOD"))
 _VARIABLE_LOADS = frozenset(("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF"))
 
 
-def _embedding(obj: Any) -> Any:
-    """A context in which cloudpickle embeds the project modules ``obj``
-    reaches, as a job's payload is pickled (``utils._encode_by_value``): a
-    value a job is sent by itself (``__cx_packing``) is then loadable on a
-    host that cannot import its module, wherever the payload's own walk
-    did not see it."""
-    from .utils import _pickled_by_value, _referenced_local_modules
-
-    return _pickled_by_value(_referenced_local_modules(obj))
-
-
 def _exact_reads(
     body: Callable,
     func: Callable,
@@ -7586,7 +7578,6 @@ def run(
             covered,
             reads,
             local,
-            None if local else _embedding,
         )
         if unpacked is not None:
             return unpacked, {}, []
