@@ -58,7 +58,11 @@ Loop parallelisation
   library object its pickle leaves out (a ``logging.Logger`` travels as its
   name; ``LOG.setLevel(...)`` in the loop is a listed stateful call and
   keeps it in order), state held only
-  by C code, a file, a database, a GPU's random state.
+  by C code, a file, a database, a GPU's random state, the umask, a job's
+  interpreter flags, the hash seed, torch's thread count, and a library
+  function replaced by another library's (``json.dumps = orjson.dumps``).
+  The settings carried to every piece, and the closed list a job's are
+  checked against, are in :doc:`parallel_loops`.
 * **The overlap witness catches some of that, after the pieces ran.** When
   every call the loop makes is to your project's code or to a library
   function clustrix lists as safe (``clustrix/library_calls.json``),

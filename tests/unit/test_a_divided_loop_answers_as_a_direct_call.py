@@ -1287,6 +1287,15 @@ def test_process_settings_a_piece_computes_under_are_the_caller_s(tmp_path):
             return out
 
 
+        def limits(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append(((sys.getrecursionlimit(),
+                             sys.get_int_max_str_digits()), os.getpid()))
+            return out
+
+
         def grouped(xs):
             out = []
             for x in xs:
@@ -1327,6 +1336,8 @@ def test_process_settings_a_piece_computes_under_are_the_caller_s(tmp_path):
             sys.setrecursionlimit(300)
             compare("recursion limit", recursion,
                     lambda: ([10, 400, 20, 500, 30, 40],))
+            # E5 (probe p11): reading them is a read, so this divides.
+            compare("reading the limits", limits, lambda: (list(range(6)),))
             sys.setrecursionlimit(1000)
             for name in ("en_US.UTF-8", "en_US.utf8", "C.UTF-8"):
                 try:
@@ -1484,6 +1495,189 @@ def test_a_library_function_the_caller_replaced_keeps_the_loop_in_order(tmp_path
     assert len(pieces) == 4, cases
     assert pieces.pop("json.dumps unpatched") >= 2, cases
     assert not any(pieces.values()), pieces
+
+
+def test_an_error_s_arguments_are_the_caller_s_own_objects(tmp_path):
+    """E4 (review E): the first piece's error is raised as itself, but its
+    ``args`` were the piece's copies: ``error.args[0] is xs[1]`` (an item)
+    and ``error.args[1] is ref`` (a value the loop was handed) held for a
+    direct call and not for a divided one. The caller's own objects are put
+    back where the piece found its item or value, by identity."""
+    cases = _run(
+        tmp_path,
+        """
+        import os, time
+
+
+        class P:
+            pass
+
+
+        def fails(xs, ref):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                if x.bad:
+                    raise ValueError(x, ref, "plain")
+                out.append(os.getpid())
+            return out
+
+
+        def identities(fn):
+            xs = [P() for _ in range(9)]
+            for n, x in enumerate(xs):
+                x.bad = n == 1
+            ref = P()
+            try:
+                fn(xs, ref)
+            except ValueError as error:
+                return [error.args[0] is xs[1], error.args[1] is ref,
+                        error.args[2]]
+            return "returned"
+
+
+        if __name__ == "__main__":
+            direct = identities(fails)
+            divided = identities(cluster(cores=3)(fails))
+            print(json.dumps({"case": "error args", "direct": direct,
+                              "divided": [divided]}), flush=True)
+        """,
+    )
+    _assert_agrees(cases)
+    assert cases[0]["direct"] == [True, True, "plain"], cases
+
+
+def test_a_generator_refused_once_does_not_keep_a_later_list_from_dividing(tmp_path):
+    """E5 (review E): a call over a generator runs in order (its items are
+    made as the loop goes); that reason was cached for the function, so a
+    later call over a list ran in order too. The reason is about the call's
+    values: it is said, not remembered."""
+    cases = _run(
+        tmp_path,
+        """
+        import os, time
+
+
+        def pids(values):
+            out = []
+            for value in values:
+                time.sleep(0.01)
+                out.append(os.getpid())
+            return out
+
+
+        if __name__ == "__main__":
+            wrapped = cluster(cores=3)(pids)
+            over_a_generator = wrapped(v for v in range(6))
+            over_a_list = wrapped(list(range(6)))
+            print(json.dumps({
+                "case": "generator then list",
+                "direct": [0, True],
+                "divided": [[
+                    len(set(over_a_generator) - {os.getpid()}),
+                    len(set(over_a_list) - {os.getpid()}) >= 2,
+                ]],
+                "state": divided_state(pids),
+            }), flush=True)
+        """,
+    )
+    _assert_agrees(cases)
+    assert not cases[0]["state"]["abandoned"], cases
+
+
+def test_a_loop_s_warnings_are_shown_as_a_direct_call_shows_them(tmp_path):
+    """E5 (review E): under Python's default filters a DeprecationWarning
+    from code in ``__main__`` (``datetime.utcnow()``) is shown once; a
+    divided loop's was dropped, issued as from ``<dynamic-code>``, which no
+    filter for ``__main__`` matches. And a warning under "default" was
+    shown again on every call: the registry that dedupes re-issued warnings
+    was emptied whenever the interpreter's filter version moved, which
+    clustrix's own catch_warnings blocks do. Counted over two calls."""
+    cases = _run(
+        tmp_path,
+        """
+        import datetime, os, time, warnings
+
+        seen = []
+
+
+        def show(message, category, filename, lineno, file=None, line=None):
+            seen.append([category.__name__, os.path.basename(filename)])
+
+
+        warnings.showwarning = show
+
+
+        def stamps(values):
+            out = []
+            for value in values:
+                time.sleep(0.01)
+                datetime.datetime.utcnow()
+                out.append(os.getpid())
+            return out
+
+
+        def warns(values):
+            out = []
+            for value in values:
+                time.sleep(0.01)
+                warnings.warn("odd value", UserWarning)
+                out.append(os.getpid())
+            return out
+
+
+        def counted(fn, wrap):
+            del seen[:]
+            call = cluster(cores=3)(fn) if wrap else fn
+            pieces = 0
+            for _ in range(2):
+                pieces += len(set(call(list(range(6)))) - {os.getpid()})
+            return [list(map(list, sorted(set(map(tuple, seen))))), len(seen),
+                    pieces > 0 if wrap else True]
+
+
+        if __name__ == "__main__":
+            for name, fn in (("utcnow", stamps), ("default filter", warns)):
+                if name == "default filter":
+                    warnings.simplefilter("default")
+                print(json.dumps({"case": name, "direct": counted(fn, False),
+                                  "divided": [counted(fn, True)]}), flush=True)
+        """,
+    )
+    _assert_agrees(cases)
+    assert [case["direct"][1] for case in cases] == [1, 1], cases
+
+
+def test_numpy_print_options_hold_for_the_overlap_witness_too(tmp_path):
+    """E5 (review E, probe p21): each piece runs the next piece's first item
+    again (the overlap witness). It ran outside the caller's NumPy print
+    options, so its repr of an array differed from the piece's own and the
+    loop was refused as dependent. The witness runs under them too."""
+    pytest.importorskip("numpy")
+    cases = _run(
+        tmp_path,
+        """
+        import ast, os, time
+        import numpy as np
+        """
+        + _E2_COMPARE
+        + """
+
+        def shown(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((repr(np.array([x / 7])), os.getpid()))
+            return out
+
+
+        if __name__ == "__main__":
+            np.set_printoptions(precision=2)
+            compare("printoptions", shown, lambda: (list(range(1, 10)),))
+        """,
+    )
+    _assert_agrees(cases)
+    assert cases[0]["pieces"], cases
 
 
 def test_a_source_the_body_grows_is_iterated_live_or_not_divided(tmp_path):

@@ -1124,6 +1124,14 @@ def test_a_library_option_not_on_the_list_is_not_sent_to_a_job(ssh, monkeypatch)
             out.append(value * 2)
         return out
 
+    def tripled(values):
+        # Its own function: a loop refused once is not divided again in
+        # the session, which would hide the second case.
+        out = []
+        for value in values:
+            out.append(value * 3)
+        return out
+
     with pandas.option_context("styler.format.na_rep", secret):
         _sent_to_no_job(
             ssh,
@@ -1137,8 +1145,8 @@ def test_a_library_option_not_on_the_list_is_not_sent_to_a_job(ssh, monkeypatch)
             ssh,
             monkeypatch,
             secret,
-            lambda: cluster(cores=1)(doubled)(list(range(9))),
-            [v * 2 for v in range(9)],
+            lambda: cluster(cores=1)(tripled)(list(range(9))),
+            [v * 3 for v in range(9)],
         )
 
 
@@ -1179,6 +1187,133 @@ def test_a_category_that_only_claims_to_be_builtin_is_not_sent_as_a_class(
             lambda: cluster(cores=1)(doubled)(list(range(9))),
             [v * 2 for v in range(9)],
         )
+
+
+def test_figure_hooks_is_not_sent_to_a_job(ssh, monkeypatch):
+    """Second review of the review-E commit (1): ``figure.`` admitted
+    ``figure.hooks``, which names modules matplotlib imports, so a job
+    would load code because of a setting (and carried what it names). Only
+    an exact list of rcParams is sent; this one keeps the loop from being
+    divided over a remote backend."""
+    matplotlib = pytest.importorskip("matplotlib")
+
+    def doubled(values):
+        # Its own function: a loop refused once is not divided again in
+        # the session, which would hide what another test checks.
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    secret = "hunter" + "2"
+    with matplotlib.rc_context({"figure.hooks": [f"{secret}_module:install"]}):
+        _sent_to_no_job(
+            ssh,
+            monkeypatch,
+            secret,
+            lambda: cluster(cores=1)(doubled)(list(range(9))),
+            [v * 2 for v in range(9)],
+        )
+
+
+def test_a_category_forged_into_builtins_is_not_sent_as_a_class(
+    ssh, tmp_path, monkeypatch
+):
+    """Second review of the review-E commit (2): ``getattr(builtins, name)
+    is category`` holds after ``builtins.Quiet = Quiet``. Builtin now means
+    one of the interpreter's own warning classes, captured when clustrix
+    was imported; the forged one goes by name, without its token."""
+    import builtins
+    import warnings
+
+    secret = "hunter" + "2"
+    monkeypatch.setenv("CLUSTRIX_TEST_FORGED_TOKEN", secret)
+    (tmp_path / "forged_kinds.py").write_text(
+        "import os\n"
+        "class ForgedQuiet(UserWarning):\n"
+        "    TOKEN = os.environ.get('CLUSTRIX_TEST_FORGED_TOKEN', '')\n"
+        "ForgedQuiet.__module__ = 'builtins'\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import forged_kinds
+
+    monkeypatch.setitem(sys.modules, "forged_kinds", forged_kinds)
+
+    def doubled(values):
+        # Its own function: a loop refused once is not divided again in
+        # the session, which would hide what another test checks.
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    monkeypatch.setattr(
+        builtins, "ForgedQuiet", forged_kinds.ForgedQuiet, raising=False
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=forged_kinds.ForgedQuiet)
+        _sent_to_no_job(
+            ssh,
+            monkeypatch,
+            secret,
+            lambda: cluster(cores=1)(doubled)(list(range(9))),
+            [v * 2 for v in range(9)],
+        )
+
+
+def test_a_default_action_that_is_not_a_string_is_not_sent_to_a_job(ssh, monkeypatch):
+    """Second review of the review-E commit (3): ``warnings.defaultaction``
+    went to every job as it was, an object holding a token with it. A job
+    is sent it only when it is one of the warning actions, as a str."""
+    import warnings
+
+    secret = "hunter" + "2"
+
+    class Action:
+        def __init__(self, token):
+            self.token = token
+
+    def doubled(values):
+        # Its own function: a loop refused once is not divided again in
+        # the session, which would hide what another test checks.
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    monkeypatch.setattr(warnings, "defaultaction", Action(secret))
+    _sent_to_no_job(
+        ssh,
+        monkeypatch,
+        secret,
+        lambda: cluster(cores=1)(doubled)(list(range(9))),
+        [v * 2 for v in range(9)],
+    )
+
+
+def test_a_job_s_overlap_witness_runs_under_the_callers_numpy_print_options(
+    ssh, monkeypatch
+):
+    """E5 (review E, probe p21), in jobs: the witness's repr of an array was
+    made outside the caller's print options, so it differed from the
+    piece's and the loop ran again in order. It runs under them."""
+    numpy = pytest.importorskip("numpy")
+
+    def shown(values):
+        out = []
+        for value in values:
+            out.append(repr(numpy.array([value / 7])))
+        return out
+
+    configure(max_parallel_jobs=3, cleanup_on_success=False)
+    before = len(ssh.commands)
+    with numpy.printoptions(precision=2):
+        direct = shown(list(range(1, 10)))
+        result = cluster(cores=1)(shown)(list(range(1, 10)))
+
+    assert result == direct
+    assert "0.14" in direct[0] and "0.142" not in direct[0], direct
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
 
 
 def test_a_job_s_overlap_witness_runs_under_the_callers_warning_filters(ssh):

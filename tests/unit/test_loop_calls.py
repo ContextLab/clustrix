@@ -153,6 +153,23 @@ def test_the_longest_listed_prefix_decides(name, tier):
     assert loop_calls.tier_of(name) == tier
 
 
+@pytest.mark.parametrize(
+    "name, tier",
+    [
+        # Review E, E5 (probe p11): reading a setting every piece is given
+        # as the caller's (E2) is a read, not a change of the process; it
+        # kept ``out.append(sys.getrecursionlimit())`` in order.
+        ("sys.getrecursionlimit", "safe"),
+        ("sys.get_int_max_str_digits", "safe"),
+        # Setting them is still a change no check reads.
+        ("sys.setrecursionlimit", "stateful"),
+        ("sys.set_int_max_str_digits", "stateful"),
+    ],
+)
+def test_reading_a_carried_sys_setting_is_a_read(name, tier):
+    assert loop_calls.tier_of(name) == tier
+
+
 def test_a_project_function_is_read_and_a_cache_in_front_of_it_is_seen_through():
     calls = report("fills_a_cached_list(x)")
 

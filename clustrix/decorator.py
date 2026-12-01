@@ -1736,7 +1736,7 @@ def _run_split_locally(
 
         def show() -> None:
             for output in printed:
-                output.replay()
+                output.replay(func.__code__.co_filename, func.__module__)
 
         try:
             results = pool.map(

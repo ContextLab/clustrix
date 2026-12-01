@@ -175,8 +175,33 @@ class NotLoadable(RuntimeError):
 
 #: Dedupes re-issued warnings the way a module's ``__warningregistry__``
 #: does for warnings raised in this process: under the default filter a
-#: warning from one line is shown once, not once per chunk.
+#: warning from one line is shown once, not once per chunk nor per call.
 _WARNING_REGISTRY: Dict[Any, Any] = {}
+#: The warning filters each registry clustrix issues warnings into was last
+#: kept under, by the registry's id. A registry is emptied only when they
+#: change: the interpreter's own filter version also moves when code
+#: (clustrix's included) puts back the filters it had, which emptied it
+#: and made a warning shown once per call.
+_REGISTRY_FILTERS: Dict[int, Any] = {}
+
+
+def keep_registry(registry: Dict[Any, Any]) -> None:
+    """Before a warning goes into ``registry``: empty it if the warning
+    filters differ from those it was last kept under, else mark it current,
+    so the interpreter does not empty it for a version change that changed
+    no filter. A registry seen for the first time is left to the
+    interpreter."""
+    now = (list(warnings.filters), warnings.defaultaction)  # type: ignore[attr-defined]
+    known = _REGISTRY_FILTERS.get(id(registry))
+    _REGISTRY_FILTERS[id(registry)] = now
+    if known is None:
+        return
+    if known != now:
+        registry.clear()
+        return
+    version = getattr(warnings, "_filters_version", None)
+    if version is not None:
+        registry["version"] = version
 
 
 @dataclass
@@ -191,15 +216,43 @@ class TaskOutput:
     def __bool__(self) -> bool:
         return bool(self.stdout or self.stderr or self.warnings)
 
-    def replay(self) -> None:
-        """Write to this process's streams and issue the warnings here."""
+    def replay(
+        self, filename: Optional[str] = None, module: Optional[str] = None
+    ) -> None:
+        """Write to this process's streams and issue the warnings here.
+
+        A warning raised from the loop's own code has the file name
+        cloudpickle gives shipped code, ``<dynamic-code>``, or the one the
+        split is compiled under, ``<clustrix split of f>``: it is issued as
+        from ``filename`` and ``module``, the function's, so the filters
+        that match its module (``default::DeprecationWarning:__main__``)
+        match it as in a direct call."""
         if self.stdout:
             sys.stdout.write(self.stdout)
         if self.stderr:
             sys.stderr.write(self.stderr)
-        for message, category, filename, lineno in self.warnings:
+        for message, category, raised_in, lineno in self.warnings:
+            where: Dict[str, Any] = {}
+            registry = _WARNING_REGISTRY
+            if filename is not None and (
+                raised_in == "<dynamic-code>"
+                or raised_in.startswith("<clustrix split of ")
+            ):
+                raised_in = filename
+                where["module"] = module
+                # The module's own registry, as a direct call's warning
+                # from there goes into.
+                space = getattr(sys.modules.get(module or ""), "__dict__", None)
+                if isinstance(space, dict):
+                    registry = space.setdefault("__warningregistry__", {})
+            keep_registry(registry)
             warnings.warn_explicit(
-                message, category, filename, lineno, registry=_WARNING_REGISTRY
+                message,
+                category,
+                raised_in,
+                lineno,
+                registry=registry,
+                **where,
             )
 
 

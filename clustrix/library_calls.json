@@ -121,6 +121,8 @@
   "fnmatch",
   "os.fspath",
   "os.cpu_count",
+  "sys.getrecursionlimit",
+  "sys.get_int_max_str_digits",
   "os.sep",
   "warnings.warn",
   "warnings.catch_warnings",

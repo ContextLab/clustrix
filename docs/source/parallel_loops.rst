@@ -834,14 +834,47 @@ lives anywhere else:
   code compiled from a string, code of an installed package),
 * files and databases,
 * a GPU's random state,
-* process-wide settings made before the loop other than NumPy's error
-  handling and print options (``np.seterr``, ``np.set_printoptions``) and
-  the ``decimal`` context, which every piece is given as the caller's (on
-  ``ssh``, ``slurm`` or HuggingFace, a print option set to a function, such
-  as ``np.set_printoptions(formatter=...)``, keeps the loop in one job: the
-  function would be sent to every job with what it holds): an
-  environment variable assigned, or a setting changed by an unlisted or
-  trusted library, is not seen, and a worker process does not have it,
+* process-wide settings made before the loop other than those every piece
+  is given as the caller's: NumPy's error handling and print options
+  (``np.seterr``, ``np.set_printoptions``), the ``decimal`` context, the
+  recursion limit, ``sys.set_int_max_str_digits``, the locale's
+  ``LC_COLLATE``, ``LC_TIME``, ``LC_NUMERIC`` and ``LC_MONETARY``, pandas
+  options, matplotlib ``rcParams`` (not ``backend``) and torch's default
+  dtype; a local worker also starts with the interpreter's flags (``-O``,
+  ``-X``, ``-W``; not ``-E``, ``-I`` or ``-P``). The settings of a library
+  the worker cannot import are left out. On ``ssh``, ``slurm`` or
+  HuggingFace each setting sent is checked against a closed list -- exact
+  keys, exact value types: NumPy's options and error actions, the
+  ``decimal`` context's fields, pandas' ``display``, ``mode``, ``compute``
+  and ``future`` options clustrix lists, the ``rcParams`` of how a figure
+  is drawn that it lists (no hook, path or command), torch's floating
+  dtypes -- and anything else changed (``np.set_printoptions(formatter=...)``,
+  ``figure.hooks``, a pandas ``styler`` option) keeps the loop in one job,
+  so that nothing but plain listed values is sent. Not carried, anywhere:
+  the umask (a file a piece writes gets its process's), ``LC_CTYPE`` (set
+  from the environment in every process), ``sys.float_repr_style`` and
+  the hash seed, torch's thread count (it changes the order of a float
+  sum), and on a job the interpreter's flags; an environment variable
+  assigned, or a setting changed by an unlisted or trusted library, is not
+  seen, and a worker process does not have it,
+* a library function replaced by another library's own function
+  (``json.dumps = orjson.dumps``): a worker imports ``json`` as it is.
+  Where the loop's code reads a library module's attribute that holds a
+  function, lambda, class or ``functools.partial`` of your project
+  (``json.dumps = my_dumps``), the loop runs in order; another library's
+  object put there is not told from the library's own,
+* an object one of your modules' globals holds and the loop is handed too
+  (``x in m.REG`` over ``list(m.REG)``) is one object in a piece only as
+  far as it is found: where the loop's code reads that global by a name
+  written in it, or a value sent holds it, and it is not a number, a
+  string, a class, a module, a NumPy dtype or an object pickling gives back
+  as itself, the loop runs in order before any piece runs; one reached only
+  by a name computed at run time is not seen,
+* of an error a piece raised, only its top-level ``args`` that were the
+  piece's items or the values it was handed are your own objects again
+  (``error.args[0] is item``); an object nested in one, an attribute of the
+  exception, its notes and the members of an exception group are the
+  piece's copies,
 * a module attribute assigned at run time is seen in part. Each global of
   your project's modules (``settings.SCALE = 10`` after ``import
   settings``) is sent with the pieces and put in the worker's module before

@@ -317,6 +317,15 @@ _SEEN_MODULES: Set[str] = set()
 #: How the reason an errored piece gives with ``__cx_uncovered``'s report
 #: begins (``__cx_uncovered_reason``); ``run`` compares and replaces it.
 _UNCOVERED = "\x00clustrix uncovered globals "
+#: The prefix of what ``__cx_mark`` adds to an errored piece's reasons: which
+#: of the error's top-level ``args`` were (by identity) one of the piece's
+#: items or a value it was handed, as JSON ``[[index, "item"|"env", key]]``.
+#: Not a reason: ``run`` takes it out (``_kept_arguments``).
+_KEPT_ARGS = "\x00clustrix kept arguments "
+#: The prefix of a reason that is about the object one call's loop runs over
+#: (a generator), not the function: ``run`` says it without ``on_fallback``,
+#: so a later call over a list is still divided.
+_PER_CALL = "\x00clustrix this call "
 #: How the reason a job gives with the digests of the state its loop
 #: reaches begins (``__cx_unlike`` when it was sent no digest of the
 #: caller's); ``run`` compares them with the caller's and replaces it.
@@ -3415,6 +3424,7 @@ def {_P}watch_warnings({_P}sent):
             getattr(builtins, entry[len("builtins."):]) for entry in mro
             if entry.startswith("builtins.")
             and isinstance(getattr(builtins, entry[len("builtins."):], None), type)
+            and issubclass(getattr(builtins, entry[len("builtins."):]), Warning)
         )
         return Named(name.rpartition(".")[2], (base,), {{"clustrix_name": name}})
 
@@ -3524,19 +3534,30 @@ def {_P}apply_settings({_P}sent):
                 sys.modules["torch"].set_default_dtype(value)
         saved.clear()
 
+    def installed(name):
+        # A library this process cannot import computes nothing here: its
+        # settings are left out, and code that imports it fails as it would.
+        import importlib.util
+        return name in sys.modules or importlib.util.find_spec(name) is not None
+
     trying = "NumPy"
     try:
         # A library by a computed name: a static import would make it a
         # requirement of every job that runs a divided loop.
-        if "numpy" in sent:
-            numpy = importlib.import_module(sent["numpy"][2])
+        if "numpy" in sent and installed("numpy"):
+            numpy = importlib.import_module("numpy")
             saved.append(("numpy", (numpy.geterr(), numpy.get_printoptions())))
             numpy.seterr(**sent["numpy"][0])
             numpy.set_printoptions(**sent["numpy"][1])
         trying = "decimal"
         if "decimal" in sent:
             saved.append(("decimal", decimal.getcontext()))
-            decimal.setcontext(sent["decimal"].copy())
+            fields = dict(sent["decimal"])
+            signals = {{
+                kind: [getattr(decimal, name) for name in fields.pop(kind)]
+                for kind in ("flags", "traps")
+            }}
+            decimal.setcontext(decimal.Context(**fields, **signals))
         trying = "sys"
         if "sys" in sent:
             limit, digits = sent["sys"]
@@ -3557,7 +3578,7 @@ def {_P}apply_settings({_P}sent):
                     before[category] = current
                     locale.setlocale(getattr(locale, category), setting)
         trying = "pandas"
-        if "pandas" in sent:
+        if "pandas" in sent and installed("pandas"):
             pandas = importlib.import_module("pandas")
             before = {{}}
             saved.append(("pandas", before))
@@ -3567,7 +3588,7 @@ def {_P}apply_settings({_P}sent):
                     before[key] = pandas.get_option(key)
                     pandas.set_option(key, setting)
         trying = "matplotlib"
-        if "matplotlib" in sent:
+        if "matplotlib" in sent and installed("matplotlib"):
             matplotlib = importlib.import_module("matplotlib")
             params = matplotlib.rcParams
             saved.append((
@@ -3578,7 +3599,7 @@ def {_P}apply_settings({_P}sent):
                 warnings.simplefilter("ignore")
                 params.update(sent["matplotlib"])
         trying = "torch"
-        if "torch" in sent:
+        if "torch" in sent and installed("torch"):
             torch = importlib.import_module("torch")
             saved.append(("torch", torch.get_default_dtype()))
             torch.set_default_dtype(getattr(torch, sent["torch"]))
@@ -5667,7 +5688,7 @@ def {_P}clock():
     return time.perf_counter()
 
 
-def {_P}mark({_P}error, {_P}at, {_P}items, {_P}changes, {_P}unlike):
+def {_P}mark({_P}error, {_P}at, {_P}items, {_P}changes, {_P}unlike, {_P}env=None):
     # Which iteration of this piece raised: (position in the piece, how many
     # items the piece had, a digest of the item, why the piece's result
     # would not have been the direct call's), recorded for the exception, for ``run``
@@ -5691,6 +5712,32 @@ def {_P}mark({_P}error, {_P}at, {_P}items, {_P}changes, {_P}unlike):
         suspect += tuple(str(reason) for reason in {_P}unlike)
     except Exception:
         suspect = ("what the piece changed, which could not be checked",)
+    # Which of the error's top-level arguments are, by identity, one of the
+    # piece's items or a value it was handed: the caller puts its own
+    # object back there (``_kept_arguments``), as a direct call's error
+    # holds it. A value (a number, a string) needs nothing.
+    try:
+        import json
+        atomic = (int, float, complex, str, bytes, bool, type(None))
+        kept = []
+        for index, argument in enumerate(getattr({_P}error, "args", ())):
+            if type(argument) in atomic:
+                continue
+            found = [
+                [index, "item", position]
+                for position, item in enumerate({_P}items)
+                if item is argument
+            ] or [
+                [index, "env", name]
+                for name, value in ({_P}env or {{}}).items()
+                if value is argument and not name.startswith({_P!r})
+            ]
+            if found:
+                kept.append(found[0])
+        if kept:
+            suspect += ({_KEPT_ARGS!r} + json.dumps(kept),)
+    except Exception:
+        pass
     # Beside the exception, never on it (``loop_workers.MARKS``).
     import sys
     sys.__dict__.setdefault({_MARKS!r}, {{}})[id({_P}error)] = (
@@ -5919,6 +5966,9 @@ def _generate(
             # it up, and may run code that belongs between iterations.
             if not {_P}shared:
                 {_P}shared = {_P}lazy({_P}items, {_P}reach, {_P}readers, {_P}source)
+                if {_P}shared:
+                    # About this call's values, not the function.
+                    {_P}shared = {_PER_CALL!r} + {_P}shared
             del {_P}source
             if not {_P}shared:
                 {_P}shared = {_P}kinds({_P}found, {guarded_writes!r})
@@ -6064,6 +6114,7 @@ def _generate(
                     {_P}unlike_here
                     + {_P}uncovered_reason({_P}covered)
                     + ([{_HANDED!r}] if {_HANDED_MARK!r} in {_P}marks else []),
+                    {_P}env,
                 )
                 raise
             """)
@@ -6913,6 +6964,17 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     # a direct call does: a warning filter by module (``-W
     # error::UserWarning:__main__``) is matched against it.
     namespace["__name__"] = func.__globals__.get("__name__", "__clustrix_split__")
+    # A warning the loop's code raises here is the module's, shown once per
+    # line as a direct call's is: the registry is the module's own, not a
+    # new one in each call's namespace.
+    registry = func.__globals__.get("__warningregistry__")
+    if type(registry) is not dict:
+        registry = {}
+        try:
+            func.__globals__["__warningregistry__"] = registry
+        except TypeError:  # noqa: BLE001 - a read-only mapping: kept apart
+            pass
+    namespace["__warningregistry__"] = registry
     # The frames the user's statements run in are named after the function,
     # as a direct call's is: ``sys._getframe(1).f_code.co_name`` in a helper,
     # a logging record's funcName, a traceback's "in ..." line.
@@ -6922,6 +6984,10 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     for part in ("pre", "body", "post", "rest", "whole"):
         generated = namespace[f"{_P}{part}"]
         generated.__code__ = generated.__code__.replace(**renamed)
+        # Run here (``_here``), its frames are in the function's own file:
+        # a warning or a traceback names it, as a direct call's does. Sent
+        # elsewhere it keeps the split's name, which names its job.
+        _CALLER_FILES[generated.__code__] = func.__code__.co_filename
     return SplitFunctions(
         pre=namespace[f"{_P}pre"],
         body=namespace[f"{_P}body"],
@@ -7401,6 +7467,55 @@ def _settle_states(
     return settled
 
 
+def _kept_arguments(mark: Tuple[Any, ...]) -> Tuple[Tuple[Any, ...], List[Any]]:
+    """``mark`` without what ``__cx_mark`` recorded of which of the error's
+    arguments were the piece's items or values (``_KEPT_ARGS``), and that
+    record: ``[[index, "item"|"env", key], ...]`` (empty when unreadable)."""
+    kept: List[Any] = []
+    reasons = []
+    for reason in mark[3]:
+        if reason.startswith(_KEPT_ARGS):
+            try:
+                kept = json.loads(reason[len(_KEPT_ARGS) :])
+            except Exception:  # noqa: BLE001 - malformed: nothing restored
+                kept = []
+        else:
+            reasons.append(reason)
+    return mark[:3] + (tuple(reasons),), kept
+
+
+def _restore_arguments(
+    error: BaseException,
+    kept: List[Any],
+    first: Sequence[Any],
+    env: Dict[str, Any],
+) -> None:
+    """Put the caller's own objects back among ``error``'s top-level
+    ``args`` where the piece found its item (in ``first``, the first
+    piece's items) or a value it was handed (``env``) there, by identity:
+    as a direct call's error holds them. Only where the copy is of the
+    original's exact type, and only top-level ``args``: not an object
+    nested in one, an attribute of the exception, its notes or the members
+    of an exception group."""
+    try:
+        args = list(error.args)
+        for entry in kept:
+            index, kind, key = entry
+            if type(index) is not int or not 0 <= index < len(args):
+                continue
+            if kind == "item" and type(key) is int and 0 <= key < len(first):
+                own = first[key]
+            elif kind == "env" and type(key) is str and key in env:
+                own = env[key]
+            else:
+                continue
+            if type(own) is type(args[index]):
+                args[index] = own
+        error.args = tuple(args)
+    except Exception:  # noqa: BLE001 - nothing restored; the error stands
+        return
+
+
 def _settle_uncovered(
     mark: Tuple[Any, ...], module_globals: Callable[..., Any], local: bool
 ) -> Tuple[Any, ...]:
@@ -7420,6 +7535,15 @@ def _settle_uncovered(
     return mark[:3] + (tuple(reasons),)
 
 
+#: The interpreter's own warning categories, as ``builtins`` held them when
+#: clustrix was imported: the only categories a job is sent as classes.
+_BUILTIN_WARNINGS = frozenset(
+    value
+    for value in vars(builtins).values()
+    if isinstance(value, type) and issubclass(value, Warning)
+)
+
+
 def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
     """Warning filters for a job, or None when one cannot be sent so: a
     builtin category as it is; any other class as ("clustrix-category", its
@@ -7430,8 +7554,12 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
     class the piece's code raises. Anything else in a category's place is
     None: the loop is not divided over a remote backend."""
 
-    def named(cls: Any) -> str:
-        return f"{type.__getattribute__(cls, '__module__')}.{cls.__qualname__}"
+    def named(cls: Any) -> Optional[str]:
+        module = type.__getattribute__(cls, "__module__")
+        qualname = type.__getattribute__(cls, "__qualname__")
+        if type(module) is not str or type(qualname) is not str:
+            return None
+        return f"{module}.{qualname}"
 
     def converted(category: Any) -> Any:
         if type(category) is tuple:
@@ -7441,16 +7569,15 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
             return ("clustrix-categories", members)
         if not isinstance(category, type):
             return None
-        # Builtin only if ``builtins`` holds this very class under its name:
-        # ``__module__ = "builtins"`` can be written on any class.
-        name = type.__getattribute__(category, "__name__")
-        if type(name) is str and getattr(builtins, name, None) is category:
+        # Builtin only if it is one of the interpreter's own warning classes
+        # (``_BUILTIN_WARNINGS``): ``__module__ = "builtins"`` can be written
+        # on any class, and ``builtins.X = MyWarning`` done by anyone.
+        if category in _BUILTIN_WARNINGS:
             return category
-        return (
-            "clustrix-category",
-            named(category),
-            tuple(named(k) for k in type.__getattribute__(category, "__mro__")),
-        )
+        names = [named(k) for k in type.__getattribute__(category, "__mro__")]
+        if any(name is None for name in names):
+            return None
+        return ("clustrix-category", names[0], tuple(names))
 
     def pattern(value: Any) -> bool:
         return value is None or type(value) in (str, re.Pattern)
@@ -7462,7 +7589,7 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
         if type(entry) is not tuple or len(entry) != 5:
             return None
         action, message, _, module, lineno = entry
-        if type(action) is not str or type(lineno) is not int:
+        if action not in WARNING_ACTIONS or type(lineno) is not int:
             return None
         if not pattern(message) or not pattern(module):
             return None
@@ -7473,108 +7600,287 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
     return sent
 
 
-def _plain_setting(value: Any) -> bool:
-    """Whether a setting's value is a plain one, by exact type (a subclass of
-    int or str can carry anything): a number, a string, a bool, None, or a
-    list or tuple of those."""
-    if type(value) in (list, tuple):
-        return all(_plain_setting(member) for member in value)
+def _atomic_setting(value: Any) -> bool:
+    """A number, a string, a bool or None, by exact type: a subclass of int
+    or str can carry anything."""
     return type(value) in (int, float, str, bool, type(None))
+
+
+def _sequence_setting(value: Any) -> bool:
+    """An atomic setting (``_atomic_setting``), or a list or tuple of them."""
+    if type(value) in (list, tuple):
+        return all(_atomic_setting(member) for member in value)
+    return _atomic_setting(value)
+
+
+def _exact_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _one_of(*allowed: Any) -> Callable[[Any], bool]:
+    return lambda value: type(value) is str and value in allowed
+
+
+#: What a remote job may be sent of NumPy's settings: exact keys, each with
+#: what its value may be. A key not here, or a value its check refuses,
+#: keeps the loop from being divided over a remote backend.
+_NUMPY_ERRORS_SENT: Dict[str, Callable[[Any], bool]] = {
+    key: _one_of("ignore", "warn", "raise", "call", "print", "log")
+    for key in ("divide", "over", "under", "invalid")
+}
+_NUMPY_PRINT_SENT: Dict[str, Callable[[Any], bool]] = {
+    "edgeitems": _exact_int,
+    "threshold": _exact_int,
+    "precision": _exact_int,
+    "linewidth": _exact_int,
+    "floatmode": _one_of("fixed", "unique", "maxprec", "maxprec_equal"),
+    "suppress": lambda value: type(value) is bool,
+    "nanstr": lambda value: type(value) is str,
+    "infstr": lambda value: type(value) is str,
+    "sign": _one_of("-", "+", " "),
+    "formatter": lambda value: value is None,
+    "legacy": lambda value: value is False
+    or _one_of("1.13", "1.21", "1.25", "2.1", "2.2")(value),
+    "override_repr": lambda value: value is None,
+}
+#: The ``decimal`` context's fields (``_decimal_fields``), each with what
+#: its value may be.
+_DECIMAL_ROUNDINGS = (
+    "ROUND_DOWN",
+    "ROUND_HALF_UP",
+    "ROUND_HALF_EVEN",
+    "ROUND_CEILING",
+    "ROUND_FLOOR",
+    "ROUND_UP",
+    "ROUND_HALF_DOWN",
+    "ROUND_05UP",
+)
+_DECIMAL_SIGNALS = (
+    "Clamped",
+    "DivisionByZero",
+    "Inexact",
+    "Overflow",
+    "Rounded",
+    "Underflow",
+    "InvalidOperation",
+    "Subnormal",
+    "FloatOperation",
+)
+_DECIMAL_SENT: Dict[str, Callable[[Any], bool]] = {
+    "prec": _exact_int,
+    "rounding": _one_of(*_DECIMAL_ROUNDINGS),
+    "Emin": _exact_int,
+    "Emax": _exact_int,
+    "capitals": lambda value: type(value) is int and value in (0, 1),
+    "clamp": lambda value: type(value) is int and value in (0, 1),
+    "flags": lambda value: type(value) is tuple
+    and all(_one_of(*_DECIMAL_SIGNALS)(name) for name in value),
+    "traps": lambda value: type(value) is tuple
+    and all(_one_of(*_DECIMAL_SIGNALS)(name) for name in value),
+}
+#: The pandas options a remote job may be sent, exactly: what changes what
+#: pandas computes or how it shows a value. Values: ``_atomic_setting``.
+_PANDAS_SENT = frozenset(
+    {
+        "compute.use_bottleneck",
+        "compute.use_numba",
+        "compute.use_numexpr",
+        "display.chop_threshold",
+        "display.colheader_justify",
+        "display.date_dayfirst",
+        "display.date_yearfirst",
+        "display.expand_frame_repr",
+        "display.large_repr",
+        "display.max_categories",
+        "display.max_columns",
+        "display.max_colwidth",
+        "display.max_info_columns",
+        "display.max_info_rows",
+        "display.max_rows",
+        "display.max_seq_items",
+        "display.memory_usage",
+        "display.min_rows",
+        "display.multi_sparse",
+        "display.precision",
+        "display.show_dimensions",
+        "display.unicode.ambiguous_as_wide",
+        "display.unicode.east_asian_width",
+        "display.width",
+        "future.infer_string",
+        "future.no_silent_downcasting",
+        "mode.chained_assignment",
+        "mode.copy_on_write",
+        "mode.string_storage",
+        "mode.use_inf_as_na",
+    }
+)
+#: The matplotlib rcParams a remote job may be sent, exactly: how a figure
+#: is drawn, laid out and labelled. No hook, path, backend or command.
+#: Values: ``_sequence_setting``.
+_RC_PARAMS_SENT = frozenset(
+    {
+        "axes.autolimit_mode",
+        "axes.edgecolor",
+        "axes.facecolor",
+        "axes.formatter.limits",
+        "axes.formatter.offset_threshold",
+        "axes.formatter.use_locale",
+        "axes.formatter.use_mathtext",
+        "axes.formatter.useoffset",
+        "axes.grid",
+        "axes.labelsize",
+        "axes.linewidth",
+        "axes.titlesize",
+        "axes.unicode_minus",
+        "axes.xmargin",
+        "axes.ymargin",
+        "figure.autolayout",
+        "figure.dpi",
+        "figure.facecolor",
+        "figure.figsize",
+        "font.family",
+        "font.size",
+        "font.weight",
+        "grid.alpha",
+        "grid.color",
+        "grid.linestyle",
+        "grid.linewidth",
+        "hist.bins",
+        "image.aspect",
+        "image.cmap",
+        "image.interpolation",
+        "image.lut",
+        "image.origin",
+        "legend.fontsize",
+        "legend.frameon",
+        "legend.loc",
+        "lines.color",
+        "lines.linestyle",
+        "lines.linewidth",
+        "lines.marker",
+        "lines.markersize",
+        "patch.edgecolor",
+        "patch.facecolor",
+        "patch.force_edgecolor",
+        "patch.linewidth",
+        "path.simplify",
+        "path.simplify_threshold",
+        "savefig.bbox",
+        "savefig.dpi",
+        "savefig.format",
+        "savefig.transparent",
+        "scatter.marker",
+        "xtick.direction",
+        "xtick.labelsize",
+        "ytick.direction",
+        "ytick.labelsize",
+    }
+)
+#: The default dtypes torch may be told to use in a remote job.
+_TORCH_DTYPES_SENT = frozenset({"float16", "bfloat16", "float32", "float64"})
+#: What ``warnings.defaultaction`` and a filter's action may be in a job.
+WARNING_ACTIONS = frozenset(
+    {"default", "error", "ignore", "always", "all", "module", "once"}
+)
+
+
+def _refused_setting(kind: str, key: Any, value: Any) -> str:
+    return (
+        f"{kind} {key!r} is set here to {type(value).__name__} value that "
+        "clustrix does not send to a job (it sends only listed settings, "
+        "each of an exact plain type), so the loop is not divided over a "
+        "remote backend"
+    )
 
 
 def _unsendable_settings(settings: Dict[str, Any], local: bool) -> Optional[str]:
     """Why ``settings`` (``_library_settings``) are not sent, or None. A
     library whose options could not be read is not divided anywhere. Over
-    a remote backend, a value that is not plain (``_plain_setting``) -- a
-    NumPy ``formatter``, a pandas ``display.float_format``, a matplotlib
-    cycler -- would go to every job with all it holds, so the loop is not
-    divided there."""
+    a remote backend each setting is checked against a closed list -- exact
+    keys, each with exact value types and, where there are few, values
+    (``_NUMPY_ERRORS_SENT``, ``_NUMPY_PRINT_SENT``, ``_DECIMAL_SENT``,
+    ``_PANDAS_SENT``, ``_RC_PARAMS_SENT``, ``_LOCALE_CATEGORIES``,
+    ``_TORCH_DTYPES_SENT``): anything else (a NumPy ``formatter``, a pandas
+    option not listed, ``figure.hooks``, which names modules to import)
+    keeps the loop from being divided there. Locally every setting is sent:
+    a worker is this machine's."""
     for library, why in settings.get("unreadable", {}).items():
         return f"{library}'s options could not be read here ({why})"
     if local:
         return None
-    groups: List[Tuple[str, Dict[Any, Any]]] = []
+    known = {"sys", "locale", "pandas", "matplotlib", "torch", "numpy", "decimal"}
+    for name in settings:
+        if name not in known:
+            return _refused_setting("the setting", name, settings[name])
+    checks: List[Tuple[str, Any, Dict[Any, Callable[[Any], bool]]]] = []
     if "numpy" in settings:
-        errors, options, _ = settings["numpy"]
-        groups += [
-            ("NumPy's error handling", errors),
-            ("NumPy's print option", options),
+        errors, options, module = settings["numpy"]
+        if module != "numpy":
+            return _refused_setting("NumPy's module", module, module)
+        checks += [
+            ("NumPy's error handling", errors, _NUMPY_ERRORS_SENT),
+            ("NumPy's print option", options, _NUMPY_PRINT_SENT),
         ]
-    for library, what in (("pandas", "pandas option"), ("matplotlib", "rcParam")):
-        if library in settings:
-            groups.append((f"the {what}", settings[library]))
+    if "decimal" in settings:
+        checks.append(("the decimal context's", settings["decimal"], _DECIMAL_SENT))
     if "locale" in settings:
-        groups.append(("the locale category", settings["locale"]))
-    unlisted = [
-        f"the pandas option {key!r}"
-        for key in settings.get("pandas", {})
-        if not key.startswith(_PANDAS_SENT)
-    ] + [
-        f"the rcParam {key!r}"
-        for key in settings.get("matplotlib", {})
-        if not _rc_param_sent(key)
-    ]
-    if unlisted:
-        return (
-            f"{unlisted[0]} is changed here, and is not one clustrix sends to "
-            "a job (pandas' display.*, mode.*, compute.* and future.* options; "
-            "matplotlib's rcParams of how figures look, no path); so the "
-            "loop is not divided over a remote backend"
+        checks.append(
+            (
+                "the locale category",
+                settings["locale"],
+                {
+                    name: (lambda value: type(value) is str)
+                    for name in _LOCALE_CATEGORIES
+                },
+            )
         )
-    for kind, values in groups:
-        for name, value in values.items():
-            if type(name) is not str or not _plain_setting(value):
-                return (
-                    f"{kind} {name!r} is set to a {type(value).__name__}, "
-                    "which the pieces would be sent; only plain values are "
-                    "sent to a job"
-                )
+    if "pandas" in settings:
+        checks.append(
+            (
+                "the pandas option",
+                settings["pandas"],
+                {key: _atomic_setting for key in _PANDAS_SENT},
+            )
+        )
+    if "matplotlib" in settings:
+        checks.append(
+            (
+                "the rcParam",
+                settings["matplotlib"],
+                {key: _sequence_setting for key in _RC_PARAMS_SENT},
+            )
+        )
+    for kind, values, allowed in checks:
+        if type(values) is not dict:
+            return _refused_setting(kind, "", values)
+        for key, value in values.items():
+            if type(key) is not str or key not in allowed or not allowed[key](value):
+                return _refused_setting(kind, key, value)
+    if "sys" in settings:
+        limit, digits = settings["sys"]
+        if not _exact_int(limit) or not (digits is None or _exact_int(digits)):
+            return _refused_setting("the interpreter's", "limits", (limit, digits))
+    if "torch" in settings and (
+        type(settings["torch"]) is not str
+        or settings["torch"] not in _TORCH_DTYPES_SENT
+    ):
+        return _refused_setting("torch's default dtype", "", settings["torch"])
     return None
 
 
-#: The pandas options a job is sent (by key prefix): those that change what
-#: pandas computes or how it shows a value.
-_PANDAS_SENT = ("display.", "mode.", "compute.", "future.")
-#: The matplotlib rcParams a job is sent (by key prefix): how a figure is
-#: drawn and laid out. None that names a path or holds code to run.
-_RC_PARAMS_SENT = (
-    "agg.",
-    "axes.",
-    "axes3d.",
-    "boxplot.",
-    "contour.",
-    "date.",
-    "errorbar.",
-    "figure.",
-    "font.",
-    "grid.",
-    "hatch.",
-    "hist.",
-    "image.",
-    "legend.",
-    "lines.",
-    "markers.",
-    "mathtext.",
-    "patch.",
-    "path.",
-    "pcolor.",
-    "pcolormesh.",
-    "polaraxes.",
-    "scatter.",
-    "xaxis.",
-    "xtick.",
-    "yaxis.",
-    "ytick.",
-)
-
-
-def _rc_param_sent(key: str) -> bool:
-    """Whether a job is sent the rcParam ``key`` (``_RC_PARAMS_SENT``), never
-    one that names a path, a directory or a file."""
-    lowered = key.lower()
-    if any(part in lowered for part in ("path", "dir", "file", "preamble")):
-        return lowered.startswith("path.") and lowered.count("path") == 1
-    return key.startswith(_RC_PARAMS_SENT)
+def _decimal_fields(context: Any) -> Dict[str, Any]:
+    """``context``, a ``decimal.Context``, as plain fields: what a piece
+    makes its own context from (``__cx_apply_settings``)."""
+    return {
+        "prec": context.prec,
+        "rounding": context.rounding,
+        "Emin": context.Emin,
+        "Emax": context.Emax,
+        "capitals": context.capitals,
+        "clamp": context.clamp,
+        "flags": tuple(sorted(s.__name__ for s, on in context.flags.items() if on)),
+        "traps": tuple(sorted(s.__name__ for s, on in context.traps.items() if on)),
+    }
 
 
 #: The locale categories a piece runs under, as the caller has them when
@@ -7673,7 +7979,7 @@ def _library_settings() -> Dict[str, Any]:
             settings["numpy"] = (errors, options, "numpy")
     decimal = sys.modules.get("decimal")
     if decimal is not None:
-        settings["decimal"] = decimal.getcontext().copy()
+        settings["decimal"] = _decimal_fields(decimal.getcontext())
     return settings
 
 
@@ -7785,7 +8091,41 @@ def _witness_disagrees(
     return None
 
 
+#: The file of the function each split function's code was made from
+#: (``bind``), for ``_here`` to run it as from there.
+_CALLER_FILES: Dict[types.CodeType, str] = {}
+
+
+def _in_file(code: types.CodeType, filename: str) -> types.CodeType:
+    """``code``, and the code nested in it, as compiled from ``filename``."""
+    constants = tuple(
+        (
+            _in_file(constant, filename)
+            if isinstance(constant, types.CodeType)
+            else constant
+        )
+        for constant in code.co_consts
+    )
+    return code.replace(co_filename=filename, co_consts=constants)
+
+
 def _here(function: Callable, *arguments: Any) -> Any:
+    filename = _CALLER_FILES.get(getattr(function, "__code__", None))  # type: ignore[arg-type]
+    if filename is not None and type(function) is types.FunctionType:
+        moved = types.FunctionType(
+            _in_file(function.__code__, filename),
+            function.__globals__,
+            function.__name__,
+            function.__defaults__,
+            function.__closure__,
+        )
+        moved.__kwdefaults__ = function.__kwdefaults__
+        function = moved
+        registry = function.__globals__.get("__warningregistry__")
+        if type(registry) is dict:
+            from .loop_workers import keep_registry
+
+            keep_registry(registry)
     return function(*arguments)
 
 
@@ -7858,6 +8198,15 @@ def run(
     name = parallel_plan.func_name
 
     def tell(reason: str) -> None:
+        if reason.startswith(_PER_CALL):
+            logger.warning(
+                "%s: not split this time -- %s. The loop ran in order instead, "
+                "so the result is the one a direct call gives; a call over "
+                "other values may still be divided.",
+                name,
+                reason[len(_PER_CALL) :],
+            )
+            return
         if on_fallback is not None:
             on_fallback(f"{name}: not split -- {reason}")
 
@@ -8014,6 +8363,14 @@ def run(
         # piece wherever it runs (a job's process starts with its own).
         filters = list(warnings.filters)  # type: ignore[attr-defined]
         sent_filters = filters if local else _named_categories(filters)
+        default_action = warnings.defaultaction  # type: ignore[attr-defined]
+        if not local and default_action not in WARNING_ACTIONS:
+            return (
+                "warnings.defaultaction is not one of the warning actions, so "
+                "it cannot be sent to a job",
+                {},
+                [],
+            )
         if sent_filters is None:
             return (
                 "a warning filter holds something other than plain values "
@@ -8023,10 +8380,7 @@ def run(
                 {},
                 [],
             )
-        body_env[_WARNINGS] = (
-            sent_filters,
-            warnings.defaultaction,  # type: ignore[attr-defined]
-        )
+        body_env[_WARNINGS] = (sent_filters, default_action)
         settings = _library_settings()
         unsendable = _unsendable_settings(settings, local)
         if unsendable is not None:
@@ -8123,6 +8477,9 @@ def run(
             # second environment build, after the first timed out).
             raise raised
         mark = _iteration_mark(raised, take=True)
+        kept_arguments: List[Any] = []
+        if mark is not None:
+            mark, kept_arguments = _kept_arguments(mark)
         if (
             mark is None
             and type(raised) is RuntimeError
@@ -8217,6 +8574,7 @@ def run(
                 return invoke(split.rest, env, in_order)
             except CannotShip as unshipped:
                 return whole(str(unshipped))
+        _restore_arguments(raised, kept_arguments, chunks[0], env)
         if hasattr(raised, "add_note"):
             raised.add_note(
                 f"Raised in {where} of the loop in {name}, which clustrix "

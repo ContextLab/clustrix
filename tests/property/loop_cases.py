@@ -1042,6 +1042,52 @@ for _where, _at in (("first", "0"), ("later", "N_ITEMS - 2")):
             None,
         )
 
+# Review E, E1 ("shared"): an object a project module's global holds that
+# the loop is also handed -- as an item, inside an argument, or through a
+# second global -- is one object in a piece, or the loop runs in order.
+_SHARED_SIBLING = (
+    "class Box:\n    def __init__(self, v):\n        self.v = v\n"
+    "REG = [Box(i) for i in range(64)]\n"
+    "FIRST = REG[0]\n"
+    "BY_NAME = {'first': REG[0]}\n"
+)
+_SHARED_BODIES = {
+    # an item the global holds
+    "item_in_global": ("xs", "x in M.REG", "(list(M.REG[:N_ITEMS]),)"),
+    "item_index": ("xs", "M.REG.index(x)", "(list(M.REG[:N_ITEMS]),)"),
+    # an argument holding what the global holds
+    "argument_and_global": (
+        "xs, reg",
+        "(x in reg, reg[0] is M.REG[0])",
+        "(list(range(N_ITEMS)), M.REG)",
+    ),
+    # two globals holding one object, items plain
+    "two_globals": (
+        "xs",
+        "(M.FIRST is M.REG[0], M.BY_NAME['first'] is M.FIRST)",
+        "(list(range(N_ITEMS)),)",
+    ),
+    # an item changed through the global the loop reads back
+    "item_changed": (
+        "xs",
+        "(setattr(x, 'v', x.v + 100), sum(b.v for b in M.REG))[1]",
+        "(list(M.REG[:N_ITEMS]),)",
+    ),
+}
+for _shape, (_params, _expr, _args) in _SHARED_BODIES.items():
+    WHOLE_CASES[f"shared_{_shape}"] = (
+        "E1",
+        "E1",
+        "import {sibling} as M\n"
+        f"def f({_params}):\n    out = []\n    for x in xs:\n"
+        f"        out.append(repr({_expr}))\n    return out\n"
+        f"ARGS = lambda: {_args}\n"
+        "def observe():\n    seen = [b.v for b in M.REG]\n"
+        "    for i, b in enumerate(M.REG):\n        b.v = i\n    return seen\n",
+        None,
+    )
+    SIBLINGS[f"shared_{_shape}"] = _SHARED_SIBLING
+
 N_ITEMS = 8
 
 

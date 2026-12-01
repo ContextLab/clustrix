@@ -5055,6 +5055,52 @@ def test_the_piece_rebuilds_only_what_carries_clustrix_s_tag():
             done()
 
 
+def test_every_setting_a_job_is_sent_is_on_a_closed_list():
+    """Second review of the review-E commit: every value a remote job takes
+    from the caller's settings is checked against a closed list -- exact
+    keys, exact value types, a few values where there are few -- never a
+    prefix or a heuristic. This process's own settings pass; each change
+    off the list is refused (a reason: not divided over a remote backend),
+    and locally the same settings are sent."""
+    import decimal
+
+    own = parallelize._library_settings()
+    assert parallelize._unsendable_settings(own, False) is None, own
+    fields = parallelize._decimal_fields(decimal.getcontext())
+    errors = dict(parallelize._NUMPY_ERRORS)
+    options = dict(parallelize._NUMPY_PRINT_OPTIONS)
+    refused = {
+        "an unknown setting": {"secrets": {"token": "x"}},
+        "an unknown NumPy print option": {
+            "numpy": (errors, dict(options, extra=1), "numpy")
+        },
+        "a NumPy error action off the list": {
+            "numpy": (dict(errors, divide="exec"), options, "numpy")
+        },
+        "a NumPy module other than numpy": {"numpy": (errors, options, "os")},
+        "a bool where NumPy wants an int": {
+            "numpy": (errors, dict(options, precision=True), "numpy")
+        },
+        "a decimal rounding off the list": {
+            "decimal": dict(fields, rounding="ROUND_SECRET")
+        },
+        "a decimal signal off the list": {"decimal": dict(fields, traps=("Os",))},
+        "a decimal field off the list": {"decimal": dict(fields, extra=1)},
+        "a recursion limit that is not an int": {"sys": ("1000", None)},
+        "a pandas option off the list": {"pandas": {"styler.format.na_rep": "x"}},
+        "a pandas value that is not plain": {"pandas": {"display.precision": [2]}},
+        "figure.hooks": {"matplotlib": {"figure.hooks": ["m:f"]}},
+        "a path rcParam": {"matplotlib": {"savefig.directory": "/x"}},
+        "a locale category off the list": {"locale": {"LC_ALL": "C.UTF-8"}},
+        "a torch dtype off the list": {"torch": "int64"},
+    }
+    for what, settings in refused.items():
+        why = parallelize._unsendable_settings(settings, False)
+        print(what, "->", why)
+        assert why is not None, what
+        assert parallelize._unsendable_settings(settings, True) is None, what
+
+
 def test_a_setting_of_a_subclass_of_a_plain_type_is_not_sent_to_a_job():
     """B3 (review of 28c7d3a): ``isinstance`` let a subclass of int or str
     (which can carry anything) through as a plain print option; exact types

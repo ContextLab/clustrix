@@ -653,6 +653,20 @@ Remote jobs:
 
 ### Fixed
 
+- **A divided loop answers as a direct call in more of the ways review E
+  found it did not.** An object both an item (or an argument) and held by
+  a module global, or by two globals, was two objects in a piece
+  (`x in m.REG` over `list(m.REG)` was false): a piece's values and items
+  are now one pickle, and a sharing that cannot be kept keeps the loop in
+  order. A piece ran under its own recursion limit, `int_max_str_digits`,
+  locale, pandas options, matplotlib `rcParams`, torch default dtype and
+  (locally) interpreter flags: each is now the caller's. A library function
+  the caller replaced with one of its own (`json.dumps = my_dumps`) was the
+  library's in a worker: such a loop runs in order. An error's top-level
+  `args` that were the piece's items or values are the caller's own objects
+  again. A warning under the default filter was shown on every call, and a
+  `DeprecationWarning` from `__main__` (`datetime.utcnow()`) not at all; a
+  call over a generator kept every later call over a list in order.
 - **A divided loop's pieces see the caller's module state and settings
   (review C1, C3, C7).** `x is hm.MISSING`, with `hm.MISSING = object()`,
   was false in every piece: the sentinel arrived as a copy. A project
@@ -1095,6 +1109,16 @@ The test suite and CI:
   first time and passed (run 46167494951: 137 passed, 10 skipped).
 
 ### Security
+
+- **What a divided loop's job is sent of the caller's settings is a closed
+  list (reviews of review E).** Every setting is checked for exact keys and
+  exact value types before it is sent; anything else changed (a NumPy
+  `formatter`, a pandas `styler` option, the `figure.hooks` rcParam, which
+  names modules to import, a non-string `warnings.defaultaction`) keeps
+  the loop in one job. A warning category is sent as a class only if it is
+  one of the interpreter's own; any other goes by name, never with what its
+  class holds. A read through a class attribute (`Settings.N`) no longer
+  sends the class with every attribute it holds.
 
 - **A trusted configuration file is read from the directory it was judged
   in.** Trust was decided from the path, and the file then opened by the

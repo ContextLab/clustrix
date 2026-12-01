@@ -311,9 +311,11 @@ def test_an_exception_arrives_as_itself_with_the_remote_traceback(backend):
         job()
 
     # The remote traceback is a note; the chain is the function's own
-    # (review C5: it used to be ``__cause__``).
+    # (review C5: it used to be ``__cause__``). It is the first note: the
+    # job's own notes (where it ran, what it printed, #183) follow it. This
+    # assertion said ``[-1]``, written before those notes were added.
     assert caught.value.__cause__ is None
-    assert caught.value.__notes__[-1].startswith(REMOTE_TRACEBACK_NOTE)
+    assert caught.value.__notes__[0].startswith(REMOTE_TRACEBACK_NOTE)
     text = "".join(traceback.format_exception(caught.value))
     assert "in job" in text and "JobError: boom-123" in text
 
