@@ -100,6 +100,11 @@ import traceback
 print('VENV2 - Executing function')
 print('Python version:', sys.version)
 
+# A SIGINT the job receives (scancel --signal=INT, an administrator)
+# is not the user's error: recorded, so the report carries no
+# iteration mark and a function that swallowed it still fails.
+_interrupted = []
+
 try:
     import os
     if not os.path.exists('function_deserialized.pkl'):
@@ -132,7 +137,15 @@ try:
     kwargs = _ser.loads(exec_data['kwargs_bytes'])
     
     # Execute the function
+    import signal as _signal
+    def _on_sigint(_signum, _frame):
+        _interrupted.append(_signum)
+        raise KeyboardInterrupt
+    if _signal.getsignal(_signal.SIGINT) is not _signal.SIG_IGN:
+        _signal.signal(_signal.SIGINT, _on_sigint)
     result = func(*args, **kwargs)
+    if _interrupted:
+        raise KeyboardInterrupt
     print('Function execution completed successfully')
     
     # Save result for VENV1 to serialize
@@ -148,7 +161,9 @@ except BaseException as e:
     _payload = {'error': str(e), 'traceback': traceback.format_exc(), 'stage': 'venv2_execute'}
     _entry = (getattr(sys, '_clustrix_marks', None) or {}).get(id(e))
     _payload['iteration_mark'] = (
-        _entry[1] if _entry is not None and _entry[0] is e else None
+        _entry[1]
+        if _entry is not None and _entry[0] is e and not _interrupted
+        else None
     )
     try:
         _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)

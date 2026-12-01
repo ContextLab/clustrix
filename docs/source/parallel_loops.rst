@@ -905,6 +905,8 @@ raised it, however many of the piece's iterations did, even under an
 ``"always"`` filter. Ctrl-C and
 SIGTERM are not the loop's: they stop the call, cancel its jobs and run
 nothing again, whether they reach the calling process or a local worker.
+A SIGINT a job receives (``scancel --signal=INT``) fails that job with
+``KeyboardInterrupt``, which is raised as it is, with no second run.
 
 Only an error the loop's own code raised in an iteration is answered by
 running the loop again. Anything else from a piece -- a result whose

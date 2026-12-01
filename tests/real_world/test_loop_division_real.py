@@ -133,6 +133,26 @@ def tiny(n):
     return out
 
 
+def signalled_once(values, marker, at):
+    import signal
+    import time
+
+    out = []
+    for value in values:
+        if value == at and os.environ.get("SLURM_JOB_ID"):
+            # Once: a run of the loop again in order, as one more job, would
+            # go past it and return.
+            try:
+                os.close(os.open(os.path.expanduser(marker), os.O_CREAT | os.O_EXCL))
+            except FileExistsError:
+                pass
+            else:
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(2)
+        out.append(value)
+    return out
+
+
 def fails_for_one(settings):
     out = {}
     for setting in settings:
@@ -277,6 +297,31 @@ def test_a_failing_iteration_is_named_in_the_error(slurm, project):
     print(notes)
     assert "Raised in iteration 2 of 12 (a dict of 1 item)" in notes
     assert "alpha" not in notes
+
+
+@pytest.mark.parametrize("at", [0, 2])
+def test_a_sigint_a_job_receives_is_not_taken_for_the_loop_s_error(slurm, project, at):
+    """A SIGINT delivered to a job (``scancel --signal=INT``, an
+    administrator) is not an error the loop raised. It was reported with the
+    iteration's mark, so the caller raised it as the direct call's error, or
+    ran the loop again in order; and the overlap witness, which also runs
+    the next piece's first item, swallowed it there. The job signals itself
+    once, at the first piece's first item (0) or the second piece's (2), and
+    the call must fail with no iteration named and no second run."""
+    import uuid
+
+    marker = f"~/clustrix-realworld-tests/sigint-{uuid.uuid4().hex}"
+    values = list(range(8))
+
+    with pytest.raises(BaseException) as raised:
+        result = cluster(cores=1)(project.signalled_once)(values, marker, at)
+        print("returned", result)
+
+    notes = "\n".join(getattr(raised.value, "__notes__", []))
+    print(type(raised.value), raised.value, notes)
+    assert isinstance(raised.value, KeyboardInterrupt), raised.value
+    assert "Raised in iteration" not in notes, notes
+    assert not hasattr(raised.value, "_clustrix_failed_item")
 
 
 def test_a_loop_too_short_for_its_jobs_is_reported_and_runs_as_one_job_next(

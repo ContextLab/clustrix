@@ -722,7 +722,7 @@ Remote jobs:
   the overlap witness. On `ssh`/`slurm` such an error left no report, and
   the caller got a generic job failure; it is now raised as itself. Ctrl-C
   and SIGTERM still stop the call and cancel its jobs, also when a local
-  worker receives the signal.
+  worker receives the signal, or a SLURM job receives SIGINT.
 
 - **A proxy is iterated as what it wraps.** A `types.MappingProxyType` (or
   a `weakref.proxy`) over a mapping whose `__iter__` is Python was listed
