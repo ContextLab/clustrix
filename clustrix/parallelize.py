@@ -310,6 +310,10 @@ _SEEN_MODULES: Set[str] = set()
 #: How the reason an errored piece gives with ``__cx_uncovered``'s report
 #: begins (``__cx_uncovered_reason``); ``run`` compares and replaces it.
 _UNCOVERED = "\x00clustrix uncovered globals "
+#: How the reason a job gives with the digests of the state its loop
+#: reaches begins (``__cx_unlike`` when it was sent no digest of the
+#: caller's); ``run`` compares them with the caller's and replaces it.
+_THEIR_STATES = "\x00clustrix piece states "
 _RNG = "the global random number generator"
 _STALE = (
     "a value it collected, after the write that collected it (a split "
@@ -3840,22 +3844,24 @@ def {_P}packing(
     #
     # What leaves this process (``local`` False: an ssh/slurm/HF job, whose
     # inputs are written to disk there): what the values sent hold, and the
-    # globals the loop's code reads (``reads``: the names it uses) -- never
-    # another global of a module, which a direct call never ships (a token
-    # a module holds). A piece reports the globals of every project module
-    # it has (``uncovered``), compared here after it ran. A local worker,
-    # this machine and user, is sent every covered global. Every digest is
-    # keyed with a key made for this call (``keyed``).
+    # module globals the loop's code reads as such (``reads``: exact
+    # (module, path) pairs, ``generators``' ``exact``) -- by value, with a
+    # plain digest of the value sent beside it. Nothing else: no other
+    # global, no digest of one, no key. The job reports digests of its own
+    # project modules' globals (``uncovered``), compared here after it ran.
+    # A local worker, this machine and user, is sent every covered global,
+    # its digests keyed with a key made for this call (``keyed``), through
+    # its pipe.
     import io
     import os
     import pickle
     import sys
     import types
-    key = os.urandom(32)
+    key = os.urandom(32) if {_P}local else None
 
     def read(bindings):
         return {_P}reads is not None and any(
-            all(step in {_P}reads for step in path) for _, path in bindings
+            (name, tuple(path)) in {_P}reads for name, path in bindings
         )
 
     try:
@@ -4032,6 +4038,22 @@ def {_P}packing(
         digest = {_P}keyed(key, digest)
         if not required and defined_there(bindings, obj):
             return (bindings, digest, None, required)
+        if not {_P}local:
+            # A job is sent a module's global only as its value, and a
+            # digest only of a value it is sent: none of one pickled by its
+            # name (a module's function), whose state stays here. What the
+            # job cannot be sent, its own module's value stands for; it
+            # reports that (``uncovered``) and the caller compares it.
+            try:
+                by_value = dumps(obj, obj)
+                copy = Back(io.BytesIO(by_value)).load()
+            except Exception:
+                by_value = None
+            if by_value is None or len(by_value) > {_SHIP_LIMIT}:
+                return (
+                    bindings, None, None, required if required == "sent" else "dropped"
+                )
+            return (bindings, None if copy is obj else digest, by_value, required)
         try:
             by_value = dumps(obj, obj)
         except Exception:
@@ -4214,6 +4236,20 @@ def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}env=False):
             return loaded[number]
         bindings, digest, by_value, _ = refs[number]
         named = resolve(bindings, True)
+        if digest is None:
+            # A job's value with no digest sent (``packing``): put in place,
+            # and compared after the piece ran (``uncovered``).
+            if by_value is None:
+                raise RuntimeError(
+                    {_UNLOADABLE!r} + "%s cannot be pickled or is too big to "
+                    "send ({_SHIP_LIMIT} bytes at most)" % where(bindings)
+                )
+            theirs = Refs(io.BytesIO(by_value)).load()
+            if named and any(other is not theirs for other in named):
+                put(bindings, theirs)
+            loaded[number] = theirs
+            claimed[id(theirs)] = number
+            return theirs
         # Where the caller's bindings name one object and the module's here
         # do not (``hm.LOSS = hm.loss_b`` in the caller), the one whose
         # state is the caller's is put under the others' names too.
@@ -4298,13 +4334,16 @@ def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}env=False):
         warnings.simplefilter("ignore")
         for number in range(len(refs)):
             bindings, digest, _, required = refs[number]
+            if required == "dropped":
+                continue
             if required == "sent":
                 load(number)
             elif required:
                 if resolve(bindings, True) is not None:
                     load(number)
             elif not any(sys.modules.get(name) is not None for name, _ in bindings):
-                pending.append((bindings, digest, key))
+                if digest is not None:
+                    pending.append((bindings, digest, key))
             else:
                 try:
                     load(number)
@@ -4328,8 +4367,8 @@ def {_P}keyed({_P}key, {_P}digest):
     # whoever reads it without the key.
     import hashlib
     import hmac
-    if {_P}digest is None:
-        return None
+    if {_P}digest is None or {_P}key is None:
+        return {_P}digest
     kind = "lax:" if {_P}digest.startswith("lax:") else ""
     return kind + hmac.new({_P}key, {_P}digest.encode(), hashlib.sha256).hexdigest()
 
@@ -4797,7 +4836,8 @@ def {_P}torch_rng({_P}load):
 
 
 def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
-                   {_P}reads=None, {_P}import=True, {_P}visited=None):
+                   {_P}reads=None, {_P}import=True, {_P}visited=None,
+                   {_P}exact=None):
     # Every random generator object the loop can reach without naming it:
     # {{id: (where it was found, digest of its state)}}, or None when there
     # was too much to search. The process-wide generators are rng_state's
@@ -4829,7 +4869,12 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     # globals. The caller fingerprints them around a piece, which sees
     # ``STATE["n"] += 1``, ``type(self).n += 1``, ``nonlocal n; n += 1``,
     # ``seen=[]`` filled as a default, ``m.counter += 1``. With ``reads``,
-    # every name the code of those functions uses is added to it.
+    # every name the code of those functions uses is added to it. With
+    # ``exact``, each module global the code reads as such is added as
+    # (module name, path): a name a function resolves in its own globals,
+    # an attribute named on a module object it reaches, a class attribute
+    # of a project class it reaches that its code names. A name looked up
+    # by a computed name, or an attribute of any other object, is not.
     import gc
     import hashlib
     import os
@@ -4967,6 +5012,9 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     for name in {_P}names:
         if name in scope and name not in {_P}env:
             stack.append((name, scope[name], {_P}attributes))
+            if {_P}exact is not None:
+                {_P}exact.add((scope.get("__name__"), (name,)))
+    classes = []  # (module, qualname, class __dict__) of the classes reached
 
     for name in sorted({_P}env):
         stack.append((name, {_P}env[name], {_P}attributes))
@@ -5009,9 +5057,12 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             else:
                 reached = []
             stack.extend((label, space[n], names) for n in reached)
+            if {_P}exact is not None and names is not True:
+                {_P}exact.update((space.get("__name__"), (n,)) for n in reached)
             if project:
                 for n in reached:
-                    hold("the global %s of %s" % (n, space.get("__name__")), space[n])
+                    if n != "__builtins__":
+                        hold("the global %s of %s" % (n, space.get("__name__")), space[n])
         elif {_P}isa(obj, types.FunctionType):
             if not library(obj.__code__.co_filename):
                 names = used(obj.__code__)
@@ -5022,13 +5073,19 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                     names = True
                 else:
                     reached = [n for n in names if n in space]
+                    if {_P}exact is not None:
+                        {_P}exact.update((space.get("__name__"), (n,)) for n in reached)
                 stack.extend((label, space[n], names) for n in reached)
                 if {_P}reads is not None:
                     {_P}reads.update(used(obj.__code__))
+                if {_P}exact is not None:
+                    classes.append((None, None, used(obj.__code__)))
                 qualname = obj.__qualname__
                 module = space.get("__name__", "?")
                 for n in reached:
-                    if not (space is here and n in body_names):
+                    # ``__builtins__``: the interpreter's, each process's
+                    # own (a function sent by value is given the job's).
+                    if n != "__builtins__" and not (space is here and n in body_names):
                         hold("the global %s of %s" % (n, module), space[n])
                 enclosing = qualname.rsplit(".<locals>.", 1)[0]
                 for var, cell in zip(obj.__code__.co_freevars, obj.__closure__ or ()):
@@ -5074,6 +5131,9 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
         elif {_P}isa(obj, type):
             if {_P}cls(obj, "__flags__") & 512 and not library_class(obj):
                 space = {_P}cls(obj, "__dict__")
+                classes.append((
+                    {_P}cls(obj, "__module__"), {_P}cls(obj, "__qualname__"), space
+                ))
                 stack.extend((label, e, None) for e in space.values())
                 stack.extend((label, e, None) for e in {_P}cls(obj, "__bases__"))
                 # Its metaclass: a property there is read through the class.
@@ -5106,6 +5166,19 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
         else:
             # An instance (its __dict__, slots and class), a partial, ...
             stack.extend((label, e, None) for e in gc.get_referents(obj))
+
+    if {_P}exact is not None:
+        # A class attribute is read where a function the search entered
+        # names it (``self.n``, ``Cls.n``): the class itself was reached.
+        named = set()
+        for module, qualname, space in classes:
+            if module is None:
+                named |= space
+        for module, qualname, space in classes:
+            if module is not None and type(qualname) is str and "." not in qualname:
+                {_P}exact.update(
+                    (module, (qualname, key)) for key in space if key in named
+                )
 
     def add(digest, value):
         if {_P}isa(value, dict):
@@ -5171,8 +5244,13 @@ def {_P}unlike({_P}here, {_P}prints):
     # The state a piece reaches that is not what the caller's was: a module
     # the piece imported afresh holds its file's value, not one the caller
     # set after importing it (``model.DT = 0.01``), and every piece would
-    # compute with that.
+    # compute with that. A job is sent no digest of the caller's (``here``
+    # None): it reports its own, as one reason, which the caller compares
+    # after it ran (``run``).
     mine = {_P}here_states({_P}prints)
+    if {_P}here is None:
+        import json
+        return [{_THEIR_STATES!r} + json.dumps(sorted(mine.items()))] if mine else []
     return [
         "%s is not what it is here: the piece has its module's own value, "
         "not the one set in this process after the module was imported" % label
@@ -5917,9 +5995,10 @@ def _generate(
             {_P}shared = {{}}
             {_P}reads = set({attributes!r})
             {_P}visited = []
+            {_P}exact = set()
             {_P}generators(
                 {outer_names!r}, {_P}env, {attributes!r}, {_P}shared, {_P}reads,
-                True, {_P}visited,
+                True, {_P}visited, {_P}exact,
             )
             {_P}reached = {_P}module_names({_P}visited)
             del {_P}visited
@@ -5930,10 +6009,10 @@ def _generate(
                 {_P}pieces,
             )
             if {_P}why is not None:
-                return {_P}why, {{}}, {_P}reached, frozenset({_P}reads)
+                return {_P}why, {{}}, {_P}reached, frozenset({_P}exact)
             return None, {_P}here_states(
                 {_P}fingerprint({_P}shared, sorted({_P}shared))
-            ), {_P}reached, frozenset({_P}reads)
+            ), {_P}reached, frozenset({_P}exact)
             """)
     keeps = _function(f"{_P}keeps", [f"{_P}env", f"{_P}pieces=()"], keeps_statements)
 
@@ -6820,6 +6899,26 @@ def _uncovered_differ(
     )
 
 
+def _settle_states(
+    reasons: Sequence[str], caller_states: Dict[str, str], unlike: Callable[..., Any]
+) -> List[str]:
+    """``reasons`` with a job's report of the state its loop reaches
+    (``_THEIR_STATES``) replaced by what differs from the caller's
+    (``caller_states``), as ``__cx_unlike`` words it in a local worker."""
+    settled = [r for r in reasons if not r.startswith(_THEIR_STATES)]
+    for reason in reasons:
+        if reason.startswith(_THEIR_STATES):
+            try:
+                theirs = dict(json.loads(reason[len(_THEIR_STATES) :]))
+            except Exception:  # noqa: BLE001 - malformed: not trusted
+                settled.append("the state it reached, unreadable")
+                continue
+            settled.extend(
+                unlike(caller_states, {label: (None, d) for label, d in theirs.items()})
+            )
+    return settled
+
+
 def _settle_uncovered(
     mark: Tuple[Any, ...], module_globals: Callable[..., Any], local: bool
 ) -> Tuple[Any, ...]:
@@ -7142,6 +7241,8 @@ def run(
     # Pieces in local workers (this machine and user), or jobs elsewhere.
     local = invoke is _here
 
+    caller_here: Dict[str, str] = {}
+
     def checked() -> Tuple[Optional[str], Any, List[Sequence[Any]]]:
         """(why the loop is not divided or None, the pieces' environment,
         the pieces). Only clustrix's checks run here, no code of the loop's,
@@ -7174,7 +7275,10 @@ def run(
         unkept, caller_states, reached, reads = split.keeps(body_env, chunks)
         if unkept is not None:
             return unkept, {}, []
-        body_env[_HERE] = caller_states
+        # A job is sent no digest of the state its loop reaches: it reports
+        # its own, compared here after it ran (``_settle_states``).
+        caller_here.update(caller_states)
+        body_env[_HERE] = caller_states if local else None
         # The filters a direct call's iterations would run under, for a
         # piece wherever it runs (a job's process starts with its own).
         body_env[_WARNINGS] = (list(warnings.filters), warnings.defaultaction)  # type: ignore[attr-defined]
@@ -7293,6 +7397,13 @@ def run(
         mark = _settle_uncovered(
             mark, split.body.__globals__[f"{_P}module_globals"], local
         )
+        mark = mark[:3] + (
+            tuple(
+                _settle_states(
+                    mark[3], caller_here, split.body.__globals__[f"{_P}unlike"]
+                )
+            ),
+        )
         if mark[3]:
             # The piece that raised had changed, or started from, state a
             # direct call's iterations would not have: the checks that would
@@ -7358,7 +7469,11 @@ def run(
         start += len(piece)
         modified.update(changed)
         named.update(used)
-        unlike.update(extra["unlike"])
+        unlike.update(
+            _settle_states(
+                extra["unlike"], caller_here, split.body.__globals__[f"{_P}unlike"]
+            )
+        )
     unlike.update(
         _uncovered_differ(
             split.body.__globals__[f"{_P}module_globals"],

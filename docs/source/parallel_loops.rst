@@ -858,8 +858,16 @@ lives anywhere else:
   module a piece imports only while it runs is compared after the piece
   ran. The globals sent are those of the modules the loop reaches, of the
   modules they import, and of any an earlier call's local pieces had; a
-  job on an ``ssh``/``slurm``/HuggingFace host is sent only those whose
-  names the loop's code uses, and compares the rest after it ran. A piece
+  job on an ``ssh``/``slurm``/HuggingFace host is sent, by value, only
+  those the loop's code reads as such (a name a function looks up in its
+  own module, an attribute named on a module object -- not ``cfg.KEY`` on
+  an ordinary object), and no digest of anything it is not sent: the job
+  digests what its own modules hold and its loop reaches, returns that
+  with its result, and your process compares. On those backends a
+  difference is therefore found only after the pieces ran, and what they
+  did besides computing (writing a file, calling a service) happens again
+  when the loop then runs in order; local workers are checked before any
+  piece runs. A piece
   that has another of your modules (one it imported by a route clustrix
   does not see, such as unpickling an item) reports its globals, which
   are compared after it ran: where one differs, the loop runs again in

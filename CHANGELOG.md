@@ -670,8 +670,20 @@ Remote jobs:
   reaches, those they import and those an earlier call's pieces had; a
   piece reports any other project module it has, compared after it ran
   (where one differs the loop runs again in order). A job on a host is
-  sent only the module globals the loop's code names -- never, say, a token
-  a module holds -- and every digest is keyed per call. A class or builtin
+  sent, by value, only the module globals the loop's code reads as such: a
+  name a function resolves in its own module, an attribute named on a
+  module object (``cfg.KEY`` on an ordinary object is no read of any
+  module's ``KEY``) -- never, say, a token a module holds -- and no digest
+  of any value it is not sent, nor any key: the job digests the state its
+  own modules hold and its loop reaches, returns that in its signed
+  result, and the caller compares. So on ``ssh``/``slurm``/HuggingFace a
+  difference is found after the pieces ran, and anything they did besides
+  computing happens again when the loop runs in order (local workers still
+  check before any piece runs). A loop whose helper imports a project
+  module inside its body now runs divided on a host (the module is sent
+  with each piece, as with an undivided job; each piece raised
+  ``ModuleNotFoundError`` before), and a module's ``__builtins__`` is no
+  longer taken for a difference. A class or builtin
   function the caller bound to a global (`hm.MODE = dict`) is compared by
   name, two globals the caller holds apart stay apart, and an
   `async_submit` call computes under the caller's `decimal` context. A

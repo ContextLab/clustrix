@@ -22,6 +22,7 @@ import cloudpickle
 import pytest
 
 import _hidden_rng_model as model
+import _too_big_to_send_model as too_big
 from clustrix import parallelize
 
 LEDGER = []
@@ -4480,3 +4481,59 @@ def test_a_tree_another_library_annotated_is_divided_without_copying_its_notes()
         # The tags stay on objects every later parse shares; take them off.
         for node in (shared.value.ctx, shared.targets[0].ctx, ast.Del()):
             vars(node).pop("parent", None)
+
+
+def stepped_by_a_big_table(values):
+    out = []
+    for value in values:
+        out.append(too_big.step(value))
+    return out
+
+
+def _elsewhere(function, *arguments):
+    # A backend's ``invoke`` that is not ``parallelize._here``: what a job
+    # backend (ssh, slurm) hands ``run``, so the call is treated as one
+    # whose pieces run on another host. It runs the loop in order here.
+    return function(*arguments)
+
+
+def test_a_job_whose_module_holds_another_value_gets_the_in_order_answer(
+    monkeypatch,
+):
+    """Pieces run as jobs (``invoke`` not ``_here``) in fresh processes
+    that import ``_too_big_to_send_model`` from its file: ``TABLE[1]`` is 1
+    there and 5 here, and ``TABLE`` is too big to send. aa03f64 sent the
+    job a digest of it to compare before running (under a key sent with
+    it). Now a job is sent no digest of a global it is not sent: each
+    piece reports digests of its own modules' globals, the caller finds
+    ``TABLE`` differs, and runs the loop in order: a direct call's answer,
+    found after the pieces ran."""
+    changed = list(too_big.TABLE)
+    changed[1] = 5
+    monkeypatch.setattr(too_big, "TABLE", changed)
+    plan = parallelize.plan(stepped_by_a_big_table)
+    assert plan.parallelizable, plan.explain()
+    divided = []
+    reasons = []
+
+    def backend(body, env, chunks):
+        divided.append(len(chunks))
+        return in_worker_processes(body, env, chunks)
+
+    result = parallelize.run(
+        plan,
+        stepped_by_a_big_table,
+        ([1, 2, 3, 4],),
+        {},
+        backend,
+        jobs=2,
+        invoke=_elsewhere,
+        on_fallback=reasons.append,
+    )
+
+    assert divided == [2], "the pieces ran before the difference was found"
+    assert result == stepped_by_a_big_table([1, 2, 3, 4]) == [5, 10, 15, 20]
+    assert any(
+        "TABLE" in reason and "after the loop had been run" in reason
+        for reason in reasons
+    ), reasons

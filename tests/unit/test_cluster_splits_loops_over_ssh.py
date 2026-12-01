@@ -11,7 +11,10 @@ Functions are defined inside the tests so that they travel by value: the
 "remote" interpreter cannot import this module.
 """
 
+import ast
 import glob
+import hashlib
+import hmac
 import logging
 import os
 import sys
@@ -20,6 +23,7 @@ import pytest
 
 from clustrix import cluster, configure, explain
 from clustrix import decorator as decorator_module
+from clustrix import parallelize
 from tests.ssh_server import LocalSSHServer
 
 pytestmark = pytest.mark.timeout(300)
@@ -745,6 +749,7 @@ def test_a_module_global_the_loop_never_reads_is_not_sent_to_the_host(
             out.append(by(value))
         return out
 
+    keys = record_random_keys(monkeypatch)
     # Every file a job was sent stays on the host to be read.
     configure(max_parallel_jobs=3, cleanup_on_success=False)
     before = len(ssh.commands)
@@ -753,13 +758,193 @@ def test_a_module_global_the_loop_never_reads_is_not_sent_to_the_host(
     result = cluster(cores=1)(scaled)(list(range(9)), scale)
 
     assert result == scaled(list(range(9)), scale) == [v * 7 for v in range(9)]
-    leaked = []
+    assert_never_sent(ssh, before, existing, secret, keys)
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
+
+
+def _helpers():
+    namespace = {}
+    module = ast.Module(body=list(parallelize._helper_statements()), type_ignores=[])
+    exec(compile(module, "<clustrix helpers>", "exec"), namespace)
+    return namespace
+
+
+def record_random_keys(monkeypatch):
+    """Every 32 random bytes this process draws from here on (the size of
+    a per-call HMAC key): the real ``os.urandom``, its results kept, so a
+    key's bytes can be looked for in what a job was sent."""
+    drawn = []
+    real = os.urandom
+
+    def urandom(size):
+        value = real(size)
+        if size == 32:
+            drawn.append(value)
+        return value
+
+    monkeypatch.setattr(os, "urandom", urandom)
+    return drawn
+
+
+def assert_never_sent(ssh, before, existing, secret, keys):
+    """Neither ``secret``, nor any digest clustrix makes of it (plain, lax,
+    or keyed with any key drawn during the call), nor any such key, is in
+    a file written on the host since ``existing`` or a command run there
+    since ``before``."""
+    helpers = _helpers()
+    global_state = helpers[parallelize._P + "global_state"]
+    digests = [
+        global_state(secret),
+        global_state(secret, parallelize._STATE_LIMIT, False),
+        helpers[parallelize._P + "state"](secret),
+    ]
+    digests += ["lax:" + d for d in digests if d]
+    for key in keys:
+        digests += [
+            hmac.new(key, d.encode(), hashlib.sha256).hexdigest()
+            for d in digests[:5]
+            if d
+        ]
+    needles = [secret.encode()] + [d.encode() for d in digests if d]
+    needles += list(keys) + [key.hex().encode() for key in keys]
+    found = []
     for path in glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True):
         if path in existing or not os.path.isfile(path):
             continue
         with open(path, "rb") as handle:
-            if secret.encode() in handle.read():
-                leaked.append(path)
-    assert not leaked, leaked
-    assert not [command for command in ssh.commands[before:] if secret in command]
+            data = handle.read()
+        found += [(path, n) for n in needles if n in data]
+    for command in ssh.commands[before:]:
+        found += [(command[:80], n) for n in needles if n in command.encode()]
+    assert not found, found
+
+
+def test_an_attribute_of_a_plain_object_does_not_send_a_module_global_of_its_name(
+    ssh, tmp_path, monkeypatch
+):
+    """What a loop reads is recorded as (module, path): ``cfg.KEY`` on a
+    plain object is not a read of any module's ``KEY``. aa03f64 matched
+    the names a loop's code uses against every global's path, so a body
+    reading ``cfg.KEY`` sent ``holds_a_key.KEY`` -- a token -- to the
+    host, though the loop never reads it."""
+    secret = "hunter" + "2"
+    monkeypatch.setenv("CLUSTRIX_TEST_MODULE_KEY", secret)
+    (tmp_path / "holds_a_key.py").write_text(
+        "import os\n"
+        "KEY = os.environ.get('CLUSTRIX_TEST_MODULE_KEY', '')\n"
+        "SCALE = 3\n"
+        "def scale(value):\n"
+        "    return value * SCALE\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import holds_a_key
+    from holds_a_key import scale
+
+    monkeypatch.setitem(sys.modules, "holds_a_key", holds_a_key)
+    holds_a_key.SCALE = 7
+
+    class Settings:
+        KEY = 5
+
+    def keyed(values, by, cfg):
+        out = []
+        for value in values:
+            out.append(by(value) + cfg.KEY)
+        return out
+
+    keys = record_random_keys(monkeypatch)
+    configure(max_parallel_jobs=3, cleanup_on_success=False)
+    before = len(ssh.commands)
+    existing = set(glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True))
+
+    result = cluster(cores=1)(keyed)(list(range(9)), scale, Settings())
+
+    assert result == [v * 7 + 5 for v in range(9)]
+    assert_never_sent(ssh, before, existing, secret, keys)
     assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
+
+
+def test_no_digest_of_the_state_a_loop_reaches_is_sent_to_the_host(
+    ssh, tmp_path, monkeypatch
+):
+    """A helper that reads an attribute by a computed name reaches every
+    global of its module. aa03f64 sent each job the caller's digest of
+    each (``the global token of ...``), compared in the job before it ran,
+    so an unsalted digest of a token the loop never reads reached the
+    host, where a guess can be tried against it. Now a job is sent no
+    digest of a value it is not sent: it reports its own, and the caller
+    compares."""
+    secret = "hunter" + "2"
+    monkeypatch.setenv("CLUSTRIX_TEST_MODULE_TOKEN", secret)
+    (tmp_path / "reads_by_name.py").write_text(
+        "import os\n"
+        "token = os.environ.get('CLUSTRIX_TEST_MODULE_TOKEN', '')\n"
+        "SCALE = 3\n"
+        "def scale(value, attr='real'):\n"
+        "    return getattr(value, attr) * SCALE\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import reads_by_name
+
+    monkeypatch.setitem(sys.modules, "reads_by_name", reads_by_name)
+    reads_by_name.SCALE = 7
+
+    def scaled(values, by):
+        out = []
+        for value in values:
+            out.append(by(value))
+        return out
+
+    keys = record_random_keys(monkeypatch)
+    configure(max_parallel_jobs=3, cleanup_on_success=False)
+    before = len(ssh.commands)
+    existing = set(glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True))
+
+    result = cluster(cores=1)(scaled)(list(range(9)), reads_by_name.scale)
+
+    assert result == [v * 7 for v in range(9)]
+    assert_never_sent(ssh, before, existing, secret, keys)
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
+
+
+def test_a_helper_that_imports_a_project_module_in_its_body_runs_divided(
+    ssh, tmp_path, monkeypatch
+):
+    """A helper the loop calls imports a project module inside its body.
+    The undivided job is sent that module (``serialize_function``'s
+    ``local_modules``); aa03f64's pieces were not, because the loop's
+    names travel inside a packed env the payload's import walk did not
+    enter, and each raised ``ModuleNotFoundError`` where the undivided job
+    returns."""
+    (tmp_path / "lazy_target.py").write_text(
+        "SCALE = 3\n" "def scale(value):\n" "    return value * SCALE\n"
+    )
+    (tmp_path / "imports_lazily.py").write_text(
+        "def by(value):\n"
+        "    from lazy_target import scale\n"
+        "    return scale(value)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import imports_lazily
+    import lazy_target
+
+    monkeypatch.setitem(sys.modules, "imports_lazily", imports_lazily)
+    monkeypatch.setitem(sys.modules, "lazy_target", lazy_target)
+    lazy_target.SCALE = 7
+
+    def scaled(values, by):
+        out = []
+        for value in values:
+            out.append(by(value))
+        return out
+
+    configure(max_parallel_jobs=3)
+    before = len(ssh.commands)
+
+    result = cluster(cores=1)(scaled)(list(range(9)), imports_lazily.by)
+
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
+    undivided = cluster(cores=1, parallel=False)(scaled)(
+        list(range(9)), imports_lazily.by
+    )
+    assert result == undivided == [v * 7 for v in range(9)]

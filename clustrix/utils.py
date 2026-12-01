@@ -731,6 +731,7 @@ def _body_imports(obj: Any) -> Set[str]:
     """
     imports: Set[str] = set()
     seen: Set[int] = set()
+    arguments = {id(value) for value in obj} if type(obj) is tuple else set()
     stack = [obj]
     while stack:
         current = stack.pop()
@@ -780,7 +781,10 @@ def _body_imports(obj: Any) -> Set[str]:
                         stack.extend(vars(base)["__iter__"](current))
                         break
         elif issubclass(kind, dict):
-            if current is obj:
+            # An argument that is a mapping of names (a divided loop's
+            # ``env``, which a piece or the loop run in order as one job is
+            # handed) is walked one level, as the arguments are.
+            if current is obj or id(current) in arguments:
                 stack.extend(dict.values(current))
         else:
             stack.append(kind)
