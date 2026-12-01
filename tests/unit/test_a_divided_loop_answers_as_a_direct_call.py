@@ -2824,3 +2824,86 @@ def test_a_body_that_changes_its_own_item_is_refused_before_anything_runs(
     assert not clean["state"]["measured"], clean
     assert "not split" in clean["explain"].lower(), clean["explain"]
     assert copied["state"] == {"measured": True, "abandoned": False}, copied
+
+
+def test_a_kept_worker_s_module_state_from_an_earlier_call_changes_no_answer(
+    tmp_path,
+):
+    """Review E follow-up: local workers are kept between calls, and with
+    them whatever an earlier call's pieces left in a project module. Call 1
+    changes ``kmod.SEEN`` in the workers through a helper no check reads
+    (compiled by ``exec``, so it has no source). The caller then sets
+    ``kmod.SCALE`` and ``kmod.SEEN`` to values of its own; call 2 reads
+    both. Before any piece of call 2 runs, each worker's globals of the
+    modules it has (``_SEEN_MODULES``) are compared with the caller's and
+    the caller's put in place, so the kept state is never what call 2
+    reads: it gives the direct call's answer, from the same workers."""
+    cases = _run(
+        tmp_path,
+        """
+        import os, time
+        import kmod
+
+
+        def first(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((kmod.note(x), os.getpid()))
+            return out
+
+
+        def second(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((kmod.scaled(x), os.getpid()))
+            return out
+
+
+        if __name__ == "__main__":
+            values = list(range(9))
+            once = cluster(cores=3)(first)(values)
+            kmod.SEEN[:] = ["caller"]
+            kmod.SCALE = 5
+            direct = second(values)
+            divided = cluster(cores=3)(second)(values)
+            # Where call 1's pieces ran (it then ran again in order here).
+            first_pids = {int(p) for p in open("ran_in").read().split()}
+            assert [v for v, _ in once] == values
+            second_pids = {pid for _, pid in divided}
+            print(json.dumps({
+                "case": "kept worker",
+                "direct": [v for v, _ in direct],
+                "divided": [[v for v, _ in divided]],
+                "pieces": len(second_pids - {os.getpid()}),
+                "same_workers": sorted(first_pids & second_pids - {os.getpid()}),
+            }), flush=True)
+        """,
+        modules={"kmod": """
+            SCALE = 1
+            SEEN = []
+            # No source for the analysis to read: its change to SEEN is
+            # made in whichever process runs it.
+            # It logs where it ran, so the test can tell the workers apart.
+            exec(
+                "def note(x):\\n"
+                "    import os\\n"
+                "    SEEN.append(x)\\n"
+                "    with open('ran_in', 'a') as log:\\n"
+                "        log.write(str(os.getpid()) + ' ')\\n"
+                "    return x\\n",
+                globals(),
+            )
+
+
+            def scaled(x):
+                return x * SCALE + len(SEEN)
+            """},
+    )
+    case = cases[0]
+    print(case)
+    assert case["divided"][0] == case["direct"], case
+    assert case["direct"] == [x * 5 + 1 for x in range(9)]
+    assert case["pieces"] >= 2, "call 2 ran in pieces"
+    assert case["same_workers"], "call 2 ran in workers call 1 had used"
