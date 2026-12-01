@@ -1389,6 +1389,103 @@ def test_a_worker_runs_under_the_caller_s_interpreter_flags(tmp_path):
     assert cases[0]["pieces"], cases
 
 
+def test_a_library_function_the_caller_replaced_keeps_the_loop_in_order(tmp_path):
+    """E3 (review E): ``json.dumps = lambda ...`` in the caller; a worker
+    imports json as it is, so each piece called the library's own dumps
+    and returned what a direct call never does. A project function, lambda,
+    class or partial found where the body reads a library module's
+    attribute keeps the loop in order. The library's own function divides
+    as before."""
+    cases = _run(
+        tmp_path,
+        """
+        import ast, fractions, functools, json, os, textwrap, time
+        """
+        + _E2_COMPARE
+        + """
+
+        def dumped(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((json.dumps(x), os.getpid()))
+            return out
+
+
+        def shortened(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((textwrap.shorten(x, 8), os.getpid()))
+            return out
+
+
+        def fraction(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((str(fractions.Fraction(x, 3)), os.getpid()))
+            return out
+
+
+        def short(text, width, marker):
+            return text[:width] + marker
+
+
+        class Third:
+            def __init__(self, numerator, denominator):
+                self.text = "%d thirds" % numerator
+
+            def __str__(self):
+                return self.text
+
+
+        def patched(module, name, value, *case):
+            # The harness prints with json.dumps: each patch is undone
+            # before the case is printed.
+            own = getattr(module, name)
+            setattr(module, name, value)
+            try:
+                return outcome(*case)
+            finally:
+                setattr(module, name, own)
+
+
+        def compare_patched(name, module, attribute, value, fn, make_args):
+            direct = patched(module, attribute, value, fn, make_args(), None)
+            divided = patched(module, attribute, value,
+                              cluster(cores=3)(fn), make_args(), None)
+            pieces = None
+            if divided[0] == "returned":
+                rows = ast.literal_eval(divided[1])
+                pieces = len({pid for _, pid in rows} - {os.getpid()})
+                divided = ["returned", repr([value for value, _ in rows])]
+            if direct[0] == "returned":
+                values = ast.literal_eval(direct[1])
+                direct = ["returned", repr([value for value, _ in values])]
+            print(json.dumps({"case": name, "direct": direct, "divided": [divided],
+                              "pieces": pieces}), flush=True)
+
+
+        if __name__ == "__main__":
+            compare("json.dumps unpatched", dumped, lambda: (list(range(6)),))
+            compare_patched("json.dumps = lambda", json, "dumps",
+                            lambda obj, **kwargs: "patched %r" % (obj,),
+                            dumped, lambda: (list(range(6)),))
+            compare_patched("textwrap.shorten = partial", textwrap, "shorten",
+                            functools.partial(short, marker="~"), shortened,
+                            lambda: (["a long sentence %d" % i for i in range(6)],))
+            compare_patched("fractions.Fraction = a project class", fractions,
+                            "Fraction", Third, fraction, lambda: (list(range(6)),))
+        """,
+    )
+    _assert_agrees(cases)
+    pieces = {case["case"]: case["pieces"] for case in cases}
+    assert len(pieces) == 4, cases
+    assert pieces.pop("json.dumps unpatched") >= 2, cases
+    assert not any(pieces.values()), pieces
+
+
 def test_a_source_the_body_grows_is_iterated_live_or_not_divided(tmp_path):
     """C2 (a regression in 3d15549): a list subclass, a dict subclass and an
     OrderedDict, grown through a callback the body calls, were run again in

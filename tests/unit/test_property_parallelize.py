@@ -150,8 +150,9 @@ def _outcome(call):
 
 def in_process(body, env, chunks):
     """Each chunk on its own unpickled copy, as a backend ships it."""
-    shipped = cloudpickle.dumps(env)
-    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
+    return [
+        body(*cloudpickle.loads(cloudpickle.dumps((env, chunk)))) for chunk in chunks
+    ]
 
 
 arguments = st.tuples(st.lists(st.integers(-3, 6), max_size=12), st.integers(-3, 5))

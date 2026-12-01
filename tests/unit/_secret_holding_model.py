@@ -19,6 +19,12 @@ class Settings:
     SECRET = ""
 
 
+class Outer:
+    class Inner:
+        SCALE = 3
+        SECRET = ""
+
+
 def by_name(value, owner, name):
     # Reads an attribute of what it is handed by a name computed at run time.
     return value * getattr(owner, name)

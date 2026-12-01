@@ -3414,6 +3414,7 @@ def {_P}watch_warnings({_P}sent):
         base = next(
             getattr(builtins, entry[len("builtins."):]) for entry in mro
             if entry.startswith("builtins.")
+            and isinstance(getattr(builtins, entry[len("builtins."):], None), type)
         )
         return Named(name.rpartition(".")[2], (base,), {{"clustrix_name": name}})
 
@@ -4548,6 +4549,10 @@ def {_P}shared({_P}parts, {_P}local):
         if kind in (tuple, frozenset):
             return all(harmless(member) for member in obj)
         if {_P}isa(obj, (type, types.ModuleType)):
+            return True
+        numpy = sys.modules.get("numpy")
+        if numpy is not None and isinstance(obj, numpy.dtype):
+            # Compared by value, never told apart by identity.
             return True
         if not {_P}local and kind is types.FunctionType:
             filename = getattr(sys.modules.get(obj.__module__), "__file__", None)
@@ -7097,14 +7102,57 @@ _ATTRIBUTE_LOADS = frozenset(("LOAD_ATTR", "LOAD_METHOD"))
 _VARIABLE_LOADS = frozenset(("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF"))
 
 
+def _library_module(value: Any, library: Callable[[str], bool]) -> bool:
+    """Whether ``value`` is a module loaded from a library's file."""
+    if not isinstance(value, types.ModuleType):
+        return False
+    filename = getattr(value, "__file__", None)
+    return isinstance(filename, str) and bool(filename) and library(filename)
+
+
+def _replaced_in_a_library(value: Any, library: Callable[[str], bool]) -> bool:
+    """Whether ``value``, found in a library module's namespace, is a Python
+    function (a lambda too), a class or a ``functools.partial`` of the
+    project's: its code's file, or its module's, is not a library's
+    (``json.dumps = fast_dumps``). A library's own object put there by
+    another library (``json.dumps = orjson.dumps``) is not seen."""
+    if isinstance(value, functools.partial):
+        return _replaced_in_a_library(value.func, library)
+    module_name: Any
+    if type(value) is types.FunctionType:
+        code_file = value.__code__.co_filename
+        # Code a library made with ``exec`` ("<string>") is told by its
+        # module.
+        if not code_file.startswith("<") and not library(code_file):
+            return True
+        module_name = value.__module__
+    elif isinstance(value, type):
+        # A builtin only if ``builtins`` holds this very class.
+        if getattr(builtins, _class_attribute(value, "__name__") or "", None) is value:
+            return False
+        module_name = _class_attribute(value, "__module__")
+    else:
+        return False
+    module = sys.modules.get(module_name) if isinstance(module_name, str) else None
+    filename = getattr(module, "__file__", None)
+    return not (isinstance(filename, str) and filename and library(filename))
+
+
 def _exact_reads(
     body: Callable,
     func: Callable,
     env: Dict[str, Any],
     library: Callable[[str], bool],
+    patched: Optional[List[str]] = None,
 ) -> FrozenSet[Tuple[str, Tuple[str, ...]]]:
     """The module globals the code a job runs reads by a name written in
     it, as (module name, path): all a job may be sent by value (``packing``).
+
+    ``patched``, when given, gets ``"json.dumps"`` for each attribute of a
+    library module read the same way (``json.dumps``, ``os.path.join``)
+    that holds a function, class or partial of the project's -- a library
+    function replaced at run time (``_replaced_in_a_library``): a worker
+    imports the library as it is.
 
     Read from bytecode, starting from the loop as the job runs it (the
     generated ``body``, whose global names resolve in ``func``'s globals --
@@ -7218,8 +7266,25 @@ def _exact_reads(
                         or getattr(step, "is_jump_target", True)
                     ):
                         break
+                    if patched is not None and _library_module(held, library):
+                        value = vars(held).get(step.argval)
+                        if _replaced_in_a_library(value, library):
+                            patched.append(f"{held.__name__}.{step.argval}")
+                        # Not loaded as a value: nothing of the chain is
+                        # read from the project.
+                        last = None
+                        held = value
+                        stack.append(held)
+                        continue
                     found = attribute(held, step.argval)
                     if found is None:
+                        if isinstance(held, (type, types.ModuleType)):
+                            # A load on a class or module that cannot be
+                            # resolved: its owner is not loaded as a value,
+                            # and what is read is unknown. Nothing is
+                            # recorded; the job's own value stands in, and
+                            # the comparison after it ran covers it.
+                            last = None
                         break
                     last, held = found
                     stack.append(held)
@@ -7376,7 +7441,10 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
             return ("clustrix-categories", members)
         if not isinstance(category, type):
             return None
-        if type.__getattribute__(category, "__module__") == "builtins":
+        # Builtin only if ``builtins`` holds this very class under its name:
+        # ``__module__ = "builtins"`` can be written on any class.
+        name = type.__getattribute__(category, "__name__")
+        if type(name) is str and getattr(builtins, name, None) is category:
             return category
         return (
             "clustrix-category",
@@ -7384,8 +7452,20 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
             tuple(named(k) for k in type.__getattribute__(category, "__mro__")),
         )
 
+    def pattern(value: Any) -> bool:
+        return value is None or type(value) in (str, re.Pattern)
+
     sent = []
     for entry in filters:
+        # (action, message, category, module, lineno), each of an exact
+        # type: a subclass of str or int can carry anything.
+        if type(entry) is not tuple or len(entry) != 5:
+            return None
+        action, message, _, module, lineno = entry
+        if type(action) is not str or type(lineno) is not int:
+            return None
+        if not pattern(message) or not pattern(module):
+            return None
         category = converted(entry[2])
         if category is None:
             return None
@@ -7425,6 +7505,22 @@ def _unsendable_settings(settings: Dict[str, Any], local: bool) -> Optional[str]
             groups.append((f"the {what}", settings[library]))
     if "locale" in settings:
         groups.append(("the locale category", settings["locale"]))
+    unlisted = [
+        f"the pandas option {key!r}"
+        for key in settings.get("pandas", {})
+        if not key.startswith(_PANDAS_SENT)
+    ] + [
+        f"the rcParam {key!r}"
+        for key in settings.get("matplotlib", {})
+        if not _rc_param_sent(key)
+    ]
+    if unlisted:
+        return (
+            f"{unlisted[0]} is changed here, and is not one clustrix sends to "
+            "a job (pandas' display.*, mode.*, compute.* and future.* options; "
+            "matplotlib's rcParams of how figures look, no path); so the "
+            "loop is not divided over a remote backend"
+        )
     for kind, values in groups:
         for name, value in values.items():
             if type(name) is not str or not _plain_setting(value):
@@ -7434,6 +7530,51 @@ def _unsendable_settings(settings: Dict[str, Any], local: bool) -> Optional[str]
                     "sent to a job"
                 )
     return None
+
+
+#: The pandas options a job is sent (by key prefix): those that change what
+#: pandas computes or how it shows a value.
+_PANDAS_SENT = ("display.", "mode.", "compute.", "future.")
+#: The matplotlib rcParams a job is sent (by key prefix): how a figure is
+#: drawn and laid out. None that names a path or holds code to run.
+_RC_PARAMS_SENT = (
+    "agg.",
+    "axes.",
+    "axes3d.",
+    "boxplot.",
+    "contour.",
+    "date.",
+    "errorbar.",
+    "figure.",
+    "font.",
+    "grid.",
+    "hatch.",
+    "hist.",
+    "image.",
+    "legend.",
+    "lines.",
+    "markers.",
+    "mathtext.",
+    "patch.",
+    "path.",
+    "pcolor.",
+    "pcolormesh.",
+    "polaraxes.",
+    "scatter.",
+    "xaxis.",
+    "xtick.",
+    "yaxis.",
+    "ytick.",
+)
+
+
+def _rc_param_sent(key: str) -> bool:
+    """Whether a job is sent the rcParam ``key`` (``_RC_PARAMS_SENT``), never
+    one that names a path, a directory or a file."""
+    lowered = key.lower()
+    if any(part in lowered for part in ("path", "dir", "file", "preamble")):
+        return lowered.startswith("path.") and lowered.count("path") == 1
+    return key.startswith(_RC_PARAMS_SENT)
 
 
 #: The locale categories a piece runs under, as the caller has them when
@@ -7670,6 +7811,11 @@ def run(
     results in chunk order. Both conditions are what make an abandoned split
     harmless: nothing a chunk did -- to the environment, or to this
     process's random generators -- is visible when the original loop runs.
+    A piece's ``env`` and its chunk are pickled together, in one pickle
+    (``(env, chunk)``, as a local worker's task and a job's arguments are):
+    the chunk carries what the env holds, so an object both hold is one
+    object (``__cx_packing``). An ``env`` pickled without its chunk arrives
+    empty, and the piece raises rather than run (the loop runs in order).
     A backend that cannot copy ``env`` or a chunk raises :class:`CannotShip`,
     and the loop runs in order instead. An exception from an iteration must
     come out of ``map_chunks`` as the one from the earliest failing chunk:
@@ -7870,8 +8016,10 @@ def run(
         sent_filters = filters if local else _named_categories(filters)
         if sent_filters is None:
             return (
-                "a warning filter's category is neither a class nor a tuple "
-                "of classes, so it cannot be sent to a job",
+                "a warning filter holds something other than plain values "
+                "(a string action, a message and module that are None, a "
+                "string or a compiled pattern, a class or tuple of classes, "
+                "an int line), so it cannot be sent to a job",
                 {},
                 [],
             )
@@ -7915,7 +8063,18 @@ def run(
         # it by a name written in it (``_exact_reads``); for a local worker
         # these are the globals whose objects must not be shared with what
         # the piece is handed (``__cx_shared``).
-        reads = _exact_reads(split.body, func, body_env, helpers[f"{_P}libraries"]()[0])
+        patched: List[str] = []
+        reads = _exact_reads(
+            split.body, func, body_env, helpers[f"{_P}libraries"]()[0], patched
+        )
+        if patched:
+            return (
+                f"{patched[0]} is not {patched[0].rpartition('.')[0]}'s own "
+                "function: it was replaced at run time with one of this "
+                "project's, and a worker imports the library as it is",
+                {},
+                [],
+            )
         sent_env, sent_chunks, unpacked = helpers[f"{_P}packing"](
             body_env,
             chunks,

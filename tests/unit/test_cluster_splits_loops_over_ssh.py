@@ -1095,6 +1095,92 @@ def test_a_project_warning_category_is_matched_by_name_not_sent_with_its_class(
     assert_never_sent(ssh, before, existing, secret, keys)
 
 
+def _sent_to_no_job(ssh, monkeypatch, secret, call, expected):
+    """``call()`` returns ``expected``; neither ``secret`` nor any digest or
+    key of it reached the host (``assert_never_sent``)."""
+    keys = record_random_keys(monkeypatch)
+    configure(max_parallel_jobs=3, cleanup_on_success=False)
+    before = len(ssh.commands)
+    existing = set(glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True))
+    assert call() == expected
+    assert jobs_submitted(ssh, before) >= 1, "the call ran on the host"
+    assert_never_sent(ssh, before, existing, secret, keys)
+
+
+def test_a_library_option_not_on_the_list_is_not_sent_to_a_job(ssh, monkeypatch):
+    """Review of the review-E commit (2): every pandas option and rcParam
+    that was not its default went to every job, a token written into one
+    (``styler.format.na_rep``, ``savefig.directory``) with it. A job is
+    sent only pandas' display/mode/compute/future options and the rcParams
+    of how a figure looks; another one changed keeps the loop from being
+    divided over a remote backend."""
+    pandas = pytest.importorskip("pandas")
+    matplotlib = pytest.importorskip("matplotlib")
+    secret = "hunter" + "2"
+
+    def doubled(values):
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    with pandas.option_context("styler.format.na_rep", secret):
+        _sent_to_no_job(
+            ssh,
+            monkeypatch,
+            secret,
+            lambda: cluster(cores=1)(doubled)(list(range(9))),
+            [v * 2 for v in range(9)],
+        )
+    with matplotlib.rc_context({"savefig.directory": secret}):
+        _sent_to_no_job(
+            ssh,
+            monkeypatch,
+            secret,
+            lambda: cluster(cores=1)(doubled)(list(range(9))),
+            [v * 2 for v in range(9)],
+        )
+
+
+def test_a_category_that_only_claims_to_be_builtin_is_not_sent_as_a_class(
+    ssh, tmp_path, monkeypatch
+):
+    """Review of the review-E commit (3): a category counted as builtin by
+    ``__module__ == "builtins"``, which any class can say, and went to every
+    job as the class, by value, with its token. Builtin now means
+    ``builtins`` holds that very class."""
+    import warnings
+
+    secret = "hunter" + "2"
+    monkeypatch.setenv("CLUSTRIX_TEST_SPOOF_TOKEN", secret)
+    (tmp_path / "spoofed_kinds.py").write_text(
+        "import os\n"
+        "class Quiet(UserWarning):\n"
+        "    TOKEN = os.environ.get('CLUSTRIX_TEST_SPOOF_TOKEN', '')\n"
+        "Quiet.__module__ = 'builtins'\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import spoofed_kinds
+
+    monkeypatch.setitem(sys.modules, "spoofed_kinds", spoofed_kinds)
+
+    def doubled(values):
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=spoofed_kinds.Quiet)
+        _sent_to_no_job(
+            ssh,
+            monkeypatch,
+            secret,
+            lambda: cluster(cores=1)(doubled)(list(range(9))),
+            [v * 2 for v in range(9)],
+        )
+
+
 def test_a_job_s_overlap_witness_runs_under_the_callers_warning_filters(ssh):
     """Each piece runs the next piece's first iteration again (the overlap
     witness) after its own. In a job fac6b45 ran it after putting the

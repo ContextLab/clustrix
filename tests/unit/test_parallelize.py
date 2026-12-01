@@ -38,10 +38,12 @@ def in_process(body, env, chunks):
 
     The copy is what makes this an honest stand-in for separate jobs: a chunk
     that mutates shared state must not be able to pass it to the next one.
-    It is made the way a backend makes it, by serializing.
+    It is made the way a backend makes it, by serializing the environment
+    and the chunk together, in one pickle (``parallelize.run``).
     """
-    shipped = cloudpickle.dumps(env)
-    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
+    return [
+        body(*cloudpickle.loads(cloudpickle.dumps((env, chunk)))) for chunk in chunks
+    ]
 
 
 def _run_pickled(payload):
@@ -1198,8 +1200,9 @@ from clustrix import parallelize
 import first_import
 
 def in_process(body, env, chunks):
-    shipped = cloudpickle.dumps(env)
-    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
+    return [
+        body(*cloudpickle.loads(cloudpickle.dumps((env, chunk)))) for chunk in chunks
+    ]
 
 loaded_at_start = "numpy" in sys.modules
 report = {"numpy_loaded_at_start": loaded_at_start}
@@ -1390,8 +1393,9 @@ from clustrix import parallelize
 from no_torch import pure
 
 def in_process(body, env, chunks):
-    shipped = cloudpickle.dumps(env)
-    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
+    return [
+        body(*cloudpickle.loads(cloudpickle.dumps((env, chunk)))) for chunk in chunks
+    ]
 
 plan = parallelize.plan(pure)
 result = parallelize.run(plan, pure, (6,), {}, in_process, 3)
@@ -4836,12 +4840,37 @@ def _reads_past_a_missing_attribute():
 def test_an_attribute_chain_stops_at_an_attribute_it_cannot_resolve():
     """``holder.Settings.missing.SECRET``: ``missing`` is not found on
     ``Settings``, so what ``.SECRET`` is read from is unknown. A chain that
-    went on reading on ``Settings`` took it for ``Settings.SECRET``."""
-    reads = _exact(_reads_past_a_missing_attribute)
+    went on reading on ``Settings`` took it for ``Settings.SECRET``.
 
-    assert (holder.__name__, ("Settings",)) in reads
+    Nor is ``Settings`` read: it is not loaded as a value, and a load on it
+    that cannot be resolved records nothing of the chain (review of the
+    review-E commit, 1). This assertion was ``("Settings",) in reads``
+    before that review changed the rule: a row then carried the class by
+    value, with every attribute it holds. The job's own value stands in,
+    compared after it ran."""
+    reads = _exact(_reads_past_a_missing_attribute)
+    print(sorted(reads))
+
+    assert (holder.__name__, ("Settings",)) not in reads
     assert (holder.__name__, ("Settings", "SECRET")) not in reads
     assert not any(path[-1] == "SECRET" for _, path in reads), reads
+
+
+def _reads_through_a_nested_class():
+    return holder.Outer.Inner.SCALE
+
+
+def test_a_chain_through_a_nested_class_records_nothing_it_cannot_resolve():
+    """Review of the review-E commit (1): ``holder.Outer.Inner.SCALE``
+    resolves ``Outer.Inner`` and stops at ``SCALE`` (``Inner`` is not at
+    its module's top level), and the chain recorded ``("Outer", "Inner")``
+    as read: the nested class, with its ``SECRET``, in a row sent to every
+    job. A load on a class that cannot be resolved now records nothing."""
+    reads = _exact(_reads_through_a_nested_class)
+    print(sorted(reads))
+
+    assert not any(path[0] == "Outer" for _, path in reads), reads
+    assert not any(path[-1] in ("Inner", "SECRET") for _, path in reads), reads
 
 
 def _reads_a_class_attribute():
@@ -4960,6 +4989,53 @@ def test_a_category_that_is_neither_a_class_nor_a_tuple_of_classes_refuses():
     divided over a remote backend (``_named_categories`` returns None)."""
     for odd in ("UserWarning", (_ProbeCategory, "x"), 3):
         assert parallelize._named_categories([("ignore", None, odd, None, 0)]) is None
+
+
+def test_a_filter_s_fields_must_be_of_exact_plain_types_and_builtin_means_builtin():
+    """Review of the review-E commit (3): a class whose ``__module__`` says
+    "builtins" is converted by name like any project class, not sent as
+    itself; and a filter whose action, message, module or line is not of
+    an exact plain type (a subclass of str or int can carry anything) is
+    not sent at all (None: the loop is not divided over a remote backend)."""
+    import re
+    import warnings
+
+    class Spoofed(UserWarning):
+        TOKEN = "hunter" + "2"
+
+    Spoofed.__module__ = "builtins"
+
+    class Text(str):
+        pass
+
+    class Line(int):
+        pass
+
+    sent = parallelize._named_categories([("ignore", None, Spoofed, None, 0)])
+    print(sent)
+    assert sent is not None and sent[0][2][0] == "clustrix-category", sent
+    assert sent[0][2][1] == "builtins." + Spoofed.__qualname__
+    assert parallelize._named_categories(
+        [("ignore", re.compile("x"), UserWarning, re.compile("m"), 3)]
+    ) == [("ignore", re.compile("x"), UserWarning, re.compile("m"), 3)]
+    for odd in (
+        (Text("ignore"), None, UserWarning, None, 0),
+        ("ignore", Text("x"), UserWarning, None, 0),
+        ("ignore", None, UserWarning, 3.5, 0),
+        ("ignore", None, UserWarning, None, Line(0)),
+        ("ignore", None, UserWarning, None),
+    ):
+        assert parallelize._named_categories([odd]) is None, odd
+
+    with warnings.catch_warnings():
+        placed, done = _watch(sent)
+        try:
+            # Rebuilt by name over the nearest base ``builtins`` really holds.
+            assert issubclass(placed[0][2], UserWarning)
+            assert issubclass(Spoofed, placed[0][2])
+            assert not issubclass(UserWarning, placed[0][2])
+        finally:
+            done()
 
 
 def test_the_piece_rebuilds_only_what_carries_clustrix_s_tag():
