@@ -676,7 +676,8 @@ Remote jobs:
   (``Settings.N``; not ``self.N``) -- not ``cfg.KEY`` on an ordinary
   object, nor anything found by a name computed at run time, nor a
   module's or class's other globals, nor what only the code before or
-  after the loop reads: never, say, a
+  after the loop reads, nor an attribute whose owner depends on a branch
+  (``(tag or cfg).KEY``): never, say, a
   token a module holds -- and no digest of anything, nor any key: the job digests the state its
   own modules hold and its loop reaches, returns that in its signed
   result, and the caller compares. So on ``ssh``/``slurm``/HuggingFace a
