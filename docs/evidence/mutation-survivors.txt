@@ -48,6 +48,27 @@ tests/unit/test_property_parallelize.py, tests/property/test_differential_loops.
    (heap types from Python 3.12) digested the same after it changed
    (written_in_c; test_a_slot_and_the_state_of_a_c_base_are_digested).
 
+3. The shipping gate for ssh/slurm/HF jobs (bd00885..dc1e6fb, 2026-12-01).
+   scripts/mutate_loop_helpers.py --only on every mutant (90 of 2599) in
+   the helper lines bd00885's rounds changed: the per-call key (local
+   only), the remote row of __cx_packing (by value, no digest, "dropped"),
+   __cx_unpack's no-digest load and its "dropped"/pending rows, __cx_keyed
+   without a key, and __cx_unlike's report when it is sent no states. Same
+   selection as above plus tests/unit/test_cluster_splits_loops_over_ssh.py,
+   on a snapshot of bd00885: 90 run, 0 survived.
+
+   The Python-side functions (_exact_reads, _settle_states,
+   _uncovered_differ, _class_attribute) by hand, 11 mutants against the
+   shipping tests of test_parallelize.py: three survived at first and
+   were real gaps (a chain going on past an attribute it could not
+   resolve; a closure variable the split reads as a global taken for the
+   module's; a default followed whose parameter the code never loads),
+   tested in dc1e6fb and killed there. Two survive, equivalent:
+   _exact_reads.project_class without its "top-level, held under its own
+   name" check, and attribute() adding a binding for a module attribute
+   that does not exist -- each only adds a (module, path) that no row of
+   the table has, so nothing more is sent.
+
 Equivalent means no input can tell the mutant from the original; "open"
 means a test could tell them apart and none does yet.
 
