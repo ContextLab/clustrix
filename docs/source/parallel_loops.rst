@@ -857,7 +857,9 @@ lives anywhere else:
   not sent (a piece whose module holds another keeps its own), and a
   module a piece imports only while it runs is compared after the piece
   ran. The globals sent are those of the modules the loop reaches, of the
-  modules they import, and of any an earlier call's pieces had; a piece
+  modules they import, and of any an earlier call's local pieces had; a
+  job on an ``ssh``/``slurm``/HuggingFace host is sent only those whose
+  names the loop's code uses, and compares the rest after it ran. A piece
   that has another of your modules (one it imported by a route clustrix
   does not see, such as unpickling an item) reports its globals, which
   are compared after it ran: where one differs, the loop runs again in

@@ -707,3 +707,59 @@ def test_pieces_of_a_loop_that_ask_for_two_gpus_each_get_two_of_their_own(
     assert [label for label, _, _ in seen] == labels
     assert {devices for _, devices in pieces} == {"0,1", "2,3", "4,5", "6,7"}
     assert len(pieces) == 4
+
+
+def test_a_module_global_the_loop_never_reads_is_not_sent_to_the_host(
+    ssh, tmp_path, monkeypatch
+):
+    """A divided loop's jobs are sent what the loop reads, never another
+    global of a module it reaches. Review C3's table sent every global of
+    every project module the loop reached by value, so a token a module
+    holds (``SECRET``, read from the environment as it is imported) was
+    written into each job's inputs on the host, where a direct call never
+    sent it. The module's file does not hold the value; the caller's
+    process and the jobs' both read it from the environment. The loop reads
+    the module's ``SCALE`` through the module's own function, handed to it
+    (so the module is among those whose globals the table holds): a function
+    that names the module object itself is pickled with the whole module
+    by value (cloudpickle, as for any job), a separate matter."""
+    secret = "hunter" + "2"
+    monkeypatch.setenv("CLUSTRIX_TEST_MODULE_SECRET", secret)
+    (tmp_path / "holds_a_secret.py").write_text(
+        "import os\n"
+        "SECRET = os.environ.get('CLUSTRIX_TEST_MODULE_SECRET', '')\n"
+        "SCALE = 3\n"
+        "def scale(value):\n"
+        "    return value * SCALE\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import holds_a_secret
+    from holds_a_secret import scale
+
+    monkeypatch.setitem(sys.modules, "holds_a_secret", holds_a_secret)
+    holds_a_secret.SCALE = 7  # set here after import: the jobs need it
+
+    def scaled(values, by):
+        out = []
+        for value in values:
+            out.append(by(value))
+        return out
+
+    # Every file a job was sent stays on the host to be read.
+    configure(max_parallel_jobs=3, cleanup_on_success=False)
+    before = len(ssh.commands)
+    existing = set(glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True))
+
+    result = cluster(cores=1)(scaled)(list(range(9)), scale)
+
+    assert result == scaled(list(range(9)), scale) == [v * 7 for v in range(9)]
+    leaked = []
+    for path in glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True):
+        if path in existing or not os.path.isfile(path):
+            continue
+        with open(path, "rb") as handle:
+            if secret.encode() in handle.read():
+                leaked.append(path)
+    assert not leaked, leaked
+    assert not [command for command in ssh.commands[before:] if secret in command]
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"

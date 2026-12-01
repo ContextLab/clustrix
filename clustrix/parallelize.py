@@ -3813,7 +3813,10 @@ def {_P}module_globals(
     return compared, None
 
 
-def {_P}packing({_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None):
+def {_P}packing(
+    {_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None, {_P}reads=None,
+    {_P}local=True,
+):
     # What the pieces are sent in place of ``env`` and each chunk, so that
     # an object a module's global holds here (``hm.MISSING``, a class's
     # ``END``, ``dataclasses.MISSING``) is that module's object where the
@@ -3834,10 +3837,27 @@ def {_P}packing({_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None):
     # pickled here (the backend says why). Returns (env, chunks, why):
     # ``why`` says why the loop cannot be divided, and then it runs in
     # order before anything has run.
+    #
+    # What leaves this process (``local`` False: an ssh/slurm/HF job, whose
+    # inputs are written to disk there): what the values sent hold, and the
+    # globals the loop's code reads (``reads``: the names it uses) -- never
+    # another global of a module, which a direct call never ships (a token
+    # a module holds). A piece reports the globals of every project module
+    # it has (``uncovered``), compared here after it ran. A local worker,
+    # this machine and user, is sent every covered global. Every digest is
+    # keyed with a key made for this call (``keyed``).
     import io
+    import os
     import pickle
     import sys
     import types
+    key = os.urandom(32)
+
+    def read(bindings):
+        return {_P}reads is not None and any(
+            all(step in {_P}reads for step in path) for _, path in bindings
+        )
+
     try:
         from cloudpickle import Pickler as base
     except ImportError:
@@ -3939,6 +3959,8 @@ def {_P}packing({_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None):
         return {_P}env, {_P}chunks, why
     for bindings, obj, digest in forced:
         reached = any(name in {_P}reached for name, _ in bindings)
+        if not {_P}local and not read(bindings):
+            continue
         if type(obj) not in atomic:
             bindings = tuple(dict.fromkeys(bindings + tuple(index.get(id(obj), ()))))
         with warnings.catch_warnings():
@@ -4007,6 +4029,7 @@ def {_P}packing({_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None):
     def row(bindings, obj, digest, required):
         # Sent by its digest alone when its pickle is too big, or when it
         # cannot be pickled (a piece whose own differs is then not run).
+        digest = {_P}keyed(key, digest)
         if not required and defined_there(bindings, obj):
             return (bindings, digest, None, required)
         try:
@@ -4030,10 +4053,10 @@ def {_P}packing({_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None):
 
     def table():
         if not made:
-            made.append(tuple(
+            made.append((key, tuple(
                 row(*entry) if entry[3] == "sent" else rows[number]
                 for number, entry in enumerate(found)
-            ))
+            )))
         return made[0]
 
     # One dict for every part of a piece: a piece's env and items are
@@ -4166,9 +4189,14 @@ def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}env=False):
     import io
     import pickle
     import sys
-    state = {_P}lax_state  # made as the caller's digest was
+    key, refs = {_P}refs
+    loaded = {_P}loaded
+
+    def state(value, digest):
+        # Made as the caller's digest was, under the call's key.
+        return {_P}keyed(key, {_P}lax_state(value, digest))
+
     resolve = {_P}resolve
-    refs, loaded = {_P}refs, {_P}loaded
     library, _ = {_P}libraries()
 
     def where(bindings):
@@ -4276,7 +4304,7 @@ def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}env=False):
                 if resolve(bindings, True) is not None:
                     load(number)
             elif not any(sys.modules.get(name) is not None for name, _ in bindings):
-                pending.append((bindings, digest))
+                pending.append((bindings, digest, key))
             else:
                 try:
                     load(number)
@@ -4291,6 +4319,19 @@ def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}env=False):
             **{{{_REFS!r}: tuple(loaded.values()), {_PENDING!r}: tuple(pending)}},
         )
     return value
+
+
+def {_P}keyed({_P}key, {_P}digest):
+    # ``digest`` under the call's key (HMAC-SHA256), its "lax:" kind kept in
+    # the clear (``lax_state`` reads it): a digest of a low-entropy value
+    # (a short password a module holds) cannot be tried against guesses by
+    # whoever reads it without the key.
+    import hashlib
+    import hmac
+    if {_P}digest is None:
+        return None
+    kind = "lax:" if {_P}digest.startswith("lax:") else ""
+    return kind + hmac.new({_P}key, {_P}digest.encode(), hashlib.sha256).hexdigest()
 
 
 def {_P}module_closure({_P}names):
@@ -4366,11 +4407,11 @@ def {_P}late({_P}pending):
     # with them, the piece's result may not be a direct call's.
     import sys
     found = []
-    for bindings, digest in {_P}pending:
+    for bindings, digest, key in {_P}pending:
         if not any(sys.modules.get(name) is not None for name, _ in bindings):
             continue
         try:
-            same = {_P}lax_state({_P}resolve(bindings), digest) == digest
+            same = {_P}keyed(key, {_P}lax_state({_P}resolve(bindings), digest)) == digest
         except Exception:
             same = False
         if not same:
@@ -5889,10 +5930,10 @@ def _generate(
                 {_P}pieces,
             )
             if {_P}why is not None:
-                return {_P}why, {{}}, {_P}reached
+                return {_P}why, {{}}, {_P}reached, frozenset({_P}reads)
             return None, {_P}here_states(
                 {_P}fingerprint({_P}shared, sorted({_P}shared))
-            ), {_P}reached
+            ), {_P}reached, frozenset({_P}reads)
             """)
     keeps = _function(f"{_P}keeps", [f"{_P}env", f"{_P}pieces=()"], keeps_statements)
 
@@ -6538,8 +6579,11 @@ class SplitFunctions:
     #: cannot be read, or a value or a piece's items too big to compare --
     #: or None; and the digests of the state the loop reaches here, which
     #: each piece compares with its own before it runs; and the names of the
-    #: modules the loop reaches as objects (``__cx_module_globals``).
-    keeps: Callable[..., Tuple[Optional[str], Dict[str, str], FrozenSet[str]]]
+    #: modules the loop reaches as objects (``__cx_module_globals``); and the
+    #: names the loop's code uses (what a job is sent by value, ``packing``).
+    keeps: Callable[
+        ..., Tuple[Optional[str], Dict[str, str], FrozenSet[str], FrozenSet[str]]
+    ]
 
 
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
@@ -6742,7 +6786,7 @@ def _body_globals(body: Callable) -> Dict[str, Any]:
 
 
 def _uncovered_differ(
-    module_globals: Callable[..., Any], reports: Sequence[Any]
+    module_globals: Callable[..., Any], reports: Sequence[Any], local: bool
 ) -> List[str]:
     """The globals pieces reported for modules the table did not cover
     (``__cx_uncovered``) that are not what they are here. A global only
@@ -6756,7 +6800,10 @@ def _uncovered_differ(
             theirs.update(report[1])
     if not names:
         return []
-    _SEEN_MODULES.update(names)
+    if local:
+        # Only a local worker's modules widen a later call's table: a job is
+        # never sent more than its code reads.
+        _SEEN_MODULES.update(names)
     here = [name for name in names if sys.modules.get(name) is not None]
     # ``module_globals`` keeps what digesting warns from the caller.
     compared, _ = module_globals((), frozenset(here))
@@ -6774,7 +6821,7 @@ def _uncovered_differ(
 
 
 def _settle_uncovered(
-    mark: Tuple[Any, ...], module_globals: Callable[..., Any]
+    mark: Tuple[Any, ...], module_globals: Callable[..., Any], local: bool
 ) -> Tuple[Any, ...]:
     """``mark`` with the report of an errored piece's uncovered globals
     (``_UNCOVERED``) replaced by what differs from this process's, if
@@ -6788,7 +6835,7 @@ def _settle_uncovered(
                 reports.append((names, {(m, tuple(path)): d for m, path, d in digests}))
             except Exception:  # noqa: BLE001 - malformed: not trusted
                 reasons.append("the globals of the modules it had, unreadable")
-    reasons.extend(_uncovered_differ(module_globals, reports))
+    reasons.extend(_uncovered_differ(module_globals, reports, local))
     return mark[:3] + (tuple(reasons),)
 
 
@@ -7092,6 +7139,9 @@ def run(
             on_unsplit(len(items), time.perf_counter() - started)
         return result
 
+    # Pieces in local workers (this machine and user), or jobs elsewhere.
+    local = invoke is _here
+
     def checked() -> Tuple[Optional[str], Any, List[Sequence[Any]]]:
         """(why the loop is not divided or None, the pieces' environment,
         the pieces). Only clustrix's checks run here, no code of the loop's,
@@ -7121,7 +7171,7 @@ def run(
             return undivided, {}, []
         body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
         chunks = chunk(items, jobs)
-        unkept, caller_states, reached = split.keeps(body_env, chunks)
+        unkept, caller_states, reached, reads = split.keeps(body_env, chunks)
         if unkept is not None:
             return unkept, {}, []
         body_env[_HERE] = caller_states
@@ -7147,12 +7197,16 @@ def run(
                 seeds.add(value.__name__)
             elif isinstance(value, (types.FunctionType, type)):
                 seeds.add(getattr(value, "__module__", None) or "__main__")
-        covered = helpers[f"{_P}module_closure"](seeds) | frozenset(_SEEN_MODULES)
-        body_env[_COVERED] = covered
-        # A worker that loads these keeps them for a later call.
-        _SEEN_MODULES.update(covered)
+        covered = helpers[f"{_P}module_closure"](seeds)
+        if local:
+            covered |= frozenset(_SEEN_MODULES)
+            # A worker that loads these keeps them for a later call.
+            _SEEN_MODULES.update(covered)
+        # A job is sent only the globals its code reads (``packing``), so
+        # it reports every project module's, compared after it ran.
+        body_env[_COVERED] = covered if local else frozenset()
         sent_env, sent_chunks, unpacked = helpers[f"{_P}packing"](
-            body_env, chunks, reached, covered
+            body_env, chunks, reached, covered, reads, local
         )
         if unpacked is not None:
             return unpacked, {}, []
@@ -7236,7 +7290,9 @@ def run(
             # which error comes first is still only known by running the
             # loop in order -- where the rest of the work runs.
             return invoke(split.rest, env, in_order)
-        mark = _settle_uncovered(mark, split.body.__globals__[f"{_P}module_globals"])
+        mark = _settle_uncovered(
+            mark, split.body.__globals__[f"{_P}module_globals"], local
+        )
         if mark[3]:
             # The piece that raised had changed, or started from, state a
             # direct call's iterations would not have: the checks that would
@@ -7307,6 +7363,7 @@ def run(
         _uncovered_differ(
             split.body.__globals__[f"{_P}module_globals"],
             [result[4].get("globals") for result in results],
+            local,
         )
     )
     witnessed = _witness_disagrees(chunks, [result[4] for result in results])

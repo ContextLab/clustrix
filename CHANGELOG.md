@@ -669,7 +669,9 @@ Remote jobs:
   says which cases. The table holds the globals of the modules the loop
   reaches, those they import and those an earlier call's pieces had; a
   piece reports any other project module it has, compared after it ran
-  (where one differs the loop runs again in order). A class or builtin
+  (where one differs the loop runs again in order). A job on a host is
+  sent only the module globals the loop's code names -- never, say, a token
+  a module holds -- and every digest is keyed per call. A class or builtin
   function the caller bound to a global (`hm.MODE = dict`) is compared by
   name, two globals the caller holds apart stay apart, and an
   `async_submit` call computes under the caller's `decimal` context. A
