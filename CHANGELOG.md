@@ -659,20 +659,26 @@ Remote jobs:
   values: every in-order run iterated the items listed before the loop, and
   the check of what the body can reach missed the array behind a flat
   iterator, a dict behind its view, and arrays sharing memory. An in-order
-  run now iterates the object itself when every class of it is written in C
-  and it is not an iterator (an ndarray subclass or a Series is not), and
-  what a producer reads is not listed when the body can reach it
-  (`np.may_share_memory` for arrays).
+  run now iterates the object itself when iterating it again runs no Python
+  code: exactly a `list`, `tuple`, `range`, `str`, `bytes`, `bytearray`,
+  `dict` or one of its views, `set`, `frozenset`, `deque`, `defaultdict`,
+  `array.array` or `ndarray` (not a subclass, a Series, an `OrderedDict`,
+  whose iteration hashes each key, or a proxy). What a producer reads is not
+  listed when the body can reach it (`np.may_share_memory` for arrays).
 
-- **Clustrix's checks run none of the user's code when they read an
-  object.** A module whose `__getattr__` raises (`torch.classes` once
+- **Clustrix's checks no longer read an object's attributes through its
+  class's code.** A module whose `__getattr__` raises (`torch.classes` once
   anything looked up `torch.classes.<name>`), a class whose metaclass
   `__getattribute__` raises, or a property over a slot stopped the job, or
   a divided loop, with an error a direct call never raises. A module's and
   a class's attributes are now read through `ModuleType`'s and `type`'s own
-  slots, and types are told by `type(x)`, not `isinstance`. Where a check
-  still meets an error (`inspect.getattr_static` on such a class), the loop
-  runs in order and gives the direct answer.
+  slots, and types are told by `type(x)`, not `isinstance`. The checks still
+  pickle what the loop reads to fingerprint it, which runs that value's
+  `__reduce__`, `__reduce_ex__` or `__getstate__` (and, before Python 3.11,
+  its `__getattr__("__getstate__")`); a `__reduce__` with side effects can
+  make clustrix report that the loop changed the value and run it in order.
+  Where a check meets an error (`inspect.getattr_static` on such a class, a
+  pickle that raises), the loop runs in order and gives the direct answer.
 
 - **An error only a later piece meets is not raised.** A piece after the
   first starts without what the iterations before it changed, so it could
@@ -684,6 +690,62 @@ Remote jobs:
   answered so: a result that fails its HMAC check, a host key that does not
   match, a lost connection, a failed or cancelled job or a worker that died
   is raised as it is, with no second job.
+
+- **A first piece's error is trusted only when its result would have
+  been.** The first piece's error was raised as the direct call's without
+  the checks its success must pass. A lambda over the caller's seeded
+  `random` raised where a direct call returns: a worker's generator is not
+  the caller's. So did a project module the caller set up after importing
+  (`cfgmod.setup(3)`), which a worker imports afresh. The piece now runs
+  those checks when it raises (what it reads, the random generators, the
+  module globals it reaches, the caller's state of them), and an error from
+  a piece that fails one runs the loop again in order, with a warning naming
+  why. Which iteration raised, and what those checks found, now travel
+  beside the exception rather than on it: an error whose pickle drops its
+  attributes (`json.JSONDecodeError`, a `__reduce__` returning
+  `(cls, args)`) or that refuses `setattr` lost them, and was raised as it
+  was, including one only a later piece met.
+
+- **A collector read back through code the body calls is seen.** `out` held
+  in a module global and read back through a helper, a property, a method or
+  a metaclass property (`HOLDER["out"] = out`, then `len(seen())`) gave
+  `[0, 0, ...]` with no warning, or a `KeyError`: a piece does not perform
+  its writes. The aliasing check now searches what the code the body calls
+  reaches, as the generator and state checks do, and the loop runs in order.
+  That includes a dict behind a bound method (`BOUND = HOLDER.get`), a
+  `functools.partial`'s arguments and a `functools.singledispatch` helper.
+
+- **A `BaseException` the loop raises is handled like any other error.** A
+  `class Stop(BaseException)`, `KeyboardInterrupt` or `GeneratorExit` raised
+  in an iteration left the caller's collector empty where a direct call
+  leaves what came before it, and one at the first item of a piece escaped
+  the overlap witness. On `ssh`/`slurm` such an error left no report, and
+  the caller got a generic job failure; it is now raised as itself. Ctrl-C
+  and SIGTERM still stop the call and cancel its jobs, also when a local
+  worker receives the signal.
+
+- **A proxy is iterated as what it wraps.** A `types.MappingProxyType` (or
+  a `weakref.proxy`) over a mapping whose `__iter__` is Python was listed
+  ahead of the loop, or iterated a second time when the loop ran in order: a
+  mapping that hands its keys out once came back empty, one that raises half
+  way raised before any iteration. Such a proxy is asked for its iterator
+  once, and judged by it.
+
+- **A warning made an error is raised where a direct call raises it.** Under
+  `warnings.simplefilter("error")` a local worker recorded the warning and
+  the caller raised it after every piece had run, with nothing collected.
+  Workers now apply the caller's filters, and a filter by module
+  (`-W error::UserWarning:__main__`) matches the loop's own module. A
+  filter whose category cannot be pickled no longer stops a loop it cannot
+  affect. An iteration's error that cannot
+  be pickled is no longer raised as the `RuntimeError` describing it: the
+  loop runs in order and raises the real one.
+
+- **A value pickled by a name only the script knows no longer fails the
+  call.** An `lru_cache` function of the script, or a `__reduce__` returning
+  a global's name, could not be loaded by a local worker (`AttributeError:
+  Can't get attribute ... on __main__`). The loop now runs in order in the
+  calling process, and says why.
 
 - **Dividing a loop no longer slows a hundredfold after a notebook
   traceback.** IPython's traceback display sets a ``parent`` attribute on

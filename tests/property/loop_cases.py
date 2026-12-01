@@ -12,7 +12,10 @@ division: design note"): each entry of :data:`ROUTES` names its class there
 (L, G, V, S, N, U, M, or C for what the caller set before the call, which
 the note's route table lists as open; E for an effect outside the process
 the call classification must see before the overlap witness re-runs an
-iteration) and the review rows it stands for.
+iteration; R for a collector read back through code the body calls; X for
+an error the first piece raised from state a direct call does not start
+from; P for a proxy whose iteration is its target's; B for a BaseException
+the loop raises) and the review rows it stands for.
 
 Nothing here runs a loop. :mod:`tests.property.differential` writes cases
 to files and runs them in fresh interpreters.
@@ -689,6 +692,167 @@ WHOLE_CASES: Dict[str, Tuple[str, str, str, Optional[str]]] = {
         "ARGS = lambda: ([],)\nobserve = lambda: None\n",
         None,
     ),
+    # Review A3/B (5b42079): a collector a module global holds, read back
+    # through code the body calls. A piece does not perform its writes, so
+    # it read the collector stale (``[0]*9``) or raised KeyError.
+    "collector_read_back_through_a_helper": (
+        "R",
+        "27",
+        "HOLDER = {}\n"
+        "def seen():\n    return HOLDER['out']\n"
+        "def f(xs):\n    out = []\n    HOLDER['out'] = out\n    for x in xs:\n"
+        "        out.append(len(seen()))\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)),)\nobserve = lambda: None\n",
+        None,
+    ),
+    "collector_read_back_through_a_property": (
+        "R",
+        "27",
+        "HOLDER = {}\n"
+        "class Box:\n    @property\n    def seen(self):\n        return HOLDER['out']\n"
+        "def f(xs, box):\n    out = []\n    HOLDER['out'] = out\n    for x in xs:\n"
+        "        out.append(len(box.seen))\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)), Box())\nobserve = lambda: None\n",
+        None,
+    ),
+    "collector_read_back_through_a_method": (
+        "R",
+        "27",
+        "HOLDER = {}\n"
+        "class Box:\n    def count(self):\n        return len(HOLDER['out'])\n"
+        "def f(xs, box):\n    out = []\n    HOLDER['out'] = out\n    for x in xs:\n"
+        "        out.append(box.count())\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)), Box())\nobserve = lambda: None\n",
+        None,
+    ),
+    # Read back through objects the search passed without counting: the
+    # dict behind a bound builtin, a library wrapper's registry (audit of
+    # A3, p1/p2).
+    "collector_read_back_through_a_bound_method": (
+        "R",
+        "33",
+        "HOLDER = {}\nBOUND = HOLDER.get\n"
+        "def f(xs):\n    out = []\n    HOLDER['out'] = out\n    for x in xs:\n"
+        "        out.append(len(BOUND('out')))\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)),)\nobserve = lambda: None\n",
+        None,
+    ),
+    "collector_read_back_through_a_dispatcher": (
+        "R",
+        "33",
+        "import functools\nHOLDER = {}\n"
+        "@functools.singledispatch\ndef seen(x):\n    return HOLDER['out']\n"
+        "def f(xs):\n    out = []\n    HOLDER['out'] = out\n    for x in xs:\n"
+        "        out.append(len(seen(x)))\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)),)\nobserve = lambda: None\n",
+        None,
+    ),
+    "collector_read_back_through_a_metaclass_property": (
+        "R",
+        "27",
+        "HOLDER = {}\n"
+        "class Meta(type):\n    @property\n    def seen(cls):\n"
+        "        return HOLDER['out']\n"
+        "class Klass(metaclass=Meta):\n    pass\n"
+        "def f(xs, klass):\n    out = []\n    HOLDER['out'] = out\n    for x in xs:\n"
+        "        out.append(len(klass.seen))\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)), Klass)\nobserve = lambda: None\n",
+        None,
+    ),
+    # The first piece draws from its worker's own ``random``, which the
+    # caller seeded (the harness's ``seed()``): its error is one a direct
+    # call never meets, and its success would have been refused.
+    "first_piece_error_from_a_drawing_argument": (
+        "X",
+        "28",
+        "import random\n"
+        "FIRST = random.Random(0).random()\n"
+        "def f(xs, draw):\n    out = []\n    for x in xs:\n        v = draw()\n"
+        "        if x == xs[0] and v != FIRST:\n"
+        "            raise ValueError('a draw the caller never made')\n"
+        "        out.append(round(v, 12))\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)), lambda: random.random())\n"
+        "observe = lambda: None\n",
+        None,
+    ),
+    # The same, raising an error whose pickle is ``(cls, args)``: a mark
+    # kept on the exception was lost on the way back (audit of A3, p3).
+    "first_piece_error_whose_pickle_drops_its_attributes": (
+        "X",
+        "32",
+        "import json, random\n"
+        "FIRST = random.Random(0).random()\n"
+        "def f(xs, draw):\n    out = []\n    for x in xs:\n        v = draw()\n"
+        "        if x == xs[0] and v != FIRST:\n"
+        "            raise json.JSONDecodeError('a draw the caller never made', 'd', 0)\n"
+        "        out.append(round(v, 12))\n    return out\n"
+        "ARGS = lambda: (list(range(N_ITEMS)), lambda: random.random())\n"
+        "observe = lambda: None\n",
+        None,
+    ),
+    # The caller set a project module's state after importing it; a worker
+    # imports the module afresh, and the first piece raises KeyError.
+    "first_piece_error_from_module_state": (
+        "X",
+        "29",
+        "import {sibling}\n"
+        "def f(xs):\n    out = []\n    for x in xs:\n"
+        "        out.append({sibling}.scaled(x))\n    return out\n"
+        "def ARGS():\n    {sibling}.setup(3)\n    return (list(range(N_ITEMS)),)\n"
+        "observe = lambda: None\n",
+        None,
+    ),
+    # A mappingproxy is C, but its iteration is the wrapped mapping's own
+    # ``__iter__``: one that hands each key out once was iterated a second
+    # time, one that raises half way was listed ahead of the loop.
+    "proxy_over_a_draining_mapping": (
+        "P",
+        "30",
+        "import types\nfrom collections.abc import Mapping\n"
+        "CALLS = [0]\n"
+        "class Drain(Mapping):\n    def __init__(self):\n"
+        "        self.keys_ = list(range(N_ITEMS))\n"
+        "    def __getitem__(self, k):\n        return k\n"
+        "    def __len__(self):\n        return len(self.keys_)\n"
+        "    def __iter__(self):\n        CALLS[0] += 1\n        while self.keys_:\n"
+        "            yield self.keys_.pop(0)\n"
+        "def f(src):\n    out = []\n    for x in src:\n        out.append(x * 2)\n"
+        "    return out\n"
+        "def ARGS():\n    CALLS[0] = 0\n    return (types.MappingProxyType(Drain()),)\n"
+        "observe = lambda: CALLS[0]\n",
+        None,
+    ),
+    "proxy_over_a_mapping_that_raises": (
+        "P",
+        "30",
+        "import types\nfrom collections.abc import Mapping\n"
+        "class Half(Mapping):\n"
+        "    def __getitem__(self, k):\n        return k\n"
+        "    def __len__(self):\n        return N_ITEMS\n"
+        "    def __iter__(self):\n        for k in range(N_ITEMS):\n"
+        "            if k == N_ITEMS // 2:\n"
+        "                raise RuntimeError('the source ran out')\n"
+        "            yield k\n"
+        "ACC = []\n"
+        "def f(src, acc):\n    for x in src:\n        acc.append(x * 2)\n    return acc\n"
+        "def ARGS():\n    ACC.clear()\n    return (types.MappingProxyType(Half()), ACC)\n"
+        "observe = lambda: list(ACC)\n",
+        None,
+    ),
+    # A BaseException the loop's own code raises: a direct call leaves what
+    # the iterations before it collected; the divided call left nothing.
+    "base_exception_in_an_iteration": (
+        "B",
+        "31",
+        "class Stop(BaseException):\n    pass\n"
+        "ACC = []\n"
+        "def f(xs, acc):\n    for x in xs:\n"
+        "        if x == xs[len(xs) // 2]:\n            raise Stop('stopped')\n"
+        "        acc.append(x * 10)\n    return acc\n"
+        "def ARGS():\n    ACC.clear()\n    return (list(range(N_ITEMS)), ACC)\n"
+        "observe = lambda: list(ACC)\n",
+        None,
+    ),
     "generator_raises_midway": (
         "L",
         "9",
@@ -708,6 +872,11 @@ SIBLINGS: Dict[str, str] = {
     "caller_set_module_attribute": "DT = 0.1\n",
     "module_rng_in_body": "import numpy as np\nRNG = np.random.default_rng(7)\n",
     "module_rng_in_helper": "import numpy as np\nRNG = np.random.default_rng(7)\n",
+    "first_piece_error_from_module_state": (
+        "CONFIG = {}\n"
+        "def setup(scale):\n    CONFIG['scale'] = scale\n"
+        "def scaled(x):\n    return x * CONFIG['scale']\n"
+    ),
 }
 
 N_ITEMS = 8

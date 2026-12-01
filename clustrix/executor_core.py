@@ -958,7 +958,7 @@ class ClusterExecutor:
         # Fallback for untracked jobs
         return self.scheduler_manager.get_error_log(job_id)
 
-    def _extract_original_exception(self, job_id: str) -> Optional[Exception]:
+    def _extract_original_exception(self, job_id: str) -> Optional[BaseException]:
         """Backward compatibility method."""
         # Check manager type for this job
         if job_id in self.active_jobs:

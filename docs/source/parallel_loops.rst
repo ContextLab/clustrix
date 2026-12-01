@@ -463,8 +463,14 @@ Aliasing
    ``torch.from_numpy(out)``, ``out.numpy()``, ``out.view(-1)`` and
    ``np.frombuffer(out)`` share memory without reaching each other. The
    search follows containers, attributes, closures, classes and NumPy
-   object arrays. It visits at most five million objects; beyond that the
-   loop runs in order, because an unfinished search has shown nothing.
+   object arrays, and what the code the body calls reaches: the module
+   globals a function of your project names (called plainly, as a method,
+   a property or a metaclass property), its closure cells and defaults, and
+   the data of your classes and of the project modules it has imported --
+   ``HOLDER["out"] = out`` followed by ``out.append(len(seen()))``, where
+   ``seen`` returns ``HOLDER["out"]``. It visits at most five million
+   objects; beyond that the loop runs in order, because an unfinished
+   search has shown nothing.
 
 Items produced as the loop goes
    A list, a dict, an array, a ``range`` and iterators that only walk those
@@ -485,7 +491,21 @@ Items produced as the loop goes
    as the loop goes; wrap it in list(...) if they can all be produced before
    the first iteration``. So ``for p in Path(d).glob("*.csv")`` is divided
    only as ``sorted(Path(d).glob("*.csv"))``. The same happens when the body
-   can reach the iterator it runs over (``next(it)`` inside ``for x in it``).
+   can reach the iterator it runs over (``next(it)`` inside ``for x in it``),
+   and for an object whose iteration is its own Python code (a class with an
+   ``__iter__``) or a proxy's target's (a ``types.MappingProxyType`` or a
+   ``weakref.proxy`` of such an object): it is asked for its iterator once,
+   as the loop would ask, and that iterator is judged.
+
+   When the loop is run in order after all, it runs over the object itself
+   only if iterating it again runs no Python code: exactly a ``list``,
+   ``tuple``, ``range``, ``str``, ``bytes``, ``bytearray``, ``dict`` or one of
+   its views, ``set``, ``frozenset``, ``collections.deque``,
+   ``collections.defaultdict``, ``array.array`` or ``numpy.ndarray``. So an
+   iteration reads each item when it reaches it, as in a direct call. Any
+   other object -- a subclass of these, an ``OrderedDict`` (its iteration
+   hashes each key), a proxy, a ``memoryview`` -- is run over as the items
+   listed before the loop.
 
    A few library producers whose source was read and found to only read
    what they were made from are listed early too (``listable`` in
@@ -559,6 +579,16 @@ Values whose pickle loses their state
    so a change to it in a piece could not be seen``. A DataFrame, a NumPy
    array, a fitted scikit-learn estimator and a trained torch model and
    optimizer pass this check.
+
+   Some values pickle as a name that only the calling script can resolve:
+   a ``functools.lru_cache`` function defined in the script, or an object
+   whose ``__reduce__`` returns the name of one of the script's globals. A
+   worker's ``__main__`` is not the script, so a local worker cannot load
+   the piece. The loop then runs in order in the calling process, and the
+   message says so (``what the loop needs could not be loaded in a worker
+   process (AttributeError was raised while unpickling it)``). Pieces that
+   did load had already run, so anything they do besides computing happened
+   in that attempt as well.
 
 State the caller set
    A worker imports a module of your project from its file, so a value set
@@ -838,21 +868,43 @@ names the table above describes, turn the feature off for that function.
 When an iteration raises
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-Only an error from the first piece is raised as it is. That piece starts
-from what a direct call starts from and runs the first iterations, so its
-error is the one a direct call raises. A later piece starts without what the
-iterations before it changed -- through a helper whose effect no check
-sees, say -- so its error may be one a direct call never meets. When a later
-piece raises, or the error cannot be placed in the first piece, the loop is
-run again, in order (in the calling process locally, as one job on a
-cluster), a warning says so, and what that run does is the answer: the
-value a direct call returns, or the error it raises. Locally, the loop is
+Only an error from the first piece is raised as it is, and only when that
+piece passes the same checks its result would have had to pass: it changed
+nothing its iterations share, drew from no random number generator the
+loop can reach, and started from the state the caller has (a project
+module a worker imports afresh does not have what the caller set after
+importing it). Such a piece starts from what a direct call starts from and
+runs the first iterations, so its error is the one a direct call raises. A
+first piece that fails one of those checks may have raised an error a
+direct call never meets -- one drawn from a worker's own generator, or a
+``KeyError`` from a module setting the caller made -- and so may a later
+piece, which starts without what the iterations before it changed (through
+a helper whose effect no check sees, say). In each of these cases, and when
+the error cannot be placed in the first piece, the loop is run again, in
+order (in the calling process locally, as one job on a cluster), a warning
+says so and why, and what that run does is the answer: the value a direct
+call returns, or the error it raises. Locally, the loop is
 also run again in order when it collects into something the caller passed
 in, so that object holds what was collected before the error, as it would
 after a direct call; and when a write the split postpones could itself have
 raised (``remaining.remove(x)``), so that whichever error comes first in
 order is the one raised. On a cluster the caller's objects are never
 touched, with or without a split.
+
+Any exception the loop's own code raises counts, ``BaseException`` too: a
+``class Stop(BaseException)``, a ``KeyboardInterrupt`` or ``GeneratorExit``
+raised in an iteration is handled like a ``ValueError``. ``sys.exit()``
+ends a job on ``ssh`` or ``slurm`` with its status, as it ends a direct
+call's process, and the call fails. A warning the caller
+has made an error (``warnings.simplefilter("error")``) is raised in the
+iteration that warns, in a local worker as in a direct call (a filter by
+module matches the loop's own module); a job on ``ssh`` or ``slurm``,
+divided or not, runs under its own filters. A warning that is not an error
+is issued again in the calling process once per piece for each line that
+raised it, however many of the piece's iterations did, even under an
+``"always"`` filter. Ctrl-C and
+SIGTERM are not the loop's: they stop the call, cancel its jobs and run
+nothing again, whether they reach the calling process or a local worker.
 
 Only an error the loop's own code raised in an iteration is answered by
 running the loop again. Anything else from a piece -- a result whose

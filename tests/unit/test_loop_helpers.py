@@ -11,6 +11,7 @@ that part survived every other test.
 
 import ast
 import collections
+import collections.abc
 import random as stdlib_random
 import subprocess
 import sys
@@ -323,13 +324,33 @@ def test_an_object_iterated_by_its_own_python_code_is_opened():
 def test_marking_an_error_never_raises_and_skips_a_negative_position():
     import threading
 
+    from clustrix.loop_workers import take_mark
+
     mark = helper("mark")
     error = ValueError("x")
-    mark(error, -1, [1, 2])
-    assert not hasattr(error, "_clustrix_iteration")
+    mark(error, -1, [1, 2], list, ())
+    assert take_mark(error) is None
 
-    mark(error, 0, [threading.Lock()])
-    assert error._clustrix_iteration == (0, 1, None)
+    # An item whose digest fails, and checks that raise: still recorded,
+    # the failed check a reason, and nothing set on the exception.
+    def checks():
+        raise RuntimeError("a check failed")
+
+    mark(error, 0, [threading.Lock()], checks, ("the caller's DT",))
+    assert take_mark(error) == (
+        0,
+        1,
+        None,
+        ("what the piece changed, which could not be checked",),
+    )
+    mark(error, 0, [1], lambda: ["the global random number generator"], ("u",))
+    assert take_mark(error) == (
+        0,
+        1,
+        helper("item_digest")(1),
+        ("the global random number generator", "u"),
+    )
+    assert vars(error) == {}
 
 
 # -- __cx_witness_items --------------------------------------------------------
@@ -1033,31 +1054,163 @@ class AnArraySubclassWithItsOwnIteration(np.ndarray):
         return np.ndarray.__iter__(self)
 
 
+class APythonMapping(collections.abc.Mapping):
+    """Its iteration is Python code, which a proxy of it runs."""
+
+    def __init__(self):
+        self.keys_ = [1, 2]
+
+    def __getitem__(self, key):
+        return key
+
+    def __len__(self):
+        return len(self.keys_)
+
+    def __iter__(self):
+        return iter(self.keys_)
+
+
+class HashedKey:
+    """A key whose hashing and comparison are Python code."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __hash__(self):
+        return hash(self.value)
+
+    def __eq__(self, other):
+        return isinstance(other, HashedKey) and other.value == self.value
+
+
+class ADictWithItsOwnIteration(dict):
+    def __iter__(self):
+        return iter(sorted(dict.keys(self)))
+
+
+class AListSubclass(list):
+    pass
+
+
+class Referable:
+    def __iter__(self):
+        return iter([1, 2])
+
+
+_REFERRED = Referable()
+
+
 def _again_cases():
-    pandas = pytest.importorskip("pandas")
-    return [
-        ("ndarray", np.zeros(2), True),
-        ("list", [1], True),
-        ("dict", {1: 2}, True),
-        ("dict view", {1: 2}.values(), True),
-        ("deque", collections.deque([1]), True),
-        ("subclass", np.zeros(2).view(AnArraySubclass), False),
+    import array
+    import types
+    import weakref
+
+    keys = [HashedKey(1), HashedKey(2)]
+    ordered = collections.OrderedDict((key, 1) for key in keys)
+    cases = [
+        ("ndarray", lambda: np.zeros(2), True),
+        ("object ndarray", lambda: np.array([AKey(), AKey()], dtype=object), True),
+        ("list", lambda: [AKey()], True),
+        ("tuple", lambda: (AKey(),), True),
+        ("range", lambda: range(3), True),
+        ("str", lambda: "ab", True),
+        ("bytes", lambda: b"ab", True),
+        ("bytearray", lambda: bytearray(b"ab"), True),
+        ("set", lambda: set(keys), True),
+        ("frozenset", lambda: frozenset(keys), True),
+        ("dict", lambda: dict.fromkeys(keys, 2), True),
+        ("dict keys", lambda: dict.fromkeys(keys, 2).keys(), True),
+        ("dict view", lambda: {1: AKey()}.values(), True),
+        ("dict items", lambda: dict.fromkeys(keys, 2).items(), True),
+        (
+            "keys of a dict with its own __iter__",
+            lambda: dict.keys(ADictWithItsOwnIteration.fromkeys(keys, 1)),
+            True,
+        ),
+        ("deque", lambda: collections.deque([AKey()]), True),
+        (
+            "defaultdict",
+            lambda: collections.defaultdict(list, {k: 2 for k in keys}),
+            True,
+        ),
+        ("OrderedDict", lambda: collections.OrderedDict(ordered), False),
+        ("OrderedDict keys", lambda: ordered.keys(), False),
+        ("OrderedDict values", lambda: ordered.values(), False),
+        ("OrderedDict items", lambda: ordered.items(), False),
+        ("array", lambda: array.array("d", [1.0, 2.0]), True),
+        ("subclass", lambda: np.zeros(2).view(AnArraySubclass), False),
         (
             "subclass with __iter__",
-            np.zeros(2).view(AnArraySubclassWithItsOwnIteration),
+            lambda: np.zeros(2).view(AnArraySubclassWithItsOwnIteration),
             False,
         ),
-        ("Series", pandas.Series([1.0]), False),
-        ("list iterator", iter([1]), False),
-        ("flat iterator", np.zeros(2).flat, False),
+        ("list subclass", lambda: AListSubclass([1]), False),
+        (
+            "a dict with its own __iter__",
+            lambda: ADictWithItsOwnIteration({1: 2}),
+            False,
+        ),
+        (
+            "mappingproxy of a Python mapping",
+            lambda: types.MappingProxyType(APythonMapping()),
+            False,
+        ),
+        ("mappingproxy of a dict", lambda: types.MappingProxyType({1: 2}), False),
+        ("weakref proxy", lambda: weakref.proxy(_REFERRED), False),
+        ("memoryview", lambda: memoryview(b"ab"), False),
+        ("list iterator", lambda: iter([1]), False),
+        ("flat iterator", lambda: np.zeros(2).flat, False),
+        ("generator", lambda: (i for i in range(2)), False),
     ]
+    pandas = pytest.importorskip("pandas")
+    cases.append(("Series", lambda: pandas.Series([1.0]), False))
+    return cases
 
 
-@pytest.mark.parametrize("index", range(10))
-def test_only_an_object_written_in_c_that_is_not_an_iterator_is_iterated_again(index):
-    name, source, again = _again_cases()[index]
+@pytest.mark.parametrize("index", range(34))
+def test_only_an_object_iterated_wholly_in_c_is_iterated_again(index):
+    """Only an object whose whole iteration is C code reading its own storage
+    is iterated a second time: a C proxy hands iteration to what it wraps."""
+    cases = _again_cases()
+    assert len(cases) == 34
+    name, make, again = cases[index]
+    source = make()
 
     assert (helper("again")(source, source) is source) is again, name
+
+
+@pytest.mark.parametrize("index", range(34))
+def test_iterating_an_object_that_is_iterated_again_runs_no_python_code(index):
+    """The audit behind the list ``again`` accepts: iterating each accepted
+    object, holding the project's objects where it can, makes no call a
+    profiler sees as Python code. A rejected proxy of a Python mapping is
+    shown to make one, so the probe can see what it looks for."""
+    name, make, again = _again_cases()[index]
+    source = make()
+    shown = {"mappingproxy of a Python mapping": "APythonMapping.__iter__"}
+    shown.update(
+        (case, "HashedKey.__hash__")
+        for case in ("OrderedDict", "OrderedDict keys", "OrderedDict values")
+    )
+    if not again and name not in shown:
+        pytest.skip("not iterated again")
+    calls = []
+
+    def profile(frame, event, arg):
+        if event == "call":
+            calls.append(frame.f_code.co_qualname)
+
+    sys.setprofile(profile)
+    try:
+        for _ in source:
+            pass
+    finally:
+        sys.setprofile(None)
+    print(name, calls)
+    if again:
+        assert calls == [], name
+    else:
+        assert shown[name] in calls
 
 
 def test_an_object_that_was_asked_for_its_iterator_is_not_iterated_again():

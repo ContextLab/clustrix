@@ -1267,10 +1267,13 @@ class _Reader:
                     # Where the library was met: a class found in what the
                     # loop reaches (sys.modules, a list) depends on what is
                     # there at the time, so say where it came from.
+                    # ``where`` is the operator's site; ``met`` is where the
+                    # library was found, often far from it.
                     self.add(
                         None,
-                        f"{where}{name}(): {shown} on what it makes "
-                        f"(met at {met.rstrip(': ')})",
+                        f"{where}{shown} on a value whose type cannot be told, "
+                        f"which may be one {name}() makes ({name} was met at "
+                        f"{met.rstrip(': ')})",
                     )
 
     def on_unknown_value(

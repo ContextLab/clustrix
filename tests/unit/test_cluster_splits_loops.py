@@ -2951,8 +2951,10 @@ def test_explain_names_the_library_class_found_in_what_the_loop_reaches():
     finally:
         _LIBRARY_VALUES.clear()
     print(text)
-    assert "email.message.Message(): __add__ on what it makes" in text
-    assert "(met at line " in text
+    assert (
+        "__add__ on a value whose type cannot be told, which may be one "
+        "email.message.Message() makes (email.message.Message was met at line "
+    ) in text
     assert "its calls: nothing found" in explain(adds_to_what_a_list_holds)
 
 

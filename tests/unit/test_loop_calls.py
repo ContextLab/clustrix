@@ -748,8 +748,12 @@ def test_an_unlisted_library_function_handed_a_loop_variable_is_unknown():
     # index) that may be something formatdate made: email lists none.
     assert calls.unknown[0] == "line 3: email.utils.formatdate()"
     assert calls.unknown[1:] and all(
-        entry.startswith("line 2: email.utils.formatdate(): ")
-        and entry.endswith(" on what it makes (met at line 3)")
+        entry.startswith("line 2: ")
+        and entry.endswith(
+            " on a value whose type cannot be told, which may be one "
+            "email.utils.formatdate() makes (email.utils.formatdate was met at "
+            "line 3)"
+        )
         for entry in calls.unknown[1:]
     )
     assert calls.why_not_witnessed() is not None
@@ -839,8 +843,10 @@ def test_an_operator_on_an_item_of_an_unlisted_library_class_is_unknown():
     assert calls.unknown[0] == "line 2: email.message.Message.__getitem__()"
     # And the operators on what a Message may make: email lists none.
     assert all(
-        entry.startswith("line 2: email.message.Message")
-        and " on what it makes (met at " in entry
+        entry.startswith("line 2: ")
+        and " on a value whose type cannot be told, which may be one "
+        "email.message.Message" in entry
+        and " was met at " in entry
         for entry in calls.unknown[1:]
     )
     assert calls.why_not_divided() is not None
@@ -857,11 +863,20 @@ def test_an_operator_on_a_library_object_made_in_the_loop_needs_an_entry():
         "g = networkx.Graph()\ng |= x\n", [1, 2], {"networkx": networkx}
     )
     assert calls.unknown and all(
-        entry.startswith("line 3: networkx.Graph(): ")
+        (
+            entry.startswith("line 3: ")
+            and entry.endswith(
+                "which may be one networkx.Graph() makes "
+                "(networkx.Graph was met at line 2)"
+            )
+        )
         or entry.startswith("line 3: builtins.")
         for entry in calls.unknown
     ), calls.unknown
-    assert any("__ior__ on what it makes" in e for e in calls.unknown)
+    assert any(
+        e.startswith("line 3: __ior__ on a value whose type cannot be told")
+        for e in calls.unknown
+    )
     assert calls.why_not_divided() is not None
 
     trusted = loop_calls.classify_calls(
@@ -1330,7 +1345,9 @@ def test_an_operator_a_generated_method_applies_is_named_where_it_is_called():
 
     assert calls == loop_calls.Calls(
         unknown=[
-            "line 2: email.message.Message(): __eq__ on what it makes (met at the items)"
+            "line 2: __eq__ on a value whose type cannot be told, which may be "
+            "one email.message.Message() makes (email.message.Message was met "
+            "at the items)"
         ]
     )
 

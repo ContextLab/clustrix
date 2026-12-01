@@ -39,16 +39,32 @@ def in_process(body, env, chunks):
 
 
 def _run_pickled(payload):
+    from clustrix.loop_workers import take_mark
+
     body, env, chunk = cloudpickle.loads(payload)
-    return body(env, chunk)
+    try:
+        return ("returned", body(env, chunk), None)
+    except Exception as error:
+        return ("raised", error, take_mark(error))
 
 
 def in_worker_processes(body, env, chunks):
-    """Ship each chunk to a separate, freshly spawned Python process."""
+    """Ship each chunk to a separate, freshly spawned Python process. As a
+    real backend does (``loop_workers``, a job's error report), the mark an
+    iteration's error has comes back beside it, and the earliest piece's
+    error is raised once every piece has run."""
+    from clustrix.loop_workers import remember_mark
+
     payloads = [cloudpickle.dumps((body, env, chunk)) for chunk in chunks]
     context = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(max_workers=2, mp_context=context) as pool:
-        return list(pool.map(_run_pickled, payloads))
+        outcomes = list(pool.map(_run_pickled, payloads))
+    for how, value, mark in outcomes:
+        if how == "raised":
+            if mark is not None:
+                remember_mark(value, mark)
+            raise value
+    return [value for _, value, _ in outcomes]
 
 
 def split_run(func, *args, jobs=3, backend=in_process, **kwargs):
@@ -330,29 +346,35 @@ def test_an_exception_in_an_iteration_propagates_with_its_type():
 def test_only_an_error_an_iteration_raised_is_taken_for_the_loop_s_own():
     """Only an error the generated body marked in an iteration may make
     ``run`` run the loop again in order; anything made outside the loop --
-    a failed verification, a lost connection -- is raised as it is."""
+    a failed verification, a lost connection -- is raised as it is. The
+    mark is kept beside the exception (``loop_workers.MARKS``), never on
+    it: a pickle need not keep an exception's ``__dict__``. (This test set
+    ``_clustrix_iteration`` on the exception, and asserted it survived a
+    pickle; the attribute is gone.)"""
+    from clustrix.loop_workers import remember_mark, take_mark
+
     raised_by_an_iteration = parallelize._raised_by_an_iteration
 
     marked = ValueError("from the loop")
-    marked._clustrix_iteration = (2, 5, "digest")
+    remember_mark(marked, (2, 5, "digest", ()))
     assert raised_by_an_iteration(marked)
+    assert vars(marked) == {}, "nothing is set on the exception"
 
-    # Through a pickle, as a worker or a verified job hands it back.
-    assert raised_by_an_iteration(cloudpickle.loads(cloudpickle.dumps(marked)))
-
+    # Another object, even an equal one rebuilt from a pickle, has none.
+    assert not raised_by_an_iteration(cloudpickle.loads(cloudpickle.dumps(marked)))
     assert not raised_by_an_iteration(ConnectionError("lost"))
     try:
         raise RuntimeError("the job failed") from marked
     except RuntimeError as wrapper:
         assert not raised_by_an_iteration(wrapper)
+    assert parallelize._iteration_mark(marked, take=True) == (2, 5, "digest", ())
+    assert not raised_by_an_iteration(marked), "taken once"
 
-    before_the_loop = ValueError("before")
-    before_the_loop._clustrix_iteration = (-1, 5, None)
-    assert not raised_by_an_iteration(before_the_loop)
-
-    malformed = ValueError("set by hand")
-    malformed._clustrix_iteration = "iteration 3"
-    assert not raised_by_an_iteration(malformed)
+    for bad in [(-1, 5, None, ()), "iteration 3", (2, 5, "d"), (2, 5, "d", [])]:
+        error = ValueError("set by hand")
+        remember_mark(error, bad)
+        assert not raised_by_an_iteration(error), bad
+        take_mark(error)
 
 
 def test_an_error_made_outside_the_loop_is_raised_without_a_second_run():
@@ -3171,7 +3193,9 @@ def test_a_piece_left_state_by_an_earlier_one_in_its_process_is_caught_by_each_p
         payloads = [cloudpickle.dumps((body, env, chunk)) for chunk in chunks]
         context = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(max_workers=1, mp_context=context) as pool:
-            results = list(pool.map(_run_pickled, payloads))
+            outcomes = list(pool.map(_run_pickled, payloads))
+        assert all(how == "returned" for how, _, _ in outcomes), outcomes
+        results = [value for _, value, _ in outcomes]
         per_piece.extend((list(changed), extra) for _, changed, _, _, extra in results)
         return results
 
@@ -4300,8 +4324,10 @@ def test_the_advice_for_a_shared_generator_names_the_right_library(name, instead
 
 
 def failure_marked(at, length, digest):
+    from clustrix.loop_workers import remember_mark
+
     error = ValueError("boom")
-    error._clustrix_iteration = (at, length, digest)
+    remember_mark(error, (at, length, digest, ()))
     return error
 
 
@@ -4336,8 +4362,15 @@ def test_the_failed_iteration_is_named_only_as_far_as_it_can_be_told(
     mark, chunks, digest_of, said, kept
 ):
     error = failure_marked(*mark)
+    # A mark ``run`` would not accept is never placed at all.
+    found = parallelize._iteration_mark(error, take=True)
+    where = (
+        None
+        if found is None
+        else parallelize._first_piece_iteration(error, found, chunks, digest_of)
+    )
 
-    assert parallelize._first_piece_iteration(error, chunks, digest_of) == said
+    assert where == said
     assert getattr(error, "_clustrix_failed_item", None) == kept
 
 

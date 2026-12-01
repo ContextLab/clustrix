@@ -154,6 +154,7 @@ from typing import (
 )
 
 from . import loop_calls
+from .loop_workers import MARKS as _MARKS, peek_mark, take_mark
 
 logger = logging.getLogger(__name__)
 
@@ -3332,7 +3333,7 @@ def {_P}torch_rng({_P}load):
 
 
 def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
-                   {_P}reads=None):
+                   {_P}reads=None, {_P}import=True, {_P}visited=None):
     # Every random generator object the loop can reach without naming it:
     # {{id: (where it was found, digest of its state)}}, or None when there
     # was too much to search. The process-wide generators are rng_state's
@@ -3475,6 +3476,10 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
         # The module, imported if it is not yet (it would be, by the first
         # iteration that runs the import), when it is of this project.
         module = sys.modules.get(name)
+        if module is None and not {_P}import:
+            # Asked before the loop runs, in the caller (``pre``): a module
+            # not imported yet holds nothing the loop has made.
+            return None
         if module is None:
             try:
                 spec = importlib.util.find_spec(name)
@@ -3511,6 +3516,11 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
         seen.add(id(obj))
         if len(seen) > {_WALK_LIMIT}:
             return None
+        if {_P}visited is not None:
+            # Everything the search passes through, for a caller that asks
+            # what it can reach (``pre``'s collector check): a dict behind
+            # a bound ``HOLDER.get``, a partial's arguments.
+            {_P}visited.append(obj)
         if {_P}isa(obj, kinds):
             found[id(obj)] = (label, obj)
         elif kind in sequences:
@@ -3575,10 +3585,22 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                 own = getattr(obj, "__dict__", None)
                 if own and any(k != "__wrapped__" for k in own):
                     hold("the attributes of %s" % qualname, dict(own))
+                if own:
+                    # A singledispatch function's registry, a wrapper's
+                    # ``__wrapped__``: code it calls.
+                    stack.extend((label, e, None) for e in own.values())
                 for name in sorted(imported(obj)):
                     module = project_module(name)
                     if module is not None:
                         stack.append((label, module, True))
+            else:
+                # A library's wrapper of the project's code (a
+                # ``functools.singledispatch`` function) keeps it in its
+                # ``__dict__`` (``__wrapped__``, its registry); the
+                # library's own code and state are not entered.
+                own = getattr(obj, "__dict__", None)
+                if own:
+                    stack.extend((label, e, None) for e in own.values())
         elif {_P}isa(obj, types.MethodType):
             stack.append((label, obj.__func__, names))
             stack.append((label, obj.__self__, None))
@@ -3590,6 +3612,8 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                 space = {_P}cls(obj, "__dict__")
                 stack.extend((label, e, None) for e in space.values())
                 stack.extend((label, e, None) for e in {_P}cls(obj, "__bases__"))
+                # Its metaclass: a property there is read through the class.
+                stack.append((label, type(obj), None))
                 for key, value in space.items():
                     if not (key.startswith("__") and key.endswith("__")):
                         hold(
@@ -3859,12 +3883,18 @@ def {_P}clock():
     return time.perf_counter()
 
 
-def {_P}mark({_P}error, {_P}at, {_P}items):
+def {_P}mark({_P}error, {_P}at, {_P}items, {_P}changes, {_P}unlike):
     # Which iteration of this piece raised: (position in the piece, how many
-    # items the piece had, a digest of the item), on the exception, for
-    # ``run`` to find its number. Nothing of the item itself travels: the
-    # caller holds the items and describes the one that failed. Never
-    # raises: a failed description must not hide the error.
+    # items the piece had, a digest of the item, why the piece's result
+    # would not have been the direct call's), recorded for the exception, for ``run``
+    # to find its number and to decide whether to trust it. ``changes`` is
+    # the piece's own check of what it changed (``state_changes``) and
+    # ``unlike`` what it started from that is not the caller's: a piece
+    # whose success would have been refused for either may have raised an
+    # error a direct call never meets. Nothing of the item itself travels:
+    # the caller holds the items and describes the one that failed. An
+    # Exception here never hides the error; a check that cannot run is a
+    # reason not to trust it.
     import hashlib
     if {_P}at < 0:
         return
@@ -3873,9 +3903,15 @@ def {_P}mark({_P}error, {_P}at, {_P}items):
     except Exception:
         digest = None
     try:
-        {_P}error._clustrix_iteration = ({_P}at, len({_P}items), digest)
+        suspect = tuple(str(reason) for reason in {_P}changes())
+        suspect += tuple(str(reason) for reason in {_P}unlike)
     except Exception:
-        pass
+        suspect = ("what the piece changed, which could not be checked",)
+    # Beside the exception, never on it (``loop_workers.MARKS``).
+    import sys
+    sys.__dict__.setdefault({_MARKS!r}, {{}})[id({_P}error)] = (
+        {_P}error, ({_P}at, len({_P}items), digest, suspect)
+    )
 
 
 def {_P}item_digest({_P}item):
@@ -3934,11 +3970,16 @@ def {_P}opened({_P}items):
     # ``__iter__`` (a generator method, say) or only ``__getitem__`` -- is
     # asked for its iterator here, once, as the loop itself would ask. What
     # that returns says whether the items can be listed before the first
-    # iteration: listing a generator would run it ahead of the loop.
+    # iteration: listing a generator would run it ahead of the loop. So is
+    # a proxy written in C that hands iteration to what it wraps (a
+    # mappingproxy, a weakref proxy): what it wraps may be such a class.
     import types
+    import weakref
     kind = type({_P}items)
     if hasattr(kind, "__next__"):
         return {_P}items
+    if kind in (types.MappingProxyType, weakref.ProxyType, weakref.CallableProxyType):
+        return iter({_P}items)
     method = getattr(kind, "__iter__", None)
     if {_P}isa(method, types.FunctionType) or (
         method is None
@@ -3953,24 +3994,34 @@ def {_P}again({_P}source, {_P}items):
     # were copied into: the object the loop runs over, if iterating it again
     # runs exactly what a direct call's loop would. A direct call reads each
     # item as it reaches it, after the iterations before it have run -- an
-    # array a helper changes, a dict that grows and raises. That holds for
-    # an object that is not itself an iterator (one is used up by listing)
-    # whose classes are all written in C (a list, a dict, its views, an
-    # ndarray, a deque): iterating it runs no code of the project's. A class
-    # made by a class statement anywhere among its classes -- an ndarray
-    # subclass, with or without its own ``__iter__`` or
-    # ``__array_finalize__``; a Series -- makes it None, and the list is
-    # used: listing must then have been shown to give the items a direct
-    # call gets (``lazy``). A class statement makes a heap type that can be
-    # changed (no Py_TPFLAGS_IMMUTABLETYPE, 1 << 8); a C module's heap types
-    # are immutable, and static types are not heap types (1 << 9).
-    if {_P}items is not {_P}source or hasattr(type({_P}source), "__next__"):
+    # array a helper changes, a dict that grows and raises. That holds only
+    # when the whole of iterating it is C code reading the object's own
+    # storage, so a second iteration runs nothing a direct call's did not:
+    # exactly one of the types below. Being written in C is not enough: a
+    # mappingproxy, a weakref proxy or a memoryview hands iteration to what
+    # it wraps, which may be the project's ``__iter__`` (a queue it drains).
+    # A dict view iterates its dict's table, never the dict's ``__iter__``,
+    # so one over a dict subclass is included. An OrderedDict is not: its
+    # iteration looks each key up, which runs the key's ``__hash__`` and
+    # ``__eq__``. Anything else -- a subclass of
+    # any of these, a Series, an iterator (used up by listing) -- makes it
+    # None, and the list is used: listing must then have been shown to give
+    # the items a direct call gets (``lazy``).
+    import array
+    import collections
+    import sys
+    if {_P}items is not {_P}source:
         return None
-    for klass in {_P}cls(type({_P}source), "__mro__"):
-        flags = {_P}cls(klass, "__flags__")
-        if flags & 512 and not flags & 256:
-            return None
-    return {_P}source
+    plain = dict()
+    kinds = set((
+        list, tuple, range, str, bytes, bytearray, dict, set, frozenset,
+        type(plain.keys()), type(plain.values()), type(plain.items()),
+        collections.deque, collections.defaultdict, array.array,
+    ))
+    numpy = sys.modules.get("numpy")
+    if numpy is not None:
+        kinds.add(numpy.ndarray)
+    return {_P}source if type({_P}source) in kinds else None
 
 
 """
@@ -4027,6 +4078,18 @@ def _generate(
             }
         )
     )
+    # The attributes the body names: ``model.RNG.normal()`` reaches the
+    # module ``model`` through them (``generators``).
+    attributes = tuple(
+        sorted(
+            {
+                node.attr
+                for stmt in loop.body
+                for node in ast.walk(stmt)
+                if isinstance(node, ast.Attribute)
+            }
+        )
+    )
     pre_body.extend(_parse_statements(f"""
             {_P}source = {ast.unparse(loop.iter)}
             {_P}items = {_P}opened({_P}source)
@@ -4044,7 +4107,38 @@ def _generate(
             if not {_P}shared:
                 {_P}shared = {_P}kinds({_P}found, {guarded_writes!r})
             if not {_P}shared:
-                {_P}shared = {_P}aliases({_P}readable, {written!r}, {_P}reads, {_P}items)
+                # What the code the body calls reaches is read too: a helper,
+                # a property, a method or a metaclass property that reads a
+                # module global holding what the loop collects into.
+                {_P}reach = {{}}
+                {_P}visited = []
+                if {_P}generators(
+                    {outer_names!r},
+                    {{
+                        {_P}n: {_P}v for {_P}n, {_P}v in {_P}found.items()
+                        if {_P}n not in {written!r}
+                    }},
+                    {attributes!r},
+                    {_P}reach,
+                    None,
+                    False,
+                    {_P}visited,
+                ) is None:
+                    {_P}shared = (
+                        "the values the code it calls can reach could not all "
+                        "be searched (more than {_WALK_LIMIT} objects)"
+                    )
+                else:
+                    {_P}reach.update({_P}readable)
+                    # Last, so a reader with a name is the one reported.
+                    {_P}reach["what the code the loop calls reaches"] = {_P}visited
+                    {_P}shared = {_P}aliases(
+                        {_P}reach,
+                        {written!r},
+                        {_P}reads + tuple(sorted(set({_P}reach) - set({_P}readable))),
+                        {_P}items,
+                    )
+                del {_P}reach, {_P}visited
             if not {_P}shared and not isinstance({_P}items, range):
                 {_P}items = list({_P}items)
                 {_P}shared = {_P}aliases({_P}readable, {written!r}, (), {_P}items)
@@ -4077,18 +4171,6 @@ def _generate(
         )
         for stmt in loop.body
         for node in ast.walk(stmt)
-    )
-    # The attributes the body names: ``model.RNG.normal()`` reaches the
-    # module ``model`` through them (``generators``).
-    attributes = tuple(
-        sorted(
-            {
-                node.attr
-                for stmt in loop.body
-                for node in ast.walk(stmt)
-                if isinstance(node, ast.Attribute)
-            }
-        )
     )
     body_statements: List[ast.stmt] = _parse_statements(f"""
             {_P}env = dict({_P}env)
@@ -4123,13 +4205,57 @@ def _generate(
     # lost with it either way.
     # The loop alone is timed: what the iterations cost, without the checks
     # around them or the job that carried them.
+    # What this piece changed that its iterations share, and so why its
+    # result cannot be the direct call's: checked after the loop, and on an
+    # error too (``mark``) -- a piece whose success would be refused did not
+    # start where a direct call starts, so its error need not be a direct
+    # call's either.
+    body_statements.extend(_parse_statements(f"""
+            def {_P}state_changes():
+                {_P}after = {_P}fingerprint({_P}watched, {_P}names)
+                {_P}changed = sorted(
+                    n for n in {_P}before if {_P}before[n] != {_P}after[n]
+                )
+                {_P}changed.extend(
+                    n + ", which could not be checked for changes"
+                    for n in sorted({_P}before) if {_P}before[n] is None
+                )
+                if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
+                    {_P}changed.append({_RNG!r})
+                {_P}shared_after = {{}}
+                {_P}changed.extend({_P}moved(
+                    {_P}generators_before,
+                    {_P}generators(
+                        {outer_names!r}, {_P}env, {attributes!r}, {_P}shared_after
+                    ),
+                    {_P}changed,
+                ))
+                {_P}globals_after = {_P}fingerprint(
+                    {_P}shared_after, sorted({_P}shared_after)
+                )
+                {_P}changed.extend(
+                    key
+                    for key in sorted(set({_P}globals_before) | set({_P}globals_after))
+                    if {_P}globals_before.get(key) != {_P}globals_after.get(key)
+                    or {_P}globals_before.get(key) is None
+                    or {_P}globals_before[key][1] is None
+                )
+                return {_P}changed
+            """))
     guarded_loop = _parse_statements(f"""
             {_P}at = -1
             {_P}started = {_P}clock()
             try:
                 pass
-            except Exception as {_P}error:
-                {_P}mark({_P}error, {_P}at, {_P}items)
+            except BaseException as {_P}error:
+                {_P}mark(
+                    {_P}error,
+                    {_P}at,
+                    {_P}items,
+                    {_P}state_changes,
+                    {_P}unlike_here
+                    + ([{_HANDED!r}] if {_HANDED_MARK!r} in {_P}marks else []),
+                )
                 raise
             """)
     attempt = guarded_loop[2]
@@ -4154,32 +4280,7 @@ def _generate(
             {_P}seconds = {_P}clock() - {_P}started
             if {_P}first is None and {_P}at == 0 and {_P}witness is not None:
                 {_P}first = {_P}state(list({_P}log))
-            {_P}after = {_P}fingerprint({_P}watched, {_P}names)
-            {_P}changed = sorted(n for n in {_P}before if {_P}before[n] != {_P}after[n])
-            {_P}changed.extend(
-                n + ", which could not be checked for changes"
-                for n in sorted({_P}before) if {_P}before[n] is None
-            )
-            if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
-                {_P}changed.append({_RNG!r})
-            {_P}shared_after = {{}}
-            {_P}changed.extend({_P}moved(
-                {_P}generators_before,
-                {_P}generators(
-                    {outer_names!r}, {_P}env, {attributes!r}, {_P}shared_after
-                ),
-                {_P}changed,
-            ))
-            {_P}globals_after = {_P}fingerprint(
-                {_P}shared_after, sorted({_P}shared_after)
-            )
-            {_P}changed.extend(
-                key
-                for key in sorted(set({_P}globals_before) | set({_P}globals_after))
-                if {_P}globals_before.get(key) != {_P}globals_after.get(key)
-                or {_P}globals_before.get(key) is None
-                or {_P}globals_before[key][1] is None
-            )
+            {_P}changed = {_P}state_changes()
             if {_P}stale({_P}log, {_P}marks, {_P}known):
                 {_P}changed.append({_STALE!r})
             if {_HANDED_MARK!r} in {_P}marks:
@@ -4210,7 +4311,10 @@ def _generate(
                 {_P}quiet = {_P}silence()
                 try:
                     pass
-                except Exception as {_P}error:
+                except BaseException as {_P}error:
+                    # Any exception the iteration raises is what it did, a
+                    # ``class Stop(BaseException)`` too: recorded, never let
+                    # out of this piece, whose own iterations all succeeded.
                     {_P}log.append((-1, type({_P}error).__qualname__))
                 finally:
                     {_P}speak({_P}quiet)
@@ -4981,6 +5085,11 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     namespace.setdefault("__builtins__", builtins)
     # bandit B102: the rewrite plan() compiled from the user's own function.
     exec(parallel_plan.code, namespace)  # nosec B102
+    # The functions keep ``__clustrix_split__`` as their ``__module__`` (what
+    # serializers read), while the code runs with the module's own name, as
+    # a direct call does: a warning filter by module (``-W
+    # error::UserWarning:__main__``) is matched against it.
+    namespace["__name__"] = func.__globals__.get("__name__", "__clustrix_split__")
     return SplitFunctions(
         pre=namespace[f"{_P}pre"],
         body=namespace[f"{_P}body"],
@@ -5066,59 +5175,70 @@ def _shown_item(item: Any) -> str:
     return f"{described} of {length} {unit}{'' if length == 1 else 's'}"
 
 
-def _raised_by_an_iteration(error: BaseException) -> bool:
-    """Whether ``error`` was raised by the loop's code in an iteration.
+def _iteration_mark(error: BaseException, take: bool = False) -> Optional[tuple]:
+    """The mark ``__cx_mark`` recorded for ``error``, or None if it has none.
 
-    The generated body marks an error (``__cx_mark``) only inside its
-    guarded loop, after an iteration began. The mark reaches this process
-    only on the exception object itself: relayed by a local worker, or
-    unpickled from a job's error file once its HMAC tag was verified. An
-    error made here -- a result that failed verification, a host key that
-    did not match, a lost connection, a job that failed or was cancelled, a
-    worker that died -- never carries one, nor does an error raised
-    ``from`` the loop's (its mark is on ``__cause__``). Read from the
-    instance's own ``__dict__``, so no code of the error's class runs."""
-    try:
-        own = vars(error)
-    except TypeError:
-        return False
-    mark = own.get("_clustrix_iteration")
-    return (
+    The generated body records a mark only inside its guarded loop, after
+    an iteration began: (position in the piece, the piece's length, a digest
+    of the item, the reasons the piece's result would not have been
+    trusted). It is kept beside the exception (``loop_workers.MARKS``), not
+    on it, and reaches this process only with the exception: in a local
+    worker's reply, or in a job's error report once its HMAC tag was
+    verified, each of which records it here again. An error made here -- a
+    result that failed verification, a host key that did not match, a lost
+    connection, a job that failed or was cancelled, a worker that died, an
+    interrupt of this process -- never has one, nor does an error raised
+    ``from`` the loop's, nor an interrupt a worker took from a signal
+    (``loop_workers`` sends none). ``take`` removes it; ``run`` takes it once.
+    """
+    mark = take_mark(error) if take else peek_mark(error)
+    if (
         type(mark) is tuple
-        and len(mark) == 3
+        and len(mark) == 4
         and type(mark[0]) is int
         and mark[0] >= 0
         and type(mark[1]) is int
-    )
+        and type(mark[3]) is tuple
+        and all(type(reason) is str for reason in mark[3])
+    ):
+        return mark
+    return None
+
+
+def _raised_by_an_iteration(error: BaseException) -> bool:
+    """Whether ``error`` was raised by the loop's code in an iteration
+    (:func:`_iteration_mark`)."""
+    return _iteration_mark(error) is not None
 
 
 def _first_piece_iteration(
-    error: BaseException, chunks: List[Sequence[Any]], digest_of: Callable[[Any], str]
+    error: BaseException,
+    mark: tuple,
+    chunks: List[Sequence[Any]],
+    digest_of: Callable[[Any], str],
 ) -> Optional[str]:
     """Which iteration of the first piece raised ``error`` -- "iteration 3
     of 20 (item 2)" -- or None unless the error can only have come from the
     first piece.
 
     The first piece starts from what a direct call starts from and runs the
-    first iterations, so its error is the one a direct call raises. A later
-    piece starts without what the iterations before it changed, so its error
-    may be one a direct call never meets; for None, ``run`` runs the loop in
-    order instead.
+    first iterations, so its error is the one a direct call raises -- when
+    the checks that would have refused its success all pass (the mark's
+    reasons are none; ``run`` asks that first). A later piece starts without
+    what the iterations before it changed, so its error may be one a direct
+    call never meets; for None, ``run`` runs the loop in order instead.
 
     The piece recorded its position, its length and a digest of its item
-    on the error (``__cx_mark``); ``digest_of`` is the generated
+    for the error (``mark``, from ``__cx_mark``); ``digest_of`` is the generated
     ``__cx_item_digest`` it used. The first piece raised it when its item
     there agrees by digest and no later piece's does, or when no later piece
     has that length. A digest can differ across processes (a set's pickle),
     so an error that agrees with pieces by position only is not placed. The
     item goes on ``error._clustrix_failed_item``, unrendered, for a
     debugger."""
-    mark = getattr(error, "_clustrix_iteration", None)
-    if not (isinstance(mark, tuple) and len(mark) == 3):
-        return None
-    at, length, digest = mark
+    at, length, digest, _ = mark
     first = chunks[0]
-    if not (isinstance(at, int) and 0 <= at < len(first) == length):
+    if not (0 <= at < len(first) == length):
         return None
 
     # Whether each piece of that length has, there, the item that raised.
@@ -5431,13 +5551,18 @@ def run(
         # Running the loop in order would meet the same failure again (a
         # second environment build, after the first timed out).
         raise
-    except Exception as error:
-        if not _raised_by_an_iteration(error):
+    except BaseException as error:
+        # BaseException: a ``class Stop(BaseException)``, KeyboardInterrupt
+        # or GeneratorExit the loop's own code raises is its error like any
+        # other, and a direct call leaves what it collected before it.
+        mark = _iteration_mark(error, take=True)
+        if mark is None:
             # Not the loop's own error: a result that failed verification, a
             # host key that did not match, a connection or a job that ended,
-            # a worker that died. Raised as it is, with no second run --
-            # which could go to the same host, or end this process as it
-            # ended a worker.
+            # a worker that died, Ctrl-C or SIGTERM here or in a worker.
+            # Raised as it is, with no second run -- which could go to the
+            # same host, or end this process as it ended a worker -- so the
+            # call's jobs are still cancelled.
             raise
         collected = tuple(parallel_plan.chosen.accumulators)  # type: ignore[union-attr]
         handed_in = {f"argument {key}": value for key, value in arguments.items()}
@@ -5464,6 +5589,24 @@ def run(
             # which error comes first is still only known by running the
             # loop in order -- where the rest of the work runs.
             return invoke(split.rest, env, in_order)
+        if mark[3]:
+            # The piece that raised had changed, or started from, state a
+            # direct call's iterations would not have: the checks that would
+            # refuse its result refuse its error too.
+            logger.warning(
+                "%s: a piece of its divided loop raised %s, but %s; so it may "
+                "be an error a direct call never meets. The loop is being run "
+                "again in order, and what that does is the result: anything "
+                "the pieces did besides computing (writing a file, calling a "
+                "service) happened in that attempt as well.",
+                name,
+                type(error).__name__,
+                "the piece changed or started from " + "; ".join(sorted(set(mark[3]))),
+            )
+            try:
+                return invoke(split.rest, env, in_order)
+            except CannotShip as unshipped:
+                return whole(str(unshipped))
         # Only an iteration's error comes this far (see above). Only the
         # first piece starts from what a direct call starts from; an error
         # from any later one, or one that cannot be placed (an item equal to
@@ -5473,7 +5616,7 @@ def run(
         # is the answer. What the pieces printed is not shown: the backend
         # shows it only with the error it came with.
         where = _first_piece_iteration(
-            error, chunks, split.body.__globals__[f"{_P}item_digest"]
+            error, mark, chunks, split.body.__globals__[f"{_P}item_digest"]
         )
         if where is None:
             logger.warning(

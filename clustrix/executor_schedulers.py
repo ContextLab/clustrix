@@ -451,7 +451,7 @@ class SchedulerManager:
         """Retrieve comprehensive error information from a failed job."""
         return self.status_manager.get_error_log(job_id, self.active_jobs)
 
-    def extract_original_exception(self, job_id: str) -> Optional[Exception]:
+    def extract_original_exception(self, job_id: str) -> Optional[BaseException]:
         """Extract and reconstruct the original exception from a failed remote job."""
         return self.status_manager.extract_original_exception(job_id, self.active_jobs)
 

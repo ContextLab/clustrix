@@ -78,7 +78,7 @@ import traceback
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import IO, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import IO, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 import cloudpickle
 
@@ -104,6 +104,41 @@ THREAD_COUNT_VARIABLES = (
 )
 
 
+#: The attribute of ``sys`` holding the marks of the exceptions iterations
+#: raised: ``{id(error): (error, mark)}``. The generated loop body records
+#: one (``parallelize.__cx_mark``); only an error with a mark is run again
+#: in order. The mark is kept beside the exception, never on it: a pickle
+#: that drops the exception's ``__dict__`` (a ``__reduce__`` returning
+#: ``(cls, args)``), or a class that refuses ``setattr``, would lose it, and
+#: an exception object the loop raises twice would carry a stale one. A
+#: worker sends it with the exception, a job in its signed error report,
+#: and the caller records it here again (:func:`remember_mark`). Defined
+#: where nothing of clustrix is imported, as the generated code needs only
+#: ``sys``.
+MARKS = "_clustrix_marks"
+
+
+def remember_mark(error: BaseException, mark: Any) -> None:
+    """Record ``mark`` as the iteration mark of ``error`` in this process."""
+    sys.__dict__.setdefault(MARKS, {})[id(error)] = (error, mark)
+
+
+def take_mark(error: BaseException) -> Any:
+    """The iteration mark recorded for ``error``, removed; None if none."""
+    entry = sys.__dict__.get(MARKS, {}).pop(id(error), None)
+    if entry is None or entry[0] is not error:
+        return None
+    return entry[1]
+
+
+def peek_mark(error: BaseException) -> Any:
+    """The iteration mark recorded for ``error``, left in place."""
+    entry = sys.__dict__.get(MARKS, {}).get(id(error))
+    if entry is None or entry[0] is not error:
+        return None
+    return entry[1]
+
+
 class _OutOfDate(Exception):
     """A worker declined a task: a module it imported was edited since."""
 
@@ -114,6 +149,18 @@ class WorkerDied(RuntimeError):
 
 class NotPicklable(TypeError):
     """A task could not be pickled, so it cannot be sent to a worker."""
+
+
+class NotLoadable(RuntimeError):
+    """A worker could not unpickle a task it was sent.
+
+    Something in it pickled as a reference that only this process can
+    resolve: a function of the script that pickles by name (an
+    ``functools.lru_cache`` one), or an object whose ``__reduce__`` returns
+    the name of one of the script's globals. A worker's ``__main__`` is
+    not the script. Only the error's type is said, since its text can hold
+    a value; the error is the cause.
+    """
 
 
 #: Dedupes re-issued warnings the way a module's ``__warningregistry__``
@@ -329,6 +376,14 @@ def worker_main() -> None:
     environment: Optional[Dict[str, str]] = None
     loaded: Dict[str, Optional[Tuple[int, int]]] = {}
     _note_loaded_modules(loaded)
+    #: Set when SIGINT arrived during the task: the interrupt it raises is
+    #: the signal's, not the loop's, whatever iteration it lands in.
+    interrupted: List[int] = []
+
+    def interrupt(signum: int, frame: Any) -> None:
+        interrupted.append(signum)
+        raise KeyboardInterrupt
+
     while True:
         # Ctrl-C in a terminal, and a notebook kernel shutting down, signal
         # every process of the group. An interrupt belongs to the task that
@@ -341,8 +396,10 @@ def worker_main() -> None:
             return
         out, err = io.StringIO(), io.StringIO()
         caught: List[warnings.WarningMessage] = []
+        interrupted.clear()
+        sys.__dict__.pop(MARKS, None)
         try:
-            signal.signal(signal.SIGINT, signal.default_int_handler)
+            signal.signal(signal.SIGINT, interrupt)
             with (
                 contextlib.redirect_stdout(out),
                 contextlib.redirect_stderr(err),
@@ -356,6 +413,7 @@ def worker_main() -> None:
                 directory, sent_environment, path, task = pickle.loads(
                     request
                 )  # nosec B301
+                task_filters, task = task
                 if sent_environment is not None:
                     environment = sent_environment
                 if _out_of_date(loaded):
@@ -367,16 +425,44 @@ def worker_main() -> None:
                     return
                 _adopt(directory, environment)
                 _adopt_path(path)
-                function, arguments = cloudpickle.loads(task)
-                outcome: Tuple[str, Any] = ("ok", function(*arguments))
+                outcome: Tuple[str, Any]
+                try:
+                    function, arguments = cloudpickle.loads(task)
+                    filters = cloudpickle.loads(task_filters)
+                except Exception as unloadable:  # noqa: BLE001 - reported
+                    # Not the task's outcome: nothing of it has run. The
+                    # parent decides where it runs instead.
+                    outcome = ("unloadable", type(unloadable).__name__)
+                else:
+                    # A warning the caller has made an error is one here,
+                    # raised in the iteration that warns, as it would be in
+                    # a direct call; every other warning is recorded.
+                    # The caller's entries as they are (a compiled pattern
+                    # keeps its case), ahead of "always". Put in place after
+                    # ``simplefilter`` above told the warnings machinery the
+                    # filters changed, and before anything warns.
+                    # (A list at run time; typeshed says Sequence.)
+                    cast(List[Any], warnings.filters)[:0] = filters
+                    outcome = ("ok", function(*arguments))
+                    if interrupted:
+                        # The task caught the interrupt (the overlap witness
+                        # records whatever its iteration raises): the signal
+                        # still stops the call.
+                        raise KeyboardInterrupt
+            sys.__dict__.pop(MARKS, None)
             reply = cloudpickle.dumps((*outcome, _output(out, err, caught)))
         except BaseException as error:  # noqa: BLE001 - shipped to the parent
             # BaseException on purpose: SystemExit and KeyboardInterrupt
             # raised by the task are the task's outcome, to be re-raised
             # where the user called it, not a reason to drop the connection.
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+            # A signal is not the loop's error, whatever iteration it landed
+            # in: sent without a mark, the caller raises it as it is and
+            # runs nothing again.
+            mark = None if interrupted else take_mark(error)
+            sys.__dict__.pop(MARKS, None)
             reply = _failure_reply(
-                error, traceback.format_exc(), _output(out, err, caught)
+                error, traceback.format_exc(), _output(out, err, caught), mark
             )
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         _note_loaded_modules(loaded)
@@ -438,7 +524,9 @@ def _adopt_path(path: List[str]) -> None:
         importlib.invalidate_caches()
 
 
-def _failure_reply(error: BaseException, trace: str, output: TaskOutput) -> bytes:
+def _failure_reply(
+    error: BaseException, trace: str, output: TaskOutput, mark: Any = None
+) -> bytes:
     """The reply for a task that raised (or whose result would not pickle).
 
     An exception whose ``__init__`` takes more than the message pickles
@@ -449,15 +537,21 @@ def _failure_reply(error: BaseException, trace: str, output: TaskOutput) -> byte
     parts (class, ``args``, attributes) and put together in the parent
     without calling ``__init__``, so it still arrives as its own type. Only
     if the parts cannot travel either is it described in words. The
-    traceback that says where it came from goes with all three.
+    traceback that says where it came from goes with all three, and so
+    does the iteration mark the loop recorded for it (:data:`MARKS`).
     """
     if _survives_pickling(error):
-        return cloudpickle.dumps(("error", (error, trace), output))
+        return cloudpickle.dumps(("error", (error, trace, mark), output))
     parts = (type(error), error.args, dict(vars(error)))
     if _survives_pickling(parts):
-        return cloudpickle.dumps(("error in parts", (parts, trace), output))
+        return cloudpickle.dumps(("error in parts", (parts, trace, mark), output))
     described = RuntimeError(f"{type(error).__name__}: {error}")
-    return cloudpickle.dumps(("error", (described, trace), output))
+    if type(mark) is tuple and len(mark) == 4 and type(mark[3]) is tuple:
+        # The loop's own error, which cannot be raised in the parent as
+        # itself: the parent must not raise this stand-in for it, so its
+        # mark gains a reason, and the loop runs again in order.
+        mark = mark[:3] + (mark[3] + ("an error that could not be sent back",),)
+    return cloudpickle.dumps(("error", (described, trace, mark), output))
 
 
 def _rebuilt(kind: type, arguments: tuple, attributes: Dict[str, Any]) -> BaseException:
@@ -517,7 +611,7 @@ class _Worker:
 
     def run(
         self,
-        payload: bytes,
+        payload: Tuple[bytes, bytes],
         directory: Optional[str],
         callers: Dict[str, str],
         path: List[str],
@@ -580,10 +674,42 @@ class _Batch:
     #: The caller's ``sys.path``: a worker started earlier adopts it, so a
     #: directory added since is searched there too.
     path: List[str] = field(default_factory=list)
+    #: The caller's warning filters, pickled, with every action but
+    #: ``"error"`` made ``"always"``: workers record each warning for the
+    #: caller to issue, and raise the ones the caller would raise.
+    filters: bytes = b""
     #: Workers running one of this call's tasks right now.
     busy: Set[_Worker] = field(default_factory=set)
     #: Set when the caller stopped waiting: nothing more is to be started.
     abandoned: bool = False
+
+
+def _caller_filters() -> bytes:
+    """This thread's warning filters for a worker (``_Batch.filters``).
+
+    Only what decides whether a warning is an error travels: the filters
+    up to the last ``"error"`` one (none when there is none), every other
+    action made ``"always"``. A filter after the last error filter cannot
+    make a warning raise, and one whose category cannot be pickled (a
+    class holding a lock) must not stop a loop it does not affect. One
+    that does, and cannot be pickled, raises :class:`NotPicklable`.
+    """
+    filters = list(warnings.filters)
+    errors = [i for i, entry in enumerate(filters) if entry[0] == "error"]
+    sent = [
+        ("error" if action == "error" else "always", message, category, module, lineno)
+        for action, message, category, module, lineno in (
+            filters[: errors[-1] + 1] if errors else []
+        )
+    ]
+    try:
+        return cloudpickle.dumps(sent)
+    except Exception as error:  # noqa: BLE001 - whatever pickling raises
+        raise NotPicklable(
+            "a warning filter that makes a warning an error cannot be "
+            "pickled, so it cannot be sent to a worker process "
+            f"({type(error).__name__})"
+        ) from error
 
 
 def _what_cannot_be_pickled(function: Callable, arguments: Sequence[Any]) -> str:
@@ -732,7 +858,10 @@ class WorkerPool:
                         )
                     batch.busy.add(worker)
                 return worker.run(
-                    payload, batch.directory, batch.environment, batch.path
+                    (batch.filters, payload),
+                    batch.directory,
+                    batch.environment,
+                    batch.path,
                 )
             except _OutOfDate:
                 # It has ended; the task goes to a worker started now, which
@@ -784,7 +913,9 @@ class WorkerPool:
         waiting thread -- it does not wait for the tasks: the workers
         running them are killed and the interrupt is raised at once.
 
-        Raises :class:`NotPicklable` if a task cannot be sent at all.
+        Raises :class:`NotPicklable` if a task cannot be sent at all, and
+        :class:`NotLoadable` if a worker could not unpickle one (unless an
+        earlier task raised first). Tasks that did load have run by then.
         """
         payloads = []
         for arguments in argument_lists:
@@ -801,10 +932,11 @@ class WorkerPool:
                 ) from error
         if not payloads:
             return []
+        filters = _caller_filters()
         with self._lock:
             self._active += 1
         try:
-            return self._map(payloads, emit, limit)
+            return self._map(payloads, emit, limit, filters)
         finally:
             with self._lock:
                 self._active -= 1
@@ -817,12 +949,13 @@ class WorkerPool:
         payloads: List[bytes],
         emit: Optional[Callable[[TaskOutput], object]],
         limit: Optional[int],
+        filters: bytes,
     ) -> List[Any]:
         try:
             directory: Optional[str] = os.getcwd()
         except OSError:  # the working directory has been removed
             directory = None
-        batch = _Batch(directory, dict(os.environ), list(sys.path))
+        batch = _Batch(directory, dict(os.environ), list(sys.path), filters)
         width = max(1, min(limit or self.size, self.size, len(payloads)))
         with ThreadPoolExecutor(max_workers=width) as threads:
             futures: List[Future] = []
@@ -849,10 +982,17 @@ class WorkerPool:
                 results.append(value)
             elif status == "died":
                 raise value
+            elif status == "unloadable":
+                raise NotLoadable(
+                    "what the loop needs could not be loaded in a worker "
+                    f"process ({value} was raised while unpickling it)"
+                )
             else:
-                raised, trace = value
+                raised, trace, mark = value
                 if status == "error in parts":
                     raised = _rebuilt(*raised)
+                if mark is not None:
+                    remember_mark(raised, mark)
                 raise raised from RemoteTraceback(trace)
         return results
 

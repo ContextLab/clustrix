@@ -24,6 +24,7 @@ from .executor_core import JobWaitTimeout
 from .async_executor_simple import AsyncClusterExecutor
 from . import auto_stage, job_records, parallelize
 from .loop_workers import (
+    NotLoadable,
     NotPicklable,
     TaskOutput,
     available_cpus,
@@ -1748,6 +1749,14 @@ def _run_split_locally(
             # Something the loop reads cannot leave this process (a lock, an
             # open file). A direct call works, so this one must too.
             raise parallelize.CannotShip(str(error)) from error
+        except NotLoadable as error:
+            # Something left this process as a name only it can resolve. It
+            # runs here, where the name means what the caller meant.
+            raise parallelize.CannotShip(
+                f"{error}. Pieces that were loaded ran, so anything they do "
+                "besides computing (writing a file, calling a service) "
+                "happened in that attempt as well"
+            ) from error
         except BaseException as error:
             # What the iterations up to the failing one printed is part of
             # what a direct call would have shown before raising -- if this

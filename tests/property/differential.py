@@ -155,7 +155,11 @@ for line in sys.stdin:
             function = cluster(cores=case["cores"])(function)
         try:
             result = function(*module.ARGS())
-        except Exception as error:
+        except BaseException as error:
+            # A route's own BaseException (``class Stop(BaseException)``) is
+            # an outcome; an interrupt or an exit of this runner is not.
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
             result = ("raised", type(error).__name__, str(error)[:200])
         shown = repr((result, module.observe()))
     except Exception as error:

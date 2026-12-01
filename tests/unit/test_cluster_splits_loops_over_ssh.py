@@ -207,8 +207,47 @@ def test_a_later_piece_whose_job_dies_raises_and_submits_nothing_more(ssh):
     with pytest.raises(Exception) as raised:
         dies_in_the_last_piece(list(range(6)))
 
-    assert "_clustrix_iteration" not in vars(raised.value), raised.value
+    from clustrix import parallelize
+
+    assert not parallelize._raised_by_an_iteration(raised.value), raised.value
     assert jobs_submitted(ssh, before) == 3
+
+
+def test_a_base_exception_an_iteration_raises_arrives_as_itself(ssh):
+    """A ``BaseException`` that is not an Exception, raised by the user's own
+    code, is reported by the job like any other error and raised here as
+    itself. Before, the job's execution stage caught only Exception: it left
+    no error report, and the caller got a generic job failure. In the last
+    piece it is run again in order, as a job, which raises it too."""
+    configure(max_parallel_jobs=3)
+
+    class Stop(BaseException):
+        pass
+
+    @cluster(cores=1)
+    def stops_in_the_last_piece(values):
+        out = []
+        for value in values:
+            if value == 4:
+                raise Stop(f"stopped at {value}")
+            out.append(value)
+        return out
+
+    @cluster(cores=1)
+    def stops_with_no_loop(value):
+        raise Stop(f"stopped with {value}")
+
+    # A class local to a function travels by value, so what arrives is a
+    # rebuilt ``Stop``, not this one: told by its name and its kind.
+    for call, message in (
+        (lambda: stops_in_the_last_piece(list(range(6))), "stopped at 4"),
+        (lambda: stops_with_no_loop(7), "stopped with 7"),
+    ):
+        with pytest.raises(BaseException) as raised:
+            call()
+        assert type(raised.value).__qualname__.endswith("Stop"), raised.value
+        assert not isinstance(raised.value, Exception)
+        assert str(raised.value) == message
 
 
 def test_a_later_piece_raising_where_a_direct_call_does_not_returns_the_direct_answer(

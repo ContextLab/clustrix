@@ -12,6 +12,7 @@ import time
 import logging
 from typing import Dict, Any, List, Optional
 
+from .loop_workers import remember_mark
 from .utils import loads_remote_payload, verify_signed_payload
 
 logger = logging.getLogger(__name__)
@@ -872,7 +873,7 @@ class SchedulerStatusManager:
 
     def extract_original_exception(
         self, job_id: str, active_jobs: Dict[str, Any]
-    ) -> Optional[Exception]:
+    ) -> Optional[BaseException]:
         """The exception a failed job raised, with notes saying where it ran.
 
         The re-raised exception is the function's own, so ``except
@@ -908,7 +909,7 @@ class SchedulerStatusManager:
 
     def _unpickled_exception(
         self, job_id: str, active_jobs: Dict[str, Any]
-    ) -> Optional[Exception]:
+    ) -> Optional[BaseException]:
         """
         Extract and reconstruct the original exception from a failed remote job.
 
@@ -934,7 +935,7 @@ class SchedulerStatusManager:
             active_jobs: Dictionary of active job information
 
         Returns:
-            Optional[Exception]: The original exception object if successfully extracted,
+            Optional[BaseException]: The original exception object if successfully extracted,
                                RuntimeError for recoverable data, or None if extraction
                                fails completely.
 
@@ -978,21 +979,46 @@ class SchedulerStatusManager:
                 error_data = loads_remote_payload(payload)
 
                 # Return the exception object if it is one
-                if isinstance(error_data, Exception):
+                # BaseException: what the function raised may be a
+                # ``class Stop(BaseException)`` or KeyboardInterrupt of its
+                # own (stage 2 reports those too), raised here as itself.
+                if isinstance(error_data, BaseException):
                     return error_data
                 elif isinstance(error_data, dict):
                     # The remote stages ship the exception object itself under
                     # 'exception'. Prefer it: rebuilding from the message alone
                     # loses the type, so `except ValueError` would not fire.
                     original = error_data.get("exception")
-                    if isinstance(original, Exception):
+                    # The iteration mark of a divided loop's piece, reported
+                    # beside the exception (``loop_workers.MARKS``) and
+                    # authenticated with it: recorded for the exception
+                    # raised here, for ``parallelize.run`` to read.
+                    mark = error_data.get("iteration_mark")
+                    if isinstance(original, BaseException):
                         if error_data.get("traceback"):
                             original.__cause__ = RemoteTraceback(
                                 str(error_data["traceback"])
                             )
+                        if mark is not None:
+                            remember_mark(original, mark)
                         return original
                     if "error" in error_data:
-                        return RuntimeError(error_data["error"])
+                        described = RuntimeError(error_data["error"])
+                        if (
+                            type(mark) is tuple
+                            and len(mark) == 4
+                            and type(mark[3]) is tuple
+                        ):
+                            # The loop's own error, which did not travel as
+                            # itself: not to be raised as this stand-in.
+                            remember_mark(
+                                described,
+                                mark[:3]
+                                + (
+                                    mark[3] + ("an error that could not be sent back",),
+                                ),
+                            )
+                        return described
 
             except Exception:
                 # Authenticated but unreadable; the caller falls back to the

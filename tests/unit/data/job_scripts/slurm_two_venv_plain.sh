@@ -139,11 +139,17 @@ try:
     with open('result_raw.pkl', 'wb') as f:
         _ser.dump(result, f, protocol=4)
     
-except Exception as e:
+except BaseException as e:
+    if isinstance(e, SystemExit):
+        raise
     print('VENV2 - Error during execution:', str(e))
     traceback.print_exc()
     import os as _os
     _payload = {'error': str(e), 'traceback': traceback.format_exc(), 'stage': 'venv2_execute'}
+    _entry = (getattr(sys, '_clustrix_marks', None) or {}).get(id(e))
+    _payload['iteration_mark'] = (
+        _entry[1] if _entry is not None and _entry[0] is e else None
+    )
     try:
         _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)
     except Exception:
@@ -153,6 +159,8 @@ except Exception as e:
     if not _os.path.exists('error.pkl'):
         with open('error.pkl', 'wb') as f:
             f.write(_blob)
+    if not isinstance(e, Exception):
+        sys.exit(1)
     raise
 "
 _clustrix_status=$?

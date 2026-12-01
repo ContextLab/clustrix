@@ -3201,7 +3201,9 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "            're-submit.')",
         ]
 
-    def _error_handler(stage: str, message: str, signed: bool = False) -> list:
+    def _error_handler(
+        stage: str, message: str, signed: bool = False, user_code: bool = False
+    ) -> list:
         """Lines recording a stage failure without masking an earlier one.
 
         Each stage writes its own ``error_<stage>.pkl`` unconditionally, but
@@ -3214,10 +3216,23 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         job fail" a way to hand the submitting machine arbitrary code. Only
         stage 3 holds the key (``signed``); an earlier stage's report is
         signed by stage 3 once that stage has exited.
+
+        ``user_code``: the stage runs the user's function, and every
+        exception it raises is reported -- a ``class Stop(BaseException)``,
+        KeyboardInterrupt -- as a direct call would raise it; such a stage
+        then ends with status 1. ``sys.exit()`` is not reported: it ends the
+        job with the function's status, as it ends a direct call's process.
+        SIGTERM, which cancels a job, raises nothing and reports nothing.
         """
+        caught = "BaseException" if user_code else "Exception"
         return (
-            [
-                "except Exception as e:",
+            [f"except {caught} as e:"]
+            + (
+                ["    if isinstance(e, SystemExit):", "        raise"]
+                if user_code
+                else []
+            )
+            + [
                 f"    print('{message}', str(e))",
                 "    traceback.print_exc()",
                 "    import os as _os",
@@ -3226,6 +3241,21 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
                 "'traceback': traceback.format_exc(), "
                 f"'stage': '{stage}'"
                 "}",
+            ]
+            + (
+                [
+                    # The iteration mark a divided loop's body recorded for
+                    # this exception (``loop_workers.MARKS``): reported
+                    # beside it, as its own pickle may not keep it.
+                    "    _entry = (getattr(sys, '_clustrix_marks', None) or {}).get(id(e))",
+                    "    _payload['iteration_mark'] = (",
+                    "        _entry[1] if _entry is not None and _entry[0] is e else None",
+                    "    )",
+                ]
+                if user_code
+                else []
+            )
+            + [
                 # Ship the exception OBJECT too, so the caller can catch the type
                 # the function actually raised instead of a generic RuntimeError.
                 # _ser (dill) handles exception classes defined in the caller's
@@ -3244,6 +3274,14 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             + (
                 payload_signing_lines("_blob", "error.pkl", indent="        ")
                 if signed
+                else []
+            )
+            + (
+                [
+                    "    if not isinstance(e, Exception):",
+                    "        sys.exit(1)",
+                ]
+                if user_code
                 else []
             )
             + [
@@ -3350,7 +3388,9 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "        _ser.dump(result, f, protocol=4)",
             "    ",
         ]
-        + _error_handler("venv2_execute", "VENV2 - Error during execution:")
+        + _error_handler(
+            "venv2_execute", "VENV2 - Error during execution:", user_code=True
+        )
         + [
             '"',
             record_status,
