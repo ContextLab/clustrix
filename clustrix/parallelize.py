@@ -6935,6 +6935,8 @@ def _exact_reads(
             current = codes.pop()
             codes.extend(c for c in current.co_consts if isinstance(c, types.CodeType))
             instructions = list(dis.get_instructions(current))
+            # ``findlabels`` takes the raw bytecode; typeshed says otherwise.
+            targets = set(dis.findlabels(current.co_code))  # type: ignore[arg-type]
             for at, instruction in enumerate(instructions):
                 if instruction.opname == "LOAD_DEREF" and instruction.argval in cells:
                     stack.append(cells[instruction.argval])
@@ -6952,8 +6954,13 @@ def _exact_reads(
                 held = space[name]
                 stack.append(held)
                 for step in instructions[at + 1 :]:
-                    if step.opname not in _ATTRIBUTE_LOADS or not isinstance(
-                        step.argval, str
+                    # A jump lands on it (``(tag or cfg).KEY``): its owner
+                    # is not certainly the global.
+                    if (
+                        step.opname not in _ATTRIBUTE_LOADS
+                        or not isinstance(step.argval, str)
+                        or getattr(step, "is_jump_target", True)
+                        or step.offset in targets
                     ):
                         break
                     found = attribute(held, step.argval)
@@ -7020,9 +7027,10 @@ def _uncovered_differ(
     module_globals: Callable[..., Any], reports: Sequence[Any], local: bool
 ) -> List[str]:
     """The globals pieces reported for modules the table did not cover
-    (``__cx_uncovered``) that are not what they are here. A global only
-    one side has is not compared, as before a piece runs (``__cx_unpack``
-    keeps the piece's own where the caller's cannot be found there)."""
+    (``__cx_uncovered``) that are not what they are here, in a module both
+    have. A global only one side has differs too: one set here after the
+    import (``mod.BOOST = 10``, read with ``getattr(mod, "BOOST", 1)``),
+    or deleted here, is not the piece's."""
     names: Set[str] = set()
     theirs: Dict[Tuple[str, Tuple[str, ...]], str] = {}
     for report in reports:
@@ -7043,11 +7051,12 @@ def _uncovered_differ(
         for bindings, _, digest in compared
         for binding in bindings
     }
+    both = set(here)
     return sorted(
         "%s.%s, of a module a piece had that was not compared before it ran, "
         "is not what it is here" % (binding[0], ".".join(binding[1]))
-        for binding, digest in theirs.items()
-        if binding in mine and mine[binding] != digest
+        for binding in set(theirs) | set(mine)
+        if binding[0] in both and theirs.get(binding, None) != mine.get(binding, None)
     )
 
 

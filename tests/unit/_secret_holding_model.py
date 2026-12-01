@@ -41,3 +41,10 @@ class Rebinder:
     def label(self, other):
         self = other
         return len(self.SECRET)
+
+
+def boosted(value):
+    # Reads a global the caller may add after importing the module.
+    import _boost_target_model as target
+
+    return value * getattr(target, "BOOST", 1)

@@ -25,6 +25,7 @@ import cloudpickle
 import pytest
 
 import _hidden_rng_model as model
+import _boost_target_model as boost_target
 import _secret_holding_model as holder
 import _too_big_to_send_model as too_big
 from clustrix import parallelize
@@ -4754,3 +4755,63 @@ def test_an_attribute_read_through_self_is_never_sent_to_a_job(monkeypatch):
     found = [form for form in _forms_of(secret) for data in sent if form in data]
     assert not found, found
     assert result == labelled(*arguments) == [9, 10, 11]
+
+
+def reads_through_a_branch(values, tag):
+    out = []
+    for value in values:
+        out.append(value + len((tag or holder.Settings).SECRET))
+    return out
+
+
+def test_an_attribute_whose_owner_depends_on_a_branch_is_never_sent_to_a_job(
+    monkeypatch,
+):
+    """``(tag or holder.Settings).SECRET``: a jump lands on the attribute
+    load, so its owner is not certainly ``Settings``. 4233ddc read the
+    bytecode in a line and took it for ``Settings.SECRET``, which it sent;
+    with a truthy ``tag`` the loop never reads it."""
+    secret = _caller_secret(monkeypatch)
+    tag = types.SimpleNamespace(SECRET="ab")
+
+    result, sent = _run_as_jobs(reads_through_a_branch, ([1, 2, 3], tag))
+
+    found = [form for form in _forms_of(secret) for data in sent if form in data]
+    assert not found, found
+    assert result == reads_through_a_branch([1, 2, 3], tag) == [3, 4, 5]
+
+
+def boosted_all(values, by):
+    out = []
+    for value in values:
+        out.append(by(value))
+    return out
+
+
+def test_a_global_the_caller_added_after_import_is_found_after_the_job_ran(
+    monkeypatch,
+):
+    """The helper imports ``_boost_target_model`` in its body and reads
+    ``getattr(target, "BOOST", 1)``; the caller set ``BOOST = 10`` after
+    importing it, and a job's process importing the file has none. 4233ddc
+    compared only a global both sides had, so the pieces' 1 was the answer
+    where a direct call gives 10. Now a global only one side has differs,
+    and the loop runs in order."""
+    monkeypatch.setattr(boost_target, "BOOST", 10, raising=False)
+    plan = parallelize.plan(boosted_all)
+    assert plan.parallelizable, plan.explain()
+    reasons = []
+
+    result = parallelize.run(
+        plan,
+        boosted_all,
+        ([1, 2, 3, 4], holder.boosted),
+        {},
+        _away_recording([]),
+        jobs=2,
+        invoke=_elsewhere,
+        on_fallback=reasons.append,
+    )
+
+    assert result == boosted_all([1, 2, 3, 4], holder.boosted) == [10, 20, 30, 40]
+    assert any("BOOST" in reason for reason in reasons), reasons
