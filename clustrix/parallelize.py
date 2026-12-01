@@ -2536,7 +2536,7 @@ def {_P}libraries():
     return library, library_class
 
 
-def {_P}digest_pickler({_P}file):
+def {_P}digest_pickler({_P}file, active=None):
     # A pickler for digests, never for sending: a torch tensor is written as
     # its contents. torch pickles a tensor's storage through torch.save,
     # whose bytes name the storage by where it lives, so one state pickled
@@ -2553,6 +2553,8 @@ def {_P}digest_pickler({_P}file):
     # class body, so the method could not reach the helper by its own name.
     class_attribute = {_P}cls
     is_a = {_P}isa
+    # The sets whose elements are being digested, outermost first.
+    active = [] if active is None else active
 
     class DigestPickler(Pickler):
         def reducer_override(self, obj):
@@ -2575,16 +2577,28 @@ def {_P}digest_pickler({_P}file):
             # string's hash seed (one per process) decides: written as its
             # elements' own digests, sorted, so that one set digests the
             # same in every process. (``reducer_override`` is not called
-            # for a set; this is, for every object.)
-            if is_a(obj, (set, frozenset)):
-                return (
-                    "clustrix-set",
-                    class_attribute(type(obj), "__qualname__"),
-                    tuple(sorted(dumps(member) for member in obj)),
-                )
-            return None
+            # for a set; this is, for every object.) Only an exact set or
+            # frozenset: a subclass's pickle holds more than its elements.
+            # One met again while its own elements are digested (through
+            # an object a member holds) is written as how far up it is.
+            if type(obj) is not set and type(obj) is not frozenset:
+                return None
+            for depth, outer in enumerate(reversed(active)):
+                if outer is obj:
+                    return ("clustrix-set-cycle", depth)
+            active.append(obj)
+            try:
+                members = tuple(sorted(nested(member) for member in obj))
+            finally:
+                active.pop()
+            return ("clustrix-set", type(obj) is frozenset, members)
 
-    dumps = {_P}digest_dumps
+    def nested(member):
+        import io
+        buffer = io.BytesIO()
+        {_P}digest_pickler(buffer, active).dump(member)
+        return buffer.getvalue()
+
     return DigestPickler({_P}file, protocol=4)
 
 
@@ -3429,6 +3443,13 @@ def {_P}watch_warnings({_P}sent):
                 "%s.%s" % (k.__module__, k.__qualname__) for k in mro
             }}
 
+    def compiled(sent):
+        # A pattern sent as its text and flags (``_named_categories``).
+        if type(sent) is tuple and sent and sent[0] == "clustrix-pattern":
+            import re
+            return re.compile(sent[1], sent[2])
+        return sent
+
     def category(sent):
         # Rebuilt by clustrix's tag only (``_named_categories``): a builtin
         # class is as it was sent.
@@ -3451,7 +3472,9 @@ def {_P}watch_warnings({_P}sent):
         # registry an earlier task of this process filled is stale.
         warnings.resetwarnings()
         warnings.filters[:] = [
-            entry[:2] + (category(entry[2]),) + entry[3:] for entry in {_P}sent[0]
+            (entry[0], compiled(entry[1]), category(entry[2]), compiled(entry[3]),
+             entry[4])
+            for entry in {_P}sent[0]
         ]
         warnings.defaultaction = {_P}sent[1]
     reasons = []
@@ -5310,7 +5333,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     while stack:
         label, obj, names = stack.pop()
         kind = type(obj)
-        if kind in atomic or id(obj) in seen:
+        if any(kind is k for k in atomic) or id(obj) in seen:
             continue
         seen.add(id(obj))
         if len(seen) > {_WALK_LIMIT}:
@@ -5434,7 +5457,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             # A weak reference (a WeakValueDictionary's values among them)
             # does not report what it refers to as a referent.
             stack.append((label, obj(), None))
-        elif type(obj) in proxies:
+        elif any(type(obj) is k for k in proxies):
             # A proxy forwards attribute access, so its target's own
             # attributes are reachable through it.
             try:
@@ -5844,7 +5867,10 @@ def {_P}opened({_P}items):
     kind = type({_P}items)
     if hasattr(kind, "__next__"):
         return {_P}items
-    if kind in (types.MappingProxyType, weakref.ProxyType, weakref.CallableProxyType):
+    if any(
+        kind is k
+        for k in (types.MappingProxyType, weakref.ProxyType, weakref.CallableProxyType)
+    ):
         return iter({_P}items)
     method = getattr(kind, "__iter__", None)
     if {_P}isa(method, types.FunctionType) or (
@@ -7087,7 +7113,7 @@ def _shown_item(item: Any) -> str:
     def plain(value: Any) -> bool:
         if type(value) is tuple:
             return all(plain(part) for part in value)
-        return type(value) in _SHOWN_ITEM_TYPES
+        return _of_type(value, *_SHOWN_ITEM_TYPES)
 
     if plain(item):
         text = repr(item)
@@ -7648,7 +7674,8 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
             if any(member is None for member in members):
                 return None
             return ("clustrix-categories", members)
-        if not isinstance(category, type):
+        # Its real type, not what ``__class__`` says.
+        if not issubclass(type(category), type):
             return None
         mro = type.__getattribute__(category, "__mro__")
         if not any(base is Warning for base in mro):
@@ -7658,13 +7685,39 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
         # on any class, and ``builtins.X = MyWarning`` done by anyone.
         if any(category is known for known in _BUILTIN_WARNINGS):
             return category
-        names = [named(k) for k in mro]
-        if any(name is None for name in names):
+        names: List[str] = []
+        for k in mro:
+            name = named(k)
+            if name is None:
+                return None
+            names.append(name)
+        # Matched by name there: a class of the caller's named as one of
+        # the interpreter's warnings (``__module__ = "builtins"``,
+        # ``__qualname__ = "UserWarning"``) would match the real one in the
+        # job.
+        if any(names[0] == "builtins." + known for known in _BUILTIN_WARNING_NAMES):
             return None
         return ("clustrix-category", names[0], tuple(names))
 
-    def pattern(value: Any) -> bool:
-        return value is None or _of_type(value, str, re.Pattern)
+    refused = object()
+
+    def pattern(value: Any) -> Any:
+        # None or an exact str as it is; a compiled pattern as an exact-str
+        # copy of its text and its flags, compiled again where the piece
+        # runs (``__cx_watch_warnings``): its own pickle holds its text,
+        # which may be a str subclass with attributes of its own. Anything
+        # else is ``refused``.
+        if value is None or type(value) is str:
+            return value
+        if type(value) is not re.Pattern:
+            return refused
+        text = value.pattern
+        flags = value.flags
+        text_mro = type.__getattribute__(type(text), "__mro__")
+        if not any(base is str for base in text_mro) or type(flags) is not int:
+            return refused
+        # str's own __str__, never the subclass's: an exact copy.
+        return ("clustrix-pattern", str.__str__(text), flags)
 
     sent = []
     for entry in filters:
@@ -7675,12 +7728,13 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
         action, message, _, module, lineno = entry
         if not _is_warning_action(action) or type(lineno) is not int:
             return None
-        if not pattern(message) or not pattern(module):
+        message, module = pattern(message), pattern(module)
+        if message is refused or module is refused:
             return None
         category = converted(entry[2])
         if category is None:
             return None
-        sent.append(entry[:2] + (category,) + entry[3:])
+        sent.append((action, message, category, module, lineno))
     return sent
 
 
@@ -7702,7 +7756,7 @@ def _exact_int(value: Any) -> bool:
 
 
 #: A locale's name: what ``setlocale`` reads as a name, never as a path.
-_LOCALE_NAME = re.compile(r"[A-Za-z0-9_.@-]+")
+_LOCALE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.@-]*")
 
 
 def _locale_name(value: Any) -> bool:
@@ -7898,10 +7952,10 @@ def _unsendable_settings(settings: Dict[str, Any], local: bool) -> Optional[str]
     a worker is this machine's."""
     for library, why in settings.get("unreadable", {}).items():
         return f"{library}'s options could not be read here ({why})"
-    numpy_errors = settings.get("numpy", (None,))[0]
-    if type(numpy_errors) is dict:
-        for key, action in numpy_errors.items():
-            if action in ("call", "log") and type(action) is str:
+    numpy = settings.get("numpy")
+    if type(numpy) is tuple and len(numpy) == 3 and type(numpy[0]) is dict:
+        for key, action in numpy[0].items():
+            if type(action) is str and action in ("call", "log"):
                 return (
                     f"NumPy's error handling for {key!r} is {action!r}: it "
                     "calls the function np.seterrcall() set, which a piece "
@@ -8304,11 +8358,18 @@ def run(
         # A reason of this call's values alone keeps its prefix
         # (``_PER_CALL``): told so, ``on_fallback`` does not hold it
         # against later calls (``decorator._abandon``).
-        if on_fallback is None:
-            return
         if reason.startswith(_PER_CALL):
-            on_fallback(f"{_PER_CALL}{name}: not split -- {reason[len(_PER_CALL):]}")
-        else:
+            told = f"{name}: not split -- {reason[len(_PER_CALL):]}"
+            if on_fallback is not None:
+                on_fallback(_PER_CALL + told)
+            else:
+                logger.warning(
+                    "%s. The loop ran in order instead, so the result is the "
+                    "one a direct call gives; a call over other values may "
+                    "still be divided.",
+                    told,
+                )
+        elif on_fallback is not None:
             on_fallback(f"{name}: not split -- {reason}")
 
     split = bind(parallel_plan, func)

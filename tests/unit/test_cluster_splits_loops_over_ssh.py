@@ -1355,6 +1355,40 @@ def test_an_action_or_category_that_only_compares_equal_is_not_sent_to_a_job(
         )
 
 
+def test_a_filter_pattern_s_text_subclass_is_not_sent_to_a_job(ssh, monkeypatch):
+    """Fourth review of the review-E commit: a filter's message pattern went
+    to every job as the ``re.Pattern`` itself, whose pickle holds its text
+    -- a str subclass, with whatever attributes it carries. A job is sent
+    an exact-str copy of the text and the flags, compiled again there."""
+    import warnings
+
+    secret = "hunter" + "2"
+
+    class Tokened(str):
+        pass
+
+    text = Tokened("never shown .*")
+    text.token = secret
+
+    def doubled(values):
+        # Its own function: a loop refused once is not divided again in
+        # the session, which would hide what another test checks.
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=text)
+        _sent_to_no_job(
+            ssh,
+            monkeypatch,
+            secret,
+            lambda: cluster(cores=1)(doubled)(list(range(9))),
+            [v * 2 for v in range(9)],
+        )
+
+
 def test_a_job_s_overlap_witness_runs_under_the_callers_numpy_print_options(
     ssh, monkeypatch
 ):

@@ -4957,6 +4957,42 @@ def _watch(filters):
     return list(warnings.filters), done
 
 
+def test_a_filter_s_pattern_is_sent_as_its_text_and_flags_and_compiled_there():
+    """Fourth review of the review-E commit: a filter's message or module
+    pattern went to a job as the ``re.Pattern`` itself, which pickles as
+    ``re._compile(pattern.pattern, flags)`` -- and ``.pattern`` may be a str
+    subclass carrying attributes. A pattern is sent as an exact-str copy of
+    its text and its flags, and compiled again where the piece runs."""
+    import re
+    import warnings
+
+    import cloudpickle
+
+    secret = "hunter" + "2"
+
+    class Tokened(str):
+        pass
+
+    text = Tokened("odd .*")
+    text.token = secret
+    entry = ("ignore", re.compile(text, re.I), UserWarning, re.compile(text), 0)
+    sent = parallelize._named_categories([entry])
+    print(sent)
+    assert sent is not None
+    assert secret.encode() not in cloudpickle.dumps(sent)
+    for field in (sent[0][1], sent[0][3]):
+        assert field[0] == "clustrix-pattern" and type(field[1]) is str, field
+    with warnings.catch_warnings():
+        placed, done = _watch(sent)
+        try:
+            message, module = placed[0][1], placed[0][3]
+            assert type(message) is re.Pattern and type(message.pattern) is str
+            assert message.flags & re.I and message.match("ODD one")
+            assert type(module.pattern) is str and module.match("odd x")
+        finally:
+            done()
+
+
 def test_a_tuple_of_categories_is_sent_member_by_member_and_rebuilt_as_a_tuple():
     """B2 (review of 28c7d3a): a filter's category may be a tuple of
     classes; ``_named_categories`` sent it as it was, a class by value
@@ -5015,9 +5051,19 @@ def test_a_filter_s_fields_must_be_of_exact_plain_types_and_builtin_means_builti
     print(sent)
     assert sent is not None and sent[0][2][0] == "clustrix-category", sent
     assert sent[0][2][1] == "builtins." + Spoofed.__qualname__
+    # A compiled pattern goes as its text and flags (the fourth review:
+    # ``test_a_filter_s_pattern_is_sent_as_its_text_and_flags_and_compiled_there``).
     assert parallelize._named_categories(
         [("ignore", re.compile("x"), UserWarning, re.compile("m"), 3)]
-    ) == [("ignore", re.compile("x"), UserWarning, re.compile("m"), 3)]
+    ) == [
+        (
+            "ignore",
+            ("clustrix-pattern", "x", re.compile("x").flags),
+            UserWarning,
+            ("clustrix-pattern", "m", re.compile("m").flags),
+            3,
+        )
+    ]
     for odd in (
         (Text("ignore"), None, UserWarning, None, 0),
         ("ignore", Text("x"), UserWarning, None, 0),
@@ -5115,7 +5161,9 @@ def test_a_heap_warning_put_in_builtins_before_clustrix_is_imported_is_not_built
         "assert any(k is UserWarning for k in parallelize._BUILTIN_WARNINGS)\n"
         "sent = parallelize._named_categories([('ignore', None, Planted, None, 0)])\n"
         "print(sent)\n"
-        "assert sent[0][2][0] == 'clustrix-category', sent\n"
+        # Named as ResourceWarning it would match the real one in a job,
+        # so (re-audit F2) it is not sent at all.
+        "assert sent is None, sent\n"
         "print('ok')\n"
     )
     import os
@@ -5238,6 +5286,66 @@ def test_a_category_that_is_not_a_warning_is_not_sent_to_a_job():
         parallelize._named_categories([("ignore", None, (UserWarning, int), None, 0)])
         is None
     )
+
+
+def test_a_category_named_like_a_builtin_is_not_sent_to_a_job():
+    """Re-audit of the review-E fixes (F2): a class of the caller's that
+    sets ``__module__ = "builtins"`` and ``__qualname__ = "UserWarning"``
+    went by that name, and the job's stand-in matched the real UserWarning
+    there -- an "error" filter on it raised on every UserWarning in the job,
+    which the caller's never did. A class named under ``builtins`` that is
+    not the interpreter's own is not sent; neither is an object that only
+    says its class is ``type``."""
+
+    class Fake(UserWarning):
+        pass
+
+    Fake.__module__ = "builtins"
+    Fake.__qualname__ = "UserWarning"
+    assert parallelize._named_categories([("error", None, Fake, None, 0)]) is None
+
+    class Pretends:
+        @property
+        def __class__(self):
+            return type
+
+    assert parallelize._named_categories([("error", None, Pretends(), None, 0)]) is None
+
+
+def test_numpy_s_error_settings_are_checked_before_they_are_read():
+    """Re-audit of the review-E fixes (F5): the call/log check read
+    ``settings["numpy"][0]`` before its shape was checked (``{}`` raised
+    KeyError) and compared the action before checking it is a str."""
+
+    class Never(str):
+        def __eq__(self, other):
+            raise AssertionError("compared before its type was checked")
+
+        __hash__ = str.__hash__
+
+    options = dict(parallelize._NUMPY_PRINT_OPTIONS)
+    for odd in ({}, (), ({"divide": Never("call")}, options, "numpy")):
+        why = parallelize._unsendable_settings({"numpy": odd}, False)
+        print(odd, "->", why)
+        assert why is not None
+
+
+def test_a_locale_name_must_start_with_a_letter():
+    """Re-audit (F6): "." and ".." passed the locale-name check."""
+    for name in (".", "..", "-x", "_"):
+        assert parallelize._unsendable_settings({"locale": {"LC_TIME": name}}, False)
+
+
+def test_a_reason_of_one_call_is_logged_without_an_on_fallback(caplog):
+    """Re-audit (F8): with no ``on_fallback`` a reason of this call's values
+    only (a generator) was no longer told at all."""
+    import logging
+
+    plan = parallelize.plan(zips_a_generator)
+    with caplog.at_level(logging.WARNING, logger="clustrix.parallelize"):
+        result = parallelize.run(plan, zips_a_generator, (6,), {}, in_process, 3)
+    assert result == zips_a_generator(6)
+    assert "not split" in caplog.text and "\x00" not in caplog.text, caplog.text
 
 
 def test_a_setting_of_a_subclass_of_a_plain_type_is_not_sent_to_a_job():

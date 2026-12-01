@@ -1121,7 +1121,8 @@ The test suite and CI:
   names modules to import, a non-string `warnings.defaultaction`) keeps
   the loop in one job. A warning category is sent as a class only if it is
   one of the interpreter's own; any other goes by name, never with what its
-  class holds. A read through a class attribute (`Settings.N`) no longer
+  class holds; a filter's pattern goes as a copy of its text and flags,
+  never the pattern object. A read through a class attribute (`Settings.N`) no longer
   sends the class with every attribute it holds.
 
 - **A trusted configuration file is read from the directory it was judged

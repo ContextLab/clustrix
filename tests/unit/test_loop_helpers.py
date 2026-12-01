@@ -1383,3 +1383,41 @@ def test_an_object_of_a_guarded_class_is_dumped_as_a_path():
     blob, used, problem = helper("dump")([held], {id(held)}, {"h": held}, [], None)
 
     assert problem is None, problem
+
+
+def test_a_set_subclass_is_digested_by_its_pickle_not_as_a_plain_set():
+    """Re-audit of the set digest: a set subclass was written as its
+    qualified name and elements alone, so two holding different attributes
+    digested the same inside a library object. Only an exact set or
+    frozenset is written as its sorted elements."""
+    import types
+
+    class Tagged(set):
+        pass
+
+    first, second = Tagged({1}), Tagged({1})
+    first.tag, second.tag = "a", "b"
+    assert state(types.SimpleNamespace(s=first)) != state(
+        types.SimpleNamespace(s=second)
+    )
+
+
+class _Node:
+    __hash__ = object.__hash__
+
+
+def test_a_set_that_reaches_itself_still_digests():
+    """Re-audit of the set digest: a set holding an object that holds the
+    set (``n.peers = {n}``) recursed without end, and a value the pickle
+    reads became one no check could read. It digests, and differs from one
+    whose set holds an object that does not reach back."""
+    import types
+
+    looped = types.SimpleNamespace(peers=None)
+    member = _Node()
+    member.back = looped
+    looped.peers = {member}
+    other = types.SimpleNamespace(peers={_Node()})
+    print(state(looped), state(other))
+    assert state(looped) is not None
+    assert state(looped) != state(other)
