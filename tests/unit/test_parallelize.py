@@ -4565,6 +4565,8 @@ def _caller_secret(monkeypatch):
     monkeypatch.setattr(holder.Settings, "SECRET", secret)
     monkeypatch.setattr(holder, "SCALE", 7)
     monkeypatch.setattr(holder.Settings, "SCALE", 7)
+    monkeypatch.setattr(holder.Account, "SECRET", secret)
+    monkeypatch.setattr(holder.Rebinder, "SECRET", secret)
     return secret
 
 
@@ -4667,3 +4669,88 @@ def test_a_class_attribute_named_as_another_read_is_not_sent_to_a_job(
     found = [form for form in _forms_of(secret) for data in sent if form in data]
     assert not found, found
     assert result == scaled_by_class([1, 2, 3, 4], other) == [10, 17, 24, 31]
+
+
+def reads_the_token_before_the_loop(values):
+    known = len(holder.SECRET)
+    out = []
+    for value in values:
+        out.append(value * 2)
+    return out, known
+
+
+def reads_the_token_after_the_loop(values):
+    out = []
+    for value in values:
+        out.append(value * 2)
+    return out, len(holder.SECRET)
+
+
+def labelled(values, account, rebinder, other):
+    out = []
+    for value in values:
+        out.append(
+            value
+            + holder.Account.label(account)
+            + holder.Rebinder.label(rebinder, other)
+        )
+    return out
+
+
+def _run_as_jobs(function, arguments):
+    plan = parallelize.plan(function)
+    assert plan.parallelizable, plan.explain()
+    sent, reasons = [], []
+    result = parallelize.run(
+        plan,
+        function,
+        arguments,
+        {},
+        _away_recording(sent),
+        jobs=2,
+        invoke=_elsewhere,
+        on_fallback=reasons.append,
+    )
+    assert len(sent) == 2, "the pieces ran as jobs"
+    return result, sent
+
+
+@pytest.mark.parametrize(
+    "function", [reads_the_token_before_the_loop, reads_the_token_after_the_loop]
+)
+def test_a_global_read_only_outside_the_loop_is_never_sent_to_a_job(
+    monkeypatch, function
+):
+    """``holder.SECRET`` is read only by the code before the loop, or only
+    after it, which runs in the caller. fdf73b8 read the exact reads of
+    the whole function, so it sent ``holder.SECRET`` to every job. Now
+    they are read from the loop as the job runs it."""
+    secret = _caller_secret(monkeypatch)
+
+    result, sent = _run_as_jobs(function, ([1, 2, 3],))
+
+    found = [form for form in _forms_of(secret) for data in sent if form in data]
+    assert not found, found
+    assert result == function([1, 2, 3]) == ([2, 4, 6], len(secret))
+
+
+def test_an_attribute_read_through_self_is_never_sent_to_a_job(monkeypatch):
+    """``Account.label`` reads ``self.SECRET``, which the instance holds
+    itself; ``Rebinder.label`` rebinds ``self`` before reading it. fdf73b8
+    took ``self.SECRET`` for the class attribute and sent
+    ``Account.SECRET`` and ``Rebinder.SECRET``. Now an attribute read
+    through ``self`` is never attributed to a class; what differs is found
+    after the job ran."""
+    secret = _caller_secret(monkeypatch)
+    arguments = (
+        [1, 2, 3],
+        holder.Account(),
+        holder.Rebinder(),
+        types.SimpleNamespace(SECRET="xy"),
+    )
+
+    result, sent = _run_as_jobs(labelled, arguments)
+
+    found = [form for form in _forms_of(secret) for data in sent if form in data]
+    assert not found, found
+    assert result == labelled(*arguments) == [9, 10, 11]

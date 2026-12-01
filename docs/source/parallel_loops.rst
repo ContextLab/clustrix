@@ -861,9 +861,10 @@ lives anywhere else:
   job on an ``ssh``/``slurm``/HuggingFace host is sent, by value, only
   those the loop's code reads by a name written in it (a name a function
   looks up in its own module; an attribute named on a module or on a
-  top-level class of yours, including ``self.N`` in that class's methods
-  -- not ``cfg.KEY`` on an ordinary object, nor a name computed at run
-  time), and no digest of anything: the job
+  top-level class of yours -- not ``self.N``, not ``cfg.KEY`` on an
+  ordinary object, not a name computed at run time, not what only the
+  code before or after the loop reads), and no digest of anything: the
+  job
   digests what its own modules hold and its loop reaches, returns that
   with its result, and your process compares. On those backends a
   difference is therefore found only after the pieces ran, and what they

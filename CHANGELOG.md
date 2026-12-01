@@ -673,9 +673,10 @@ Remote jobs:
   sent, by value, only the module globals the loop's code reads by a name
   written in it: a name a function resolves in its own module, an
   attribute named on a module or on a top-level class of your project
-  (``Settings.N``, or ``self.N`` in a method of ``Settings``) -- not
-  ``cfg.KEY`` on an ordinary object, nor anything found by a name computed
-  at run time, nor a module's or class's other globals: never, say, a
+  (``Settings.N``; not ``self.N``) -- not ``cfg.KEY`` on an ordinary
+  object, nor anything found by a name computed at run time, nor a
+  module's or class's other globals, nor what only the code before or
+  after the loop reads: never, say, a
   token a module holds -- and no digest of anything, nor any key: the job digests the state its
   own modules hold and its loop reaches, returns that in its signed
   result, and the caller compares. So on ``ssh``/``slurm``/HuggingFace a

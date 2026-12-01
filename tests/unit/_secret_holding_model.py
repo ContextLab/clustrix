@@ -21,3 +21,23 @@ def by_name(value, owner, name):
 def by_class(value, other):
     # Reads ``Settings.SCALE`` exactly, and a ``SECRET`` of another object.
     return value * Settings.SCALE + len(other.SECRET)
+
+
+class Account:
+    # An instance holds its own ``SECRET``, which ``label`` reads.
+    SECRET = ""
+
+    def __init__(self):
+        self.SECRET = "public"
+
+    def label(self):
+        return len(self.SECRET)
+
+
+class Rebinder:
+    # ``label`` rebinds ``self`` before it reads ``self.SECRET``.
+    SECRET = ""
+
+    def label(self, other):
+        self = other
+        return len(self.SECRET)

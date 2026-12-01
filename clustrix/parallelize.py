@@ -6837,32 +6837,40 @@ def _class_attribute(cls: Any, name: str) -> Any:
 
 #: The instructions that load an attribute by the name written in the code.
 _ATTRIBUTE_LOADS = frozenset(("LOAD_ATTR", "LOAD_METHOD"))
-#: The instructions that load a local or enclosed variable (``self``).
+#: The instructions that load a local or enclosed variable: a parameter
+#: whose default a function's code reads (one missed is a default not
+#: followed, which sends less).
 _VARIABLE_LOADS = frozenset(("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF"))
 
 
 def _exact_reads(
-    func: Callable, env: Dict[str, Any], library: Callable[[str], bool]
+    body: Callable,
+    func: Callable,
+    env: Dict[str, Any],
+    library: Callable[[str], bool],
 ) -> FrozenSet[Tuple[str, Tuple[str, ...]]]:
-    """The module globals the loop's code reads by a name written in it,
-    as (module name, path): what a job may be sent by value (``packing``).
+    """The module globals the code a job runs reads by a name written in
+    it, as (module name, path): all a job may be sent by value (``packing``).
 
-    Read from bytecode, from ``func`` and the code of what ``env`` hands
-    the loop, and from the code those reads reach: a global a function
-    loads by name in its own ``__globals__``; an attribute loaded by name
-    from a project module that read holds (``cfg.KEY``, ``a.b.KEY``); a
-    class attribute of a project class a module holds at its top level,
-    read through that class (``Settings.N``) or through the first argument
-    of one of its own methods (``self.N``, ``cls.N``), found in the class
-    that defines it. Nothing else: an attribute of any other object, a name
-    computed at run time (``getattr(m, name)``, ``globals()[name]``), the
-    other globals of a module or class reached. A read whose owner cannot
-    be told is not sent; the job's own value is compared after it ran."""
+    Read from bytecode, starting from the loop as the job runs it (the
+    generated ``body``, whose global names resolve in ``func``'s globals --
+    not the code before or after the loop, which runs here) and from the
+    functions ``env`` hands it, then from the code those reads reach: a
+    global a function loads by name in its own ``__globals__``; an
+    attribute loaded by name, in a chain on such a global, from a project
+    module (``cfg.KEY``, ``a.b.KEY``) or from a project class a module
+    holds at its top level under its name, found in the class of its MRO
+    that defines it (``Settings.N``). A function's closure cells and
+    defaults are followed only where its code loads them. Nothing else: an
+    attribute of any other object -- ``self.N`` included, since the
+    instance may hold its own, ``self`` may be rebound, or the method may
+    run on another class -- a name computed at run time, the other globals
+    of a module or class reached. Whatever is not sent, the job's own value
+    stands for, compared after it ran."""
     reads: Set[Tuple[str, Tuple[str, ...]]] = set()
-    entered: Set[Tuple[int, int]] = set()
-    stack: List[Tuple[Any, Any]] = [(func, None)]
-    stack.extend((value, None) for value in env.values())
+    entered: Set[int] = set()
     keep: List[Any] = []  # what ``entered`` names stays alive
+    stack: List[Any] = [value for value in env.values()]
 
     def project_module(value: Any) -> bool:
         if not isinstance(value, types.ModuleType):
@@ -6881,13 +6889,13 @@ def _exact_reads(
             return None
         return module.__name__  # type: ignore[union-attr]
 
-    def attribute(owner: Any, name: str) -> Optional[Tuple[Any, Any, Any]]:
-        # ((module, path), value, the class defining it) of ``owner.name``
-        # when it is a module global read exactly.
+    def attribute(owner: Any, name: str) -> Optional[Tuple[Any, Any]]:
+        # ((module, path), value) of ``owner.name`` when it is a module
+        # global read exactly.
         if project_module(owner):
             space = vars(owner)
             if name in space:
-                return (owner.__name__, (name,)), space[name], None
+                return (owner.__name__, (name,)), space[name]
             return None
         if isinstance(owner, type):
             for defining in _class_attribute(owner, "__mro__") or ():
@@ -6897,75 +6905,52 @@ def _exact_reads(
                     if module is None:
                         return None
                     qualname = _class_attribute(defining, "__qualname__")
-                    return (module, (qualname, name)), space[name], defining
+                    return (module, (qualname, name)), space[name]
         return None
 
-    def reach(value: Any, owner: Any = None) -> None:
-        # A function to read the code of, with the class whose method it is.
+    def functions_of(value: Any) -> List[Any]:
+        # The functions whose code runs when ``value`` is called or read.
         if isinstance(value, (staticmethod, classmethod)):
-            stack.append(
-                (value.__func__, owner if isinstance(value, classmethod) else None)
-            )
-        elif isinstance(value, property):
-            stack.extend((f, owner) for f in (value.fget, value.fset, value.fdel) if f)
-        elif isinstance(value, functools.partial):
-            stack.append((value.func, None))
-        elif isinstance(value, types.MethodType):
-            stack.append((value.__func__, None))
-        elif type(value) is types.FunctionType:
-            stack.append((value, owner))
+            return [value.__func__]
+        if isinstance(value, property):
+            return [f for f in (value.fget, value.fset, value.fdel) if f]
+        if isinstance(value, functools.partial):
+            return [value.func]
+        if isinstance(value, types.MethodType):
+            return [value.__func__]
+        return [value] if type(value) is types.FunctionType else []
 
-    while stack:
-        function, owner = stack.pop()
-        if type(function) is not types.FunctionType:
-            reach(function, owner)
-            continue
-        if (id(function), id(owner)) in entered:
-            continue
-        entered.add((id(function), id(owner)))
-        keep.append((function, owner))
-        code = function.__code__
-        if library(code.co_filename):
-            continue
-        space = function.__globals__
+    def read(
+        code: types.CodeType,
+        space: Dict[str, Any],
+        cells: Dict[str, Any],
+        bound: Dict[str, Any],
+    ) -> None:
+        # The exact reads of ``code`` and its nested code, whose globals
+        # are ``space``; ``cells`` are the closure values it may load, and
+        # ``bound`` the closure values the split loads as globals.
         module_name = space.get("__name__")
-        own = (
-            code.co_varnames[0]
-            if owner is not None and code.co_argcount and code.co_varnames
-            else None
-        )
-        for cell in function.__closure__ or ():
-            try:
-                reach(cell.cell_contents)
-            except ValueError:
-                pass
-        for default in (function.__defaults__ or ()) + tuple(
-            (function.__kwdefaults__ or {}).values()
-        ):
-            reach(default)
         codes = [code]
         while codes:
             current = codes.pop()
             codes.extend(c for c in current.co_consts if isinstance(c, types.CodeType))
             instructions = list(dis.get_instructions(current))
             for at, instruction in enumerate(instructions):
-                if instruction.opname == "LOAD_GLOBAL":
-                    name = instruction.argval
-                    if not isinstance(name, str) or name not in space:
-                        continue
-                    if isinstance(module_name, str):
-                        reads.add((module_name, (name,)))
-                    held = space[name]
-                    reach(held)
-                elif (
-                    own is not None
-                    and instruction.opname in _VARIABLE_LOADS
-                    and instruction.argval == own
-                    and current is code
-                ):
-                    held = owner
-                else:
+                if instruction.opname == "LOAD_DEREF" and instruction.argval in cells:
+                    stack.append(cells[instruction.argval])
                     continue
+                if instruction.opname != "LOAD_GLOBAL":
+                    continue
+                name = instruction.argval
+                if name in bound:
+                    stack.append(bound[name])
+                    continue
+                if not isinstance(name, str) or name not in space:
+                    continue
+                if isinstance(module_name, str):
+                    reads.add((module_name, (name,)))
+                held = space[name]
+                stack.append(held)
                 for step in instructions[at + 1 :]:
                     if step.opname not in _ATTRIBUTE_LOADS or not isinstance(
                         step.argval, str
@@ -6974,10 +6959,61 @@ def _exact_reads(
                     found = attribute(held, step.argval)
                     if found is None:
                         break
-                    binding, held, defining = found
+                    binding, held = found
                     reads.add(binding)
-                    reach(held, defining)
+                    stack.append(held)
+
+    def cells_of(function: Any) -> Dict[str, Any]:
+        found = {}
+        for name, cell in zip(
+            function.__code__.co_freevars, function.__closure__ or ()
+        ):
+            try:
+                found[name] = cell.cell_contents
+            except ValueError:
+                pass
+        return found
+
+    # The loop as the job runs it: its globals are ``func``'s, and a name
+    # the split binds from ``func``'s closure is that cell's value.
+    read(body.__code__, func.__globals__, {}, cells_of(func))
+    while stack:
+        for function in functions_of(stack.pop()):
+            if id(function) in entered:
+                continue
+            entered.add(id(function))
+            keep.append(function)
+            code = function.__code__
+            if library(code.co_filename):
+                continue
+            loaded = {
+                i.argval
+                for c in _nested_codes(code)
+                for i in dis.get_instructions(c)
+                if i.opname in _VARIABLE_LOADS
+            }
+            parameters = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+            positional = parameters[: code.co_argcount]
+            defaults = function.__defaults__ or ()
+            for name, value in zip(
+                positional[len(positional) - len(defaults) :], defaults
+            ):
+                if name in loaded:
+                    stack.append(value)
+            for name, value in (function.__kwdefaults__ or {}).items():
+                if name in loaded:
+                    stack.append(value)
+            read(code, function.__globals__, cells_of(function), {})
     return frozenset(reads)
+
+
+def _nested_codes(code: types.CodeType) -> List[types.CodeType]:
+    """``code`` and every code object nested in it."""
+    found = [code]
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            found.extend(_nested_codes(const))
+    return found
 
 
 def _uncovered_differ(
@@ -7430,7 +7466,9 @@ def run(
         reads = (
             None
             if local
-            else _exact_reads(func, body_env, helpers[f"{_P}libraries"]()[0])
+            else _exact_reads(
+                split.body, func, body_env, helpers[f"{_P}libraries"]()[0]
+            )
         )
         sent_env, sent_chunks, unpacked = helpers[f"{_P}packing"](
             body_env, chunks, reached, covered, reads, local
