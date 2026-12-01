@@ -5267,7 +5267,16 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     def imported(function):
         # The modules a function's code imports, by name: ``import m`` and
         # ``from m import x`` from its bytecode, ``import_module("m")`` with
-        # a literal from its source.
+        # a literal from its source. Worked out once per code object and
+        # kept on the sys module, as {_P}libraries keeps its paths: reading
+        # the bytecode on every call of a small loop cost more than the loop.
+        known = getattr(sys, "_clustrix_imported", None)
+        if known is None or known[0] != os.getpid():
+            known = (os.getpid(), weakref.WeakKeyDictionary())
+            sys._clustrix_imported = known
+        cached = known[1].get(function.__code__)
+        if cached is not None:
+            return set(cached)
         found = set()
 
         def statements(code):
@@ -5292,6 +5301,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                     and {_P}isa(node.args[0].value, str)
                 ):
                     found.add(node.args[0].value)
+        known[1][function.__code__] = frozenset(found)
         return found
 
     def project_module(name):
@@ -6999,6 +7009,14 @@ class SplitFunctions:
     keeps: Callable[..., Tuple[Optional[str], Dict[str, str], FrozenSet[str]]]
 
 
+#: A generated function's code renamed after the user's function, by
+#: (co_name, co_qualname), made once per code object.
+_RenamedCodes = Dict[Tuple[str, Optional[str]], types.CodeType]
+_RENAMED_CODE: "weakref.WeakKeyDictionary[types.CodeType, _RenamedCodes]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     """Compile the plan against ``func``'s globals and closure as they are now.
 
@@ -7044,7 +7062,13 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
         renamed["co_qualname"] = func.__code__.co_qualname
     for part in ("pre", "body", "post", "rest", "whole"):
         generated = namespace[f"{_P}{part}"]
-        generated.__code__ = generated.__code__.replace(**renamed)
+        # The plan's compiled code is the same object at every call, and so
+        # is each function's code in it: rename it once, not per call.
+        made = _RENAMED_CODE.setdefault(generated.__code__, {})
+        key = (renamed["co_name"], renamed.get("co_qualname"))
+        if key not in made:
+            made[key] = generated.__code__.replace(**renamed)
+        generated.__code__ = made[key]
         # Run here (``_here``), its frames are in the function's own file:
         # a warning or a traceback names it, as a direct call's does. Sent
         # elsewhere it keeps the split's name, which names its job.
@@ -8266,11 +8290,22 @@ def _in_file(code: types.CodeType, filename: str) -> types.CodeType:
     return code.replace(co_filename=filename, co_consts=constants)
 
 
+#: Each split function's code re-filed by :func:`_in_file`, by file, made
+#: once per code object (``bind`` keeps that object the same across calls):
+#: a new code object on every call cost a small loop's calls their time.
+_MOVED_CODE: "weakref.WeakKeyDictionary[types.CodeType, Dict[str, types.CodeType]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def _here(function: Callable, *arguments: Any) -> Any:
     filename = _CALLER_FILES.get(function)
     if filename is not None and type(function) is types.FunctionType:
+        made = _MOVED_CODE.setdefault(function.__code__, {})
+        if filename not in made:
+            made[filename] = _in_file(function.__code__, filename)
         moved = types.FunctionType(
-            _in_file(function.__code__, filename),
+            made[filename],
             function.__globals__,
             function.__name__,
             function.__defaults__,
