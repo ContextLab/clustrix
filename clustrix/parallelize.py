@@ -142,6 +142,7 @@ import textwrap
 import time
 import tokenize
 import types
+import weakref
 import warnings
 from dataclasses import dataclass, field
 from typing import (
@@ -6987,7 +6988,7 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
         # Run here (``_here``), its frames are in the function's own file:
         # a warning or a traceback names it, as a direct call's does. Sent
         # elsewhere it keeps the split's name, which names its job.
-        _CALLER_FILES[generated.__code__] = func.__code__.co_filename
+        _CALLER_FILES[generated] = func.__code__.co_filename
     return SplitFunctions(
         pre=namespace[f"{_P}pre"],
         body=namespace[f"{_P}body"],
@@ -8093,7 +8094,8 @@ def _witness_disagrees(
 
 #: The file of the function each split function's code was made from
 #: (``bind``), for ``_here`` to run it as from there.
-_CALLER_FILES: Dict[types.CodeType, str] = {}
+#: Weak, so a call's split functions go with the call.
+_CALLER_FILES: "weakref.WeakKeyDictionary[Callable, str]" = weakref.WeakKeyDictionary()
 
 
 def _in_file(code: types.CodeType, filename: str) -> types.CodeType:
@@ -8110,7 +8112,7 @@ def _in_file(code: types.CodeType, filename: str) -> types.CodeType:
 
 
 def _here(function: Callable, *arguments: Any) -> Any:
-    filename = _CALLER_FILES.get(getattr(function, "__code__", None))  # type: ignore[arg-type]
+    filename = _CALLER_FILES.get(function)
     if filename is not None and type(function) is types.FunctionType:
         moved = types.FunctionType(
             _in_file(function.__code__, filename),
