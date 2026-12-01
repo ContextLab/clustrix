@@ -3845,9 +3845,8 @@ def {_P}packing(
     # What leaves this process (``local`` False: an ssh/slurm/HF job, whose
     # inputs are written to disk there): what the values sent hold, and the
     # module globals the loop's code reads as such (``reads``: exact
-    # (module, path) pairs, ``generators``' ``exact``) -- by value, with a
-    # plain digest of the value sent beside it. Nothing else: no other
-    # global, no digest of one, no key. The job reports digests of its own
+    # (module, path) pairs, ``parallelize._exact_reads``) -- by value.
+    # Nothing else: no other global, no digest of anything, no key. The job reports digests of its own
     # project modules' globals (``uncovered``), compared here after it ran.
     # A local worker, this machine and user, is sent every covered global,
     # its digests keyed with a key made for this call (``keyed``), through
@@ -4035,25 +4034,23 @@ def {_P}packing(
     def row(bindings, obj, digest, required):
         # Sent by its digest alone when its pickle is too big, or when it
         # cannot be pickled (a piece whose own differs is then not run).
-        digest = {_P}keyed(key, digest)
-        if not required and defined_there(bindings, obj):
-            return (bindings, digest, None, required)
         if not {_P}local:
-            # A job is sent a module's global only as its value, and a
-            # digest only of a value it is sent: none of one pickled by its
-            # name (a module's function), whose state stays here. What the
-            # job cannot be sent, its own module's value stands for; it
-            # reports that (``uncovered``) and the caller compares it.
+            # A job is sent a module's global only as its value, and no
+            # digest of anything: what it is not sent, its own module's
+            # value stands for, which it reports (``uncovered``, ``unlike``)
+            # for the caller to compare after it ran.
             try:
                 by_value = dumps(obj, obj)
-                copy = Back(io.BytesIO(by_value)).load()
             except Exception:
                 by_value = None
             if by_value is None or len(by_value) > {_SHIP_LIMIT}:
                 return (
                     bindings, None, None, required if required == "sent" else "dropped"
                 )
-            return (bindings, None if copy is obj else digest, by_value, required)
+            return (bindings, None, by_value, required)
+        digest = {_P}keyed(key, digest)
+        if not required and defined_there(bindings, obj):
+            return (bindings, digest, None, required)
         try:
             by_value = dumps(obj, obj)
         except Exception:
@@ -4836,8 +4833,7 @@ def {_P}torch_rng({_P}load):
 
 
 def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
-                   {_P}reads=None, {_P}import=True, {_P}visited=None,
-                   {_P}exact=None):
+                   {_P}reads=None, {_P}import=True, {_P}visited=None):
     # Every random generator object the loop can reach without naming it:
     # {{id: (where it was found, digest of its state)}}, or None when there
     # was too much to search. The process-wide generators are rng_state's
@@ -4869,12 +4865,7 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     # globals. The caller fingerprints them around a piece, which sees
     # ``STATE["n"] += 1``, ``type(self).n += 1``, ``nonlocal n; n += 1``,
     # ``seen=[]`` filled as a default, ``m.counter += 1``. With ``reads``,
-    # every name the code of those functions uses is added to it. With
-    # ``exact``, each module global the code reads as such is added as
-    # (module name, path): a name a function resolves in its own globals,
-    # an attribute named on a module object it reaches, a class attribute
-    # of a project class it reaches that its code names. A name looked up
-    # by a computed name, or an attribute of any other object, is not.
+    # every name the code of those functions uses is added to it.
     import gc
     import hashlib
     import os
@@ -5012,9 +5003,6 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
     for name in {_P}names:
         if name in scope and name not in {_P}env:
             stack.append((name, scope[name], {_P}attributes))
-            if {_P}exact is not None:
-                {_P}exact.add((scope.get("__name__"), (name,)))
-    classes = []  # (module, qualname, class __dict__) of the classes reached
 
     for name in sorted({_P}env):
         stack.append((name, {_P}env[name], {_P}attributes))
@@ -5057,8 +5045,6 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             else:
                 reached = []
             stack.extend((label, space[n], names) for n in reached)
-            if {_P}exact is not None and names is not True:
-                {_P}exact.update((space.get("__name__"), (n,)) for n in reached)
             if project:
                 for n in reached:
                     if n != "__builtins__":
@@ -5073,13 +5059,9 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                     names = True
                 else:
                     reached = [n for n in names if n in space]
-                    if {_P}exact is not None:
-                        {_P}exact.update((space.get("__name__"), (n,)) for n in reached)
                 stack.extend((label, space[n], names) for n in reached)
                 if {_P}reads is not None:
                     {_P}reads.update(used(obj.__code__))
-                if {_P}exact is not None:
-                    classes.append((None, None, used(obj.__code__)))
                 qualname = obj.__qualname__
                 module = space.get("__name__", "?")
                 for n in reached:
@@ -5131,9 +5113,6 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
         elif {_P}isa(obj, type):
             if {_P}cls(obj, "__flags__") & 512 and not library_class(obj):
                 space = {_P}cls(obj, "__dict__")
-                classes.append((
-                    {_P}cls(obj, "__module__"), {_P}cls(obj, "__qualname__"), space
-                ))
                 stack.extend((label, e, None) for e in space.values())
                 stack.extend((label, e, None) for e in {_P}cls(obj, "__bases__"))
                 # Its metaclass: a property there is read through the class.
@@ -5166,19 +5145,6 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
         else:
             # An instance (its __dict__, slots and class), a partial, ...
             stack.extend((label, e, None) for e in gc.get_referents(obj))
-
-    if {_P}exact is not None:
-        # A class attribute is read where a function the search entered
-        # names it (``self.n``, ``Cls.n``): the class itself was reached.
-        named = set()
-        for module, qualname, space in classes:
-            if module is None:
-                named |= space
-        for module, qualname, space in classes:
-            if module is not None and type(qualname) is str and "." not in qualname:
-                {_P}exact.update(
-                    (module, (qualname, key)) for key in space if key in named
-                )
 
     def add(digest, value):
         if {_P}isa(value, dict):
@@ -5995,10 +5961,9 @@ def _generate(
             {_P}shared = {{}}
             {_P}reads = set({attributes!r})
             {_P}visited = []
-            {_P}exact = set()
             {_P}generators(
                 {outer_names!r}, {_P}env, {attributes!r}, {_P}shared, {_P}reads,
-                True, {_P}visited, {_P}exact,
+                True, {_P}visited,
             )
             {_P}reached = {_P}module_names({_P}visited)
             del {_P}visited
@@ -6009,10 +5974,10 @@ def _generate(
                 {_P}pieces,
             )
             if {_P}why is not None:
-                return {_P}why, {{}}, {_P}reached, frozenset({_P}exact)
+                return {_P}why, {{}}, {_P}reached
             return None, {_P}here_states(
                 {_P}fingerprint({_P}shared, sorted({_P}shared))
-            ), {_P}reached, frozenset({_P}exact)
+            ), {_P}reached
             """)
     keeps = _function(f"{_P}keeps", [f"{_P}env", f"{_P}pieces=()"], keeps_statements)
 
@@ -6658,11 +6623,8 @@ class SplitFunctions:
     #: cannot be read, or a value or a piece's items too big to compare --
     #: or None; and the digests of the state the loop reaches here, which
     #: each piece compares with its own before it runs; and the names of the
-    #: modules the loop reaches as objects (``__cx_module_globals``); and the
-    #: names the loop's code uses (what a job is sent by value, ``packing``).
-    keeps: Callable[
-        ..., Tuple[Optional[str], Dict[str, str], FrozenSet[str], FrozenSet[str]]
-    ]
+    #: modules the loop reaches as objects (``__cx_module_globals``).
+    keeps: Callable[..., Tuple[Optional[str], Dict[str, str], FrozenSet[str]]]
 
 
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
@@ -6862,6 +6824,160 @@ def _body_globals(body: Callable) -> Dict[str, Any]:
         and not name.startswith("__")
         and not isinstance(space[name], types.ModuleType)
     }
+
+
+def _class_attribute(cls: Any, name: str) -> Any:
+    """An attribute of a class through ``type``'s own slot (no metaclass
+    code runs), or None when ``cls`` is not a class."""
+    try:
+        return vars(type)[name].__get__(cls)
+    except Exception:  # noqa: BLE001 - not a class: no attribute
+        return None
+
+
+#: The instructions that load an attribute by the name written in the code.
+_ATTRIBUTE_LOADS = frozenset(("LOAD_ATTR", "LOAD_METHOD"))
+#: The instructions that load a local or enclosed variable (``self``).
+_VARIABLE_LOADS = frozenset(("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF"))
+
+
+def _exact_reads(
+    func: Callable, env: Dict[str, Any], library: Callable[[str], bool]
+) -> FrozenSet[Tuple[str, Tuple[str, ...]]]:
+    """The module globals the loop's code reads by a name written in it,
+    as (module name, path): what a job may be sent by value (``packing``).
+
+    Read from bytecode, from ``func`` and the code of what ``env`` hands
+    the loop, and from the code those reads reach: a global a function
+    loads by name in its own ``__globals__``; an attribute loaded by name
+    from a project module that read holds (``cfg.KEY``, ``a.b.KEY``); a
+    class attribute of a project class a module holds at its top level,
+    read through that class (``Settings.N``) or through the first argument
+    of one of its own methods (``self.N``, ``cls.N``), found in the class
+    that defines it. Nothing else: an attribute of any other object, a name
+    computed at run time (``getattr(m, name)``, ``globals()[name]``), the
+    other globals of a module or class reached. A read whose owner cannot
+    be told is not sent; the job's own value is compared after it ran."""
+    reads: Set[Tuple[str, Tuple[str, ...]]] = set()
+    entered: Set[Tuple[int, int]] = set()
+    stack: List[Tuple[Any, Any]] = [(func, None)]
+    stack.extend((value, None) for value in env.values())
+    keep: List[Any] = []  # what ``entered`` names stays alive
+
+    def project_module(value: Any) -> bool:
+        if not isinstance(value, types.ModuleType):
+            return False
+        filename = getattr(value, "__file__", None)
+        return isinstance(filename, str) and bool(filename) and not library(filename)
+
+    def project_class(cls: Any) -> Optional[str]:
+        # Its module's name when a project module holds it at its top level
+        # under its own name, the binding ``__cx_module_globals`` writes.
+        module = sys.modules.get(_class_attribute(cls, "__module__") or "")
+        qualname = _class_attribute(cls, "__qualname__")
+        if not project_module(module) or not isinstance(qualname, str):
+            return None
+        if "." in qualname or vars(module).get(qualname) is not cls:
+            return None
+        return module.__name__  # type: ignore[union-attr]
+
+    def attribute(owner: Any, name: str) -> Optional[Tuple[Any, Any, Any]]:
+        # ((module, path), value, the class defining it) of ``owner.name``
+        # when it is a module global read exactly.
+        if project_module(owner):
+            space = vars(owner)
+            if name in space:
+                return (owner.__name__, (name,)), space[name], None
+            return None
+        if isinstance(owner, type):
+            for defining in _class_attribute(owner, "__mro__") or ():
+                space = _class_attribute(defining, "__dict__") or {}
+                if name in space:
+                    module = project_class(defining)
+                    if module is None:
+                        return None
+                    qualname = _class_attribute(defining, "__qualname__")
+                    return (module, (qualname, name)), space[name], defining
+        return None
+
+    def reach(value: Any, owner: Any = None) -> None:
+        # A function to read the code of, with the class whose method it is.
+        if isinstance(value, (staticmethod, classmethod)):
+            stack.append(
+                (value.__func__, owner if isinstance(value, classmethod) else None)
+            )
+        elif isinstance(value, property):
+            stack.extend((f, owner) for f in (value.fget, value.fset, value.fdel) if f)
+        elif isinstance(value, functools.partial):
+            stack.append((value.func, None))
+        elif isinstance(value, types.MethodType):
+            stack.append((value.__func__, None))
+        elif type(value) is types.FunctionType:
+            stack.append((value, owner))
+
+    while stack:
+        function, owner = stack.pop()
+        if type(function) is not types.FunctionType:
+            reach(function, owner)
+            continue
+        if (id(function), id(owner)) in entered:
+            continue
+        entered.add((id(function), id(owner)))
+        keep.append((function, owner))
+        code = function.__code__
+        if library(code.co_filename):
+            continue
+        space = function.__globals__
+        module_name = space.get("__name__")
+        own = (
+            code.co_varnames[0]
+            if owner is not None and code.co_argcount and code.co_varnames
+            else None
+        )
+        for cell in function.__closure__ or ():
+            try:
+                reach(cell.cell_contents)
+            except ValueError:
+                pass
+        for default in (function.__defaults__ or ()) + tuple(
+            (function.__kwdefaults__ or {}).values()
+        ):
+            reach(default)
+        codes = [code]
+        while codes:
+            current = codes.pop()
+            codes.extend(c for c in current.co_consts if isinstance(c, types.CodeType))
+            instructions = list(dis.get_instructions(current))
+            for at, instruction in enumerate(instructions):
+                if instruction.opname == "LOAD_GLOBAL":
+                    name = instruction.argval
+                    if not isinstance(name, str) or name not in space:
+                        continue
+                    if isinstance(module_name, str):
+                        reads.add((module_name, (name,)))
+                    held = space[name]
+                    reach(held)
+                elif (
+                    own is not None
+                    and instruction.opname in _VARIABLE_LOADS
+                    and instruction.argval == own
+                    and current is code
+                ):
+                    held = owner
+                else:
+                    continue
+                for step in instructions[at + 1 :]:
+                    if step.opname not in _ATTRIBUTE_LOADS or not isinstance(
+                        step.argval, str
+                    ):
+                        break
+                    found = attribute(held, step.argval)
+                    if found is None:
+                        break
+                    binding, held, defining = found
+                    reads.add(binding)
+                    reach(held, defining)
+    return frozenset(reads)
 
 
 def _uncovered_differ(
@@ -7272,7 +7388,7 @@ def run(
             return undivided, {}, []
         body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
         chunks = chunk(items, jobs)
-        unkept, caller_states, reached, reads = split.keeps(body_env, chunks)
+        unkept, caller_states, reached = split.keeps(body_env, chunks)
         if unkept is not None:
             return unkept, {}, []
         # A job is sent no digest of the state its loop reaches: it reports
@@ -7309,6 +7425,13 @@ def run(
         # A job is sent only the globals its code reads (``packing``), so
         # it reports every project module's, compared after it ran.
         body_env[_COVERED] = covered if local else frozenset()
+        # A job is sent a module's global only where the loop's code reads
+        # it by a name written in it (``_exact_reads``).
+        reads = (
+            None
+            if local
+            else _exact_reads(func, body_env, helpers[f"{_P}libraries"]()[0])
+        )
         sent_env, sent_chunks, unpacked = helpers[f"{_P}packing"](
             body_env, chunks, reached, covered, reads, local
         )

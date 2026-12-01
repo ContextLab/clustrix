@@ -10,18 +10,22 @@ The second half is the other side of the contract: loops whose iterations
 are *not* independent must be refused, with a reason that names the line.
 """
 
+import ast
 import copy
 import collections
+import hashlib
 import itertools
 import math
 import multiprocessing
 import sys
+import types
 from concurrent.futures import ProcessPoolExecutor
 
 import cloudpickle
 import pytest
 
 import _hidden_rng_model as model
+import _secret_holding_model as holder
 import _too_big_to_send_model as too_big
 from clustrix import parallelize
 
@@ -4537,3 +4541,129 @@ def test_a_job_whose_module_holds_another_value_gets_the_in_order_answer(
         "TABLE" in reason and "after the loop had been run" in reason
         for reason in reasons
     ), reasons
+
+
+def scaled_by_name(values, by, owner, name, tag):
+    out = []
+    for value in values:
+        out.append(by(value, owner, name) + len(tag.SECRET) + holder.SCALE)
+    return out
+
+
+def scaled_by_class(values, other):
+    out = []
+    for value in values:
+        out.append(holder.by_class(value, other))
+    return out
+
+
+def _caller_secret(monkeypatch):
+    """A token the module holds in this process only: set here after the
+    import, so a job's process that imports the file has none."""
+    secret = "caller-only-" + "hunter" + "2"
+    monkeypatch.setattr(holder, "SECRET", secret)
+    monkeypatch.setattr(holder.Settings, "SECRET", secret)
+    monkeypatch.setattr(holder, "SCALE", 7)
+    monkeypatch.setattr(holder.Settings, "SCALE", 7)
+    return secret
+
+
+def _forms_of(secret):
+    """The secret's bytes, its sha256/blake2b/sha1/md5 digests (raw and
+    hex), and the digests clustrix makes of a value (``global_state``,
+    lax and strict, and ``state``)."""
+    namespace = {}
+    module = ast.Module(body=list(parallelize._helper_statements()), type_ignores=[])
+    exec(compile(module, "<clustrix helpers>", "exec"), namespace)
+    data = secret.encode()
+    forms = [data]
+    for algorithm in ("sha256", "blake2b", "sha1", "md5"):
+        digest = hashlib.new(algorithm, data)
+        forms += [digest.digest(), digest.hexdigest().encode()]
+    state = namespace[parallelize._P + "global_state"]
+    made = [
+        state(secret),
+        state(secret, parallelize._STATE_LIMIT, False),
+        namespace[parallelize._P + "state"](secret),
+    ]
+    forms += [d.encode() for d in made if d]
+    return forms
+
+
+def _away_recording(sent):
+    """Pieces as jobs: each piece's payload pickled as a backend sends it
+    (recorded), then run in a fresh process."""
+
+    def backend(body, env, chunks):
+        sent.extend(cloudpickle.dumps((body, env, chunk)) for chunk in chunks)
+        return in_worker_processes(body, env, chunks)
+
+    return backend
+
+
+def test_a_secret_reached_only_by_a_computed_name_is_never_sent_to_a_job(
+    monkeypatch,
+):
+    """``by_name`` reads an attribute of the ``Settings`` it is handed
+    through ``getattr`` with a name computed at run time; the loop also
+    reads ``holder.SCALE`` and ``tag.SECRET`` on a plain object. 636ff21 intersected the names the loop's code uses
+    with the globals of the module it reached and sent ``holder.SECRET``
+    by value. Now nothing reached that way is sent: the job's own
+    ``Settings.SCALE`` (the file's 3) is compared after it ran, and the
+    loop runs in order, so the answer is a direct call's."""
+    secret = _caller_secret(monkeypatch)
+    tag = types.SimpleNamespace(SECRET="ab")
+    arguments = ([1, 2, 3, 4], holder.by_name, holder.Settings, "SCALE", tag)
+    plan = parallelize.plan(scaled_by_name)
+    assert plan.parallelizable, plan.explain()
+    sent, reasons = [], []
+
+    result = parallelize.run(
+        plan,
+        scaled_by_name,
+        arguments,
+        {},
+        _away_recording(sent),
+        jobs=2,
+        invoke=_elsewhere,
+        on_fallback=reasons.append,
+    )
+
+    assert len(sent) == 2, "the pieces ran as jobs"
+    found = [form for form in _forms_of(secret) for data in sent if form in data]
+    assert not found, found
+    assert result == scaled_by_name(*arguments) == [16, 23, 30, 37]
+    assert any("after the loop had been run" in r for r in reasons), reasons
+
+
+def test_a_class_attribute_named_as_another_read_is_not_sent_to_a_job(
+    monkeypatch,
+):
+    """``by_class`` reads ``Settings.SCALE`` exactly and ``other.SECRET``
+    on another object. 636ff21 sent every attribute of a class it reached
+    whose name the code used anywhere, ``Settings.SECRET`` among them.
+    Now only ``Settings.SCALE`` is sent. (The module's other globals the
+    caller changed, ``SCALE`` and ``SECRET``, differ in the job's process
+    and are found after it ran, so the loop runs again in order: the
+    answer is a direct call's either way.)"""
+    secret = _caller_secret(monkeypatch)
+    other = types.SimpleNamespace(SECRET="abc")
+    plan = parallelize.plan(scaled_by_class)
+    assert plan.parallelizable, plan.explain()
+    sent, reasons = [], []
+
+    result = parallelize.run(
+        plan,
+        scaled_by_class,
+        ([1, 2, 3, 4], other),
+        {},
+        _away_recording(sent),
+        jobs=2,
+        invoke=_elsewhere,
+        on_fallback=reasons.append,
+    )
+
+    assert len(sent) == 2, "the pieces ran as jobs"
+    found = [form for form in _forms_of(secret) for data in sent if form in data]
+    assert not found, found
+    assert result == scaled_by_class([1, 2, 3, 4], other) == [10, 17, 24, 31]

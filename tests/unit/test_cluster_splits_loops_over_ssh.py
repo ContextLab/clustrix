@@ -787,8 +787,9 @@ def record_random_keys(monkeypatch):
 
 
 def assert_never_sent(ssh, before, existing, secret, keys):
-    """Neither ``secret``, nor any digest clustrix makes of it (plain, lax,
-    or keyed with any key drawn during the call), nor any such key, is in
+    """Neither ``secret``, nor its sha256/blake2b/sha1/md5 digest, nor any
+    digest clustrix makes of it (plain, lax, or keyed with any key drawn
+    during the call), nor any such key, is in
     a file written on the host since ``existing`` or a command run there
     since ``before``."""
     helpers = _helpers()
@@ -806,6 +807,9 @@ def assert_never_sent(ssh, before, existing, secret, keys):
             if d
         ]
     needles = [secret.encode()] + [d.encode() for d in digests if d]
+    for algorithm in ("sha256", "blake2b", "sha1", "md5"):
+        digest = hashlib.new(algorithm, secret.encode())
+        needles += [digest.digest(), digest.hexdigest().encode()]
     needles += list(keys) + [key.hex().encode() for key in keys]
     found = []
     for path in glob.glob(os.path.join(ssh.jobs_dir, "**"), recursive=True):

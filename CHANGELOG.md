@@ -670,11 +670,13 @@ Remote jobs:
   reaches, those they import and those an earlier call's pieces had; a
   piece reports any other project module it has, compared after it ran
   (where one differs the loop runs again in order). A job on a host is
-  sent, by value, only the module globals the loop's code reads as such: a
-  name a function resolves in its own module, an attribute named on a
-  module object (``cfg.KEY`` on an ordinary object is no read of any
-  module's ``KEY``) -- never, say, a token a module holds -- and no digest
-  of any value it is not sent, nor any key: the job digests the state its
+  sent, by value, only the module globals the loop's code reads by a name
+  written in it: a name a function resolves in its own module, an
+  attribute named on a module or on a top-level class of your project
+  (``Settings.N``, or ``self.N`` in a method of ``Settings``) -- not
+  ``cfg.KEY`` on an ordinary object, nor anything found by a name computed
+  at run time, nor a module's or class's other globals: never, say, a
+  token a module holds -- and no digest of anything, nor any key: the job digests the state its
   own modules hold and its loop reaches, returns that in its signed
   result, and the caller compares. So on ``ssh``/``slurm``/HuggingFace a
   difference is found after the pieces ran, and anything they did besides
