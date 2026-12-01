@@ -135,6 +135,7 @@ import functools
 import inspect
 import json
 import logging
+import os
 import re
 import sys
 import textwrap
@@ -298,6 +299,12 @@ _REFS = f"{_P}refs"
 #: The key ``__cx_unpack`` adds to a piece's ``env``: the globals of modules
 #: the piece did not have loaded, compared if it imports them (``__cx_late``).
 _PENDING = f"{_P}pending"
+#: The key of the dict a piece's packed ``env`` is unpickled as: False until
+#: its items, pickled with it, have filled it (``__cx_packing``).
+_SLOT = f"{_P}slot"
+#: The key of a piece's ``env`` that holds the caller's process id: a piece
+#: running in another process uses its own copy of the witness's item.
+_CALLER_PID = f"{_P}caller_pid"
 #: The key of a piece's ``env`` naming the project modules whose globals
 #: its table holds (``covered``); a piece reports the globals of any other
 #: project module it has, for the caller to compare after it ran.
@@ -3396,7 +3403,11 @@ def {_P}watch_warnings({_P}sent):
             }}
 
     def category(sent):
-        if type(sent) is not tuple:
+        # Rebuilt by clustrix's tag only (``_named_categories``): a builtin
+        # class is as it was sent.
+        if type(sent) is tuple and sent and sent[0] == "clustrix-categories":
+            return tuple(category(member) for member in sent[1])
+        if type(sent) is not tuple or not sent or sent[0] != "clustrix-category":
             return sent
         _, name, mro = sent
         # Its nearest builtin base, which every warning category has.
@@ -3476,7 +3487,9 @@ def {_P}apply_settings({_P}sent):
     # setting that cannot be applied raises RuntimeError({_UNLOADABLE!r} ...)
     # before any iteration runs, and the loop runs in order.
     import decimal
+    import importlib
     import sys
+    import warnings
     sent = {_P}sent or {{}}
     saved = []
 
@@ -3486,16 +3499,35 @@ def {_P}apply_settings({_P}sent):
                 numpy = sys.modules["numpy"]
                 numpy.seterr(**value[0])
                 numpy.set_printoptions(**value[1])
-            else:
+            elif kind == "decimal":
                 decimal.setcontext(value)
+            elif kind == "recursion":
+                sys.setrecursionlimit(value)
+            elif kind == "digits":
+                sys.set_int_max_str_digits(value)
+            elif kind == "locale":
+                import locale
+                for category, setting in value.items():
+                    locale.setlocale(getattr(locale, category), setting)
+            elif kind == "pandas":
+                pandas = sys.modules["pandas"]
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    for key, setting in value.items():
+                        pandas.set_option(key, setting)
+            elif kind == "matplotlib":
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    sys.modules["matplotlib"].rcParams.update(value)
+            elif kind == "torch":
+                sys.modules["torch"].set_default_dtype(value)
         saved.clear()
 
     trying = "NumPy"
     try:
+        # A library by a computed name: a static import would make it a
+        # requirement of every job that runs a divided loop.
         if "numpy" in sent:
-            # By a computed name: a static import would make NumPy a
-            # requirement of every job that runs a divided loop.
-            import importlib
             numpy = importlib.import_module(sent["numpy"][2])
             saved.append(("numpy", (numpy.geterr(), numpy.get_printoptions())))
             numpy.seterr(**sent["numpy"][0])
@@ -3504,6 +3536,51 @@ def {_P}apply_settings({_P}sent):
         if "decimal" in sent:
             saved.append(("decimal", decimal.getcontext()))
             decimal.setcontext(sent["decimal"].copy())
+        trying = "sys"
+        if "sys" in sent:
+            limit, digits = sent["sys"]
+            if limit != sys.getrecursionlimit():
+                saved.append(("recursion", sys.getrecursionlimit()))
+                sys.setrecursionlimit(limit)
+            if digits is not None and digits != sys.get_int_max_str_digits():
+                saved.append(("digits", sys.get_int_max_str_digits()))
+                sys.set_int_max_str_digits(digits)
+        trying = "locale"
+        if "locale" in sent:
+            import locale
+            before = {{}}
+            saved.append(("locale", before))
+            for category, setting in sent["locale"].items():
+                current = locale.setlocale(getattr(locale, category))
+                if current != setting:
+                    before[category] = current
+                    locale.setlocale(getattr(locale, category), setting)
+        trying = "pandas"
+        if "pandas" in sent:
+            pandas = importlib.import_module("pandas")
+            before = {{}}
+            saved.append(("pandas", before))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for key, setting in sent["pandas"].items():
+                    before[key] = pandas.get_option(key)
+                    pandas.set_option(key, setting)
+        trying = "matplotlib"
+        if "matplotlib" in sent:
+            matplotlib = importlib.import_module("matplotlib")
+            params = matplotlib.rcParams
+            saved.append((
+                "matplotlib",
+                {{key: dict.__getitem__(params, key) for key in sent["matplotlib"]}},
+            ))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                params.update(sent["matplotlib"])
+        trying = "torch"
+        if "torch" in sent:
+            torch = importlib.import_module("torch")
+            saved.append(("torch", torch.get_default_dtype()))
+            torch.set_default_dtype(getattr(torch, sent["torch"]))
     except Exception as error:
         restore(saved)
         raise RuntimeError(
@@ -3900,6 +3977,7 @@ def {_P}packing(
     state = {_P}global_state
     like = {_P}lax_state
     unpack = {_P}unpack
+    same = {_P}same
     numpy = sys.modules.get("numpy")
     ndarray = numpy.ndarray if numpy is not None else ()
     # Bound here: a name with two leading underscores is mangled inside a
@@ -3946,7 +4024,14 @@ def {_P}packing(
                 kept = True
             else:
                 try:
-                    copy = Back(io.BytesIO(Discover.dumps(obj, obj))).load()
+                    copy = Back(io.BytesIO(Discover.dumps(
+                        obj, obj, "",
+                        (
+                            "row",
+                            "%s.%s" % (bindings[0][0], ".".join(bindings[0][1])),
+                            required == "sent" or read(bindings),
+                        ),
+                    ))).load()
                     kept = like(copy, digest) == digest
                 except Exception:
                     kept = False
@@ -3957,6 +4042,12 @@ def {_P}packing(
             numbers[key] = number
         return number
 
+    # [(part, the objects it pickled by id, or None)]: what each of the env,
+    # each chunk and each row pickles by value, to find an object two of
+    # them hold where one is a row the loop reads by name or the values
+    # sent hold (``shared``).
+    parts = []
+
     class Discover(base):
         # Pickles to nothing but the references it meets; an array's data
         # is not copied (an object array is: it can hold a sentinel).
@@ -3966,9 +4057,18 @@ def {_P}packing(
             self.sent = sent
 
         @classmethod
-        def dumps(cls, obj, skip, sent=""):
+        def dumps(cls, obj, skip, sent="", part=None):
             buffer = io.BytesIO()
-            cls(buffer, skip, sent).dump(obj)
+            pickler = cls(buffer, skip, sent)
+            pickler.dump(obj)
+            if part is not None:
+                try:
+                    memo = {{
+                        key: value[1] for key, value in pickler.memo.copy().items()
+                    }}
+                except Exception:
+                    memo = None
+                parts.append((part, memo))
             return buffer.getvalue()
 
         def persistent_id(self, obj):
@@ -4012,24 +4112,27 @@ def {_P}packing(
         # not the loop's warning; the backend's own pickling reports it.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            Discover.dumps({_P}env, {_P}env, "sent")
-            for chunk in {_P}chunks:
-                Discover.dumps(chunk, chunk, "sent")
+            Discover.dumps({_P}env, {_P}env, "sent", ("env",))
+            for position, chunk in enumerate({_P}chunks):
+                Discover.dumps(chunk, chunk, "sent", ("chunk", position))
     except Exception:
         return {_P}env, {_P}chunks, None
     if not found:
         return {_P}env, {_P}chunks, None
+    why = {_P}shared(parts, {_P}local)
+    if why is not None:
+        return {_P}env, {_P}chunks, why
     objects = [entry[1] for entry in found]
     numbered = {{id(obj): n for n, obj in enumerate(objects) if type(obj) not in atomic}}
     made = []  # the table, made once, at the first pickling
 
     class Send(base):
-        def __init__(self, file, skip=None):
+        def __init__(self, file, skip=()):
             super().__init__(file, protocol=4)
-            self.skip = skip
+            self.skip = skip if type(skip) is tuple else (skip,)
 
         def persistent_id(self, obj):
-            if type(obj) in atomic or obj is self.skip:
+            if type(obj) in atomic or any(obj is s for s in self.skip):
                 return None
             number = numbered.get(id(obj))
             return None if number is None else ("clustrix-ref", number)
@@ -4113,52 +4216,63 @@ def {_P}packing(
                 )))
         return made[0]
 
-    # One dict for every part of a piece: a piece's env and items are
-    # pickled together (a local worker's task, a job's arguments), so they
-    # share it there, and a reference both hold is one object in both.
+    # The objects the table's references loaded, by number: a piece's env
+    # and items are pickled in one argument pickle (a local worker's task,
+    # a job's arguments), so this dict is one object there.
     loaded = {{}}
 
     # What the backend is handed is still a mapping and sequences, with the
-    # same entries (``map_chunks(body, env, chunks)``); pickled, each is
-    # ``unpack`` of its bytes.
+    # same entries (``map_chunks(body, env, chunks)``). Pickled, the env is
+    # ``slot``, an empty dict; each piece's items are ``unpack`` of one
+    # pickle of the env and the items together -- one memo, so an object
+    # both hold is one object -- which fills that piece's ``slot`` with the
+    # env and returns the items. Both are in the piece's one argument
+    # pickle, so ``slot`` is one dict there.
     class PackedEnv(dict):
         clustrix_packed = True
         env = True
 
-        def __init__(self, value):
+        def __init__(self, value, slot):
             dict.__init__(self, value)
             self.value = value
+            self.slot = slot
 
         def kept(self):
             # Here, the objects the references name are the caller's own.
             return dict(self.value, **{{{_REFS!r}: tuple(objects)}})
 
         def __reduce__(self):
-            return (
-                unpack,
-                (dumps(self.value, self.value), table(), loaded, True),
-            )
+            return (same, (self.slot,))
 
     class PackedItems(list):
         clustrix_packed = True
         env = False
 
-        def __init__(self, value):
+        def __init__(self, value, env, slot):
             list.__init__(self, value)
             self.value = value
+            self.env_value = env
+            self.slot = slot
 
         def kept(self):
             return self.value
 
         def __reduce__(self):
+            pair = (self.env_value, self.value)
             return (
                 unpack,
-                (dumps(self.value, self.value), table(), loaded, False),
+                (
+                    dumps(pair, (pair, self.env_value, self.value)),
+                    table(),
+                    loaded,
+                    self.slot,
+                ),
             )
 
+    slot = {{{_SLOT!r}: False}}
     return (
-        PackedEnv({_P}env),
-        [PackedItems(chunk) for chunk in {_P}chunks],
+        PackedEnv({_P}env, slot),
+        [PackedItems(chunk, {_P}env, slot) for chunk in {_P}chunks],
         None,
     )
 
@@ -4168,6 +4282,10 @@ def {_P}unpacked({_P}value):
     # runs the piece in this process): the value itself.
     if getattr(type({_P}value), "clustrix_packed", False):
         return {_P}value.kept()
+    if type({_P}value) is dict and {_P}value.get({_SLOT!r}, None) is False:
+        raise RuntimeError(
+            {_UNLOADABLE!r} + "the values it reads did not arrive with its items"
+        )
     return {_P}value
 
 
@@ -4227,7 +4345,7 @@ def {_P}resolve({_P}bindings, {_P}each=False):
     return found[0]
 
 
-def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}env=False):
+def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}slot=None):
     # The value ``packing`` sent, where the piece runs. Every reference in
     # the table is loaded first, whichever part names it, so a piece that
     # cannot load one is found before anything of it runs: the object the
@@ -4382,14 +4500,101 @@ def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}env=False):
                 except Exception:
                     pass
     value = Refs(io.BytesIO({_P}blob)).load()
-    if {_P}env:
-        # For the overlap witness's copy of an item, which keeps these
-        # objects as themselves (``witness_items``), and for ``late``.
-        value = dict(
-            value,
-            **{{{_REFS!r}: tuple(loaded.values()), {_PENDING!r}: tuple(pending)}},
+    if {_P}slot is None:
+        return value
+    # The env and the items, from one pickle: the env fills ``slot``, the
+    # dict the piece's env was unpickled as (``packing``), and the items
+    # are returned.
+    env, items = value
+    {_P}slot.update(env)
+    # For the overlap witness's copy of an item, which keeps these objects
+    # as themselves (``witness_items``), and for ``late``.
+    {_P}slot[{_REFS!r}] = tuple(loaded.values())
+    {_P}slot[{_PENDING!r}] = tuple(pending)
+    {_P}slot[{_SLOT!r}] = True
+    return items
+
+
+def {_P}same({_P}value):
+    # ``value`` itself: what a piece's packed env is unpickled as.
+    return {_P}value
+
+
+def {_P}shared({_P}parts, {_P}local):
+    # Why an object one of the table's rows holds -- a global the loop's
+    # code reads by name (``_exact_reads``), or one the values sent hold --
+    # is also held by another part a piece is sent (the env, a chunk,
+    # another row), or None. A global reached only by a name computed at
+    # run time is not counted: among what no check sees. Each
+    # row is a pickle of its own, so a piece would get two copies of it
+    # where a direct call has one object (``x in m.REG`` over
+    # ``list(m.REG)``). Not counted: a value (a number, a string, a tuple of
+    # them), a class or a module, and an object that pickling gives back as
+    # itself (an enum member, a library's singleton); over a remote backend
+    # a function only when it is a library's (a project's goes by value).
+    import sys
+    import types
+    try:
+        from cloudpickle import dumps, loads
+    except ImportError:
+        from pickle import dumps, loads
+    atomic = (int, float, complex, str, bytes, bool, type(None), range)
+    library, _ = {_P}libraries()
+
+    def harmless(obj):
+        kind = type(obj)
+        if kind in atomic:
+            return True
+        if kind in (tuple, frozenset):
+            return all(harmless(member) for member in obj)
+        if {_P}isa(obj, (type, types.ModuleType)):
+            return True
+        if not {_P}local and kind is types.FunctionType:
+            filename = getattr(sys.modules.get(obj.__module__), "__file__", None)
+            return type(filename) is str and library(filename)
+        try:
+            return loads(dumps(obj)) is obj
+        except Exception:
+            return False
+
+    def counted(part):
+        return part[0] == "row" and part[2]
+
+    def said(part):
+        if part[0] == "env":
+            return "a value the loop is handed"
+        if part[0] == "chunk":
+            return "one of its items"
+        return part[1]
+
+    owners = {{}}
+    for part, memo in {_P}parts:
+        if memo is None:
+            return (
+                "clustrix could not see which objects the module globals it "
+                "reaches share with what the loop is handed"
+            )
+        for key, obj in memo.items():
+            if key in owners:
+                owners[key][1].append(part)
+            else:
+                owners[key] = (obj, [part])
+    for obj, held in owners.values():
+        held = list(dict.fromkeys(held))
+        if len(held) < 2 or not any(counted(part) for part in held):
+            continue
+        if harmless(obj):
+            continue
+        rows = [part for part in held if counted(part)]
+        other = [part for part in held if part is not rows[0]][0]
+        return (
+            "a %s that %s holds is also %s; a piece would get a copy of each, "
+            "two objects where a direct call has one" % (
+                {_P}cls(type(obj), "__name__"), rows[0][1], said(other)
+                if other[0] != "row" else "held by " + other[1],
+            )
         )
-    return value
+    return None
 
 
 def {_P}keyed({_P}key, {_P}digest):
@@ -5362,7 +5567,7 @@ def {_P}speak({_P}quiet):
     caught.__exit__(None, None, None)
 
 
-def {_P}witness_items({_P}table, {_P}items, {_P}kept=()):
+def {_P}witness_items({_P}table, {_P}items, {_P}kept=(), {_P}caller_pid=None):
     # The next piece's first item, as a list of one, for this piece to run
     # once more after its own -- or None: no table (the loop's calls are not
     # safe to repeat), the last piece, or a first item that cannot be told
@@ -5377,6 +5582,12 @@ def {_P}witness_items({_P}table, {_P}items, {_P}kept=()):
     found = [entry[2] for entry in {_P}table if (entry[0], entry[1]) == key]
     if len(found) != 1:
         return None
+    import os
+    if {_P}caller_pid is not None and {_P}caller_pid != os.getpid():
+        # In another process the table is this piece's own copy, unpickled
+        # with its values and items (``packing``): the item as it is keeps
+        # what it shares with them, as the next piece's does there.
+        return [found[0]]
     # An object a module's global holds stays itself in the copy, as it
     # does in what a piece is sent: ``kept``, what ``unpack`` loaded as
     # references (``x is hm.MISSING``).
@@ -5747,6 +5958,8 @@ def _generate(
     body_statements: List[ast.stmt] = _parse_statements(f"""
             {_P}env = dict({_P}unpacked({_P}env))
             {_P}items = {_P}unpacked({_P}items)
+            {_P}env.pop({_SLOT!r}, None)
+            {_P}caller_pid = {_P}env.pop({_CALLER_PID!r}, None)
             {_P}here = {_P}env.pop({_HERE!r}, {{}})
             {_P}witness = {_P}env.pop({_WITNESS!r}, None)
             {_P}filters = {_P}env.pop({_WARNINGS!r}, None)
@@ -5883,7 +6096,9 @@ def _generate(
             if {_P}problem is not None:
                 {_P}changed.append({_P}problem)
             {_P}witnessed = None
-            {_P}again = {_P}witness_items({_P}witness, {_P}items, {_P}refs)
+            {_P}again = {_P}witness_items(
+                {_P}witness, {_P}items, {_P}refs, {_P}caller_pid
+            )
             """))
     # The overlap witness: the next piece's first iteration, run here after
     # this piece's own, into a log of its own, its output thrown away. The
@@ -6986,10 +7201,14 @@ def _exact_reads(
                     continue
                 if not isinstance(name, str) or name not in space:
                     continue
-                if isinstance(module_name, str):
-                    reads.add((module_name, (name,)))
                 held = space[name]
                 stack.append(held)
+                # Only what is read: ``Settings.N`` reads ``N``, not the
+                # class, which a row would carry by value with everything it
+                # holds; ``holder.Settings.N`` reads neither ``holder`` nor
+                # ``Settings``. A global or attribute is read where nothing
+                # is loaded from it by name.
+                last = (module_name, (name,)) if isinstance(module_name, str) else None
                 for step in instructions[at + 1 :]:
                     # A jump lands on it (``(tag or cfg).KEY``): its owner
                     # is not certainly the global.
@@ -7002,9 +7221,10 @@ def _exact_reads(
                     found = attribute(held, step.argval)
                     if found is None:
                         break
-                    binding, held = found
-                    reads.add(binding)
+                    last, held = found
                     stack.append(held)
+                if last is not None:
+                    reads.add(last)
 
     def cells_of(function: Any) -> Dict[str, Any]:
         found = {}
@@ -7135,62 +7355,172 @@ def _settle_uncovered(
     return mark[:3] + (tuple(reasons),)
 
 
-def _named_categories(filters: List[Any]) -> List[Any]:
-    """Warning filters for a job: a category other than a builtin one as
-    ("clustrix-category", its name, the names of its MRO), matched by name
-    where the piece runs (``__cx_watch_warnings``). The class itself would
-    be sent by value with every attribute it holds, and a copy of it there
-    is not the class the piece's code raises."""
+def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
+    """Warning filters for a job, or None when one cannot be sent so: a
+    builtin category as it is; any other class as ("clustrix-category", its
+    name, the names of its MRO), matched by name where the piece runs
+    (``__cx_watch_warnings``); a tuple as ("clustrix-categories", its
+    members converted the same way). The class itself would be sent by
+    value with every attribute it holds, and a copy of it there is not the
+    class the piece's code raises. Anything else in a category's place is
+    None: the loop is not divided over a remote backend."""
 
     def named(cls: Any) -> str:
-        return f"{cls.__module__}.{cls.__qualname__}"
+        return f"{type.__getattribute__(cls, '__module__')}.{cls.__qualname__}"
+
+    def converted(category: Any) -> Any:
+        if type(category) is tuple:
+            members = tuple(converted(member) for member in category)
+            if any(member is None for member in members):
+                return None
+            return ("clustrix-categories", members)
+        if not isinstance(category, type):
+            return None
+        if type.__getattribute__(category, "__module__") == "builtins":
+            return category
+        return (
+            "clustrix-category",
+            named(category),
+            tuple(named(k) for k in type.__getattribute__(category, "__mro__")),
+        )
 
     sent = []
     for entry in filters:
-        category = entry[2]
-        if isinstance(category, type) and category.__module__ != "builtins":
-            entry = (
-                entry[:2]
-                + (
-                    (
-                        "clustrix-category",
-                        named(category),
-                        tuple(named(k) for k in category.__mro__),
-                    ),
-                )
-                + entry[3:]
-            )
-        sent.append(entry)
+        category = converted(entry[2])
+        if category is None:
+            return None
+        sent.append(entry[:2] + (category,) + entry[3:])
     return sent
 
 
-def _unsendable_settings(settings: Dict[str, Any]) -> Optional[str]:
-    """Why ``settings`` (``_library_settings``) are not sent to a job, or
-    None: a NumPy print option that is a function (a ``formatter``, an
-    ``override_repr``) would go to every job with all it holds, so the loop
-    is not divided over a remote backend."""
-    if "numpy" not in settings:
+def _plain_setting(value: Any) -> bool:
+    """Whether a setting's value is a plain one, by exact type (a subclass of
+    int or str can carry anything): a number, a string, a bool, None, or a
+    list or tuple of those."""
+    if type(value) in (list, tuple):
+        return all(_plain_setting(member) for member in value)
+    return type(value) in (int, float, str, bool, type(None))
+
+
+def _unsendable_settings(settings: Dict[str, Any], local: bool) -> Optional[str]:
+    """Why ``settings`` (``_library_settings``) are not sent, or None. A
+    library whose options could not be read is not divided anywhere. Over
+    a remote backend, a value that is not plain (``_plain_setting``) -- a
+    NumPy ``formatter``, a pandas ``display.float_format``, a matplotlib
+    cycler -- would go to every job with all it holds, so the loop is not
+    divided there."""
+    for library, why in settings.get("unreadable", {}).items():
+        return f"{library}'s options could not be read here ({why})"
+    if local:
         return None
-    plain = (int, float, str, bool, type(None))
-    for name, value in sorted(settings["numpy"][1].items()):
-        if not isinstance(value, plain):
-            return (
-                f"NumPy's print option {name!r} is set to a "
-                f"{type(value).__name__} (numpy.set_printoptions({name}=...)), "
-                "which the pieces would be sent; only plain option values "
-                "are sent to a job"
-            )
+    groups: List[Tuple[str, Dict[Any, Any]]] = []
+    if "numpy" in settings:
+        errors, options, _ = settings["numpy"]
+        groups += [
+            ("NumPy's error handling", errors),
+            ("NumPy's print option", options),
+        ]
+    for library, what in (("pandas", "pandas option"), ("matplotlib", "rcParam")):
+        if library in settings:
+            groups.append((f"the {what}", settings[library]))
+    if "locale" in settings:
+        groups.append(("the locale category", settings["locale"]))
+    for kind, values in groups:
+        for name, value in values.items():
+            if type(name) is not str or not _plain_setting(value):
+                return (
+                    f"{kind} {name!r} is set to a {type(value).__name__}, "
+                    "which the pieces would be sent; only plain values are "
+                    "sent to a job"
+                )
     return None
 
 
+#: The locale categories a piece runs under, as the caller has them when
+#: they are not "C". ``LC_CTYPE`` is not: Python sets it from the
+#: environment at start in every process, and no ``str`` operation reads it.
+_LOCALE_CATEGORIES = ("LC_COLLATE", "LC_TIME", "LC_NUMERIC", "LC_MONETARY")
+
+
 def _library_settings() -> Dict[str, Any]:
-    """The settings of libraries this process has loaded that change what
-    the same code computes, for a piece to run under (``__cx_apply_settings``):
-    NumPy's floating-point error handling and print options, and this
-    thread's ``decimal`` context. A library not loaded here is not sent, and
-    a piece leaves it as its own process has it. These are the settings
-    compared; other process-wide state of a library is not."""
+    """The settings of this process and the libraries it has loaded that
+    change what the same code computes, for a piece to run under
+    (``__cx_apply_settings``): NumPy's floating-point error handling and
+    print options; this thread's ``decimal`` context; the recursion limit
+    and ``sys.get_int_max_str_digits()``; the locale categories of
+    ``_LOCALE_CATEGORIES`` that are not "C"; pandas options and matplotlib
+    ``rcParams`` (but ``backend``) that are not the library's defaults; and
+    torch's default dtype when it is not float32. A library not loaded here
+    is not sent, and a piece leaves it as its own process has it.
+    ``unreadable`` names a library whose options could not be read
+    (``_unsendable_settings``). Other process-wide state is not carried:
+    the umask, the interpreter's flags of a job, ``sys.float_repr_style``,
+    the hash seed and torch's thread count (docs/source/parallel_loops.rst)."""
     settings: Dict[str, Any] = {}
+    unreadable: Dict[str, str] = {}
+    settings["sys"] = (
+        sys.getrecursionlimit(),
+        (
+            sys.get_int_max_str_digits()
+            if hasattr(sys, "get_int_max_str_digits")
+            else None
+        ),
+    )
+    locale = sys.modules.get("locale")
+    if locale is not None:
+        try:
+            categories = {
+                name: locale.setlocale(getattr(locale, name))
+                for name in _LOCALE_CATEGORIES
+            }
+        except Exception as error:
+            unreadable["locale"] = type(error).__name__
+        else:
+            changed = {k: v for k, v in categories.items() if v != "C"}
+            if changed:
+                settings["locale"] = changed
+    pandas = sys.modules.get("pandas")
+    if pandas is not None:
+        try:
+            registered = pandas._config.config._registered_options
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                options = {key: pandas.get_option(key) for key in registered}
+            changed = {
+                key: value
+                for key, value in options.items()
+                if not _same_setting(value, registered[key].defval)
+            }
+        except Exception as error:
+            unreadable["pandas"] = type(error).__name__
+        else:
+            if changed:
+                settings["pandas"] = changed
+    matplotlib = sys.modules.get("matplotlib")
+    if matplotlib is not None:
+        try:
+            params, defaults = matplotlib.rcParams, matplotlib.rcParamsDefault
+            changed = {
+                key: value
+                for key, value in dict.items(params)
+                if not key.startswith("backend")
+                and not _same_setting(value, dict.get(defaults, key))
+            }
+        except Exception as error:
+            unreadable["matplotlib"] = type(error).__name__
+        else:
+            if changed:
+                settings["matplotlib"] = changed
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            dtype = torch.get_default_dtype()
+            if dtype != torch.float32:
+                settings["torch"] = str(dtype).rpartition(".")[2]
+        except Exception as error:
+            unreadable["torch"] = type(error).__name__
+    if unreadable:
+        settings["unreadable"] = unreadable
     numpy = sys.modules.get("numpy")
     if numpy is not None:
         errors, options = numpy.geterr(), numpy.get_printoptions()
@@ -7204,6 +7534,16 @@ def _library_settings() -> Dict[str, Any]:
     if decimal is not None:
         settings["decimal"] = decimal.getcontext().copy()
     return settings
+
+
+def _same_setting(value: Any, default: Any) -> bool:
+    """Whether an option's value is its default: ``==`` that is a bool,
+    else identity (an array or a frame compares element by element)."""
+    try:
+        same = value == default
+    except Exception:
+        return value is default
+    return same if type(same) is bool else value is default
 
 
 def _first_piece_iteration(
@@ -7527,15 +7867,24 @@ def run(
         # The filters a direct call's iterations would run under, for a
         # piece wherever it runs (a job's process starts with its own).
         filters = list(warnings.filters)  # type: ignore[attr-defined]
+        sent_filters = filters if local else _named_categories(filters)
+        if sent_filters is None:
+            return (
+                "a warning filter's category is neither a class nor a tuple "
+                "of classes, so it cannot be sent to a job",
+                {},
+                [],
+            )
         body_env[_WARNINGS] = (
-            filters if local else _named_categories(filters),
+            sent_filters,
             warnings.defaultaction,  # type: ignore[attr-defined]
         )
         settings = _library_settings()
-        unsendable = None if local else _unsendable_settings(settings)
+        unsendable = _unsendable_settings(settings, local)
         if unsendable is not None:
             return unsendable, {}, []
         body_env[_SETTINGS] = settings
+        body_env[_CALLER_PID] = os.getpid()
         body_env[_GLOBALS] = _body_globals(split.body)
         unwitnessed = calls.why_not_witnessed()
         if unwitnessed is None:
@@ -7563,14 +7912,10 @@ def run(
         # it reports every project module's, compared after it ran.
         body_env[_COVERED] = covered if local else frozenset()
         # A job is sent a module's global only where the loop's code reads
-        # it by a name written in it (``_exact_reads``).
-        reads = (
-            None
-            if local
-            else _exact_reads(
-                split.body, func, body_env, helpers[f"{_P}libraries"]()[0]
-            )
-        )
+        # it by a name written in it (``_exact_reads``); for a local worker
+        # these are the globals whose objects must not be shared with what
+        # the piece is handed (``__cx_shared``).
+        reads = _exact_reads(split.body, func, body_env, helpers[f"{_P}libraries"]()[0])
         sent_env, sent_chunks, unpacked = helpers[f"{_P}packing"](
             body_env,
             chunks,

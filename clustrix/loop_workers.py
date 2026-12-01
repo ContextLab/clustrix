@@ -726,6 +726,7 @@ class _Worker:
         self.process = subprocess.Popen(  # nosec B603
             [
                 sys.executable,
+                *_interpreter_flags(),
                 "-c",
                 "from clustrix.loop_workers import worker_main; worker_main()",
             ],
@@ -860,6 +861,16 @@ def _what_cannot_be_pickled(function: Callable, arguments: Sequence[Any]) -> str
                     return f"{key!r} (a {type(value).__name__})"
         return f"argument {position} (a {type(argument).__name__})"
     return "the task"
+
+
+def _interpreter_flags() -> List[str]:
+    """This interpreter's flags (``-O``, ``-X dev``, ``-W ...``, ``-b``...),
+    for a worker: a piece runs as the caller's code does here (``assert``
+    and ``__debug__`` under ``-O``). Not ``-E``, ``-I`` or ``-P``, which
+    would make the worker ignore the ``PYTHONPATH`` it is given to find the
+    caller's modules."""
+    flags = subprocess._args_from_interpreter_flags()  # type: ignore[attr-defined]
+    return [flag for flag in flags if flag not in ("-E", "-I", "-P")]
 
 
 class WorkerPool:

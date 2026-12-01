@@ -1175,3 +1175,43 @@ def test_a_numpy_formatter_function_keeps_the_loop_one_job(
     assert jobs_submitted(ssh, before) == 1
     assert "formatter" in caplog.text
     assert_never_sent(ssh, before, existing, secret, keys)
+
+
+def test_an_object_both_an_item_and_an_argument_is_one_object_in_a_job(
+    ssh, tmp_path, monkeypatch
+):
+    """E1 (review E of fac6b45): with a project module's global read by
+    the loop, a job's arguments and its items were pickled apart, so the
+    object both held arrived as two: ``n is root`` was never true and a
+    dict keyed by items found none of them."""
+    (tmp_path / "holds_a_scale.py").write_text("SCALE = 1\n")
+    (tmp_path / "matches_items.py").write_text(
+        "import holds_a_scale\n"
+        "def matched(ns, root, table):\n"
+        "    out = []\n"
+        "    for n in ns:\n"
+        "        out.append((n is root, table.get(n, 'missing'), holds_a_scale.SCALE))\n"
+        "    return out\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import holds_a_scale
+    import matches_items
+
+    monkeypatch.setitem(sys.modules, "holds_a_scale", holds_a_scale)
+    monkeypatch.setitem(sys.modules, "matches_items", matches_items)
+    matched = matches_items.matched
+
+    class P:
+        pass
+
+    ns = [P() for _ in range(9)]
+    table = {ns[0]: "first", ns[4]: "fifth"}
+    configure(max_parallel_jobs=3)
+    before = len(ssh.commands)
+
+    result = cluster(cores=1)(matched)(ns, ns[0], table)
+
+    assert jobs_submitted(ssh, before) == 3, "the loop was divided into jobs"
+    assert [(is_root, found) for is_root, found, _ in result] == [
+        (is_root, found) for is_root, found, _ in matched(ns, ns[0], table)
+    ]

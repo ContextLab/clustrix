@@ -195,6 +195,12 @@ installs only what was detected. On `ssh` and `slurm` clustrix builds that
 environment itself, under `remote_work_dir`, from a Python of your minor
 version that it downloads; no Python or conda on the remote host is used.
 
+A project module the job's code references is sent with its current state:
+every attribute it holds, whether its file sets it or your code set it at run
+time. A secret held in such a module's globals is therefore written into the
+job's files on the cluster. Keep secrets out of module globals: read them
+inside the function, or pass them with `environment_variables`.
+
 ## 4. A notebook widget
 
 In a Jupyter notebook:

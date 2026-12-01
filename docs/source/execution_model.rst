@@ -216,6 +216,17 @@ payload every backend receives:
    python_version:         '3.12.11 (main, Oct  7 2025, 15:53:48) [Clang 20.1.4 ]'
    working_directory:      '/path/where/you/called/it'
 
+.. warning::
+
+   **A project module is sent with its current state.** A module of your
+   project that the job's code references is sent with the job as it is in
+   your process at that moment: every attribute it holds, whether its file
+   sets it or your code set it at run time. A secret held in such a module's
+   globals (a token, a password, an API key) is therefore written into the
+   job's files on the cluster. Keep secrets out of module globals: read them
+   inside the function, or pass them with ``environment_variables`` (which
+   clustrix keeps out of saved configuration files).
+
 ``function``, ``args`` and ``kwargs`` all go through the same private helper,
 ``_dumps_by_value``. Arguments get the same treatment as the function on
 purpose: stdlib pickle stores a class by qualified name, so passing an instance

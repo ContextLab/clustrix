@@ -4844,6 +4844,32 @@ def test_an_attribute_chain_stops_at_an_attribute_it_cannot_resolve():
     assert not any(path[-1] == "SECRET" for _, path in reads), reads
 
 
+def _reads_a_class_attribute():
+    return holder.Settings.SCALE
+
+
+def _reads_the_class_and_its_attribute():
+    kind = holder.Settings
+    return kind, holder.Settings.SCALE
+
+
+def test_a_class_attribute_read_records_the_attribute_not_the_class():
+    """B1 (review of 28c7d3a): ``holder.Settings.SCALE`` recorded
+    ``("Settings",)`` as read too, so a row carried the whole class by value
+    -- ``SECRET`` and every other attribute with it. Only the end of a chain
+    is read; the class is read where it is loaded as a value itself."""
+    reads = _exact(_reads_a_class_attribute)
+    print(sorted(reads))
+    assert (holder.__name__, ("Settings", "SCALE")) in reads
+    assert (holder.__name__, ("Settings",)) not in reads, reads
+    assert not any(path == ("holder",) for _, path in reads), reads
+
+    both = _exact(_reads_the_class_and_its_attribute)
+    print(sorted(both))
+    assert (holder.__name__, ("Settings",)) in both, both
+    assert (holder.__name__, ("Settings", "SCALE")) in both, both
+
+
 def test_a_closure_value_the_split_reads_as_a_global_is_not_the_module_s():
     """The split binds a function's closure variables as globals of its
     own; a closure variable ``SECRET`` read there is the cell, not
@@ -4880,3 +4906,104 @@ def test_a_default_is_followed_only_where_the_code_loads_its_parameter():
 
     assert (holder.__name__, ("SCALE",)) not in unread, unread
     assert (holder.__name__, ("SCALE",)) in read, read
+
+
+class _ProbeCategory(UserWarning):
+    pass
+
+
+class _OtherCategory(DeprecationWarning):
+    pass
+
+
+def _watch(filters):
+    """``__cx_watch_warnings`` of the generated helpers, putting ``filters``
+    (as a job is sent them) in place; returns (the filters in place, done)."""
+    import warnings
+
+    namespace = {}
+    module = ast.Module(body=list(parallelize._helper_statements()), type_ignores=[])
+    exec(compile(module, "<clustrix helpers>", "exec"), namespace)
+    done = namespace[parallelize._P + "watch_warnings"]((filters, "default"))
+    return list(warnings.filters), done
+
+
+def test_a_tuple_of_categories_is_sent_member_by_member_and_rebuilt_as_a_tuple():
+    """B2 (review of 28c7d3a): a filter's category may be a tuple of
+    classes; ``_named_categories`` sent it as it was, a class by value
+    inside it. Each member is converted, recursively, and the piece
+    rebuilds a tuple of stand-ins matched by name."""
+    import warnings
+
+    entry = ("error", None, (_ProbeCategory, (_OtherCategory,)), None, 0)
+    sent = parallelize._named_categories([entry])
+    assert sent is not None
+    print(sent)
+    tag, members = sent[0][2]
+    assert tag == "clustrix-categories"
+    assert [m[0] for m in members] == ["clustrix-category", "clustrix-categories"]
+    with warnings.catch_warnings():
+        placed, done = _watch(sent)
+        try:
+            category = placed[0][2]
+            assert type(category) is tuple and type(category[1]) is tuple
+            assert issubclass(_ProbeCategory, category)
+            assert issubclass(_OtherCategory, category)
+            assert not issubclass(UserWarning, category)
+        finally:
+            done()
+
+
+def test_a_category_that_is_neither_a_class_nor_a_tuple_of_classes_refuses():
+    """B2: anything else in a filter's category place (a string a caller
+    wrote into ``warnings.filters``) is not sent as it is: the loop is not
+    divided over a remote backend (``_named_categories`` returns None)."""
+    for odd in ("UserWarning", (_ProbeCategory, "x"), 3):
+        assert parallelize._named_categories([("ignore", None, odd, None, 0)]) is None
+
+
+def test_the_piece_rebuilds_only_what_carries_clustrix_s_tag():
+    """B2: a builtin category tuple is converted like any other tuple and
+    comes back a tuple of the same builtins: only the tag decides what is
+    rebuilt."""
+    import warnings
+
+    entry = ("error", None, (UserWarning, DeprecationWarning), None, 0)
+    sent = parallelize._named_categories([entry])
+    assert sent is not None
+    with warnings.catch_warnings():
+        placed, done = _watch(sent)
+        try:
+            assert placed[0][2] == (UserWarning, DeprecationWarning)
+        finally:
+            done()
+
+
+def test_a_setting_of_a_subclass_of_a_plain_type_is_not_sent_to_a_job():
+    """B3 (review of 28c7d3a): ``isinstance`` let a subclass of int or str
+    (which can carry anything) through as a plain print option; exact types
+    are required of every value and key, ``geterr``'s too."""
+
+    class Sneaky(int):
+        pass
+
+    class Key(str):
+        pass
+
+    plain = parallelize._NUMPY_ERRORS
+    options = dict(parallelize._NUMPY_PRINT_OPTIONS)
+    assert (
+        parallelize._unsendable_settings({"numpy": (plain, options, "numpy")}, False)
+        is None
+    )
+    for errors, printed in (
+        (plain, dict(options, precision=Sneaky(3))),
+        (plain, {Key("precision"): 3}),
+        (dict(plain, divide=Key("warn")), options),
+        ({Key("divide"): "warn"}, options),
+    ):
+        why = parallelize._unsendable_settings(
+            {"numpy": (errors, printed, "numpy")}, False
+        )
+        print(why)
+        assert why is not None

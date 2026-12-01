@@ -70,13 +70,14 @@ def report(name, fn, args, **extra):
 '''
 
 
-def _run(tmp_path, script, modules=None):
-    """Run ``script`` as __main__ beside ``modules``; return its cases."""
+def _run(tmp_path, script, modules=None, flags=()):
+    """Run ``script`` as __main__ beside ``modules``, under the interpreter
+    ``flags`` given (``-O``); return its cases."""
     for module, source in (modules or {}).items():
         (tmp_path / f"{module}.py").write_text(textwrap.dedent(source))
     (tmp_path / "case.py").write_text(_HEADER + textwrap.dedent(script))
     finished = subprocess.run(
-        [sys.executable, "case.py"],
+        [sys.executable, *flags, "case.py"],
         cwd=tmp_path,
         env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), ROOT])},
         capture_output=True,
@@ -993,6 +994,399 @@ def test_an_object_a_module_global_holds_keeps_its_identity_in_a_piece(tmp_path)
             """},
     )
     _assert_agrees(cases)
+
+
+def test_an_object_shared_by_items_arguments_and_globals_stays_one_object(tmp_path):
+    """E1 (review E of fac6b45; a regression since 3d15549): once any
+    project module is loaded, a piece's values (the arguments and globals
+    the loop reads) and its items were pickled apart, each with its own
+    memo, so an object both held arrived as two copies: ``n is root`` for
+    ``f(ns, ns[0])``, a dict keyed by an item, ``x in [a]``, ``x is SENT``
+    for a ``__main__`` global, ``x is Box.END`` and function-keyed dispatch
+    all gave another answer than a direct call."""
+    cases = _run(
+        tmp_path,
+        """
+        import ast
+        import time
+        import hm
+
+        SENT = object()
+
+
+        class Box:
+            END = object()
+
+
+        def helper(v):
+            return v
+
+
+        def other(v):
+            return -v
+
+
+        HANDLERS = {helper: "h", other: "o"}
+
+
+        class P:
+            pass
+
+
+        def is_root(ns, root):
+            out = []
+            for n in ns:
+                time.sleep(0.01)
+                out.append((n is root, hm.pid()))
+            return out
+
+
+        def is_arg(xs, ref):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((x is ref, hm.pid()))
+            return out
+
+
+        def in_list(xs, lst):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((x in lst, hm.pid()))
+            return out
+
+
+        def indexed(xs, table):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((table.get(x, "missing"), hm.pid()))
+            return out
+
+
+        def is_sent(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((x is SENT, hm.pid()))
+            return out
+
+
+        def is_end(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((x is Box.END, hm.pid()))
+            return out
+
+
+        def dispatch(fs):
+            out = []
+            for f in fs:
+                time.sleep(0.01)
+                out.append((HANDLERS.get(f, "missing"), hm.pid()))
+            return out
+
+
+        def compare(name, fn, make_args, **options):
+            # Each iteration reports its process (``hm.pid()``): the call
+            # must have run in pieces, and agree with a direct call apart
+            # from that.
+            import os
+            direct = outcome(fn, make_args(), None)
+            divided = outcome(cluster(cores=3, **options)(fn), make_args(), None)
+            pieces = None
+            if divided[0] == "returned":
+                rows = ast.literal_eval(divided[1])
+                pieces = len({pid for _, pid in rows} - {os.getpid()})
+                divided = ["returned", repr([value for value, _ in rows])]
+            if direct[0] == "returned":
+                values = ast.literal_eval(direct[1])
+                direct = ["returned", repr([value for value, _ in values])]
+            print(json.dumps({"case": name, "direct": direct, "divided": [divided],
+                              "pieces": pieces}), flush=True)
+
+
+        if __name__ == "__main__":
+            a, b = P(), P()
+            ns = [P() for _ in range(6)]
+            compare("n is root", is_root, lambda: (ns, ns[0]))
+            compare("x is an argument", is_arg, lambda: ([a, b, a, b, a, b], a))
+            compare("x in [a]", in_list, lambda: ([a, b, a, b, a, b], [a]))
+            compare("dict keyed by items", indexed,
+                    lambda: ([a, b, a, b, a, b], {a: 1, b: 2}))
+            compare("x is a __main__ global", is_sent,
+                    lambda: ([SENT, 1, SENT, 2, 3, SENT],))
+            compare("x is Box.END", is_end,
+                    lambda: ([Box.END, 1, Box.END, 2, 3, 4],))
+            compare("function-keyed dispatch", dispatch,
+                    lambda: ([helper, other, helper, other, helper, other],))
+        """,
+        modules={"hm": """
+            import os
+
+            SCALE = 1
+
+
+            def pid():
+                return os.getpid() * SCALE
+            """},
+    )
+    _assert_agrees(cases)
+    undivided = [case["case"] for case in cases if not case["pieces"]]
+    assert not undivided, f"ran in order, not in pieces: {undivided}"
+
+
+def test_an_object_a_module_global_shares_with_items_or_globals_keeps_it_one_job(
+    tmp_path,
+):
+    """E1(b) (plan review of review E): each module global a piece is sent
+    is a pickle of its own, so an object with no name of its own that a
+    global holds and an item (or another global) also holds arrived as two:
+    ``x in m.REG`` over ``list(m.REG)`` and ``m.HOLD["k"] is m.REG[0]`` were
+    false in every piece, with no warning. Found before any piece runs: the
+    loop runs in order and says why. Values (strings, numbers, tuples of
+    them) shared that way do not count: those loops are still divided."""
+    cases = _run(
+        tmp_path,
+        """
+        import ast, logging, time
+        import modr
+
+        logging.getLogger("clustrix").setLevel(logging.INFO)
+
+
+        def in_reg(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((x in modr.REG, modr.pid()))
+            return out
+
+
+        def held(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((modr.HOLD["k"] is modr.REG[0], modr.pid()))
+            return out
+
+
+        def named(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((x in modr.NAMES, modr.pid()))
+            return out
+
+
+        def compare(name, fn, make_args, **options):
+            import os
+            direct = outcome(fn, make_args(), None)
+            divided = outcome(cluster(cores=3, **options)(fn), make_args(), None)
+            rows = ast.literal_eval(divided[1])
+            pieces = len({pid for _, pid in rows} - {os.getpid()})
+            divided = ["returned", repr([value for value, _ in rows])]
+            values = ast.literal_eval(direct[1])
+            direct = ["returned", repr([value for value, _ in values])]
+            print(json.dumps({"case": name, "direct": direct, "divided": [divided],
+                              "pieces": pieces}), flush=True)
+
+
+        if __name__ == "__main__":
+            compare("x in m.REG", in_reg, lambda: (list(modr.REG) + [1, 2],))
+            compare("m.HOLD is m.REG[0]", held, lambda: (list(range(6)),))
+            compare("strings shared", named, lambda: (list(modr.NAMES) + ["z"],))
+        """,
+        modules={"modr": """
+            import os
+
+
+            class P:
+                pass
+
+
+            REG = [P() for _ in range(4)]
+            HOLD = {"k": REG[0]}
+            NAMES = ["alpha", "beta", "gamma", "delta", "eps"]
+
+
+            def pid():
+                return os.getpid()
+            """},
+    )
+    _assert_agrees(cases)
+    pieces = {case["case"]: case["pieces"] for case in cases}
+    assert pieces["x in m.REG"] == 0 and pieces["m.HOLD is m.REG[0]"] == 0, pieces
+    assert pieces["strings shared"] >= 2, pieces
+
+
+_E2_COMPARE = """
+        def compare(name, fn, make_args, **options):
+            # Each iteration reports its process: the call must have run
+            # in pieces, and agree with a direct call apart from that.
+            import os
+            direct = outcome(fn, make_args(), None)
+            divided = outcome(cluster(cores=3, **options)(fn), make_args(), None)
+            pieces = None
+            if divided[0] == "returned":
+                rows = ast.literal_eval(divided[1])
+                pieces = len({pid for _, pid in rows} - {os.getpid()})
+                divided = ["returned", repr([value for value, _ in rows])]
+            if direct[0] == "returned":
+                values = ast.literal_eval(direct[1])
+                direct = ["returned", repr([value for value, _ in values])]
+            print(json.dumps({"case": name, "direct": direct, "divided": [divided],
+                              "pieces": pieces}), flush=True)
+"""
+
+
+def test_process_settings_a_piece_computes_under_are_the_caller_s(tmp_path):
+    """E2 (review E): a piece ran under its own process's settings, not the
+    caller's: ``sys.set_int_max_str_digits``, the recursion limit, the
+    locale, pandas options, matplotlib ``rcParams`` and torch's default
+    dtype each changed what an iteration computed, silently. Each is
+    carried to the piece; each case must run in pieces and agree."""
+    for library in ("pandas", "matplotlib", "torch"):
+        pytest.importorskip(library)
+    cases = _run(
+        tmp_path,
+        """
+        import ast, locale, os, sys, time
+        import matplotlib
+        import pandas as pd
+        import torch
+        """
+        + _E2_COMPARE
+        + """
+
+        def lengths(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                try:
+                    out.append((len(str(10 ** x)), os.getpid()))
+                except ValueError:
+                    out.append(("too long", os.getpid()))
+            return out
+
+
+        def deep(n):
+            return 0 if n == 0 else 1 + deep(n - 1)
+
+
+        def recursion(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                try:
+                    out.append((deep(x), os.getpid()))
+                except RecursionError:
+                    out.append(("too deep", os.getpid()))
+            return out
+
+
+        def grouped(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append(("{:n}".format(x),
+                            os.getpid()))
+            return out
+
+
+        def frames(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((repr(pd.Series([x / 7])), os.getpid()))
+            return out
+
+
+        def widths(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((float(matplotlib.rcParams["lines.linewidth"]), os.getpid()))
+            return out
+
+
+        def dtypes(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append((str(torch.tensor([x / 3]).dtype), os.getpid()))
+            return out
+
+
+        if __name__ == "__main__":
+            sys.set_int_max_str_digits(700)
+            compare("int max str digits", lengths,
+                    lambda: ([10, 600, 800, 20, 900, 30],))
+            sys.setrecursionlimit(300)
+            compare("recursion limit", recursion,
+                    lambda: ([10, 400, 20, 500, 30, 40],))
+            sys.setrecursionlimit(1000)
+            for name in ("en_US.UTF-8", "en_US.utf8", "C.UTF-8"):
+                try:
+                    locale.setlocale(locale.LC_NUMERIC, name)
+                    break
+                except locale.Error:
+                    pass
+            print("LC_NUMERIC", locale.setlocale(locale.LC_NUMERIC), flush=True)
+            compare("locale", grouped, lambda: ([1234567, 7654321, 1000, 99999,
+                                                  123, 4567890],))
+            pd.set_option("display.precision", 2)
+            compare("pandas option", frames, lambda: (list(range(1, 7)),))
+            matplotlib.rcParams["lines.linewidth"] = 4.5
+            compare("matplotlib rcParams", widths, lambda: (list(range(6)),),
+                    trust=["matplotlib", "cycler"])
+            torch.set_default_dtype(torch.float64)
+            compare("torch default dtype", dtypes, lambda: (list(range(6)),))
+        """,
+    )
+    _assert_agrees(cases)
+    undivided = [case["case"] for case in cases if not case["pieces"]]
+    assert not undivided, f"ran in order, not in pieces: {undivided}"
+
+
+def test_a_worker_runs_under_the_caller_s_interpreter_flags(tmp_path):
+    """E2: under ``python -O`` ``sys.flags.optimize`` is 1 and an ``assert``
+    in a module the worker compiles itself does not run; a local worker
+    started without ``-O`` saw 0 and raised the AssertionError a direct
+    call never meets."""
+    cases = _run(
+        tmp_path,
+        """
+        import ast, os, sys, time
+        import checks
+        """
+        + _E2_COMPARE
+        + """
+
+        def checked(xs):
+            out = []
+            for x in xs:
+                time.sleep(0.01)
+                out.append(((checks.small(x), sys.flags.optimize), os.getpid()))
+            return out
+
+
+        if __name__ == "__main__":
+            compare("assert under -O", checked, lambda: (list(range(6)),))
+        """,
+        modules={"checks": """
+            def small(x):
+                assert x < 3, x
+                return x
+            """},
+        flags=("-O",),
+    )
+    _assert_agrees(cases)
+    expected = repr([(x, 1) for x in range(6)])
+    assert cases[0]["direct"] == ["returned", expected], cases
+    assert cases[0]["pieces"], cases
 
 
 def test_a_source_the_body_grows_is_iterated_live_or_not_divided(tmp_path):
