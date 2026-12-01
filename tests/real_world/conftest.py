@@ -92,6 +92,18 @@ def can_reach_configured_cluster():
     return False
 
 
+@pytest.fixture(autouse=True)
+def nothing_measured_yet():
+    """Every test starts as a fresh process would: no divided run's cost
+    recorded (``decorator._REMOTE_COST``, per function and process-wide).
+    A parametrized test runs one function per backend; the ssh run's cost
+    made the slurm run a single job, and the test's four pieces one. The
+    same fixture as ``tests/unit/test_cluster_splits_loops_over_ssh.py``'s."""
+    from clustrix import decorator
+
+    decorator._REMOTE_COST.clear()
+
+
 def pytest_collection_modifyitems(config, items):
     """Modify test collection for real-world tests.
 

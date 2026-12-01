@@ -8548,7 +8548,11 @@ def run(
         if unsendable is not None:
             return unsendable, {}, []
         body_env[_SETTINGS] = settings
-        body_env[_CALLER_PID] = os.getpid()
+        # A job always runs in another process: -1, which is no process,
+        # says so without the caller's pid, which differs from one session
+        # to the next and would change the job's key (job_records.call_key)
+        # -- an interrupted loop's finished pieces were never taken back.
+        body_env[_CALLER_PID] = os.getpid() if local else -1
         body_env[_GLOBALS] = _body_globals(split.body)
         unwitnessed = calls.why_not_witnessed()
         if unwitnessed is None:

@@ -5376,3 +5376,70 @@ def test_a_setting_of_a_subclass_of_a_plain_type_is_not_sent_to_a_job():
         )
         print(why)
         assert why is not None
+
+
+_PIECE_KEYS = """
+import sys
+import cloudpickle
+sys.path.insert(0, {tests!r})
+from clustrix import job_records, parallelize
+
+
+def step(i):
+    return i * i
+
+
+def squares(n):
+    out = []
+    for i in range(n):
+        out.append(step(i))
+    return out
+
+
+def map_chunks(body, env, chunks):
+    results = []
+    for chunk in chunks:
+        print("piece", job_records.canonical_digest((env, chunk)), flush=True)
+        results.append(body(*cloudpickle.loads(cloudpickle.dumps((env, chunk)))))
+    return results
+
+
+def remote(function, *arguments):
+    return function(*arguments)
+
+
+plan = parallelize.plan(squares)
+print(parallelize.run(plan, squares, (8,), {{}}, map_chunks, 4, invoke=remote))
+"""
+
+
+def test_a_job_s_piece_has_the_same_key_in_every_session(tmp_path):
+    """Review E follow-up: E1 put the caller's pid in every piece's values,
+    which a job's key (``job_records.call_key``) digests. Each session's
+    pieces had keys of their own, so an interrupted divided loop never took
+    back the pieces that had finished (``test_resume_jobs_real``). A piece
+    sent to a job carries nothing that differs from one session to the
+    next."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    script = tmp_path / "keys.py"
+    script.write_text(_PIECE_KEYS.format(tests=str(Path(__file__).parent)))
+    repository = str(Path(parallelize.__file__).resolve().parents[1])
+    runs = []
+    for _ in range(2):
+        done = subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            cwd=str(tmp_path),
+            env=dict(os.environ, PYTHONPATH=repository),
+            timeout=300,
+        )
+        print(done.stdout, done.stderr[-2000:])
+        assert done.returncode == 0
+        runs.append(
+            [line for line in done.stdout.splitlines() if line.startswith("piece")]
+        )
+    assert runs[0] and runs[0] == runs[1], runs
