@@ -8,6 +8,12 @@ SCALE = 3
 SECRET = ""
 
 
+class Tag:
+    # An ordinary object with a ``SECRET`` of its own.
+    def __init__(self, SECRET):
+        self.SECRET = SECRET
+
+
 class Settings:
     SCALE = 3
     SECRET = ""

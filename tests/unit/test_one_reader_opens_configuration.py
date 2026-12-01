@@ -118,6 +118,10 @@ INVENTORY = {
     ("loop_workers.py", "_survives_pickling"): "a pickle round trip in memory",
     ("loop_workers.py", "_Worker.run"): "a chunk result from a worker",
     ("loop_workers.py", "worker_main"): "the parent's pickled task on a pipe",
+    ("parallelize.py", "_settle_states"): (
+        "the JSON a divided loop's job put in its signed result or error "
+        "mark: labels and digests of its own state, no configuration"
+    ),
     ("parallelize.py", "_settle_uncovered"): (
         "the JSON a divided loop's errored piece put in its own iteration "
         "mark: module names and digests, no configuration"

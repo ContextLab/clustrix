@@ -4561,7 +4561,7 @@ def scaled_by_class(values, other):
 def _caller_secret(monkeypatch):
     """A token the module holds in this process only: set here after the
     import, so a job's process that imports the file has none."""
-    secret = "caller-only-" + "hunter" + "2"
+    secret = "caller-" + "only-" + "hunter" + "2"
     monkeypatch.setattr(holder, "SECRET", secret)
     monkeypatch.setattr(holder.Settings, "SECRET", secret)
     monkeypatch.setattr(holder, "SCALE", 7)
@@ -4615,7 +4615,7 @@ def test_a_secret_reached_only_by_a_computed_name_is_never_sent_to_a_job(
     ``Settings.SCALE`` (the file's 3) is compared after it ran, and the
     loop runs in order, so the answer is a direct call's."""
     secret = _caller_secret(monkeypatch)
-    tag = types.SimpleNamespace(SECRET="ab")
+    tag = holder.Tag(SECRET="ab")
     arguments = ([1, 2, 3, 4], holder.by_name, holder.Settings, "SCALE", tag)
     plan = parallelize.plan(scaled_by_name)
     assert plan.parallelizable, plan.explain()
@@ -4650,7 +4650,7 @@ def test_a_class_attribute_named_as_another_read_is_not_sent_to_a_job(
     and are found after it ran, so the loop runs again in order: the
     answer is a direct call's either way.)"""
     secret = _caller_secret(monkeypatch)
-    other = types.SimpleNamespace(SECRET="abc")
+    other = holder.Tag(SECRET="abc")
     plan = parallelize.plan(scaled_by_class)
     assert plan.parallelizable, plan.explain()
     sent, reasons = [], []
@@ -4747,7 +4747,7 @@ def test_an_attribute_read_through_self_is_never_sent_to_a_job(monkeypatch):
         [1, 2, 3],
         holder.Account(),
         holder.Rebinder(),
-        types.SimpleNamespace(SECRET="xy"),
+        holder.Tag(SECRET="xy"),
     )
 
     result, sent = _run_as_jobs(labelled, arguments)
@@ -4772,7 +4772,7 @@ def test_an_attribute_whose_owner_depends_on_a_branch_is_never_sent_to_a_job(
     bytecode in a line and took it for ``Settings.SECRET``, which it sent;
     with a truthy ``tag`` the loop never reads it."""
     secret = _caller_secret(monkeypatch)
-    tag = types.SimpleNamespace(SECRET="ab")
+    tag = holder.Tag(SECRET="ab")
 
     result, sent = _run_as_jobs(reads_through_a_branch, ([1, 2, 3], tag))
 

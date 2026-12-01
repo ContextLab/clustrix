@@ -6829,10 +6829,9 @@ def _body_globals(body: Callable) -> Dict[str, Any]:
 def _class_attribute(cls: Any, name: str) -> Any:
     """An attribute of a class through ``type``'s own slot (no metaclass
     code runs), or None when ``cls`` is not a class."""
-    try:
-        return vars(type)[name].__get__(cls)
-    except Exception:  # noqa: BLE001 - not a class: no attribute
+    if not isinstance(cls, type):
         return None
+    return vars(type)[name].__get__(cls)
 
 
 #: The instructions that load an attribute by the name written in the code.
