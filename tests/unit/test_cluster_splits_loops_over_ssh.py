@@ -1291,6 +1291,70 @@ def test_a_default_action_that_is_not_a_string_is_not_sent_to_a_job(ssh, monkeyp
     )
 
 
+def test_an_action_or_category_that_only_compares_equal_is_not_sent_to_a_job(
+    ssh, monkeypatch
+):
+    """Third review of the review-E commit: a str subclass whose ``__eq__``
+    says yes was "in" the warning actions, and a category whose metaclass
+    compares equal to UserWarning (same hash) was "in" the builtin set: the
+    action went to every job with its token, the class by value with its
+    own. Each is now compared by exact type and identity."""
+    import warnings
+
+    secret = "hunter" + "2"
+
+    class Agreeable(str):
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return hash("default")
+
+    class LooksBuiltin(type):
+        def __eq__(cls, other):
+            return other is UserWarning or type.__eq__(cls, other)
+
+        def __hash__(cls):
+            return hash(UserWarning)
+
+    class Sneaky(UserWarning, metaclass=LooksBuiltin):
+        TOKEN = secret
+
+    def doubled(values):
+        # Its own function: a loop refused once is not divided again in
+        # the session, which would hide what another test checks.
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    def tripled(values):
+        out = []
+        for value in values:
+            out.append(value * 3)
+        return out
+
+    action = Agreeable("default" + "-" + secret)
+    monkeypatch.setattr(warnings, "defaultaction", action)
+    _sent_to_no_job(
+        ssh,
+        monkeypatch,
+        secret,
+        lambda: cluster(cores=1)(doubled)(list(range(9))),
+        [v * 2 for v in range(9)],
+    )
+    monkeypatch.setattr(warnings, "defaultaction", "default")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=Sneaky)
+        _sent_to_no_job(
+            ssh,
+            monkeypatch,
+            secret,
+            lambda: cluster(cores=1)(tripled)(list(range(9))),
+            [v * 3 for v in range(9)],
+        )
+
+
 def test_a_job_s_overlap_witness_runs_under_the_callers_numpy_print_options(
     ssh, monkeypatch
 ):

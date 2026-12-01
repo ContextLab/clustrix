@@ -1106,6 +1106,16 @@ def _abandon(func: Callable, trust: Tuple[str, ...]) -> Callable[[str], None]:
     """What to do when a split of ``func`` is abandoned at run time."""
 
     def on_fallback(reason: str) -> None:
+        if reason.startswith(parallelize._PER_CALL):
+            # Of this call's values only (a generator it was handed): a
+            # later call over other values may still be divided.
+            logger.warning(
+                "%s. The loop ran in order instead, so the result is the one "
+                "a direct call gives; a call over other values may still be "
+                "divided.",
+                reason[len(parallelize._PER_CALL) :],
+            )
+            return
         _ABANDONED.setdefault(func.__code__, {})[trust] = reason
         logger.warning(
             "%s. The loop ran in order instead, so the result is the one a "

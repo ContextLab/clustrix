@@ -5038,6 +5038,103 @@ def test_a_filter_s_fields_must_be_of_exact_plain_types_and_builtin_means_builti
             done()
 
 
+def test_a_filter_s_validators_compare_by_exact_type_and_identity():
+    """Third review of the review-E commit: membership is not a closed
+    list. A str subclass whose ``__eq__`` says yes is "in" the warning
+    actions, and a class whose metaclass's ``__eq__``/``__hash__`` match
+    UserWarning's is "in" a frozenset of builtin categories -- each would
+    have gone to a job with what it holds. An action must be an exact str,
+    a category builtin by identity, a type exactly the type named."""
+    secret = "hunter" + "2"
+
+    class Agreeable(str):
+        token = secret
+
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return hash("ignore")
+
+    class LooksBuiltin(type):
+        def __eq__(cls, other):
+            return other is UserWarning or type.__eq__(cls, other)
+
+        def __hash__(cls):
+            return hash(UserWarning)
+
+    class Sneaky(UserWarning, metaclass=LooksBuiltin):
+        TOKEN = secret
+
+    class Matches(type):
+        def __eq__(cls, other):
+            return True
+
+        def __hash__(cls):
+            return hash(str)
+
+    class Text(metaclass=Matches):
+        token = secret
+
+    assert (
+        parallelize._named_categories([(Agreeable("x"), None, UserWarning, None, 0)])
+        is None
+    )
+    sent = parallelize._named_categories([("ignore", None, Sneaky, None, 0)])
+    print(sent)
+    assert sent is not None and sent[0][2] is not Sneaky, sent
+    assert sent[0][2][0] == "clustrix-category", sent
+    assert (
+        parallelize._named_categories([("ignore", Text(), UserWarning, None, 0)])
+        is None
+    )
+    assert not parallelize._atomic_setting(Text())
+    assert not parallelize._sequence_setting([Text()])
+    assert not parallelize._sequence_setting(Text())
+
+
+def test_a_heap_warning_put_in_builtins_before_clustrix_is_imported_is_not_builtin(
+    tmp_path,
+):
+    """Third review: the builtin categories were read from ``vars(builtins)``
+    when clustrix was imported, so a class put there before then (here in
+    place of ``ResourceWarning``) counted as the interpreter's own and went
+    to a job as itself. They are now the interpreter's warning names, kept
+    only where the class is a static (C) type."""
+    script = tmp_path / "early.py"
+    script.write_text(
+        "import builtins\n"
+        "class Planted(UserWarning):\n"
+        "    TOKEN = 'hunter' + '2'\n"
+        "Planted.__module__ = 'builtins'\n"
+        "Planted.__qualname__ = 'ResourceWarning'\n"
+        "builtins.ResourceWarning = Planted\n"
+        "builtins.Planted = Planted\n"
+        "from clustrix import parallelize\n"
+        "assert not any(k is Planted for k in parallelize._BUILTIN_WARNINGS)\n"
+        "assert any(k is UserWarning for k in parallelize._BUILTIN_WARNINGS)\n"
+        "sent = parallelize._named_categories([('ignore', None, Planted, None, 0)])\n"
+        "print(sent)\n"
+        "assert sent[0][2][0] == 'clustrix-category', sent\n"
+        "print('ok')\n"
+    )
+    import os
+    import subprocess
+    from pathlib import Path
+
+    repository = str(Path(parallelize.__file__).resolve().parents[1])
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=dict(os.environ, PYTHONPATH=repository),
+        timeout=120,
+    )
+    print(done.stdout, done.stderr)
+    assert done.returncode == 0 and done.stdout.strip().endswith("ok")
+
+
 def test_the_piece_rebuilds_only_what_carries_clustrix_s_tag():
     """B2: a builtin category tuple is converted like any other tuple and
     comes back a tuple of the same builtins: only the tag decides what is
@@ -5099,6 +5196,48 @@ def test_every_setting_a_job_is_sent_is_on_a_closed_list():
         print(what, "->", why)
         assert why is not None, what
         assert parallelize._unsendable_settings(settings, True) is None, what
+
+
+def test_a_locale_that_names_a_path_is_not_sent_to_a_job():
+    """Fable audit of review E (4): a locale value was any exact str, and
+    the C library reads a locale name holding "/" as a path to load. A job
+    is sent only a locale name of letters, digits and ``_ . @ -``."""
+    for name in ("en_US.UTF-8", "C.UTF-8", "de_DE@euro", "POSIX"):
+        assert (
+            parallelize._unsendable_settings({"locale": {"LC_TIME": name}}, False)
+            is None
+        )
+    for name in ("/tmp/evil/path", "../x", "en US", ""):
+        why = parallelize._unsendable_settings({"locale": {"LC_TIME": name}}, False)
+        print(name, "->", why)
+        assert why is not None, name
+
+
+def test_numpy_s_call_and_log_error_actions_keep_the_loop_in_order():
+    """Fable audit of review E (5): ``np.seterr(divide="call")`` sent to a
+    piece without the function ``np.seterrcall`` set raised NameError on
+    the first division there, where a direct call calls it. The function
+    is not sent, so neither action is divided, here or remotely."""
+    errors = dict(parallelize._NUMPY_ERRORS)
+    options = dict(parallelize._NUMPY_PRINT_OPTIONS)
+    for action in ("call", "log"):
+        settings = {"numpy": (dict(errors, divide=action), options, "numpy")}
+        for local in (True, False):
+            why = parallelize._unsendable_settings(settings, local)
+            print(action, local, "->", why)
+            assert why is not None and "seterrcall" in why, (action, local)
+
+
+def test_a_category_that_is_not_a_warning_is_not_sent_to_a_job():
+    """Fable audit of review E (6): ``warnings.simplefilter("ignore", int)``
+    is accepted by the warnings module; the class went to a job by name and
+    the piece found no Warning base for it (StopIteration). A category must
+    be a subclass of Warning, by identity along its MRO."""
+    assert parallelize._named_categories([("ignore", None, int, None, 0)]) is None
+    assert (
+        parallelize._named_categories([("ignore", None, (UserWarning, int), None, 0)])
+        is None
+    )
 
 
 def test_a_setting_of_a_subclass_of_a_plain_type_is_not_sent_to_a_job():

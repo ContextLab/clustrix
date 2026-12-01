@@ -243,6 +243,49 @@ def test_a_record_that_cannot_be_pickled_has_no_seal():
     assert helper("seal")((0, "append", (threading.Lock(),), {}), {}) is None
 
 
+def test_a_library_object_holding_a_set_digests_the_same_under_any_hash_seed():
+    """Review E follow-up (sklearn_regression_alpha_sweep): a library object
+    is digested by its pickle, and a set of strings pickles in an order the
+    process's hash seed decides. sklearn's ``mean_squared_error`` encloses
+    ``StrOptions`` sets, so its digest differed in every worker and the loop
+    was refused -- in every later call too, through the modules a kept
+    worker had seen. A set is digested by its elements whatever their
+    order."""
+    program = (
+        "import types\n"
+        "ns = {}\n"
+        f"exec(compile({parallelize._HELPERS_SOURCE!r}, '<h>', 'exec'), ns)\n"
+        f"P = {parallelize._P!r}\n"
+        "words = ['w%d' % i for i in range(40)]\n"
+        "held = types.SimpleNamespace(options=set(words),\n"
+        "                             frozen=frozenset(words), nested=[{'a', 'b', 'c'}])\n"
+        "print(ns[P + 'state'](held))\n"
+    )
+    digests = set()
+    for seed in ("1", "2", "3"):
+        done = subprocess.run(
+            [sys.executable, "-c", program],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={**__import__("os").environ, "PYTHONHASHSEED": seed},
+        )
+        print(seed, done.stdout.strip(), done.stderr)
+        digests.add(done.stdout.strip())
+    assert len(digests) == 1, digests
+
+
+def test_a_set_s_digest_still_tells_its_elements_apart():
+    import types
+
+    assert state(types.SimpleNamespace(s={"a", "b"})) != state(
+        types.SimpleNamespace(s={"a", "c"})
+    )
+    assert state(types.SimpleNamespace(s={"a"})) != state(
+        types.SimpleNamespace(s=frozenset({"a"}))
+    )
+
+
 # -- __cx_silence and __cx_speak: the witness's output is thrown away --------
 
 

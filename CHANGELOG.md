@@ -666,7 +666,11 @@ Remote jobs:
   `args` that were the piece's items or values are the caller's own objects
   again. A warning under the default filter was shown on every call, and a
   `DeprecationWarning` from `__main__` (`datetime.utcnow()`) not at all; a
-  call over a generator kept every later call over a list in order.
+  call over a generator kept every later call over a list in order. A
+  loop calling a scikit-learn metric (`mean_squared_error`, `f1_score`)
+  was refused, and so was every later divided loop in the process: the
+  function's digest included sets whose order each process's hash seed
+  decides.
 - **A divided loop's pieces see the caller's module state and settings
   (review C1, C3, C7).** `x is hm.MISSING`, with `hm.MISSING = object()`,
   was false in every piece: the sentinel arrived as a copy. A project

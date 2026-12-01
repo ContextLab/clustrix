@@ -856,7 +856,13 @@ lives anywhere else:
   the hash seed, torch's thread count (it changes the order of a float
   sum), and on a job the interpreter's flags; an environment variable
   assigned, or a setting changed by an unlisted or trusted library, is not
-  seen, and a worker process does not have it,
+  seen, and a worker process does not have it. ``np.seterr(...="call")``
+  or ``"log"`` keeps the loop in order everywhere: the function
+  ``np.seterrcall`` set is not given to a piece. A locale is sent to a job
+  only as a name (letters, digits, ``_ . @ -``), never a path. When the
+  loop is not divided over ``ssh``, ``slurm`` or HuggingFace and runs in
+  order as one job, that job runs under its own process's settings, as
+  any job does: none of the settings above is carried to it,
 * a library function replaced by another library's own function
   (``json.dumps = orjson.dumps``): a worker imports ``json`` as it is.
   Where the loop's code reads a library module's attribute that holds a

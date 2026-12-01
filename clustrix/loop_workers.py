@@ -182,6 +182,8 @@ _WARNING_REGISTRY: Dict[Any, Any] = {}
 #: change: the interpreter's own filter version also moves when code
 #: (clustrix's included) puts back the filters it had, which emptied it
 #: and made a warning shown once per call.
+#: Each entry holds its registry, so that while it is here no other dict
+#: can be at its address.
 _REGISTRY_FILTERS: Dict[int, Any] = {}
 
 
@@ -192,8 +194,9 @@ def keep_registry(registry: Dict[Any, Any]) -> None:
     no filter. A registry seen for the first time is left to the
     interpreter."""
     now = (list(warnings.filters), warnings.defaultaction)  # type: ignore[attr-defined]
-    known = _REGISTRY_FILTERS.get(id(registry))
-    _REGISTRY_FILTERS[id(registry)] = now
+    entry = _REGISTRY_FILTERS.get(id(registry))
+    known = entry[1] if entry is not None and entry[0] is registry else None
+    _REGISTRY_FILTERS[id(registry)] = (registry, now)
     if known is None:
         return
     if known != now:

@@ -966,3 +966,26 @@ def test_a_task_a_worker_cannot_load_names_what_it_could_not_find(pool, monkeypa
         "(AttributeError was raised while unpickling it: nothing named "
         "clx_only_in_the_script could be found there)"
     )
+
+
+def test_a_new_warning_registry_is_never_taken_for_a_freed_one():
+    """Fable audit of review E (8): ``keep_registry`` remembered each
+    registry by ``id`` alone. Once one was freed, a new dict at the same
+    address was taken for it, and emptied because the filters had changed
+    since the old one was kept. A registry seen for the first time is left
+    as it is."""
+    import gc
+    import warnings
+
+    from clustrix import loop_workers
+
+    with warnings.catch_warnings():
+        for turn in range(200):
+            old = {}
+            loop_workers.keep_registry(old)
+            del old
+            gc.collect()
+            warnings.filterwarnings("ignore", message="turn %d" % turn)
+            new = {("text", UserWarning, 1): True}
+            loop_workers.keep_registry(new)
+            assert new, turn

@@ -2570,6 +2570,21 @@ def {_P}digest_pickler({_P}file):
             parent = getattr(super(), "reducer_override", None)
             return NotImplemented if parent is None else parent(obj)
 
+        def persistent_id(self, obj):
+            # A set pickles in the order its elements' hashes give, which a
+            # string's hash seed (one per process) decides: written as its
+            # elements' own digests, sorted, so that one set digests the
+            # same in every process. (``reducer_override`` is not called
+            # for a set; this is, for every object.)
+            if is_a(obj, (set, frozenset)):
+                return (
+                    "clustrix-set",
+                    class_attribute(type(obj), "__qualname__"),
+                    tuple(sorted(dumps(member) for member in obj)),
+                )
+            return None
+
+    dumps = {_P}digest_dumps
     return DigestPickler({_P}file, protocol=4)
 
 
@@ -2623,7 +2638,7 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
         # 3.12), whose methods are C descriptors. A class statement's
         # methods are functions.
         return not ({_P}cls(klass, "__flags__") & 512) or any(
-            type(member) in c_methods
+            any(type(member) is t for t in c_methods)
             for member in {_P}cls(klass, "__dict__").values()
         )
 
@@ -2632,7 +2647,7 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
 
     def one(v):
         kind = type(v)
-        if kind in atoms:
+        if any(kind is t for t in atoms):
             return hashlib.sha1(repr(v).encode()).hexdigest()
         if id(v) in memo:
             return "@%d" % memo[id(v)][0]
@@ -2805,6 +2820,8 @@ def {_P}walk({_P}roots, {_P}through_code, {_P}seen, {_P}stop):
     import sys
     import types
     atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
+    # By identity: a type's ``==`` and hash are its metaclass's to answer.
+    atomic_ids = frozenset(map(id, atomic))
     sequences = (list, tuple, set, frozenset)
     methods = (types.MethodType, types.BuiltinFunctionType, types.MethodWrapperType)
     numpy = sys.modules.get("numpy")
@@ -2813,7 +2830,7 @@ def {_P}walk({_P}roots, {_P}through_code, {_P}seen, {_P}stop):
     while stack:
         obj = stack.pop()
         kind = type(obj)
-        if kind in atomic:
+        if any(kind is t for t in atomic):
             continue
         key = id(obj)
         if key in {_P}seen:
@@ -2825,13 +2842,13 @@ def {_P}walk({_P}roots, {_P}through_code, {_P}seen, {_P}stop):
             raise OverflowError
         # A container of nothing but numbers and strings is passed over in
         # one step; a million floats must not cost a million of these.
-        if kind in sequences:
-            if not atomic.issuperset(map(type, obj)):
+        if any(kind is t for t in sequences):
+            if not atomic_ids.issuperset(map(id, map(type, obj))):
                 stack.extend(obj)
         elif kind is dict:
-            if not atomic.issuperset(map(type, obj.values())):
+            if not atomic_ids.issuperset(map(id, map(type, obj.values()))):
                 stack.extend(obj.values())
-            if not atomic.issuperset(map(type, obj)):
+            if not atomic_ids.issuperset(map(id, map(type, obj))):
                 stack.extend(obj)
         elif {_P}isa(obj, types.ModuleType):
             pass
@@ -3157,7 +3174,7 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
         if (id(obj), elements_are_sources) in seen:
             continue
         seen.add((id(obj), elements_are_sources))
-        if {_P}isa(obj, type) or type(obj) in atoms:
+        if {_P}isa(obj, type) or any(type(obj) is t for t in atoms):
             # From Python 3.12 the itertools classes are heap types, so an
             # iterator's class is among its referents -- and a class has a
             # ``__next__`` attribute without being an iterator itself.
@@ -3166,36 +3183,36 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
         if elements_are_sources:
             # Something whose elements will each be iterated: it must be a
             # plain container, or an iterator straight over one.
-            if kind in container_iterators:
+            if any(kind is t for t in container_iterators):
                 pending.extend(
                     (r, True) for r in gc.get_referents(obj)
                     if not {_P}isa(r, type)
                 )
-            elif kind in plain:
-                if kind not in unchanging:
+            elif any(kind is t for t in plain):
+                if not any(kind is t for t in unchanging):
                     held.append(obj)
                 pending.extend((element, False) for element in obj)  # a dict: its keys
             else:
                 return reason % named(obj)
-        elif kind in plain:
+        elif any(kind is t for t in plain):
             # Iterating it runs nothing; its elements are items. It is what
             # they are read from as the loop goes (a list the loop appends
             # to, the dict behind a view), so the body must not reach it.
             # One that cannot change (a tuple, a str) is safe to reach.
-            if kind not in unchanging:
+            if not any(kind is t for t in unchanging):
                 held.append(obj)
-            if kind in views:
+            if any(kind is t for t in views):
                 held.extend(gc.get_referents(obj))
             continue
-        elif kind in walkers:
+        elif any(kind is t for t in walkers):
             sources = kind is itertools.chain
             for r in gc.get_referents(obj):
                 if {_P}isa(r, type):
                     continue
                 if (
-                    type(r) in (tuple, list)
+                    (type(r) is tuple or type(r) is list)
                     and not sources
-                    and kind not in container_iterators
+                    and not any(kind is t for t in container_iterators)
                 ):
                     # What ``zip``, ``zip_longest``, ``product`` ... hold
                     # their sources in (``zip(gen(), range(8))`` holds both
@@ -3246,7 +3263,7 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
     import sys
     numpy = sys.modules.get("numpy")
     atoms_ = (int, float, complex, bool, str, bytes, type(None))
-    held = [obj for obj in held if type(obj) not in atoms_]
+    held = [obj for obj in held if not any(type(obj) is t for t in atoms_)]
     stop = {{id({_P}items): None}}
     stop.update((id(obj), None) for obj in held)
     held_arrays = []
@@ -3421,12 +3438,12 @@ def {_P}watch_warnings({_P}sent):
             return sent
         _, name, mro = sent
         # Its nearest builtin base, which every warning category has.
-        base = next(
+        base = next((
             getattr(builtins, entry[len("builtins."):]) for entry in mro
             if entry.startswith("builtins.")
             and isinstance(getattr(builtins, entry[len("builtins."):], None), type)
             and issubclass(getattr(builtins, entry[len("builtins."):]), Warning)
-        )
+        ), Warning)
         return Named(name.rpartition(".")[2], (base,), {{"clustrix_name": name}})
 
     if {_P}sent is not None:
@@ -3634,9 +3651,9 @@ def {_P}global_index():
     atomic = (int, float, complex, str, bytes, bool, type(None), range)
 
     def valued(value):
-        return type(value) in atomic or (
-            type(value) in (tuple, frozenset)
-            and all(type(e) in atomic for e in value)
+        return any(type(value) is t for t in atomic) or (
+            (type(value) is tuple or type(value) is frozenset)
+            and all(any(type(e) is t for t in atomic) for e in value)
         )
 
     named = (
@@ -3697,7 +3714,7 @@ def {_P}global_state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}code=True):
     named = {_P}named(value)
     if named is not None:
         return named
-    if type(value) in (staticmethod, classmethod):
+    if type(value) is staticmethod or type(value) is classmethod:
         # In a class's __dict__: by the function it wraps.
         inner = {_P}global_state(value.__func__, {_P}limit, {_P}code)
         return None if inner is None else "%s %s" % (type(value).__name__, inner)
@@ -3866,7 +3883,10 @@ def {_P}module_globals(
         )
         if {_P}isa(value, own) and not by_name:
             return
-        if type(value) in (int, float, complex, str, bytes, bool, type(None)):
+        if any(
+            type(value) is t
+            for t in (int, float, complex, str, bytes, bool, type(None))
+        ):
             # Compared by value: a small int or an interned string is one
             # object shared with whatever else holds it.
             found.append(([binding], value))
@@ -4025,7 +4045,7 @@ def {_P}packing(
     def note(bindings, obj, required, digest=None):
         # The number of ``obj`` in the table, or None when its state cannot
         # be digested or its pickle does not keep it.
-        key = id(obj) if type(obj) not in atomic else None
+        key = id(obj) if not any(type(obj) is t for t in atomic) else None
         if key is not None and key in numbers:
             number = numbers[key]
             if number is not None and rank[required] > rank[found[number][3]]:
@@ -4041,7 +4061,7 @@ def {_P}packing(
             digest = state(obj)
         number = None
         if digest is not None:
-            if type(obj) in atomic or type(obj) in by_name:
+            if any(type(obj) is t for t in atomic) or any(type(obj) is t for t in by_name):
                 # A value; or a function, or one a class wraps, which is
                 # digested by its code (``global_state``), not its pickle.
                 kept = True
@@ -4095,7 +4115,7 @@ def {_P}packing(
             return buffer.getvalue()
 
         def persistent_id(self, obj):
-            if type(obj) in atomic or obj is self.skip:
+            if any(type(obj) is t for t in atomic) or obj is self.skip:
                 return None
             bindings = index.get(id(obj))
             if bindings:
@@ -4117,7 +4137,7 @@ def {_P}packing(
         reached = any(name in {_P}reached for name, _ in bindings)
         if not {_P}local and not read(bindings):
             continue
-        if type(obj) not in atomic:
+        if not any(type(obj) is t for t in atomic):
             bindings = tuple(dict.fromkeys(bindings + tuple(index.get(id(obj), ()))))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -4146,7 +4166,7 @@ def {_P}packing(
     if why is not None:
         return {_P}env, {_P}chunks, why
     objects = [entry[1] for entry in found]
-    numbered = {{id(obj): n for n, obj in enumerate(objects) if type(obj) not in atomic}}
+    numbered = {{id(obj): n for n, obj in enumerate(objects) if not any(type(obj) is t for t in atomic)}}
     made = []  # the table, made once, at the first pickling
 
     class Send(base):
@@ -4155,7 +4175,7 @@ def {_P}packing(
             self.skip = skip if type(skip) is tuple else (skip,)
 
         def persistent_id(self, obj):
-            if type(obj) in atomic or any(obj is s for s in self.skip):
+            if any(type(obj) is t for t in atomic) or any(obj is s for s in self.skip):
                 return None
             number = numbered.get(id(obj))
             return None if number is None else ("clustrix-ref", number)
@@ -4566,9 +4586,9 @@ def {_P}shared({_P}parts, {_P}local):
 
     def harmless(obj):
         kind = type(obj)
-        if kind in atomic:
+        if any(kind is t for t in atomic):
             return True
-        if kind in (tuple, frozenset):
+        if kind is tuple or kind is frozenset:
             return all(harmless(member) for member in obj)
         if {_P}isa(obj, (type, types.ModuleType)):
             return True
@@ -4577,8 +4597,16 @@ def {_P}shared({_P}parts, {_P}local):
             # Compared by value, never told apart by identity.
             return True
         if not {_P}local and kind is types.FunctionType:
-            filename = getattr(sys.modules.get(obj.__module__), "__file__", None)
-            return type(filename) is str and library(filename)
+            module = sys.modules.get(obj.__module__)
+            filename = getattr(module, "__file__", None)
+            if not (type(filename) is str and library(filename)):
+                return False
+            # A lambda or a closure of a library is sent by value: two
+            # copies. Only one found again by its module and name is not.
+            found = module
+            for part in str(obj.__qualname__).split("."):
+                found = getattr(found, part, None)
+            return found is obj
         try:
             return loads(dumps(obj)) is obj
         except Exception:
@@ -4748,7 +4776,7 @@ def {_P}reaches_source({_P}source, {_P}env, {_P}read):
         key: None
         for key, obj in held.items()
         if key == id({_P}source)
-        or (type(obj) not in atoms and not {_P}isa(obj, never_written))
+        or (not any(type(obj) is t for t in atoms) and not {_P}isa(obj, never_written))
     }}
     seen = {{}}
     for name in {_P}read:
@@ -4778,6 +4806,8 @@ def {_P}index({_P}env, {_P}items, {_P}outer=None):
     # instead of being copied into it.
     import types
     atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
+    # By identity: a type's ``==`` and hash are its metaclass's to answer.
+    atomic_ids = frozenset(map(id, atomic))
     opaque = (type, types.ModuleType, types.FunctionType)
     table = {{}}
     stack = []
@@ -4785,7 +4815,7 @@ def {_P}index({_P}env, {_P}items, {_P}outer=None):
         stack.extend(
             (None, ("i", position), item)
             for position, item in enumerate({_P}items)
-            if type(item) not in atomic
+            if not any(type(item) is t for t in atomic)
         )
     stack.extend(
         (None, ("g", name), ({_P}outer or {{}})[name])
@@ -4795,29 +4825,29 @@ def {_P}index({_P}env, {_P}items, {_P}outer=None):
     while stack and len(table) < {_WALK_LIMIT}:
         entry = stack.pop()
         obj = entry[2]
-        if type(obj) in atomic or id(obj) in table:
+        if any(type(obj) is t for t in atomic) or id(obj) in table:
             continue
         table[id(obj)] = entry
         if {_P}isa(obj, list):
-            if not atomic.issuperset(map(type, list.__iter__(obj))):
+            if not atomic_ids.issuperset(map(id, map(type, list.__iter__(obj)))):
                 for k, e in enumerate(list.__iter__(obj)):
-                    if type(e) not in atomic:
+                    if not any(type(e) is t for t in atomic):
                         stack.append((entry, ("s", k), e))
         elif {_P}isa(obj, tuple):
-            if not atomic.issuperset(map(type, tuple.__iter__(obj))):
+            if not atomic_ids.issuperset(map(id, map(type, tuple.__iter__(obj)))):
                 for k, e in enumerate(tuple.__iter__(obj)):
-                    if type(e) not in atomic:
+                    if not any(type(e) is t for t in atomic):
                         stack.append((entry, ("s", k), e))
         elif {_P}isa(obj, dict):
-            if not atomic.issuperset(map(type, dict.values(obj))):
+            if not atomic_ids.issuperset(map(id, map(type, dict.values(obj)))):
                 for k, e in enumerate(dict.values(obj)):
-                    if type(e) not in atomic:
+                    if not any(type(e) is t for t in atomic):
                         stack.append((entry, ("v", k), e))
         if not {_P}isa(obj, opaque):
             attributes = getattr(obj, "__dict__", None)
             if type(attributes) is dict:
                 for name, e in attributes.items():
-                    if type(name) is str and type(e) not in atomic:
+                    if type(name) is str and not any(type(e) is t for t in atomic):
                         stack.append((entry, ("a", name), e))
             # ``__slots__`` attributes live in the object, not its __dict__.
             for klass in {_P}cls(type(obj), "__mro__"):
@@ -4830,7 +4860,7 @@ def {_P}index({_P}env, {_P}items, {_P}outer=None):
                         e = member.__get__(obj, type(obj))
                     except AttributeError:
                         continue  # a slot never assigned
-                    if type(e) not in atomic:
+                    if not any(type(e) is t for t in atomic):
                         stack.append((entry, ("a", name), e))
     return table
 
@@ -4894,7 +4924,7 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
         from pickle import dumps as whole
 
     def plain_frame(obj):
-        if not frames or type(obj) not in frames or id(obj) in known:
+        if not frames or not any(type(obj) is t for t in frames) or id(obj) in known:
             return False
         dtypes = [obj.dtype] if {_P}isa(obj, pandas.Series) else list(obj.dtypes)
         return not any(dtype == object for dtype in dtypes) and (
@@ -4907,7 +4937,7 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
     class Tokens(base):
         def persistent_id(self, obj):
             kind = type(obj)
-            if kind in atomic:
+            if any(kind is t for t in atomic):
                 return None
             if plain_frame(obj):
                 return whole(obj)
@@ -5155,6 +5185,8 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
         kinds.append(torch.Generator)
     kinds = tuple(kinds)
     atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
+    # By identity: a type's ``==`` and hash are its metaclass's to answer.
+    atomic_ids = frozenset(map(id, atomic))
     sequences = (list, tuple, set, frozenset)
     library, library_class = {_P}libraries()
     code = (types.ModuleType, type, types.FunctionType, types.BuiltinFunctionType,
@@ -5290,14 +5322,14 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
             {_P}visited.append(obj)
         if {_P}isa(obj, kinds):
             found[id(obj)] = (label, obj)
-        elif kind in sequences:
-            if not atomic.issuperset(map(type, obj)):
+        elif any(kind is t for t in sequences):
+            if not atomic_ids.issuperset(map(id, map(type, obj))):
                 stack.extend((label, e, None) for e in obj)
         elif kind is dict:
             # Keys too: a generator can be one.
-            if not atomic.issuperset(map(type, obj.values())):
+            if not atomic_ids.issuperset(map(id, map(type, obj.values()))):
                 stack.extend((label, e, None) for e in obj.values())
-            if not atomic.issuperset(map(type, obj)):
+            if not atomic_ids.issuperset(map(id, map(type, obj))):
                 stack.extend((label, e, None) for e in obj)
         elif {_P}isa(obj, types.ModuleType):
             space = {_P}module_space(obj)
@@ -5522,7 +5554,9 @@ def {_P}seal({_P}record, {_P}known):
     except ImportError:
         base = pickle.Pickler
     atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
-    if atomic.issuperset(map(type, {_P}record)):
+    # By identity: a type's ``==`` and hash are its metaclass's to answer.
+    atomic_ids = frozenset(map(id, atomic))
+    if atomic_ids.issuperset(map(id, map(type, {_P}record))):
         return ""
     known = {_P}known
 
@@ -5659,9 +5693,9 @@ def {_P}note_handed({_P}log, {_P}marks, {_P}known, {_P}record):
     atomic = (int, float, complex, str, bytes, bool, type(None), range)
 
     def fixed(value):
-        if {_P}isa(value, (tuple, frozenset)) and type(value) in (tuple, frozenset):
+        if type(value) is tuple or type(value) is frozenset:
             return all(fixed(part) for part in value)
-        return type(value) in atomic
+        return any(type(value) is t for t in atomic)
 
     positional, keywords = {_P}record[-2], {_P}record[-1]
     if all(map(fixed, positional)) and all(map(fixed, keywords.values())):
@@ -5722,7 +5756,7 @@ def {_P}mark({_P}error, {_P}at, {_P}items, {_P}changes, {_P}unlike, {_P}env=None
         atomic = (int, float, complex, str, bytes, bool, type(None))
         kept = []
         for index, argument in enumerate(getattr({_P}error, "args", ())):
-            if type(argument) in atomic:
+            if any(type(argument) is t for t in atomic):
                 continue
             found = [
                 [index, "item", position]
@@ -7536,13 +7570,59 @@ def _settle_uncovered(
     return mark[:3] + (tuple(reasons),)
 
 
-#: The interpreter's own warning categories, as ``builtins`` held them when
-#: clustrix was imported: the only categories a job is sent as classes.
-_BUILTIN_WARNINGS = frozenset(
-    value
-    for value in vars(builtins).values()
-    if isinstance(value, type) and issubclass(value, Warning)
+#: The names of the interpreter's own warning categories.
+_BUILTIN_WARNING_NAMES = (
+    "Warning",
+    "UserWarning",
+    "DeprecationWarning",
+    "PendingDeprecationWarning",
+    "SyntaxWarning",
+    "RuntimeWarning",
+    "FutureWarning",
+    "ImportWarning",
+    "UnicodeWarning",
+    "BytesWarning",
+    "ResourceWarning",
+    "EncodingWarning",
 )
+#: ``Py_TPFLAGS_HEAPTYPE``: set on every class made by a ``class``
+#: statement, never on the interpreter's own (static, C) types.
+_HEAP_TYPE = 1 << 9
+
+
+def _static_warning_classes() -> Tuple[type, ...]:
+    """The interpreter's warning categories: each name of
+    ``_BUILTIN_WARNING_NAMES`` ``builtins`` holds, kept only where it is a
+    static type below ``Warning`` -- ``builtins`` may have been changed
+    before clustrix was imported, and only a C type cannot have been
+    written by Python code."""
+    found = []
+    for name in _BUILTIN_WARNING_NAMES:
+        value = builtins.__dict__.get(name)
+        if type(value) is not type:
+            continue
+        if type.__getattribute__(value, "__flags__") & _HEAP_TYPE:
+            continue
+        if any(base is Warning for base in type.__getattribute__(value, "__mro__")):
+            found.append(value)
+    return tuple(found)
+
+
+#: The only categories a job is sent as classes; compared by identity.
+_BUILTIN_WARNINGS = _static_warning_classes()
+
+
+def _is_warning_action(value: Any) -> bool:
+    """An exact str naming a warning action: a str subclass can say it is
+    equal to anything."""
+    return type(value) is str and value in WARNING_ACTIONS
+
+
+def _of_type(value: Any, *types_: type) -> bool:
+    """Whether ``value``'s type is one of ``types_``, by identity: ``in``
+    compares types with ``==``, which a metaclass can answer."""
+    kind = type(value)
+    return any(kind is allowed for allowed in types_)
 
 
 def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
@@ -7570,18 +7650,21 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
             return ("clustrix-categories", members)
         if not isinstance(category, type):
             return None
+        mro = type.__getattribute__(category, "__mro__")
+        if not any(base is Warning for base in mro):
+            return None
         # Builtin only if it is one of the interpreter's own warning classes
         # (``_BUILTIN_WARNINGS``): ``__module__ = "builtins"`` can be written
         # on any class, and ``builtins.X = MyWarning`` done by anyone.
-        if category in _BUILTIN_WARNINGS:
+        if any(category is known for known in _BUILTIN_WARNINGS):
             return category
-        names = [named(k) for k in type.__getattribute__(category, "__mro__")]
+        names = [named(k) for k in mro]
         if any(name is None for name in names):
             return None
         return ("clustrix-category", names[0], tuple(names))
 
     def pattern(value: Any) -> bool:
-        return value is None or type(value) in (str, re.Pattern)
+        return value is None or _of_type(value, str, re.Pattern)
 
     sent = []
     for entry in filters:
@@ -7590,7 +7673,7 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
         if type(entry) is not tuple or len(entry) != 5:
             return None
         action, message, _, module, lineno = entry
-        if action not in WARNING_ACTIONS or type(lineno) is not int:
+        if not _is_warning_action(action) or type(lineno) is not int:
             return None
         if not pattern(message) or not pattern(module):
             return None
@@ -7604,18 +7687,26 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
 def _atomic_setting(value: Any) -> bool:
     """A number, a string, a bool or None, by exact type: a subclass of int
     or str can carry anything."""
-    return type(value) in (int, float, str, bool, type(None))
+    return _of_type(value, int, float, str, bool, type(None))
 
 
 def _sequence_setting(value: Any) -> bool:
     """An atomic setting (``_atomic_setting``), or a list or tuple of them."""
-    if type(value) in (list, tuple):
+    if _of_type(value, list, tuple):
         return all(_atomic_setting(member) for member in value)
     return _atomic_setting(value)
 
 
 def _exact_int(value: Any) -> bool:
     return type(value) is int
+
+
+#: A locale's name: what ``setlocale`` reads as a name, never as a path.
+_LOCALE_NAME = re.compile(r"[A-Za-z0-9_.@-]+")
+
+
+def _locale_name(value: Any) -> bool:
+    return type(value) is str and _LOCALE_NAME.fullmatch(value) is not None
 
 
 def _one_of(*allowed: Any) -> Callable[[Any], bool]:
@@ -7626,7 +7717,7 @@ def _one_of(*allowed: Any) -> Callable[[Any], bool]:
 #: what its value may be. A key not here, or a value its check refuses,
 #: keeps the loop from being divided over a remote backend.
 _NUMPY_ERRORS_SENT: Dict[str, Callable[[Any], bool]] = {
-    key: _one_of("ignore", "warn", "raise", "call", "print", "log")
+    key: _one_of("ignore", "warn", "raise", "print")
     for key in ("divide", "over", "under", "invalid")
 }
 _NUMPY_PRINT_SENT: Dict[str, Callable[[Any], bool]] = {
@@ -7807,16 +7898,27 @@ def _unsendable_settings(settings: Dict[str, Any], local: bool) -> Optional[str]
     a worker is this machine's."""
     for library, why in settings.get("unreadable", {}).items():
         return f"{library}'s options could not be read here ({why})"
+    numpy_errors = settings.get("numpy", (None,))[0]
+    if type(numpy_errors) is dict:
+        for key, action in numpy_errors.items():
+            if action in ("call", "log") and type(action) is str:
+                return (
+                    f"NumPy's error handling for {key!r} is {action!r}: it "
+                    "calls the function np.seterrcall() set, which a piece "
+                    "is not given"
+                )
     if local:
         return None
     known = {"sys", "locale", "pandas", "matplotlib", "torch", "numpy", "decimal"}
     for name in settings:
-        if name not in known:
+        if type(name) is not str or name not in known:
             return _refused_setting("the setting", name, settings[name])
     checks: List[Tuple[str, Any, Dict[Any, Callable[[Any], bool]]]] = []
     if "numpy" in settings:
+        if type(settings["numpy"]) is not tuple or len(settings["numpy"]) != 3:
+            return _refused_setting("NumPy's", "settings", settings["numpy"])
         errors, options, module = settings["numpy"]
-        if module != "numpy":
+        if type(module) is not str or module != "numpy":
             return _refused_setting("NumPy's module", module, module)
         checks += [
             ("NumPy's error handling", errors, _NUMPY_ERRORS_SENT),
@@ -7829,10 +7931,7 @@ def _unsendable_settings(settings: Dict[str, Any], local: bool) -> Optional[str]
             (
                 "the locale category",
                 settings["locale"],
-                {
-                    name: (lambda value: type(value) is str)
-                    for name in _LOCALE_CATEGORIES
-                },
+                {name: _locale_name for name in _LOCALE_CATEGORIES},
             )
         )
     if "pandas" in settings:
@@ -7858,6 +7957,8 @@ def _unsendable_settings(settings: Dict[str, Any], local: bool) -> Optional[str]
             if type(key) is not str or key not in allowed or not allowed[key](value):
                 return _refused_setting(kind, key, value)
     if "sys" in settings:
+        if type(settings["sys"]) is not tuple or len(settings["sys"]) != 2:
+            return _refused_setting("the interpreter's", "limits", settings["sys"])
         limit, digits = settings["sys"]
         if not _exact_int(limit) or not (digits is None or _exact_int(digits)):
             return _refused_setting("the interpreter's", "limits", (limit, digits))
@@ -8200,16 +8301,14 @@ def run(
     name = parallel_plan.func_name
 
     def tell(reason: str) -> None:
-        if reason.startswith(_PER_CALL):
-            logger.warning(
-                "%s: not split this time -- %s. The loop ran in order instead, "
-                "so the result is the one a direct call gives; a call over "
-                "other values may still be divided.",
-                name,
-                reason[len(_PER_CALL) :],
-            )
+        # A reason of this call's values alone keeps its prefix
+        # (``_PER_CALL``): told so, ``on_fallback`` does not hold it
+        # against later calls (``decorator._abandon``).
+        if on_fallback is None:
             return
-        if on_fallback is not None:
+        if reason.startswith(_PER_CALL):
+            on_fallback(f"{_PER_CALL}{name}: not split -- {reason[len(_PER_CALL):]}")
+        else:
             on_fallback(f"{name}: not split -- {reason}")
 
     split = bind(parallel_plan, func)
@@ -8366,7 +8465,7 @@ def run(
         filters = list(warnings.filters)  # type: ignore[attr-defined]
         sent_filters = filters if local else _named_categories(filters)
         default_action = warnings.defaultaction  # type: ignore[attr-defined]
-        if not local and default_action not in WARNING_ACTIONS:
+        if not local and not _is_warning_action(default_action):
             return (
                 "warnings.defaultaction is not one of the warning actions, so "
                 "it cannot be sent to a job",
