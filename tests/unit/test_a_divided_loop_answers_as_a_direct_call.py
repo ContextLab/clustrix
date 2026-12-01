@@ -48,6 +48,25 @@ def compare(name, fn, make_args, show=None, before=None, calls=1):
         divided.append(outcome(wrapped, make_args(), show))
     print(json.dumps({"case": name, "direct": direct, "divided": divided}),
           flush=True)
+
+
+def divided_state(fn):
+    import clustrix.decorator as D
+    return {
+        "measured": fn.__code__ in D._SECONDS_PER_ITERATION,
+        "abandoned": fn.__code__ in D._ABANDONED,
+    }
+
+
+def report(name, fn, args, **extra):
+    """``args``: the arguments, or a function making them afresh per call."""
+    make = args if callable(args) else (lambda: args)
+    direct = outcome(fn, make(), None)
+    divided = outcome(cluster(cores=3)(fn), make(), None)
+    # An extra given as a function is read after both calls.
+    extra = {k: (v() if callable(v) else v) for k, v in extra.items()}
+    print(json.dumps({"case": name, "direct": direct, "divided": [divided],
+                      "state": divided_state(fn), **extra}), flush=True)
 '''
 
 
@@ -872,3 +891,975 @@ def test_a_collector_reached_through_a_bound_method_a_partial_or_a_dispatcher(
     for case in cases:
         assert case["direct"] == ["returned", repr(list(range(9)))], case
     _assert_agrees(cases)
+
+
+# -- review C and D of 3d15549, by class ---------------------------------------
+#
+# Each class below is a way a worker could still differ from the caller; the
+# cases are the reviews' probes (probesC, probesD) and the plan review's
+# counterexamples. ``divided_state`` (in the header) reports whether the call was divided
+# (its loop measured) and whether it was abandoned after the pieces ran.
+
+
+def test_an_object_a_module_global_holds_keeps_its_identity_in_a_piece(tmp_path):
+    """C1: ``x is hm.MISSING`` with ``hm.MISSING = object()``, an instance
+    sentinel, a list used as a marker, a class attribute sentinel and
+    ``dataclasses.MISSING``: a piece got a copy of the object, so ``is``
+    was false there."""
+    cases = _run(
+        tmp_path,
+        """
+        import dataclasses
+        import hm
+
+
+        def is_missing(items):
+            out = []
+            for x in items:
+                out.append("missing" if x is hm.MISSING else x)
+            return out
+
+
+        def through_a_helper(items):
+            out = []
+            for x in items:
+                out.append(hm.is_missing(x))
+            return out
+
+
+        def raises_on_it(items):
+            out = []
+            for x in items:
+                if x is hm.MISSING2:
+                    raise KeyError("missing value")
+                out.append(x)
+            return out
+
+
+        def list_marker(items):
+            out = []
+            for x in items:
+                out.append("marker" if x is hm._marker else x)
+            return out
+
+
+        def class_sentinel(items):
+            out = []
+            for x in items:
+                out.append("end" if x is hm.Tok.END else x)
+            return out
+
+
+        def stdlib_sentinel(items):
+            out = []
+            for x in items:
+                out.append("missing" if x is dataclasses.MISSING else x)
+            return out
+
+
+        if __name__ == "__main__":
+            compare("is hm.MISSING", is_missing,
+                    lambda: ([1, hm.MISSING, 3, hm.MISSING, 5, 6, hm.MISSING, 8, 9],))
+            compare("through a helper", through_a_helper,
+                    lambda: ([1, hm.MISSING2, 3, 4, 5, 6, hm.MISSING2, 8, 9],))
+            compare("raises on it", raises_on_it,
+                    lambda: ([1, 2, 3, 4, 5, 6, hm.MISSING2, 8, 9],))
+            compare("list marker", list_marker,
+                    lambda: ([1, hm._marker, 3, 4, 5, 6, hm._marker, 8, 9],))
+            compare("class sentinel", class_sentinel,
+                    lambda: ([1, 2, hm.Tok.END, 4, 5, 6, 7, hm.Tok.END, 9],))
+            compare("dataclasses.MISSING", stdlib_sentinel,
+                    lambda: ([1, dataclasses.MISSING, 3, 4, 5, 6, 7, 8, 9],))
+        """,
+        modules={"hm": """
+            MISSING = object()
+
+
+            class _Sentinel:
+                def __repr__(self):
+                    return "MISSING2"
+
+
+            MISSING2 = _Sentinel()
+            _marker = []
+
+
+            class Tok:
+                END = object()
+
+
+            def is_missing(x):
+                return x is MISSING2
+            """},
+    )
+    _assert_agrees(cases)
+
+
+def test_a_source_the_body_grows_is_iterated_live_or_not_divided(tmp_path):
+    """C2 (a regression in 3d15549): a list subclass, a dict subclass and an
+    OrderedDict, grown through a callback the body calls, were run again in
+    order over a snapshot. A direct call sees the appended 99, or raises."""
+    cases = _run(
+        tmp_path,
+        """
+        from collections import OrderedDict
+
+
+        class L(list):
+            pass
+
+
+        class DD(dict):
+            pass
+
+
+        def loop(items, cb):
+            out = []
+            for x in items:
+                cb(x)
+                out.append(x)
+            return out
+
+
+        def mk_list(kind):
+            def mk():
+                lst = kind(range(9))
+
+                def cb(x, lst=lst):
+                    if x == 3:
+                        lst.append(99)
+
+                return (lst, cb)
+
+            return mk
+
+
+        def mk_dict(kind):
+            def mk():
+                d = kind.fromkeys(range(9))
+
+                def cb(x, d=d):
+                    if x == 3:
+                        d[300] = 1
+
+                return (d, cb)
+
+            return mk
+
+
+        if __name__ == "__main__":
+            compare("list subclass", loop, mk_list(L))
+            compare("dict subclass", loop, mk_dict(DD))
+            compare("OrderedDict", loop, mk_dict(OrderedDict))
+        """,
+    )
+    _assert_agrees(cases)
+
+
+def test_a_source_whose_iteration_runs_python_code_still_divides_when_unreached(
+    tmp_path,
+):
+    """C2's other side: a tqdm wrapper, a DataFrame's rows, a GroupBy and a
+    DataLoader run Python code to iterate, and the body cannot reach them.
+    They are listed once, as a direct call consumes them, and still
+    divide."""
+    pytest.importorskip("pandas")
+    cases = _run(
+        tmp_path,
+        """
+        import importlib.util
+        import pandas as pd
+
+
+        def over_rows(frame):
+            out = []
+            for _, row in frame.iterrows():
+                out.append(int(row["a"]) * 2)
+            return out
+
+
+        def over_groups(frame):
+            out = []
+            for key, group in frame.groupby("k"):
+                out.append((key, int(group["a"].sum())))
+            return out
+
+
+        def over_tqdm(items):
+            from tqdm import tqdm
+
+            out = []
+            for x in tqdm(items, disable=True):
+                out.append(x * 3)
+            return out
+
+
+        def over_loader(n):
+            from torch.utils.data import DataLoader
+
+            out = []
+            for batch in DataLoader(list(range(n)), batch_size=2):
+                out.append(int(batch.sum()))
+            return out
+
+
+        if __name__ == "__main__":
+            frame = pd.DataFrame({"a": range(12), "k": [i % 4 for i in range(12)]})
+            report("iterrows", over_rows, (frame,))
+            report("groupby", over_groups, (frame,))
+            if importlib.util.find_spec("tqdm"):
+                report("tqdm", over_tqdm, (list(range(12)),))
+            if importlib.util.find_spec("torch"):
+                report("DataLoader", over_loader, (12,))
+        """,
+    )
+    _assert_agrees(cases)
+    for case in cases:
+        assert case["state"] == {"measured": True, "abandoned": False}, case
+
+
+def test_a_project_module_s_changed_state_is_seen_however_the_body_reads_it(
+    tmp_path,
+):
+    """C3: the caller set ``hm2.SCALE = 5`` after importing; a piece imports
+    hm2 afresh. Only a read written as ``hm2.SCALE`` was compared. Read by
+    ``getattr``, ``attrgetter``, ``partial(getattr, ...)``, ``vars``, the
+    module's ``__dict__``, ``importlib.import_module``, ``sys.modules`` or
+    ``__import__``, the piece saw 1. A function-valued global rebound at run
+    time (``hm2.LOSS = hm2.loss_b``) was not compared at all."""
+    cases = _run(
+        tmp_path,
+        """
+        import functools, operator
+        import hm, hm2
+
+
+        def through_get(items, get, *a):
+            out = []
+            for x in items:
+                out.append(x * get(*a))
+            return out
+
+
+        def getattr_on_an_argument(items, m):
+            out = []
+            for x in items:
+                out.append(x * getattr(m, "SCALE"))
+            return out
+
+
+        def imported_by_name(items, how):
+            out = []
+            for x in items:
+                out.append(hm.scaled(x, how))
+            return out
+
+
+        def through_a_rebound_function(items):
+            out = []
+            for x in items:
+                out.append(hm2.LOSS(x))
+            return out
+
+
+        if __name__ == "__main__":
+            hm2.SCALE = 5
+            hm2.LOSS = hm2.loss_b
+            R = lambda: list(range(9))
+            compare("partial getattr", through_get,
+                    lambda: (R(), functools.partial(getattr, hm2, "SCALE")))
+            compare("dict getitem", through_get,
+                    lambda: (R(), hm2.__dict__.__getitem__, "SCALE"))
+            compare("attrgetter", through_get,
+                    lambda: (R(), operator.attrgetter("SCALE"), hm2))
+            compare("vars", through_get,
+                    lambda: (R(), functools.partial(operator.getitem, vars(hm2)),
+                             "SCALE"))
+            compare("getattr builtin", through_get, lambda: (R(), getattr, hm2, "SCALE"))
+            compare("getattr on an argument", getattr_on_an_argument,
+                    lambda: (R(), hm2))
+            for how in ("import_module", "sys.modules", "__import__"):
+                compare(how, imported_by_name, lambda: (R(), how))
+            compare("rebound function", through_a_rebound_function, lambda: (R(),))
+        """,
+        modules={
+            "hm2": """
+            SCALE = 1
+
+
+            def loss_a(x):
+                return x + 1
+
+
+            def loss_b(x):
+                return x * 100
+
+
+            LOSS = loss_a
+            """,
+            "hm": """
+            import importlib, sys
+
+
+            def scaled(x, how):
+                if how == "import_module":
+                    m = importlib.import_module("hm" + "2")
+                elif how == "sys.modules":
+                    m = sys.modules["hm" + "2"]
+                else:
+                    m = __import__("hm2")
+                return x * m.SCALE
+            """,
+        },
+    )
+    _assert_agrees(cases)
+
+
+def test_library_settings_the_caller_made_are_the_pieces_settings(tmp_path):
+    """C3, library state: ``np.seterr(divide="raise")`` makes a division by
+    zero raise in a direct call; a piece's fresh NumPy returned inf. The
+    same for ``np.set_printoptions`` and the ``decimal`` context."""
+    pytest.importorskip("numpy")
+    cases = _run(
+        tmp_path,
+        """
+        import decimal
+        import numpy as np
+
+
+        def divides(items):
+            out = []
+            for x in items:
+                out.append(float(np.float64(1.0) / np.float64(x)))
+            return out
+
+
+        def prints(items):
+            out = []
+            for x in items:
+                out.append(repr(np.array([x / 3.0])))
+            return out
+
+
+        def decimals(items):
+            out = []
+            for x in items:
+                out.append(str(decimal.Decimal(1) / decimal.Decimal(x + 3)))
+            return out
+
+
+        if __name__ == "__main__":
+            np.seterr(divide="raise")
+            np.set_printoptions(precision=2)
+            decimal.getcontext().prec = 5
+            compare("seterr", divides, lambda: ([3, 2, 1, 0, 4, 5, 6, 7, 8],))
+            compare("printoptions", prints, lambda: (list(range(9)),))
+            compare("decimal context", decimals, lambda: (list(range(9)),))
+        """,
+    )
+    _assert_agrees(cases)
+
+
+def test_a_project_module_with_ordinary_state_still_divides(tmp_path):
+    """C3's guard against over-refusal: a project module holding a logger,
+    a lock, a compiled pattern and an ABC still lets a loop that calls it
+    divide."""
+    cases = _run(
+        tmp_path,
+        """
+        import util
+
+
+        def uses_util(items):
+            out = []
+            for x in items:
+                out.append(util.double(x))
+            return out
+
+
+        if __name__ == "__main__":
+            report("util", uses_util, (list(range(12)),))
+        """,
+        modules={"util": """
+            import abc, logging, re, threading
+
+            log = logging.getLogger(__name__)
+            LOCK = threading.Lock()
+            PATTERN = re.compile(r"[0-9]+")
+
+
+            class Base(abc.ABC):
+                @abc.abstractmethod
+                def run(self):
+                    ...
+
+
+            class Impl(Base):
+                def run(self):
+                    return 2
+
+
+            def double(x):
+                return x * Impl().run()
+            """},
+    )
+    _assert_agrees(cases)
+    assert cases[0]["state"] == {"measured": True, "abandoned": False}, cases
+
+
+def test_a_body_that_records_warnings_counts_what_a_direct_call_counts(tmp_path):
+    """C4: the worker's filters were only those up to the last "error" one,
+    every other action made "always": under ``simplefilter("ignore")`` a body
+    recording with ``catch_warnings(record=True)`` counted each warning, and
+    a "once" filter ahead of an error filter let every later one raise."""
+    cases = _run(
+        tmp_path,
+        """
+        import warnings
+
+
+        def noisy(x):
+            if x % 2:
+                warnings.warn("odd %d" % x)
+            return x
+
+
+        def records(items):
+            out = []
+            for x in items:
+                with warnings.catch_warnings(record=True) as w:
+                    noisy(x)
+                out.append(len(w))
+            return out
+
+
+        def catches(items):
+            out = []
+            for x in items:
+                try:
+                    noisy(x)
+                    out.append("ok")
+                except UserWarning:
+                    out.append("raised")
+            return out
+
+
+        def quietly(items):
+            out = []
+            for x in items:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    out.append(noisy(x))
+            return out
+
+
+        def under(setup):
+            def wrap(fn):
+                def call(*args):
+                    with warnings.catch_warnings():
+                        warnings.resetwarnings()
+                        setup()
+                        return fn(*args)
+                return call
+            return wrap
+
+
+        def compare_under(name, fn, setup):
+            wrap = under(setup)
+            direct = outcome(wrap(fn), (list(range(9)),), None)
+            divided = outcome(wrap(cluster(cores=3)(fn)), (list(range(9)),), None)
+            print(json.dumps({"case": name, "direct": direct, "divided": [divided]}),
+                  flush=True)
+
+
+        if __name__ == "__main__":
+            compare_under("ignore + record", records,
+                          lambda: warnings.simplefilter("ignore"))
+            compare_under(
+                "ignore before error + record",
+                records,
+                lambda: (warnings.simplefilter("error", RuntimeWarning),
+                         warnings.simplefilter("ignore", UserWarning)),
+            )
+            compare_under(
+                "once before error",
+                catches,
+                lambda: (warnings.simplefilter("error"),
+                         warnings.filterwarnings("once", message="odd 1")),
+            )
+            compare_under("default + record", records,
+                          lambda: warnings.simplefilter("default"))
+            compare_under("catch_warnings without record", quietly,
+                          lambda: warnings.simplefilter("error"))
+        """,
+    )
+    _assert_agrees(cases)
+
+
+def test_a_library_that_enters_catch_warnings_still_divides(tmp_path):
+    """C4's guard against over-refusal: scikit-learn and pandas enter
+    ``catch_warnings()`` (without ``record``) many times inside one call; a
+    loop over such calls still divides."""
+    cases = _run(
+        tmp_path,
+        """
+        import warnings
+
+
+        def helper(x):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return (x + x + 1) / 2
+
+
+        def fits(items):
+            out = []
+            for x in items:
+                out.append(helper(x))
+            return out
+
+
+        if __name__ == "__main__":
+            report("fits", fits, (list(range(12)),))
+        """,
+    )
+    _assert_agrees(cases)
+    assert cases[0]["state"] == {"measured": True, "abandoned": False}, cases
+
+
+def test_an_error_s_chain_arrives_as_the_iteration_made_it(tmp_path):
+    """C5: ``raise ParseError(s) from e`` came back with the worker's
+    traceback as its cause; the implicit context, ``from None`` and the
+    members of an ExceptionGroup lost theirs."""
+    cases = _run(
+        tmp_path,
+        """
+        import sys
+
+
+        class ParseError(Exception):
+            pass
+
+
+        def chain(error):
+            seen = []
+            while error is not None and len(seen) < 6:
+                seen.append([type(error).__name__, str(error),
+                             bool(error.__suppress_context__)])
+                if sys.version_info >= (3, 11) and isinstance(error, BaseExceptionGroup):
+                    seen.append([chain(e) for e in error.exceptions])
+                error = error.__cause__ or (
+                    None if error.__suppress_context__ else error.__context__
+                )
+            return seen
+
+
+        def explicit(items):
+            out = []
+            for s in items:
+                try:
+                    out.append(int(s))
+                except ValueError as e:
+                    raise ParseError(s) from e
+            return out
+
+
+        def implicit(items):
+            out = []
+            for s in items:
+                try:
+                    out.append(int(s))
+                except ValueError:
+                    raise ParseError(s)
+            return out
+
+
+        def from_none(items):
+            out = []
+            for s in items:
+                try:
+                    out.append(int(s))
+                except ValueError:
+                    raise ParseError(s) from None
+            return out
+
+
+        def grouped(items):
+            out = []
+            for s in items:
+                try:
+                    out.append(int(s))
+                except ValueError as e:
+                    inner = ParseError(s)
+                    inner.__cause__ = e
+                    raise ExceptionGroup("parsing", [inner])
+            return out
+
+
+        def run_chain(fn):
+            def call(items):
+                try:
+                    return fn(items)
+                except BaseException as error:
+                    return chain(error)
+            return call
+
+
+        def compare_chain(name, fn):
+            items = ["1", "x"] + [str(i) for i in range(10)]
+            direct = run_chain(fn)(items)
+            divided = run_chain(cluster(cores=3)(fn))(items)
+            print(json.dumps({"case": name, "direct": direct, "divided": [divided]}),
+                  flush=True)
+
+
+        if __name__ == "__main__":
+            compare_chain("explicit", explicit)
+            compare_chain("implicit", implicit)
+            compare_chain("from None", from_none)
+            if sys.version_info >= (3, 11):
+                compare_chain("ExceptionGroup", grouped)
+        """,
+    )
+    _assert_agrees(cases)
+
+
+def test_a_body_that_reads_frames_or_addresses_runs_in_order(tmp_path):
+    """C6: a body that reads its caller's frame (``sys._getframe(1)``,
+    ``inspect.currentframe().f_back``) got KeyError in a piece, and that
+    first-piece error was trusted; one that reads an object by its address
+    (``ctypes.cast(id(a), py_object)``) crashed the worker; a warning with
+    ``stacklevel=2`` under a filter by module was matched against another
+    frame. Each is refused before any piece runs, and the run in order
+    names the function as itself (``co_name`` was ``__cx_rest``)."""
+    cases = _run(
+        tmp_path,
+        """
+        import ctypes, inspect, sys, warnings
+
+
+        def caller_name():
+            return sys._getframe(1).f_code.co_name
+
+
+        def names(items):
+            acc = []
+            for x in items:
+                acc.append(caller_name())
+            return acc
+
+
+        def frame_peek(items, peek):
+            acc = []
+            for x in items:
+                acc.append(peek())
+            return acc
+
+
+        def address_peek(items, acc, peek, addr):
+            for x in items:
+                acc.append(peek(addr))
+            return acc
+
+
+        def helper(x):
+            warnings.warn("w%d" % x, UserWarning, stacklevel=2)
+
+
+        def stacklevel(items):
+            out = []
+            for x in items:
+                if x == 1:
+                    helper(x)
+                out.append(x)
+            return out
+
+
+        def under_module_filter(fn):
+            def call(items):
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("error", module="__main__")
+                    return fn(items)
+            return call
+
+
+        def by_address():
+            a = []
+            return (list(range(9)), a,
+                    lambda ad: len(ctypes.cast(ad, ctypes.py_object).value), id(a))
+
+
+        if __name__ == "__main__":
+            R = lambda: list(range(9))
+            compare("co_name", names, lambda: (R(),))
+            compare("_getframe", frame_peek,
+                    lambda: (R(), lambda: len(sys._getframe(1).f_locals["acc"])))
+            compare("inspect frame", frame_peek,
+                    lambda: (R(), lambda: len(inspect.currentframe().f_back.f_locals["acc"])))
+            compare("ctypes id", address_peek, by_address)
+            direct = outcome(under_module_filter(stacklevel), (R(),), None)
+            divided = outcome(under_module_filter(cluster(cores=3)(stacklevel)),
+                              (R(),), None)
+            print(json.dumps({"case": "stacklevel=2", "direct": direct,
+                              "divided": [divided]}), flush=True)
+        """,
+    )
+    _assert_agrees(cases)
+
+
+def test_sys_exit_in_an_iteration_exits_as_a_direct_call_does(tmp_path):
+    """C7, locally: ``sys.exit(3)`` in the first piece is raised as
+    ``SystemExit(3)``; in a later piece the loop runs in order, which
+    raises it at the same iteration a direct call does."""
+    cases = _run(
+        tmp_path,
+        """
+        import sys
+
+
+        def exits(items, at):
+            out = []
+            for x in items:
+                if x == at:
+                    sys.exit(3)
+                out.append(x)
+            return out
+
+
+        if __name__ == "__main__":
+            compare("first piece", exits, lambda: (list(range(9)), 1))
+            compare("later piece", exits, lambda: (list(range(9)), 7))
+        """,
+    )
+    _assert_agrees(cases)
+
+
+def test_a_class_of_the_script_with_closures_still_divides(tmp_path):
+    """D1: cloudpickle gives every function it ships by value the file name
+    ``<dynamic-code>``, which is also the generated body's: every method of
+    a ``@dataclass`` of ``__main__`` (and every ``super()`` closure) looked
+    like a function defined in the loop body, and the loop was abandoned
+    after its pieces had run."""
+    cases = _run(
+        tmp_path,
+        """
+        from dataclasses import dataclass
+
+
+        @dataclass
+        class Result:
+            name: str
+            value: float
+
+
+        class Base:
+            def scale(self, x):
+                return x * 2
+
+
+        class Child(Base):
+            def scale(self, x):
+                return super().scale(x) + 1
+
+
+        def evaluate(items):
+            out = []
+            for i in items:
+                out.append(Result("item%d" % i, Child().scale(i)))
+            return out
+
+
+        if __name__ == "__main__":
+            report("dataclass", evaluate, (list(range(12)),))
+        """,
+    )
+    _assert_agrees(cases)
+    assert cases[0]["state"] == {"measured": True, "abandoned": False}, cases
+
+
+def test_a_with_statement_s_refusal_names_what_is_on_its_line(tmp_path):
+    """D2: ``with Image.open(p) as im:`` was refused as "__aenter__ on a
+    value ... which may be one numpy.asarray() makes", though the statement
+    is not async and asarray is on another line, and the suggested
+    ``trust=[...]`` was cut off. A library context manager whose
+    ``__enter__`` returns itself divides when its type is known."""
+    pytest.importorskip("PIL")
+    pytest.importorskip("numpy")
+    cases = _run(
+        tmp_path,
+        """
+        import logging, os
+        import numpy as np
+        from PIL import Image
+
+        said = []
+
+
+        class Keep(logging.Handler):
+            def emit(self, record):
+                said.append(record.getMessage())
+
+
+        logging.getLogger("clustrix").addHandler(Keep())
+
+
+        def thumbnails(paths, size):
+            stats = []
+            for p in paths:
+                with Image.open(p) as im:
+                    im = im.convert("L").resize((size, size))
+                    arr = np.asarray(im)
+                stats.append((os.path.basename(p), int(arr.sum())))
+            return stats
+
+
+        if __name__ == "__main__":
+            os.makedirs("imgs", exist_ok=True)
+            for i in range(9):
+                Image.fromarray(
+                    (np.arange(64 * 64).reshape(64, 64) * (i + 1) % 256).astype("uint8")
+                ).save("imgs/im%d.png" % i)
+            paths = sorted(os.path.join("imgs", f) for f in os.listdir("imgs"))
+            report("PIL", thumbnails, (paths, 16), said=said)
+        """,
+    )
+    _assert_agrees(cases)
+    said = " ".join(cases[0]["said"])
+    assert "__aenter__" not in said and "asarray" not in said, said
+    assert cases[0]["state"] == {"measured": True, "abandoned": False}, cases
+
+
+def _plan_of(tmp_path, monkeypatch, source, name):
+    """``parallelize.plan`` of ``name`` defined in a module file, as a
+    user's function is (plan reads the source)."""
+    import importlib
+    import textwrap
+
+    from clustrix import parallelize
+
+    module = f"planned_{name}"
+    (tmp_path / f"{module}.py").write_text(textwrap.dedent(source))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    sys.modules.pop(module, None)
+    func = getattr(importlib.import_module(module), name)
+    return func, parallelize.plan(func)
+
+
+def test_the_refusal_of_a_sync_with_names_enter_and_a_whole_trust_example(
+    tmp_path, monkeypatch
+):
+    """D2, the message: a ``with`` over a value whose type cannot be told
+    names ``__enter__``, not ``__aenter__``, and the ``trust=`` it suggests
+    is a complete list of complete strings."""
+    import ast
+
+    _, plan = _plan_of(
+        tmp_path,
+        monkeypatch,
+        """
+        def f(items, opener):
+            out = []
+            for p in items:
+                with opener(p) as fh:
+                    out.append(fh.read())
+            return out
+        """,
+        "f",
+    )
+    text = plan.explain()
+    print(text)
+    assert "__aenter__" not in text, text
+    if "trust=" in text:
+        start = text.index("trust=") + len("trust=")
+        end = text.index("]", start) + 1
+        suggested = ast.literal_eval(text[start:end])
+        assert all(isinstance(entry, str) and entry for entry in suggested), text
+
+
+def test_a_comprehension_variable_after_the_loop_is_not_the_loop_s(
+    tmp_path, monkeypatch
+):
+    """D4: ``[p[0] for p in params]`` after a loop that assigns ``p`` was
+    read as the loop's ``p`` used after it; a comprehension's variable is
+    its own. A walrus target in a comprehension binds in the function: the
+    split must still give the direct answer."""
+    from clustrix import cluster
+
+    own, plan = _plan_of(
+        tmp_path,
+        monkeypatch,
+        """
+        def own(datasets):
+            params = []
+            for x, y in datasets:
+                p = (x + y, x - y)
+                params.append(p)
+            return params, [p[0] for p in params]
+        """,
+        "own",
+    )
+    assert plan.parallelizable, plan.explain()
+    data = [(i, 2 * i) for i in range(12)]
+    assert cluster(cores=3)(own)(data) == own(data)
+
+    walrus, plan = _plan_of(
+        tmp_path,
+        monkeypatch,
+        """
+        def walrus(datasets):
+            params = []
+            for x, y in datasets:
+                p = (x + y, x - y)
+                params.append(p)
+            seen = [(p := q) for q in params[:1]]
+            return params, seen, p
+        """,
+        "walrus",
+    )
+    print(plan.explain())
+    assert cluster(cores=3)(walrus)(data) == walrus(data)
+
+
+def test_a_body_that_changes_its_own_item_is_refused_before_anything_runs(
+    tmp_path,
+):
+    """D5: ``rec["name"] = ...`` changes the caller's record, which a piece
+    cannot. explain() said SPLIT and the run abandoned the split after the
+    pieces had run, so what they did happened twice. It is refused before
+    running, as explain() says; a record rebound first (``rec =
+    dict(rec)``) is the iteration's own and divides."""
+    cases = _run(
+        tmp_path,
+        """
+        import clustrix
+
+
+        def clean(records):
+            for rec in records:
+                rec["name"] = rec["name"].strip().lower()
+            return records
+
+
+        def copied(records):
+            out = []
+            for rec in records:
+                rec = dict(rec)
+                rec["name"] = rec["name"].strip().lower()
+                out.append(rec)
+            return out
+
+
+        if __name__ == "__main__":
+            for fn in (clean, copied):
+                recs = lambda: ([{"name": "  Name%d " % i} for i in range(9)],)
+                said = str(clustrix.explain(fn))
+                report(fn.__name__, fn, recs, explain=said)
+        """,
+    )
+    _assert_agrees(cases)
+    clean, copied = cases
+    # A loop run in pieces is measured, kept or abandoned: this one never
+    # ran in pieces.
+    assert not clean["state"]["measured"], clean
+    assert "not split" in clean["explain"].lower(), clean["explain"]
+    assert copied["state"] == {"measured": True, "abandoned": False}, copied

@@ -704,7 +704,21 @@ def test_an_alias_buried_in_a_container_is_found_too():
     assert "box" in reasons[0]
 
 
+# Changes the record it is handed. Compiled from a string, so its source
+# cannot be read and only running it shows the change (review D5: a write
+# in sight is refused before anything runs, below).
+exec("def mark_seen(record):\n    record['seen'] = True\n")
+
+
 def marks_each_item(records):
+    done = []
+    for record in records:
+        mark_seen(record)  # noqa: F821 -- defined by the exec above
+        done.append(record["id"])
+    return done
+
+
+def marks_each_item_in_sight(records):
     done = []
     for record in records:
         record["seen"] = True
@@ -712,9 +726,32 @@ def marks_each_item(records):
     return done
 
 
+def mark_it_seen(record):
+    record["seen"] = True
+
+
+def marks_each_item_through_a_helper_in_sight(records):
+    done = []
+    for record in records:
+        mark_it_seen(record)
+        done.append(record["id"])
+    return done
+
+
+def copies_each_item_then_marks_it(records):
+    done = []
+    for record in records:
+        record = dict(record)
+        record["seen"] = True
+        done.append(record)
+    return done
+
+
 def test_items_modified_in_place_are_modified_for_the_caller_too():
     """A worker would mark its own copies and the caller's would stay as
-    they were. The chunk reports that its items changed."""
+    they were. The chunk reports that its items changed. (Through a helper
+    whose source cannot be read: review D5 moved a change in sight to
+    before anything runs, the next test.)"""
     records = [{"id": i} for i in range(4)]
 
     result, reasons = run_with_fallback(marks_each_item, records)
@@ -722,6 +759,21 @@ def test_items_modified_in_place_are_modified_for_the_caller_too():
     assert result == [0, 1, 2, 3]
     assert all(record.get("seen") for record in records)
     assert "items being looped over" in reasons[0]
+
+
+def test_a_change_to_the_item_in_sight_is_refused_before_anything_runs():
+    """D5: found after the pieces ran, everything they did ran twice.
+    explain() says it, and a record rebound first is the iteration's own."""
+    plan = parallelize.plan(marks_each_item_in_sight)
+    print(plan.explain())
+    assert not plan.parallelizable
+    assert "the loop changes record, an item of what it runs over" in plan.explain()
+    assert parallelize.plan(copies_each_item_then_marks_it).parallelizable
+    # Through a project function whose source shows the change.
+    helped = parallelize.plan(marks_each_item_through_a_helper_in_sight)
+    print(helped.explain())
+    assert not helped.parallelizable
+    assert "passed to mark_it_seen, which changes it" in helped.explain()
 
 
 def draw_with_source():

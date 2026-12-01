@@ -586,28 +586,39 @@ def test_a_logged_object_inside_a_dict_value_comes_back_as_itself():
     assert helper("load")([(blob, 0)], env, [])[0] is inner
 
 
-def test_a_closure_made_by_the_loop_body_is_named_and_not_sent():
-    """The split module's own functions are the loop body's: one with a
-    closure, kept in the log, would carry that iteration's variables."""
-    here = helper("dump").__code__.co_filename
-    space = {}
+def test_a_closure_made_by_the_loop_body_is_named_and_not_sent(monkeypatch):
+    """A function the loop body defines, with a closure, kept in the log,
+    would carry that iteration's variables. The body's functions are told
+    by their code object, one of the body's own constants. (This test used
+    to make the function in a file named like the generated code's: the
+    file name is what told them apart, and cloudpickle gives every function
+    it ships by value that name too -- review D1.)"""
+    space: dict = {}
     exec(
         compile(
-            "def make():\n    x = 1\n    def kept():\n        return x\n"
-            "    return kept\n",
-            here,
+            "def body():\n    x = 1\n    def kept():\n        return x\n"
+            "    return kept\n"
+            "def elsewhere():\n    x = 1\n    def other():\n        return x\n"
+            "    return other\n",
+            helper("dump").__code__.co_filename,
             "exec",
         ),
         space,
     )
+    monkeypatch.setitem(HELPERS, parallelize._P + "body", space["body"])
 
-    blob, _, problem = helper("dump")([space["make"]()], set(), {}, [], None)
+    blob, _, problem = helper("dump")([space["body"]()], set(), {}, [], None)
 
     assert blob is None
     assert problem == (
         "the variables of a function defined in the loop body (kept), which is "
         "kept after its iteration"
     )
+    # A closure from anywhere else -- a dataclass's ``__repr__``, a
+    # ``super()`` method of a class shipped by value, here one compiled
+    # under the very same file name -- is not the body's.
+    blob, _, problem = helper("dump")([space["elsewhere"]()], set(), {}, [], None)
+    assert problem is None and blob is not None
 
 
 class Exposes:

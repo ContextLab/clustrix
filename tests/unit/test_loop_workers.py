@@ -20,8 +20,9 @@ import pytest
 from clustrix import loop_workers
 from clustrix.loop_workers import (
     THREAD_COUNT_VARIABLES,
+    NotLoadable,
     NotPicklable,
-    RemoteTraceback,
+    REMOTE_TRACEBACK_NOTE,
     WorkerDied,
     WorkerPool,
     available_cpus,
@@ -129,9 +130,12 @@ def test_an_exception_arrives_as_itself_with_the_worker_s_traceback(pool):
         pool.map(failing, [(1,), (2,), (3,)])
 
     assert "no such thing: 2" in str(raised.value)
-    cause = raised.value.__cause__
-    assert isinstance(cause, RemoteTraceback)
-    assert "in failing" in str(cause) and "raise KeyError" in str(cause)
+    # The worker's traceback is a note; the chain is the exception's own
+    # (review C5: it used to be ``__cause__``, which replaced the user's).
+    assert raised.value.__cause__ is None
+    note = raised.value.__notes__[-1]
+    assert note.startswith(REMOTE_TRACEBACK_NOTE)
+    assert "in failing" in note and "raise KeyError" in note
 
 
 def test_the_earliest_failure_is_the_one_reported(pool):
@@ -521,8 +525,8 @@ def test_an_exception_pickle_cannot_rebuild_still_arrives_as_itself(pool):
     print(repr(raised.value), raised.value.__cause__)
     assert raised.value.args == ("odd failure 1",)
     assert raised.value.b == "second argument"
-    assert isinstance(raised.value.__cause__, RemoteTraceback)
-    assert "in raises_odd" in str(raised.value.__cause__)
+    assert raised.value.__notes__[-1].startswith(REMOTE_TRACEBACK_NOTE)
+    assert "in raises_odd" in raised.value.__notes__[-1]
     assert [value for _, value in pool.map(where_am_i, [(1,)])] == [2]
 
 
@@ -541,7 +545,8 @@ def test_an_exception_that_cannot_travel_at_all_arrives_described(pool):
         pool.map(raises_held, [()])
 
     assert str(raised.value) == "Held: holding a lock"
-    assert "in raises_held" in str(raised.value.__cause__)
+    # The worker's traceback is a note (review C5: it was ``__cause__``).
+    assert "in raises_held" in raised.value.__notes__[-1]
 
 
 def test_warnings_from_a_task_reach_the_caller_s_filters(pool):
@@ -553,10 +558,14 @@ def test_warnings_from_a_task_reach_the_caller_s_filters(pool):
 
     messages = [(str(w.message), w.category) for w in caught]
     print(messages)
-    assert messages == [
-        ("careful with 1", DeprecationWarning),
-        ("careful with 2", DeprecationWarning),
-    ], "in task order, and once per task for one line"
+    # Under "always" a direct call shows each of the three; so does the
+    # pool, since a task runs under the caller's filters (review C4: it was
+    # once per task and line, whatever the filters said).
+    assert (
+        messages
+        == [("careful with 1", DeprecationWarning)] * 3
+        + [("careful with 2", DeprecationWarning)] * 3
+    ), "in task order, as many as a direct call shows"
     assert all(w.filename == __file__ for w in caught)
     assert caught[0].lineno == warns.__code__.co_firstlineno + 2
 
@@ -923,3 +932,37 @@ def test_an_installed_module_s_file_is_resolved_once_not_after_every_task():
     noted = dict(loaded)
     loop_workers._note_loaded_modules(loaded)
     assert loaded == noted, "nothing new was imported, so nothing changes"
+
+
+class _ByNameInTheScript:
+    """Pickles as the name of a global of ``__main__``, as an object whose
+    ``__reduce__`` returns a string does: only the calling script can
+    resolve it."""
+
+    __module__ = "__main__"
+
+    def __reduce__(self):
+        return "clx_only_in_the_script"
+
+
+def _returns(value):
+    return value
+
+
+def test_a_task_a_worker_cannot_load_names_what_it_could_not_find(pool, monkeypatch):
+    """D3: the message said only "AttributeError was raised while unpickling
+    it"; it names what was missing, and nothing else of the error's text."""
+    held = _ByNameInTheScript()
+    monkeypatch.setattr(
+        sys.modules["__main__"], "clx_only_in_the_script", held, raising=False
+    )
+
+    with pytest.raises(NotLoadable) as raised:
+        pool.map(_returns, [(held,)])
+
+    print(raised.value)
+    assert str(raised.value) == (
+        "what the loop needs could not be loaded in a worker process "
+        "(AttributeError was raised while unpickling it: nothing named "
+        "clx_only_in_the_script could be found there)"
+    )

@@ -73,6 +73,7 @@ except Exception as e:
     try:
         _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)
     except Exception:
+        _payload.pop('exception_chain', None)
         _blob = pickle.dumps(_payload, protocol=4)
     with open('error_venv1_deserialize.pkl', 'wb') as f:
         f.write(_blob)
@@ -172,9 +173,38 @@ except BaseException as e:
         if _entry is not None and _entry[0] is e and not _interrupted
         else None
     )
+    def _exception_links(error):
+        import builtins
+        groups = getattr(builtins, 'BaseExceptionGroup', None)
+        found = []
+        index = {}
+        pending = [error]
+        while pending:
+            current = pending.pop(0)
+            if id(current) in index:
+                continue
+            index[id(current)] = len(found)
+            found.append(current)
+            for linked in (current.__cause__, current.__context__):
+                if linked is not None:
+                    pending.append(linked)
+            if groups is not None and isinstance(current, groups):
+                pending.extend(current.exceptions)
+        links = []
+        for current in found:
+            cause = current.__cause__
+            context = current.__context__
+            links.append((None if cause is None else index[id(cause)], None if context is None else index[id(context)], bool(current.__suppress_context__)))
+        return (found, links)
+    _payload['exception_chain'] = _exception_links(e)
+    try:
+        _ser.dumps(_payload['exception_chain'], protocol=4)
+    except Exception:
+        _payload['exception_chain'] = None
     try:
         _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)
     except Exception:
+        _payload.pop('exception_chain', None)
         _blob = pickle.dumps(_payload, protocol=4)
     with open('error_venv2_execute.pkl', 'wb') as f:
         f.write(_blob)
@@ -265,6 +295,7 @@ except Exception as e:
     try:
         _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)
     except Exception:
+        _payload.pop('exception_chain', None)
         _blob = pickle.dumps(_payload, protocol=4)
     with open('error_venv1_serialize.pkl', 'wb') as f:
         f.write(_blob)

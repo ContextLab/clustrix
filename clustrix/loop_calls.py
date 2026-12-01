@@ -303,6 +303,9 @@ class Calls:
     unknown: List[str] = field(default_factory=list)
     unresolved: List[str] = field(default_factory=list)
     logs: List[str] = field(default_factory=list)
+    #: The package to trust for an unknown entry whose text does not start
+    #: with the call it names (an operator on a value of untold type).
+    packages: Dict[str, str] = field(default_factory=dict, compare=False)
 
     def why_not_divided(self) -> Optional[str]:
         """Why the loop must run in order, or None when it may be divided:
@@ -316,7 +319,9 @@ class Calls:
             )
         if self.unknown:
             entry = self.unknown[0]
-            package = entry.split(": ", 1)[-1].split(".", 1)[0].rstrip("()")
+            package = self.packages.get(entry) or entry.split(": ", 1)[-1].split(
+                ".", 1
+            )[0].rstrip("()")
             return (
                 f"{entry} is not in clustrix's table of library calls, so what it "
                 "changes or reaches cannot be told; if it changes nothing but its "
@@ -326,11 +331,11 @@ class Calls:
         if self.logs:
             return (
                 f"{self.logs[0]} hands a record to the handlers of the process "
-                "it runs in: in a piece, a worker's, which do not have this "
-                "process's, so the record would not reach them. A logger bound "
-                "to a variable of the function before the loop (log = "
-                "logging.getLogger(__name__)) is called here instead, after "
-                "the loop, in order"
+                "it runs in; a piece runs in a worker process, which does not "
+                "have this process's handlers, so the record would be lost. To "
+                "divide the loop, bind the logger to a variable of the function "
+                "before the loop (log = logging.getLogger(__name__)): its calls "
+                "are then made here, in order, after the pieces have run"
             )
         return None
 
@@ -384,6 +389,8 @@ class Site:
     #: setting or deleting the attribute ``name`` through its class; ``""``
     #: for a plain read of a name, which calls nothing.
     operator: Tuple[str, ...] = ()
+    #: An operator's operand as written, to name it in a reason.
+    shown: str = field(default="", compare=False)
 
 
 def _path(node: ast.expr) -> _Path:
@@ -515,7 +522,10 @@ def _operator_sites(stmt: ast.stmt) -> List[Site]:
     def on(node: ast.expr, line: int, *operator: str) -> None:
         path = _operand(node)
         if path is not None:
-            found.append(Site(line, path, (), operator))
+            shown = ast.unparse(node)
+            if len(shown) > 40:
+                shown = shown[:37] + "..."
+            found.append(Site(line, path, (), operator, shown))
 
     def on_elements(line: int, *operator: str) -> None:
         found.append(Site(line, (("expr",),), (), operator))
@@ -585,15 +595,19 @@ def _operator_sites(stmt: ast.stmt) -> List[Site]:
             if isinstance(node.target, (ast.Tuple, ast.List)):
                 on_elements(getattr(node.iter, "lineno", line), *_ITERATES)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
+            entered = (
+                ("__aenter__", "__aexit__")
+                if isinstance(node, ast.AsyncWith)
+                else ("__enter__", "__exit__")
+            )
             for item in node.items:
-                on(
-                    item.context_expr,
-                    line,
-                    "__enter__",
-                    "__exit__",
-                    "__aenter__",
-                    "__aexit__",
-                )
+                if isinstance(item.context_expr, ast.Call):
+                    # Made by the call on this line (``Image.open(p)``,
+                    # ``open(p)``), so entered and left by the iteration
+                    # that made it: its __exit__ closes the iteration's
+                    # own object. The call itself is classified as a call.
+                    continue
+                on(item.context_expr, line, *entered)
         elif isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
             on(node.test, line, "__bool__", "__len__")
         elif isinstance(node, ast.BoolOp):
@@ -638,13 +652,59 @@ def _operator_sites(stmt: ast.stmt) -> List[Site]:
     return found
 
 
+#: What changes the warning filters, which ``catch_warnings()`` puts back
+#: when its block ends.
+_FILTER_CHANGES = frozenset({"simplefilter", "filterwarnings", "resetwarnings"})
+
+
+def _restored_filter_changes(statements: List[ast.stmt]) -> Set[int]:
+    """The calls in ``statements`` that change the warning filters inside a
+    ``with warnings.catch_warnings():`` block: the block puts the filters
+    back as it ends, so they change no state that outlives it (scikit-learn
+    and pandas silence their own warnings this way inside one call)."""
+    restored: Set[int] = set()
+    for stmt in statements:
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.With):
+                continue
+            if not any(
+                isinstance(item.context_expr, ast.Call)
+                and _called_name(item.context_expr.func) == "catch_warnings"
+                for item in node.items
+            ):
+                continue
+            for inner in node.body:
+                for call in ast.walk(inner):
+                    if (
+                        isinstance(call, ast.Call)
+                        and _called_name(call.func) in _FILTER_CHANGES
+                    ):
+                        restored.add(id(call))
+    return restored
+
+
+def _called_name(func: ast.expr) -> Optional[str]:
+    """The last part of a called name: ``catch_warnings`` of
+    ``warnings.catch_warnings``."""
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return None
+
+
 def sites(statements: List[ast.stmt]) -> Tuple[Site, ...]:
     """Every call in ``statements`` whose target is not a lambda written
     there (a lambda's own calls are among the statements' calls), and every
-    operator as a call of its operand's class (``operator``)."""
+    operator as a call of its operand's class (``operator``). A change to
+    the warning filters that a ``catch_warnings()`` block around it undoes
+    is not one (:func:`_restored_filter_changes`)."""
     found = []
+    restored = _restored_filter_changes(statements)
     for stmt in statements:
         for node in ast.walk(stmt):
+            if id(node) in restored:
+                continue
             if isinstance(node, ast.Call) and not isinstance(node.func, ast.Lambda):
                 arguments: List[Tuple[_Key, _Path]] = []
                 for position, arg in enumerate(node.args):
@@ -947,6 +1007,8 @@ class _Reader:
         #: Operators on a value whose type cannot be told: each method, and
         #: the first place it was found.
         self.untyped: Dict[str, str] = {}
+        #: The operand as written at that place.
+        self.untyped_shown: Dict[str, str] = {}
         #: Where the project classes such a value may be an instance of are
         #: looked for: namespaces (globals, the values before the loop) and
         #: classes met while reading.
@@ -1148,8 +1210,9 @@ class _Reader:
                 self.methods_of(scope.cls, site.operator, where, depth, library=True)
                 return
         for operator in site.operator:
-            if operator:
-                self.untyped.setdefault(operator, where)
+            if operator and operator not in self.untyped:
+                self.untyped[operator] = where
+                self.untyped_shown[operator] = site.shown
 
     def methods_of(
         self,
@@ -1264,17 +1327,20 @@ class _Reader:
             for operator, where in self.untyped.items():
                 if not operator_is_listed(name, operator):
                     shown = operator if operator[0] not in ".=~" else "an attribute"
+                    operand = self.untyped_shown.get(operator)
                     # Where the library was met: a class found in what the
                     # loop reaches (sys.modules, a list) depends on what is
                     # there at the time, so say where it came from.
                     # ``where`` is the operator's site; ``met`` is where the
                     # library was found, often far from it.
-                    self.add(
-                        None,
+                    entry = (
                         f"{where}{shown} on a value whose type cannot be told, "
                         f"which may be one {name}() makes ({name} was met at "
-                        f"{met.rstrip(': ')})",
+                        f"{met.rstrip(': ')})"
+                        + (f"; the value is {operand}" if operand else "")
                     )
+                    self.add(None, entry)
+                    self.calls.packages.setdefault(entry, name.split(".")[0])
 
     def on_unknown_value(
         self,

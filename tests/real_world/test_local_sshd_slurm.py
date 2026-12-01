@@ -31,7 +31,7 @@ import pytest
 from clustrix import cluster, configure, get_config
 from clustrix import decorator as decorator_module
 from clustrix.executor import ClusterExecutor
-from clustrix.executor_scheduler_status import RemoteTraceback
+from clustrix.loop_workers import REMOTE_TRACEBACK_NOTE
 from clustrix.utils import serialize_function
 
 HOST = os.environ.get("CLUSTRIX_TEST_SSH_HOST")
@@ -310,7 +310,10 @@ def test_an_exception_arrives_as_itself_with_the_remote_traceback(backend):
     with pytest.raises(JobError, match="boom-123") as caught:
         job()
 
-    assert isinstance(caught.value.__cause__, RemoteTraceback)
+    # The remote traceback is a note; the chain is the function's own
+    # (review C5: it used to be ``__cause__``).
+    assert caught.value.__cause__ is None
+    assert caught.value.__notes__[-1].startswith(REMOTE_TRACEBACK_NOTE)
     text = "".join(traceback.format_exception(caught.value))
     assert "in job" in text and "JobError: boom-123" in text
 

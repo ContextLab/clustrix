@@ -140,6 +140,7 @@ import textwrap
 import time
 import tokenize
 import types
+import warnings
 from dataclasses import dataclass, field
 from typing import (
     Any,
@@ -209,6 +210,38 @@ _TORCH_RNG_CALLS = frozenset(
     }
 )
 
+#: Functions that read the call stack or memory by address, by module. In
+#: a piece the frames above an iteration are clustrix's, not the caller's,
+#: and an address names an object of the caller's process: a body (or code
+#: it reaches) that calls one runs in order. ``stacklevel=`` (a warning's,
+#: a log record's) reads a frame above too.
+_FRAME_READERS = {
+    "sys": ("_getframe", "_current_frames"),
+    "inspect": (
+        "currentframe",
+        "stack",
+        "getouterframes",
+        "getframeinfo",
+        "trace",
+        "getinnerframes",
+    ),
+    "traceback": (
+        "extract_stack",
+        "format_stack",
+        "print_stack",
+        "walk_stack",
+    ),
+    "ctypes": (
+        "cast",
+        "string_at",
+        "wstring_at",
+        "memmove",
+        "memset",
+        "from_address",
+        "py_object",
+    ),
+}
+
 #: Builtins that build an iterable from their arguments without doing work
 #: that belongs on the cluster. Used to decide whether ``pre`` may run where
 #: the caller is rather than as a job of its own.
@@ -246,6 +279,9 @@ _HERE = f"{_P}here"
 #: piece's first item keyed by the piece before it: ``[(length, digest of
 #: its first item, the next piece's first item)]``.
 _WITNESS = f"{_P}witness"
+#: The key of a piece's ``env`` that holds the caller's warning filters and
+#: ``defaultaction``, which the piece's iterations run under.
+_WARNINGS = f"{_P}warnings"
 _RNG = "the global random number generator"
 _STALE = (
     "a value it collected, after the write that collected it (a split "
@@ -579,14 +615,32 @@ class _ReadBeforeAssigned:
         self.violations: Dict[str, int] = {}
 
     def _read(self, node: ast.AST, assigned: Set[str]) -> None:
-        for sub in ast.walk(node):
-            if (
-                isinstance(sub, ast.Name)
-                and isinstance(sub.ctx, ast.Load)
-                and sub.id in self.tracked
-                and sub.id not in assigned
-            ):
-                self.violations.setdefault(sub.id, getattr(sub, "lineno", 0))
+        if isinstance(node, _COMPREHENSIONS):
+            # A comprehension's own variables are its own: ``[p[0] for p in
+            # ps]`` does not read the function's ``p``. Its first iterable
+            # is evaluated outside it; a walrus target in it binds in the
+            # function, and is a store, not a read.
+            first = node.generators[0]
+            self._read(first.iter, assigned)
+            inside = assigned | _stored([g.target for g in node.generators])
+            for generator in node.generators:
+                if generator is not first:
+                    self._read(generator.iter, inside)
+                for condition in generator.ifs:
+                    self._read(condition, inside)
+            for part in ("elt", "key", "value"):
+                if hasattr(node, part):
+                    self._read(getattr(node, part), inside)
+            return
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in self.tracked
+            and node.id not in assigned
+        ):
+            self.violations.setdefault(node.id, getattr(node, "lineno", 0))
+        for child in ast.iter_child_nodes(node):
+            self._read(child, assigned)
 
     def _bind(self, target: ast.AST, assigned: Set[str]) -> Set[str]:
         # Index and attribute expressions inside a target are reads.
@@ -949,6 +1003,7 @@ def _changes_through(
     statements: Sequence[ast.stmt],
     aliases: Dict[str, str],
     statement_level_seen: bool = False,
+    any_method_statement: bool = True,
 ) -> Dict[str, int]:
     """{root: first line} for every change ``statements`` may make to an
     object reached from one of ``aliases``: an attribute or item stored,
@@ -964,7 +1019,10 @@ def _changes_through(
     has read already), a change written as its own statement directly on
     one of the roots (``out.append(v)``, ``acc[k] = v``, ``total += v``) is
     left to that analysis; only what it does not see is reported -- a
-    change inside an expression, or through a name bound to a root."""
+    change inside an expression, or through a name bound to a root.
+
+    Without ``any_method_statement``, a method called as a statement of its
+    own counts only when it is one of ``_MUTATING_METHODS``."""
     changes: Dict[str, int] = {}
 
     def note(node: Optional[ast.AST], line: int, top: bool = False) -> None:
@@ -1007,9 +1065,76 @@ def _changes_through(
                 note(node.args[0], node.lineno)
             elif isinstance(node.func, ast.Attribute):
                 top = isinstance(stmt, ast.Expr) and stmt.value is node
-                if top or node.func.attr in _MUTATING_METHODS:
+                if node.func.attr in _MUTATING_METHODS or (
+                    top and any_method_statement
+                ):
                     note(node.func.value, node.lineno, top=top)
     return changes
+
+
+def _item_names(loop: ast.For) -> Tuple[Dict[str, str], Dict[str, int]]:
+    """The names that hold the item the loop was handed, or a part of it
+    (the loop's own variables, and ``r = rec``, ``row = rec["row"]`` as
+    plain assignments -- not ``_aliases``, for which ``out[k] = (rec, v)``
+    binds ``out`` too), each to the loop variable it reaches; and the first
+    line at which the body rebinds each name to something else as a
+    statement of its own (``rec = dict(rec)``), after which it holds the
+    iteration's own object."""
+    aliases = {name: name for name in _stored([loop.target])}
+    changed = bool(aliases)
+    while changed:
+        changed = False
+        for stmt in _statements(loop.body):
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
+                continue
+            root = _chain_root(stmt.value)
+            if root not in aliases:
+                continue
+            for target in (
+                stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            ):
+                if isinstance(target, ast.Name) and target.id not in aliases:
+                    aliases[target.id] = aliases[root]
+                    changed = True
+    rebound: Dict[str, int] = {}
+    for stmt in loop.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+            for target in (
+                stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            ):
+                if (
+                    isinstance(target, ast.Name)
+                    and _chain_root(stmt.value) != target.id
+                ):
+                    rebound.setdefault(target.id, stmt.lineno)
+    return aliases, rebound
+
+
+def _item_change_blocker(name: str, line: int, how: str) -> Blocker:
+    return Blocker(
+        line,
+        f"the loop changes {name}, an item of what it runs over{how}, which is "
+        "the caller's object; a piece would change its own copy (rebind it "
+        f"first, {name} = copy.copy({name}), to change a copy of its own)",
+    )
+
+
+def _item_change_blockers(loop: ast.For) -> List[Blocker]:
+    """A write the loop body makes into the item it was handed (``rec["k"]
+    = v``, ``row.x += 1``, ``del item[0]``, ``item.append(v)``, through a
+    name bound to it too). The item is the caller's object; a piece changes
+    its own copy, so the caller's would not be changed. Found after the
+    pieces ran, that ran everything they do a second time. A name the body
+    rebinds first (``rec = dict(rec)``) holds the iteration's own object.
+    (A project function the item is passed to that changes it:
+    ``_helper_blockers``.)"""
+    aliases, rebound = _item_names(loop)
+    changes = _changes_through(loop.body, aliases, any_method_statement=False)
+    for name, line in sorted(changes.items(), key=lambda pair: pair[1]):
+        if name in rebound and rebound[name] < line:
+            continue
+        return [_item_change_blocker(name, line, "")]
+    return []
 
 
 def _head(stmt: ast.stmt):
@@ -1120,6 +1245,45 @@ def _appending_blockers(body: Sequence[ast.stmt]) -> List[Blocker]:
                                 "to it in the order they ran, not the loop's",
                             )
                         ]
+    return []
+
+
+def _frame_blockers(body: Sequence[ast.stmt]) -> List[Blocker]:
+    """A call in the loop body that reads the call stack or an object by its
+    address (:data:`_FRAME_READERS`), or passes ``stacklevel=`` other than 1.
+    Divided, the frames above an iteration are a worker's (a piece got
+    KeyError reading ``sys._getframe(1).f_locals["acc"]``; a warning with
+    ``stacklevel=2`` was matched against another module's filter), and an
+    address names an object of the caller's process (a worker crashed)."""
+    readers = {
+        f"{module}.{name}" for module, names in _FRAME_READERS.items() for name in names
+    }
+    for stmt in body:
+        for node in _in_scope(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            called = _dotted(node.func) or ""
+            if called in readers or called.endswith(".from_address"):
+                return [
+                    Blocker(
+                        node.lineno,
+                        f"{called}() reads the call stack or memory by "
+                        "address; in a piece those are a worker's, not this "
+                        "call's",
+                    )
+                ]
+            for keyword in node.keywords:
+                if keyword.arg == "stacklevel" and not (
+                    isinstance(keyword.value, ast.Constant) and keyword.value.value == 1
+                ):
+                    return [
+                        Blocker(
+                            node.lineno,
+                            f"{ast.unparse(node.func)}(stacklevel=...) names a "
+                            "frame above the loop body; in a piece that frame "
+                            "is a worker's, not this call's",
+                        )
+                    ]
     return []
 
 
@@ -1466,6 +1630,7 @@ def _helper_blockers(func: Callable, loop: ast.For, outer: Set[str]) -> List[Blo
     into a process-wide generator (``torch.manual_seed`` in a helper), which
     otherwise is found only after every piece has run."""
     private = _stored(loop.body) | _stored([loop.target])
+    items, rebound = _item_names(loop)
     blockers: List[Blocker] = []
     # In the body itself: ``out.append(opt.step())``, ``p = opt;
     # p.step()`` -- a change the statement-level analysis does not see.
@@ -1519,6 +1684,19 @@ def _helper_blockers(func: Callable, loop: ast.For, outer: Set[str]) -> List[Blo
                 )
             for parameter, value in _arguments_of(call, facts):
                 root = _chain_root(value)
+                item = items.get(root) if root is not None else None
+                if item is not None and not (
+                    item in rebound and rebound[item] < call.lineno
+                ):
+                    blockers.append(
+                        _item_change_blocker(
+                            item,
+                            call.lineno,
+                            f" (passed to {called}, which changes it: "
+                            f"{parameter}, line {facts.changes[parameter]})",
+                        )
+                    )
+                    continue
                 if root is not None and root not in private:
                     value = ast.Name(id=root)
                 if isinstance(value, ast.Name) and value.id not in private:
@@ -1832,6 +2010,8 @@ def _analyse_loop(
 
     block.extend(_global_rng_blockers(body))
     block.extend(_appending_blockers(body))
+    block.extend(_frame_blockers(body))
+    block.extend(_item_change_blockers(loop))
 
     # -- classify names -------------------------------------------------------
     defined_before = parameters | _stored(before)
@@ -2832,10 +3012,22 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
     # only walk containers (zip, enumerate, reversed, ...) are safe to list.
     import gc
     import itertools
+    import types
     # Asked of the type, not by calling iter(): that would run the object's
     # own code a second time.
+    source = {_P}items if {_P}source is None else {_P}source
     if not hasattr(type({_P}items), "__next__"):
-        return None
+        # Not an iterator: an object iterated in C (``opened`` returned it
+        # as it is). A loop run in order after the pieces iterates it again
+        # when it is one of the types ``again`` names. Any other -- a list
+        # or dict subclass, an OrderedDict -- is listed, which gives the
+        # items a direct call gets only if the body cannot change it, or
+        # anything it holds, as the loop goes (a callback that appends to
+        # it, a helper that grows a global). If the body can reach any of
+        # it, the loop is not divided, and runs in order over it.
+        if {_P}again(source, {_P}items) is not None:
+            return None
+        return {_P}reaches_source(source, {_P}env, {_P}read)
     walkers = {{
         type(iter([])), type(iter(())), type(iter({{}})), type(iter(set())),
         type(iter(range(0))), type(iter("")), type(iter(b"")),
@@ -2960,6 +3152,17 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
             if refused == "":
                 held.extend(found)
                 continue
+            if (
+                obj is {_P}items
+                and source is not obj
+                and not hasattr(type(source), "__next__")
+                and {_P}library_iteration(source, obj)
+            ):
+                # The iterator a library object hands out when asked (a tqdm
+                # bar, a DataLoader): its code is the library's, run once
+                # here as a direct call runs it once, and its items are the
+                # direct call's unless the body can change the object.
+                return {_P}reaches_source(source, {_P}env, {_P}read)
             if refused:
                 return (reason % named(obj)) + " (%s)" % refused
             return reason % named(obj)
@@ -3014,6 +3217,217 @@ def {_P}lazy({_P}items, {_P}env, {_P}read, {_P}source=None):
                     "(%s), so a change it made could reach a later item"
                     % (named({_P}items), name)
                 )
+    return None
+
+
+def {_P}library_iteration({_P}source, {_P}iterator):
+    # Whether iterating ``source`` runs only a library's code: its
+    # ``__iter__`` and the iterator it returned (a generator's code, or its
+    # type's ``__next__``) are both in an installed library. A project's
+    # own ``__iter__`` may hand items out once, raise half way, or read
+    # what the loop changes; listing it would move that ahead of the loop.
+    import types
+    library, _ = {_P}libraries()
+
+    def in_library(function):
+        code = getattr(function, "__code__", None)
+        if code is None:
+            # Written in C: the iterator's own, not the project's.
+            return True
+        return library(code.co_filename)
+
+    method = getattr(type({_P}source), "__iter__", None)
+    if method is None or not in_library(method):
+        return False
+    if {_P}isa({_P}iterator, types.GeneratorType):
+        return library({_P}iterator.gi_code.co_filename)
+    step = getattr(type({_P}iterator), "__next__", None)
+    return step is not None and in_library(step)
+
+
+def {_P}frames({_P}objects):
+    # Why the code among ``objects`` (the functions of this project the
+    # loop reaches) reads the call stack or memory by address, or None: a
+    # name its code uses that is one of the readers of a module its globals
+    # bind (``sys._getframe``), or the reader itself imported by name, or a
+    # ``stacklevel=`` it passes. Divided, the frames above an iteration are a
+    # worker's and an address is the caller's.
+    import sys
+    import types
+    library, _ = {_P}libraries()
+    readers = {_FRAME_READERS!r}
+
+    def used(code, names, constants):
+        names.update(code.co_names)
+        for const in code.co_consts:
+            if {_P}isa(const, types.CodeType):
+                used(const, names, constants)
+            elif type(const) is tuple:
+                constants.update(c for c in const if type(c) is str)
+            elif type(const) is str:
+                constants.add(const)
+
+    functions = {{
+        id(reader): "%s.%s" % (module, name)
+        for module, names in readers.items()
+        if module in sys.modules
+        for name in names
+        for reader in (getattr(sys.modules[module], name, None),)
+        if reader is not None
+    }}
+    for obj in {_P}objects:
+        if not {_P}isa(obj, types.FunctionType):
+            continue
+        code = obj.__code__
+        if library(code.co_filename):
+            continue
+        names, constants = set(), set()
+        used(code, names, constants)
+        space = obj.__globals__
+        found = None
+        for name in names:
+            value = space.get(name)
+            if value is None:
+                continue
+            if id(value) in functions:
+                found = functions[id(value)]
+                break
+            module = getattr(value, "__name__", None)
+            if {_P}isa(value, types.ModuleType) and module in readers:
+                hit = names.intersection(readers[module])
+                if hit:
+                    found = "%s.%s" % (module, sorted(hit)[0])
+                    break
+        if found is None and "stacklevel" in constants:
+            found = "a call with stacklevel="
+        if found is not None:
+            return (
+                "%s, which the loop calls, uses %s, which reads the call stack "
+                "or memory by address; in a piece those are a worker's, not "
+                "this call's" % (obj.__qualname__, found)
+            )
+    return None
+
+
+def {_P}watch_warnings({_P}sent):
+    # Put the caller's warning filters and defaultaction in place for the
+    # piece (``sent``; None leaves the process's own), and watch the
+    # iterations observe warnings. Returns ``done()``: it puts back what
+    # was there, the first time, and returns, every time, why the piece's
+    # observations may not be the direct call's.
+    #
+    # A warning a "default", "once" or "module" action shows depends on
+    # what earlier warnings left in the registries, and a piece starts with
+    # none of its earlier iterations'. That matters only to a body that
+    # sees which warnings were shown: one that records them
+    # (``catch_warnings(record=True)``) or replaces ``showwarning``, while
+    # the filters are not headed by a catch-all "always", "error" or
+    # "ignore" (which consult no registry). A library entering
+    # ``catch_warnings()`` to silence its own warnings is not flagged.
+    import warnings
+    saved = (warnings.filters[:], warnings.defaultaction)
+    if {_P}sent is not None:
+        # resetwarnings() tells the machinery the filters changed, so a
+        # registry an earlier task of this process filled is stale.
+        warnings.resetwarnings()
+        warnings.filters[:] = {_P}sent[0]
+        warnings.defaultaction = {_P}sent[1]
+    reasons = []
+    original = warnings.catch_warnings
+
+    def catch_all():
+        if not warnings.filters:
+            return False
+        action, message, category, module, lineno = warnings.filters[0]
+        return (
+            action in ("always", "error", "ignore")
+            and (message is None or message.pattern == "")
+            and category is Warning
+            and (module is None or module.pattern == "")
+            and lineno == 0
+        )
+
+    def registered():
+        actions = [entry[0] for entry in warnings.filters]
+        actions.append(warnings.defaultaction)
+        return any(action in ("default", "once", "module") for action in actions)
+
+    class watched(original):
+        def __enter__(self):
+            self._cx_shown = warnings.showwarning
+            return super().__enter__()
+
+        def __exit__(self, *exc_info):
+            observed = getattr(self, "_record", False) or (
+                warnings.showwarning is not self._cx_shown
+            )
+            if observed and not catch_all() and registered() and not reasons:
+                reasons.append(
+                    "which warnings it saw (it recorded them, or replaced "
+                    "showwarning, under filters that show a warning once): "
+                    "a piece does not start from what the warnings before "
+                    "it left"
+                )
+            return super().__exit__(*exc_info)
+
+    warnings.catch_warnings = watched
+    restored = []
+
+    def done():
+        if not restored:
+            restored.append(True)
+            warnings.catch_warnings = original
+            if {_P}sent is not None:
+                warnings.resetwarnings()
+                warnings.filters[:] = saved[0]
+                warnings.defaultaction = saved[1]
+        return list(reasons)
+
+    return done
+
+
+def {_P}reaches_source({_P}source, {_P}env, {_P}read):
+    # Why the loop body may change what the object the loop runs over holds,
+    # or None: a reader (a name the body reads, or what the code it calls
+    # reaches) that can reach the object or anything that is not immutable
+    # in what it holds.
+    import types
+    atoms = (int, float, complex, bool, str, bytes, type(None), range)
+    never_written = (tuple, frozenset, type, types.FunctionType,
+                     types.BuiltinFunctionType, types.MethodType,
+                     types.MethodWrapperType, types.ModuleType)
+    named = {_P}cls(type({_P}source), "__name__")
+    held = {{}}
+    try:
+        {_P}walk([{_P}source], False, held, None)
+    except OverflowError:
+        return (
+            "the %s it runs over holds too many objects to check that the "
+            "loop body cannot change it" % named
+        )
+    stop = {{
+        key: None
+        for key, obj in held.items()
+        if key == id({_P}source)
+        or (type(obj) not in atoms and not {_P}isa(obj, never_written))
+    }}
+    seen = {{}}
+    for name in {_P}read:
+        if name not in {_P}env:
+            continue
+        try:
+            found = {_P}walk([{_P}env[name]], True, seen, stop)
+        except OverflowError:
+            return (
+                "the loop body reaches too many objects through %s to check "
+                "that none is the %s it runs over" % (name, named)
+            )
+        if found is not None:
+            return (
+                "the loop body can reach the %s it runs over, or what it holds "
+                "(through %s), so it could change the items as the loop goes"
+                % (named, name)
+            )
     return None
 
 
@@ -3097,7 +3511,21 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
         base = pickle.Pickler
     atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
     function = types.FunctionType
-    here = {_P}dump.__code__.co_filename
+    # The functions the loop body defines are those whose code object is
+    # one of the body's own constants (nested ones too). Not told by file
+    # name: cloudpickle gives every function it ships by value the same
+    # name as the generated code's, ``<dynamic-code>`` (a dataclass's
+    # ``__repr__``, a ``super()`` closure).
+    defined = set()
+    try:
+        pending = [{_P}body.__code__]
+    except NameError:  # the helpers on their own, with no loop body
+        pending = []
+    while pending:
+        for constant in pending.pop().co_consts:
+            if type(constant) is types.CodeType and id(constant) not in defined:
+                defined.add(id(constant))
+                pending.append(constant)
     # Names starting __ are rewritten inside a class body; use plain ones.
     known, env, items, index = {_P}known, {_P}env, {_P}items, {_P}index
     outer = {_P}outer
@@ -3166,7 +3594,7 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
             elif (
                 kind is function
                 and obj.__closure__
-                and obj.__code__.co_filename == here
+                and id(obj.__code__) in defined
             ):
                 escaped.append(obj.__name__)
             return None
@@ -4100,45 +4528,49 @@ def _generate(
             {_P}readable = dict({_P}outer)
             {_P}readable.update({_P}found)
             {_P}reads = {body_names!r} + tuple(sorted({_P}outer))
+            # What the code the body calls reaches is read too: a helper,
+            # a property, a method or a metaclass property that reads a
+            # module global holding what the loop collects into, or the
+            # object the loop runs over.
+            {_P}shared = None
+            {_P}reach = {{}}
+            {_P}visited = []
+            if {_P}generators(
+                {outer_names!r},
+                {{
+                    {_P}n: {_P}v for {_P}n, {_P}v in {_P}found.items()
+                    if {_P}n not in {written!r}
+                }},
+                {attributes!r},
+                {_P}reach,
+                None,
+                False,
+                {_P}visited,
+            ) is None:
+                {_P}shared = (
+                    "the values the code it calls can reach could not all "
+                    "be searched (more than {_WALK_LIMIT} objects)"
+                )
+            {_P}reach.update({_P}readable)
+            # Last, so a reader with a name is the one reported.
+            {_P}reach["what the code the loop calls reaches"] = {_P}visited
+            {_P}readers = {_P}reads + tuple(
+                sorted(set({_P}reach) - set({_P}readable))
+            )
+            if not {_P}shared:
+                {_P}shared = {_P}frames({_P}visited)
             # Decided before the items are listed: listing a generator uses
             # it up, and may run code that belongs between iterations.
-            {_P}shared = {_P}lazy({_P}items, {_P}readable, {_P}reads, {_P}source)
+            if not {_P}shared:
+                {_P}shared = {_P}lazy({_P}items, {_P}reach, {_P}readers, {_P}source)
             del {_P}source
             if not {_P}shared:
                 {_P}shared = {_P}kinds({_P}found, {guarded_writes!r})
             if not {_P}shared:
-                # What the code the body calls reaches is read too: a helper,
-                # a property, a method or a metaclass property that reads a
-                # module global holding what the loop collects into.
-                {_P}reach = {{}}
-                {_P}visited = []
-                if {_P}generators(
-                    {outer_names!r},
-                    {{
-                        {_P}n: {_P}v for {_P}n, {_P}v in {_P}found.items()
-                        if {_P}n not in {written!r}
-                    }},
-                    {attributes!r},
-                    {_P}reach,
-                    None,
-                    False,
-                    {_P}visited,
-                ) is None:
-                    {_P}shared = (
-                        "the values the code it calls can reach could not all "
-                        "be searched (more than {_WALK_LIMIT} objects)"
-                    )
-                else:
-                    {_P}reach.update({_P}readable)
-                    # Last, so a reader with a name is the one reported.
-                    {_P}reach["what the code the loop calls reaches"] = {_P}visited
-                    {_P}shared = {_P}aliases(
-                        {_P}reach,
-                        {written!r},
-                        {_P}reads + tuple(sorted(set({_P}reach) - set({_P}readable))),
-                        {_P}items,
-                    )
-                del {_P}reach, {_P}visited
+                {_P}shared = {_P}aliases(
+                    {_P}reach, {written!r}, {_P}readers, {_P}items
+                )
+            del {_P}reach, {_P}visited, {_P}readers
             if not {_P}shared and not isinstance({_P}items, range):
                 {_P}items = list({_P}items)
                 {_P}shared = {_P}aliases({_P}readable, {written!r}, (), {_P}items)
@@ -4176,6 +4608,7 @@ def _generate(
             {_P}env = dict({_P}env)
             {_P}here = {_P}env.pop({_HERE!r}, {{}})
             {_P}witness = {_P}env.pop({_WITNESS!r}, None)
+            {_P}filters = {_P}env.pop({_WARNINGS!r}, None)
             """)
     body_statements.extend(_bind_from_env(body_names))
     body_statements.extend(_parse_statements(f"""
@@ -4199,6 +4632,7 @@ def _generate(
             {_P}log = []
             {_P}marks = []
             {_P}first = None
+            {_P}warnings_done = {_P}watch_warnings({_P}filters)
             """))
     # The iteration that raises is recorded on the exception (``mark``), so
     # the caller is told which item it was; the piece's other results are
@@ -4222,6 +4656,7 @@ def _generate(
                 )
                 if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
                     {_P}changed.append({_RNG!r})
+                {_P}changed.extend({_P}warnings_done())
                 {_P}shared_after = {{}}
                 {_P}changed.extend({_P}moved(
                     {_P}generators_before,
@@ -4248,6 +4683,7 @@ def _generate(
             try:
                 pass
             except BaseException as {_P}error:
+                {_P}warnings_done()
                 {_P}mark(
                     {_P}error,
                     {_P}at,
@@ -5090,6 +5526,15 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     # a direct call does: a warning filter by module (``-W
     # error::UserWarning:__main__``) is matched against it.
     namespace["__name__"] = func.__globals__.get("__name__", "__clustrix_split__")
+    # The frames the user's statements run in are named after the function,
+    # as a direct call's is: ``sys._getframe(1).f_code.co_name`` in a helper,
+    # a logging record's funcName, a traceback's "in ..." line.
+    renamed = {"co_name": func.__code__.co_name}
+    if hasattr(func.__code__, "co_qualname"):
+        renamed["co_qualname"] = func.__code__.co_qualname
+    for part in ("pre", "body", "post", "rest", "whole"):
+        generated = namespace[f"{_P}{part}"]
+        generated.__code__ = generated.__code__.replace(**renamed)
     return SplitFunctions(
         pre=namespace[f"{_P}pre"],
         body=namespace[f"{_P}body"],
@@ -5521,6 +5966,9 @@ def run(
         if unkept is not None:
             return unkept, {}, []
         body_env[_HERE] = caller_states
+        # The filters a direct call's iterations would run under, for a
+        # piece wherever it runs (a job's process starts with its own).
+        body_env[_WARNINGS] = (list(warnings.filters), warnings.defaultaction)  # type: ignore[attr-defined]
         unwitnessed = calls.why_not_witnessed()
         if unwitnessed is None:
             body_env[_WITNESS] = _witness_table(

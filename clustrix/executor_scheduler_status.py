@@ -12,28 +12,10 @@ import time
 import logging
 from typing import Dict, Any, List, Optional
 
-from .loop_workers import remember_mark
+from .loop_workers import add_remote_traceback, remember_mark, restore_chain
 from .utils import loads_remote_payload, verify_signed_payload
 
 logger = logging.getLogger(__name__)
-
-
-class RemoteTraceback(Exception):
-    """The traceback of an exception raised on the worker, as text.
-
-    A traceback object cannot cross to another process, so the worker ships
-    its formatted text and the exception re-raised here carries it as
-    ``__cause__``. Python then prints it above the local traceback, which is
-    the only way the line of the user's function that actually failed reaches
-    them: the local traceback ends inside clustrix.
-    """
-
-    def __init__(self, text: str):
-        super().__init__(text)
-        self.text = text
-
-    def __str__(self) -> str:
-        return "\n" + self.text
 
 
 #: How many lines of a failed job's log its error message quotes.
@@ -995,10 +977,20 @@ class SchedulerStatusManager:
                     # raised here, for ``parallelize.run`` to read.
                     mark = error_data.get("iteration_mark")
                     if isinstance(original, BaseException):
+                        chain = error_data.get("exception_chain")
+                        if (
+                            type(chain) is tuple
+                            and len(chain) == 2
+                            and chain[0]
+                            and chain[0][0] is original
+                        ):
+                            # Pickled with the exception, so the same
+                            # objects: the chain the function made.
+                            restore_chain(*chain)
                         if error_data.get("traceback"):
-                            original.__cause__ = RemoteTraceback(
-                                str(error_data["traceback"])
-                            )
+                            # A note, not ``__cause__``: the chain is the
+                            # function's own.
+                            add_remote_traceback(original, str(error_data["traceback"]))
                         if mark is not None:
                             remember_mark(original, mark)
                         return original

@@ -749,13 +749,13 @@ def test_an_unlisted_library_function_handed_a_loop_variable_is_unknown():
     assert calls.unknown[0] == "line 3: email.utils.formatdate()"
     assert calls.unknown[1:] and all(
         entry.startswith("line 2: ")
-        and entry.endswith(
-            " on a value whose type cannot be told, which may be one "
-            "email.utils.formatdate() makes (email.utils.formatdate was met at "
-            "line 3)"
-        )
+        and " on a value whose type cannot be told, which may be one "
+        "email.utils.formatdate() makes (email.utils.formatdate was met at "
+        "line 3)" in entry
         for entry in calls.unknown[1:]
     )
+    # The operand, where it is written (review D2): ``x % 1``'s.
+    assert any(entry.endswith("line 3); the value is x") for entry in calls.unknown)
     assert calls.why_not_witnessed() is not None
 
 
@@ -867,7 +867,7 @@ def test_an_operator_on_a_library_object_made_in_the_loop_needs_an_entry():
             entry.startswith("line 3: ")
             and entry.endswith(
                 "which may be one networkx.Graph() makes "
-                "(networkx.Graph was met at line 2)"
+                "(networkx.Graph was met at line 2); the value is g"
             )
         )
         or entry.startswith("line 3: builtins.")

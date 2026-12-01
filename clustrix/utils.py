@@ -3201,6 +3201,29 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "            're-submit.')",
         ]
 
+    def _exception_links_lines() -> list:
+        """``loop_workers.exception_links`` as lines for a ``python -c "..."``.
+
+        Its docstring is dropped and the rest unparsed, so the code holds
+        nothing the shell would read inside double quotes.
+        """
+        import ast
+        import inspect
+
+        from .loop_workers import exception_links
+
+        tree = ast.parse(inspect.getsource(exception_links))
+        function = tree.body[0]
+        assert isinstance(function, ast.FunctionDef)
+        function.body = function.body[1:]  # the docstring
+        function.name = "_exception_links"
+        source = ast.unparse(function)
+        if any(character in source for character in '"`$\\'):
+            raise RuntimeError(
+                "exception_links cannot be put inside a shell double-quoted string"
+            )
+        return ["    " + line for line in source.splitlines()]
+
     def _error_handler(
         stage: str, message: str, signed: bool = False, user_code: bool = False
     ) -> list:
@@ -3263,9 +3286,27 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
                 # _ser (dill) handles exception classes defined in the caller's
                 # __main__; an exception that refuses to serialize at all must not
                 # take the error report down with it.
+            ]
+            + (
+                # How the exception's chain links (``__cause__``,
+                # ``__context__``, the members of a group): pickle drops
+                # those links, and the caller puts them back.
+                _exception_links_lines()
+                + [
+                    "    _payload['exception_chain'] = _exception_links(e)",
+                    "    try:",
+                    "        _ser.dumps(_payload['exception_chain'], protocol=4)",
+                    "    except Exception:",
+                    "        _payload['exception_chain'] = None",
+                ]
+                if user_code
+                else []
+            )
+            + [
                 "    try:",
                 "        _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)",
                 "    except Exception:",
+                "        _payload.pop('exception_chain', None)",
                 "        _blob = pickle.dumps(_payload, protocol=4)",
                 f"    with open('error_{stage}.pkl', 'wb') as f:",
                 "        f.write(_blob)",

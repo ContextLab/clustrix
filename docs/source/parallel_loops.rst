@@ -585,8 +585,9 @@ Values whose pickle loses their state
    whose ``__reduce__`` returns the name of one of the script's globals. A
    worker's ``__main__`` is not the script, so a local worker cannot load
    the piece. The loop then runs in order in the calling process, and the
-   message says so (``what the loop needs could not be loaded in a worker
-   process (AttributeError was raised while unpickling it)``). Pieces that
+   message says so, naming what could not be found (``what the loop needs
+   could not be loaded in a worker process (AttributeError was raised while
+   unpickling it: nothing named cached_square could be found there)``). Pieces that
    did load had already run, so anything they do besides computing happened
    in that attempt as well.
 
@@ -895,14 +896,22 @@ Any exception the loop's own code raises counts, ``BaseException`` too: a
 ``class Stop(BaseException)``, a ``KeyboardInterrupt`` or ``GeneratorExit``
 raised in an iteration is handled like a ``ValueError``. ``sys.exit()``
 ends a job on ``ssh`` or ``slurm`` with its status, as it ends a direct
-call's process, and the call fails. A warning the caller
-has made an error (``warnings.simplefilter("error")``) is raised in the
-iteration that warns, in a local worker as in a direct call (a filter by
-module matches the loop's own module); a job on ``ssh`` or ``slurm``,
-divided or not, runs under its own filters. A warning that is not an error
-is issued again in the calling process once per piece for each line that
-raised it, however many of the piece's iterations did, even under an
-``"always"`` filter. Ctrl-C and
+call's process, and the call fails. Each piece's iterations run under
+the caller's warning filters and ``defaultaction``, wherever the piece
+runs: a warning the caller has made an error
+(``warnings.simplefilter("error")``) is raised in the iteration that
+warns, as in a direct call (a filter by module matches the loop's own
+module), and one it ignores is ignored. A job on ``ssh`` or ``slurm`` that
+is not a piece of a divided loop runs under its own filters. A local
+piece's warnings that the filters let through are issued again in the
+calling process, under its filters: as many as a direct call shows under
+``"always"``, once under ``"default"``. A job's are in its log. What a
+``"default"``, ``"once"`` or ``"module"`` filter shows depends on the
+warnings before it, which a piece does not have: a body that records
+warnings (``catch_warnings(record=True)``) or replaces ``showwarning``
+while such a filter applies is found after its piece has run, and the
+loop runs again in order (found through ``warnings.catch_warnings``: a
+``catch_warnings`` imported by name before the call is not watched). Ctrl-C and
 SIGTERM are not the loop's: they stop the call, cancel its jobs and run
 nothing again, whether they reach the calling process or a local worker.
 A SIGINT a job receives (``scancel --signal=INT``) fails that job with

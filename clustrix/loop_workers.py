@@ -56,8 +56,10 @@ two within one task is not kept: a task's standard output is replayed
 first, then its standard error, then its warnings. Warnings are recorded in
 the worker and issued again in the caller with ``warnings.warn_explicit``,
 so the caller's filters -- ``catch_warnings(record=True)``, ``-W error`` --
-apply to them. The same warning from the same line is reported once per
-task however many iterations raised it.
+apply to them. In the worker a task runs under the caller's filters and
+``defaultaction`` exactly as they are: a warning the caller ignores is
+ignored there, one it makes an error raises there, and one shown once (the
+"default" action) is shown once per task, then once in the caller.
 """
 
 import atexit
@@ -66,6 +68,7 @@ import importlib
 import io
 import os
 import pickle
+import re
 import select
 import signal
 import struct
@@ -193,16 +196,84 @@ class TaskOutput:
             )
 
 
-class RemoteTraceback(Exception):
-    """The traceback of an exception raised in a worker, as text.
+#: The first line of the note that carries a worker's or a job's traceback.
+REMOTE_TRACEBACK_NOTE = "Raised in another process; its traceback:"
 
-    Attached as ``__cause__`` to the exception re-raised in the parent, so
-    the lines the user needs -- the ones inside their loop body -- are shown
-    above the parent-side frames.
+
+def add_remote_traceback(error: BaseException, trace: str) -> None:
+    """Add ``trace`` to ``error`` as a note, leaving its chain as it is.
+
+    On Python 3.11 and later the note is shown with the error; on 3.10,
+    which has no notes, it is kept in ``error.__notes__`` all the same.
     """
+    text = f"{REMOTE_TRACEBACK_NOTE}\n{trace.rstrip()}"
+    try:
+        notes = getattr(error, "__notes__", None)
+        if not isinstance(notes, list):
+            notes = []
+            # Past a ``__setattr__`` of its own that refuses attributes.
+            object.__setattr__(error, "__notes__", notes)
+        notes.append(text)
+    except Exception:  # noqa: BLE001 - one with no __dict__ at all
+        pass
 
-    def __str__(self) -> str:
-        return "\n" + str(self.args[0])
+
+def exception_links(error):  # type: ignore[no-untyped-def]
+    """``error`` and every exception its chain reaches, and how they link.
+
+    Returns ``(found, links)``: ``found[0]`` is ``error``; ``links[i]`` is
+    ``(index of found[i].__cause__, index of its __context__, its
+    __suppress_context__)``, an index None where there is no exception.
+    The members of an exception group are followed too. Pickle does not
+    keep ``__cause__``, ``__context__`` or ``__suppress_context__``; sent
+    with ``found`` in one pickle, these rebuild the chain as it was
+    (:func:`restore_chain`). Its source is also run in a remote job's
+    stage 2 (``utils.exception_links_lines``), so it imports only builtins.
+    """
+    import builtins
+
+    groups = getattr(builtins, "BaseExceptionGroup", None)
+    found = []
+    index = {}
+    pending = [error]
+    while pending:
+        current = pending.pop(0)
+        if id(current) in index:
+            continue
+        index[id(current)] = len(found)
+        found.append(current)
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+        if groups is not None and isinstance(current, groups):
+            pending.extend(current.exceptions)
+    links = []
+    for current in found:
+        cause = current.__cause__
+        context = current.__context__
+        links.append(
+            (
+                None if cause is None else index[id(cause)],
+                None if context is None else index[id(context)],
+                bool(current.__suppress_context__),
+            )
+        )
+    return found, links
+
+
+def restore_chain(found: List[BaseException], links: List[Any]) -> BaseException:
+    """Put back the chain :func:`exception_links` described; return its head."""
+    for current, (cause, context, suppress) in zip(found, links):
+        # ``object.__setattr__``: past a ``__setattr__`` of the exception's
+        # own that refuses attributes, as ``raise ... from`` gets past it.
+        object.__setattr__(
+            current, "__cause__", None if cause is None else found[cause]
+        )
+        object.__setattr__(
+            current, "__context__", None if context is None else found[context]
+        )
+        object.__setattr__(current, "__suppress_context__", suppress)
+    return found[0]
 
 
 def _send(stream: IO[bytes], payload: bytes) -> None:
@@ -299,14 +370,18 @@ def _adopt(directory: Optional[str], environment: Optional[Dict[str, str]]) -> N
 def _output(
     out: io.StringIO, err: io.StringIO, caught: List[warnings.WarningMessage]
 ) -> TaskOutput:
-    recorded: Dict[Tuple[str, type, str, int], None] = {}
+    # Every one the filters let through, in order: under "always" a direct
+    # call shows each, and under "default" the worker's registry already
+    # showed each once.
+    recorded: List[Tuple[str, type, str, int]] = []
     for warning in caught:
         category = warning.category
         if not _survives_pickling(category):
             category = UserWarning
-        key = (str(warning.message), category, warning.filename, warning.lineno)
-        recorded.setdefault(key)
-    return TaskOutput(out.getvalue(), err.getvalue(), list(recorded))
+        recorded.append(
+            (str(warning.message), category, warning.filename, warning.lineno)
+        )
+    return TaskOutput(out.getvalue(), err.getvalue(), recorded)
 
 
 #: How often a worker that cannot be told of a hang-up looks for itself.
@@ -396,6 +471,22 @@ def worker_main() -> None:
             return
         out, err = io.StringIO(), io.StringIO()
         caught: List[warnings.WarningMessage] = []
+        default_action = warnings.defaultaction  # type: ignore[attr-defined]
+
+        def record(
+            message: Any,
+            category: Any,
+            filename: str,
+            lineno: int,
+            file: Any = None,
+            line: Any = None,
+        ) -> None:
+            # Called for each warning the filters let through: recorded for
+            # the caller to issue under its own filters.
+            caught.append(
+                warnings.WarningMessage(message, category, filename, lineno, file, line)
+            )
+
         interrupted.clear()
         sys.__dict__.pop(MARKS, None)
         try:
@@ -403,12 +494,12 @@ def worker_main() -> None:
             with (
                 contextlib.redirect_stdout(out),
                 contextlib.redirect_stderr(err),
-                warnings.catch_warnings(record=True) as recording,
+                warnings.catch_warnings(),
             ):
-                # bandit B101: type narrowing for mypy; set two lines above.
-                assert recording is not None  # nosec B101
-                caught = recording
+                # What unpickling the task warns is recorded, whatever the
+                # filters are; the task's own run under the caller's.
                 warnings.simplefilter("always")
+                warnings.showwarning = record
                 # bandit B301: the parent process's request, over this worker's own pipe.
                 directory, sent_environment, path, task = pickle.loads(
                     request
@@ -432,17 +523,19 @@ def worker_main() -> None:
                 except Exception as unloadable:  # noqa: BLE001 - reported
                     # Not the task's outcome: nothing of it has run. The
                     # parent decides where it runs instead.
-                    outcome = ("unloadable", type(unloadable).__name__)
+                    outcome = ("unloadable", _unloadable_reason(unloadable))
                 else:
-                    # A warning the caller has made an error is one here,
-                    # raised in the iteration that warns, as it would be in
-                    # a direct call; every other warning is recorded.
-                    # The caller's entries as they are (a compiled pattern
-                    # keeps its case), ahead of "always". Put in place after
-                    # ``simplefilter`` above told the warnings machinery the
-                    # filters changed, and before anything warns.
+                    # The caller's filters and defaultaction as they are (a
+                    # compiled pattern keeps its case): a warning the caller
+                    # makes an error raises in the iteration that warns, one
+                    # it ignores is ignored. resetwarnings() tells the
+                    # warnings machinery the filters changed, so what an
+                    # earlier task left in the registries is not consulted.
+                    sent_filters, sent_default = filters
+                    warnings.resetwarnings()
                     # (A list at run time; typeshed says Sequence.)
-                    cast(List[Any], warnings.filters)[:0] = filters
+                    cast(List[Any], warnings.filters)[:] = sent_filters
+                    warnings.defaultaction = sent_default  # type: ignore[attr-defined]
                     outcome = ("ok", function(*arguments))
                     if interrupted:
                         # The task caught the interrupt (the overlap witness
@@ -465,6 +558,8 @@ def worker_main() -> None:
                 error, traceback.format_exc(), _output(out, err, caught), mark
             )
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # catch_warnings() puts the filters back, not the defaultaction.
+        warnings.defaultaction = default_action  # type: ignore[attr-defined]
         _note_loaded_modules(loaded)
         _send(replies, reply)
 
@@ -540,8 +635,11 @@ def _failure_reply(
     traceback that says where it came from goes with all three, and so
     does the iteration mark the loop recorded for it (:data:`MARKS`).
     """
-    if _survives_pickling(error):
-        return cloudpickle.dumps(("error", (error, trace, mark), output))
+    found, links = exception_links(error)
+    if _survives_pickling(found):
+        # The whole chain in one pickle, so an exception that is both one's
+        # context and a group's member arrives as one object.
+        return cloudpickle.dumps(("error", ((found, links), trace, mark), output))
     parts = (type(error), error.args, dict(vars(error)))
     if _survives_pickling(parts):
         return cloudpickle.dumps(("error in parts", (parts, trace, mark), output))
@@ -552,6 +650,26 @@ def _failure_reply(
         # mark gains a reason, and the loop runs again in order.
         mark = mark[:3] + (mark[3] + ("an error that could not be sent back",),)
     return cloudpickle.dumps(("error", (described, trace, mark), output))
+
+
+#: "Can't get attribute 'name' on <module ...>": what pickle says when a
+#: worker's module has no object of the name the task refers to.
+_MISSING_ATTRIBUTE = re.compile(r"Can't get attribute '([A-Za-z_][\w.<>]*)'")
+
+
+def _unloadable_reason(error: BaseException) -> str:
+    """Why a task could not be unpickled, for :class:`NotLoadable`: the
+    error's type, and the name that could not be found when pickle said
+    which (a function of the script that pickles by name). Never the rest
+    of the error's text, which can hold a value."""
+    said = f"{type(error).__name__} was raised while unpickling it"
+    name = getattr(error, "name", None)
+    if not isinstance(name, str) or not name.isidentifier():
+        found = _MISSING_ATTRIBUTE.search(str(error)) if error.args else None
+        name = found.group(1) if found else None
+    if name:
+        said += f": nothing named {name} could be found there"
+    return said
 
 
 def _rebuilt(kind: type, arguments: tuple, attributes: Dict[str, Any]) -> BaseException:
@@ -674,9 +792,9 @@ class _Batch:
     #: The caller's ``sys.path``: a worker started earlier adopts it, so a
     #: directory added since is searched there too.
     path: List[str] = field(default_factory=list)
-    #: The caller's warning filters, pickled, with every action but
-    #: ``"error"`` made ``"always"``: workers record each warning for the
-    #: caller to issue, and raise the ones the caller would raise.
+    #: The caller's warning filters and ``defaultaction``, pickled: a task
+    #: runs under them, and the warnings they let through are issued again
+    #: in the caller.
     filters: bytes = b""
     #: Workers running one of this call's tasks right now.
     busy: Set[_Worker] = field(default_factory=set)
@@ -687,28 +805,19 @@ class _Batch:
 def _caller_filters() -> bytes:
     """This thread's warning filters for a worker (``_Batch.filters``).
 
-    Only what decides whether a warning is an error travels: the filters
-    up to the last ``"error"`` one (none when there is none), every other
-    action made ``"always"``. A filter after the last error filter cannot
-    make a warning raise, and one whose category cannot be pickled (a
-    class holding a lock) must not stop a loop it does not affect. One
-    that does, and cannot be pickled, raises :class:`NotPicklable`.
+    Every filter as it is, and ``defaultaction``: what a warning does in
+    an iteration -- raise, be ignored, be shown once -- is what the
+    caller's filters make it do. Filters that cannot be pickled (a
+    category class holding a lock) raise :class:`NotPicklable`, and the
+    loop runs in order.
     """
-    filters = list(warnings.filters)
-    errors = [i for i, entry in enumerate(filters) if entry[0] == "error"]
-    sent = [
-        ("error" if action == "error" else "always", message, category, module, lineno)
-        for action, message, category, module, lineno in (
-            filters[: errors[-1] + 1] if errors else []
-        )
-    ]
+    sent = (list(warnings.filters), warnings.defaultaction)  # type: ignore[attr-defined]
     try:
         return cloudpickle.dumps(sent)
     except Exception as error:  # noqa: BLE001 - whatever pickling raises
         raise NotPicklable(
-            "a warning filter that makes a warning an error cannot be "
-            "pickled, so it cannot be sent to a worker process "
-            f"({type(error).__name__})"
+            "a warning filter cannot be pickled, so it cannot be sent to a "
+            f"worker process ({type(error).__name__})"
         ) from error
 
 
@@ -985,15 +1094,19 @@ class WorkerPool:
             elif status == "unloadable":
                 raise NotLoadable(
                     "what the loop needs could not be loaded in a worker "
-                    f"process ({value} was raised while unpickling it)"
+                    f"process ({value})"
                 )
             else:
                 raised, trace, mark = value
                 if status == "error in parts":
                     raised = _rebuilt(*raised)
+                elif type(raised) is tuple:
+                    raised = restore_chain(*raised)
                 if mark is not None:
                     remember_mark(raised, mark)
-                raise raised from RemoteTraceback(trace)
+                add_remote_traceback(raised, trace)
+                # Not ``raise ... from``: the chain is the iteration's own.
+                raise raised
         return results
 
     def retire(self) -> None:

@@ -35,7 +35,11 @@ import clustrix
 from clustrix import cluster, configure, explain
 from clustrix import decorator as decorator_module
 from clustrix.decorator import MIN_SECONDS_WORTH_DIVIDING
-from clustrix.loop_workers import RemoteTraceback, available_cpus, shared_pool
+from clustrix.loop_workers import (
+    REMOTE_TRACEBACK_NOTE,
+    available_cpus,
+    shared_pool,
+)
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="the worker pool's tests are POSIX-only"
@@ -600,10 +604,16 @@ def collected_into(values, out, seen):
     return list(out)
 
 
+# Changes the row it is handed. Compiled from a string, so its source
+# cannot be read: a change in sight is refused before anything runs
+# (review D5), and this test is about the check that runs behind that.
+exec("def extend_row(row):\n    row.append(sum(row))\n")
+
+
 def rows_extended(rows):
     lengths = []
     for row in rows:
-        row.append(sum(row))
+        extend_row(row)  # noqa: F821 -- defined by the exec above
         lengths.append(len(row))
     return lengths
 
@@ -763,15 +773,18 @@ def test_an_exception_in_an_iteration_arrives_as_itself_with_the_worker_s_traceb
     # The one a sequential run would have hit first, not whichever chunk
     # happened to finish first.
     assert raised.value.args == ("value 2 is not allowed",)
-    assert isinstance(raised.value.__cause__, RemoteTraceback)
+    # The worker's traceback is a note, not the cause (review C5).
+    assert raised.value.__cause__ is None
+    assert any(n.startswith(REMOTE_TRACEBACK_NOTE) for n in raised.value.__notes__)
     shown = "".join(traceback.format_exception(raised.value))
     assert "Unlucky: value 2 is not allowed" in shown
-    # The worker's frame is the generated loop body, numbered as the user's
+    # The worker's frame is the generated loop body, named after the
+    # function (review C6: it was ``__cx_body``) and numbered as the user's
     # editor numbers the line that raised. (Its file name is not the user's:
     # cloudpickle replaces a shipped code object's with "<dynamic-code>".)
     lines, first = inspect.getsourcelines(trips_on)
     raising = first + next(i for i, line in enumerate(lines) if "raise" in line)
-    assert f"line {raising}, in __cx_body" in str(raised.value.__cause__), shown
+    assert f"line {raising}, in trips_on" in shown, shown
 
     # What the iterations before the failing one printed is not lost.
     printed = capsys.readouterr().out
@@ -2547,14 +2560,15 @@ def over_a_bar(xs):
                 else "it runs over Path.glob(), a generator, which"
             ),
         ),
-        ("bar", "it runs over a tqdm, which"),
     ],
 )
 def test_what_a_loop_runs_over_is_named_by_its_type(which, named, caplog, tmp_path):
     """Each was reported as "it runs over a generator": the generator is
     what the object handed out, not what the code wrote. (An Index and
     DataFrame.iterrows() were cases here too, until they were listed as
-    listable in library_calls.json; the test below has them now.)"""
+    listable in library_calls.json; a tqdm bar was, until review C: an
+    object a library iterates is listed when the body cannot reach it. The
+    test below has them now.)"""
     for i in range(3):
         (tmp_path / f"f{i}.txt").write_text("x")
     func, args = {
@@ -2575,14 +2589,17 @@ def test_what_a_loop_runs_over_is_named_by_its_type(which, named, caplog, tmp_pa
 
 
 @needs_two_cpus
-@pytest.mark.parametrize("func", [over_columns, over_rows])
+@pytest.mark.parametrize("func", [over_columns, over_rows, over_a_bar])
 def test_a_loop_over_an_index_or_iterrows_is_divided(func, caplog):
     """``listable`` in library_calls.json: iterating an Index or
-    ``df.iterrows()`` reads only the frame, so the items are listed first."""
-    expected = func(_frame())
+    ``df.iterrows()`` reads only the frame, so the items are listed first.
+    A tqdm bar is a library's iteration the body cannot reach: listed too
+    (review C)."""
+    make = (lambda: list(range(8))) if func is over_a_bar else _frame
+    expected = func(make())
 
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
-        result = cluster(cores=4)(func)(_frame())
+        result = cluster(cores=4)(func)(make())
 
     print(caplog.text)
     assert result == expected
