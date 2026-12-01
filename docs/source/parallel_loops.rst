@@ -834,19 +834,41 @@ lives anywhere else:
   code compiled from a string, code of an installed package),
 * files and databases,
 * a GPU's random state,
-* process-wide settings made before the loop other than by a call the
-  table lists as stateful (which keeps the loop in order, above) --
-  ``decimal.getcontext().prec = 3`` is such a call, but an environment
-  variable assigned, or a setting changed by an unlisted or trusted
-  library, is not seen -- which a worker process does not have,
-* a module attribute assigned at run time (``settings.SCALE = 10`` after
-  ``import settings``): a worker imports the module afresh and sees the value
-  in the file. Pass such values as arguments. Local workers are kept between
-  calls; each task carries the caller's ``sys.path``, and a worker one of
-  whose imported modules has changed on disk since (a project module, not
-  the standard library or an installed package) hands the task to a freshly
-  started worker, so an edited and reloaded module is the one the loop uses.
-  A change made only in memory is not seen,
+* process-wide settings made before the loop other than NumPy's error
+  handling and print options (``np.seterr``, ``np.set_printoptions``) and
+  the ``decimal`` context, which every piece is given as the caller's: an
+  environment variable assigned, or a setting changed by an unlisted or
+  trusted library, is not seen, and a worker process does not have it,
+* a module attribute assigned at run time is seen in part. Each global of
+  your project's modules (``settings.SCALE = 10`` after ``import
+  settings``) is sent with the pieces and put in the worker's module before
+  any iteration runs, its state checked there; a piece whose module holds
+  the caller's value already uses its own. When the loop reaches the
+  module as an object and one of its globals cannot be read, the loop runs
+  in order before any piece runs. When the worker's module differs and the
+  caller's value cannot be sent (it cannot be pickled, or its pickle is
+  over 1 MB), every piece that meets it stops before its first iteration
+  and the loop runs in order -- but a piece in another worker whose module
+  already held the caller's value may have run by then, so what it does
+  besides computing may happen twice. A module the loop does not reach is
+  compared without its functions' code (a function edited in its file
+  after you imported it is not seen there), a value of it holding more
+  than 10000 objects is not compared, one whose pickle is over 100 kB is
+  not sent (a piece whose module holds another keeps its own), and a
+  module a piece imports only while it runs is compared after the piece
+  ran. The globals sent are those of the modules the loop reaches, of the
+  modules they import, and of any an earlier call's pieces had; a piece
+  that has another of your modules (one it imported by a route clustrix
+  does not see, such as unpickling an item) reports its globals, which
+  are compared after it ran: where one differs, the loop runs again in
+  order, and what the pieces did besides computing happened twice. A
+  global you deleted (``del settings.EXTRA``) is still the file's
+  in a piece -- or the value an earlier call put in a reused worker. The
+  flags a piece's ``decimal`` arithmetic raises (``Inexact``) are not set
+  in your context. Local workers are kept
+  between calls; each task carries the caller's ``sys.path``, and a worker
+  one of whose imported modules has changed on disk since hands the task
+  to a freshly started worker,
 * the iteration order of a set of strings (or of anything else hashed by
   content or address): it depends on the process, as it does between two
   runs of Python. ``list(vocabulary)`` inside the loop and after it can
@@ -894,9 +916,14 @@ touched, with or without a split.
 
 Any exception the loop's own code raises counts, ``BaseException`` too: a
 ``class Stop(BaseException)``, a ``KeyboardInterrupt`` or ``GeneratorExit``
-raised in an iteration is handled like a ``ValueError``. ``sys.exit()``
-ends a job on ``ssh`` or ``slurm`` with its status, as it ends a direct
-call's process, and the call fails. Each piece's iterations run under
+raised in an iteration is handled like a ``ValueError``. A call of
+``sys.exit()`` in the loop body keeps the loop in order. A ``SystemExit``
+raised in an iteration otherwise (``raise SystemExit(3)``, or ``sys.exit``
+in a helper whose source is not available) is raised in the caller, as a
+direct call exits: the first piece's as it is, a later piece's by running
+the loop in order -- locally and on ``ssh`` or ``slurm``. A job that is not
+part of a divided loop and calls ``sys.exit()`` ends with its status, as it
+ends a direct call's process, and the call fails. Each piece's iterations run under
 the caller's warning filters and ``defaultaction``, wherever the piece
 runs: a warning the caller has made an error
 (``warnings.simplefilter("error")``) is raised in the iteration that

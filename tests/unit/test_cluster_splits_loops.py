@@ -2241,7 +2241,7 @@ def test_state_a_called_function_reaches_is_watched(func, changed, caplog):
 def steps_with_the_module_s_setting(xs):
     out = []
     for x in xs:
-        out.append(_reachable_state_model.step(x))
+        out.append((_reachable_state_model.step(x), os.getpid()))
     return out
 
 
@@ -2252,21 +2252,25 @@ def test_a_module_setting_changed_here_after_import_is_not_lost_in_the_pieces(
     """A persona's ``model.DT = 0.01`` before the call (``s4_state`` C): a
     worker imports the module from its file, where DT is 0.1, and every
     piece computed with that. The digest compared a piece only with itself,
-    so nothing saw it. The caller's digest of the same state now goes with
-    each piece, which compares it with its own before running anything."""
+    so nothing saw it. Then each piece compared the caller's digest with its
+    own and the loop ran in order. Now (review C3) the caller's DT is sent
+    with the pieces and put in the worker's module, its state checked there,
+    before any iteration runs: the loop is divided and computes with 0.01."""
     xs = list(range(8))
     _reachable_state_model.DT = 0.01
     try:
-        expected = steps_with_the_module_s_setting(xs)
+        expected = [x * 0.01 for x in xs]
         with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
             result = cluster(cores=4)(steps_with_the_module_s_setting)(xs)
+        dt_after = _reachable_state_model.DT
     finally:
         _reachable_state_model.DT = 0.1
-    print(caplog.text)
+    print(caplog.text, result)
 
-    assert result == expected
-    assert "the global DT of _reachable_state_model" in caplog.text
-    assert "not what it is here" in caplog.text
+    assert values_of(result) == expected
+    assert os.getpid() not in pids_of(result), "it was not divided"
+    assert "not split" not in caplog.text
+    assert dt_after == 0.01
 
 
 def records_each_step(xs, seen):
@@ -2276,12 +2280,13 @@ def records_each_step(xs, seen):
 
 
 @needs_two_cpus
-def test_a_piece_unlike_the_caller_contributes_nothing_to_the_result(caplog):
-    """When a piece's state before its first iteration is not the caller's,
-    the pieces' results are dropped: the loop runs again, in order, from
-    the caller's own objects. ``seen`` is the caller's list; had the pieces'
-    logged appends been replayed as well, it would hold sixteen values, and
-    eight computed with the module's DT (0.1) rather than the caller's."""
+def test_a_piece_made_like_the_caller_contributes_its_appends_once(caplog):
+    """A worker's module holds DT 0.1 where the caller's holds 0.01. This
+    test used to require that such a piece's results be dropped and the
+    loop run in order; since review C3 the caller's DT is put in the
+    worker's module before any iteration runs, so the loop is divided.
+    ``seen`` is the caller's list: it holds each piece's logged appends
+    once, in order, every one computed with the caller's DT."""
     xs = list(range(8))
     seen = []
     _reachable_state_model.DT = 0.01
@@ -2295,7 +2300,7 @@ def test_a_piece_unlike_the_caller_contributes_nothing_to_the_result(caplog):
         _reachable_state_model.DT = 0.1
     print(caplog.text, seen)
 
-    assert "not what it is here" in caplog.text
+    assert "not split" not in caplog.text
     assert result == expected == 8
     assert seen == expected_seen == [x * 0.01 for x in xs]
     assert dt_after == 0.01

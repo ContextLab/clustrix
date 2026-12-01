@@ -133,6 +133,7 @@ import copy
 import dis
 import functools
 import inspect
+import json
 import logging
 import re
 import sys
@@ -155,7 +156,8 @@ from typing import (
 )
 
 from . import loop_calls
-from .loop_workers import MARKS as _MARKS, peek_mark, take_mark
+from .loop_workers import MARKS as _MARKS, UNLOADABLE as _UNLOADABLE
+from .loop_workers import peek_mark, take_mark
 
 logger = logging.getLogger(__name__)
 
@@ -282,6 +284,32 @@ _WITNESS = f"{_P}witness"
 #: The key of a piece's ``env`` that holds the caller's warning filters and
 #: ``defaultaction``, which the piece's iterations run under.
 _WARNINGS = f"{_P}warnings"
+#: The key of a piece's ``env`` that holds the library settings the caller's
+#: process has (:func:`_library_settings`), which the piece runs under.
+_SETTINGS = f"{_P}settings"
+#: The key of a piece's ``env`` that holds the globals the body's code names
+#: (:func:`_body_globals`): sent as part of ``env``, so that an object one
+#: holds is the module's object where the piece runs (``__cx_packing``),
+#: not the copy the body's own pickle carries.
+_GLOBALS = f"{_P}globals"
+#: The key ``__cx_unpack`` adds to a piece's ``env``: the objects it loaded
+#: as references, which the overlap witness's copy of an item keeps.
+_REFS = f"{_P}refs"
+#: The key ``__cx_unpack`` adds to a piece's ``env``: the globals of modules
+#: the piece did not have loaded, compared if it imports them (``__cx_late``).
+_PENDING = f"{_P}pending"
+#: The key of a piece's ``env`` naming the project modules whose globals
+#: its table holds (``covered``); a piece reports the globals of any other
+#: project module it has, for the caller to compare after it ran.
+_COVERED = f"{_P}covered"
+#: The project modules a piece of any call of this process was sent the
+#: globals of, or reported having (``__cx_uncovered``): a reused worker may
+#: have them, so each later call's table holds their globals, compared
+#: before a piece runs.
+_SEEN_MODULES: Set[str] = set()
+#: How the reason an errored piece gives with ``__cx_uncovered``'s report
+#: begins (``__cx_uncovered_reason``); ``run`` compares and replaces it.
+_UNCOVERED = "\x00clustrix uncovered globals "
 _RNG = "the global random number generator"
 _STALE = (
     "a value it collected, after the write that collected it (a split "
@@ -318,6 +346,28 @@ _WALK_LIMIT = 5_000_000
 #: How many objects the state digest (``__cx_state``) reads in one value;
 #: a value holding more is not divided over (it is never digested in part).
 _STATE_LIMIT = 100_000
+#: The names of a divided loop's generated functions that run as jobs (the
+#: code before the loop, a piece, the code after it, the loop run in
+#: order): a job's stage 2 reports a ``sys.exit`` from one of them for the
+#: caller to raise, as a direct call exits (``utils._error_handler``); an
+#: undivided function's stays a job failure. Told by the function's
+#: ``__name__``, which survives shipping; its code's file name does not
+#: (cloudpickle renames it), and its code's name is the user's function's.
+SPLIT_FUNCTIONS = tuple(f"{_P}{part}" for part in ("pre", "body", "post", "rest"))
+#: The largest pickle of a project module's global a piece is sent by value,
+#: to put in its process's module where that holds another value. A bigger
+#: one is sent as its digest only, and a piece whose module differs is not
+#: run (the loop runs in order).
+_SHIP_LIMIT = 1_000_000
+#: How many objects a global of a project module the loop does not reach as
+#: an object may hold and still be compared with a piece's: every call
+#: digests every such global (``__cx_module_globals``).
+_LAX_LIMIT = 10_000
+#: The largest pickle of such a global a piece is sent by value: each piece
+#: carries the table, and every project module's globals are in it. A
+#: bigger one is sent as its digest; a piece whose module holds another
+#: value keeps its own (it is read only by a name computed at run time).
+_LAX_SHIP_LIMIT = 100_000
 
 
 class CannotShip(Exception):
@@ -3386,6 +3436,951 @@ def {_P}watch_warnings({_P}sent):
     return done
 
 
+def {_P}apply_settings({_P}sent):
+    # Put the caller's library settings in place for the piece (``sent``,
+    # from ``_library_settings``; None leaves the process's own) and return
+    # ``done()``, which puts back what was there: a worker kept between
+    # calls runs the next call's pieces under that call's settings. A
+    # setting that cannot be applied raises RuntimeError({_UNLOADABLE!r} ...)
+    # before any iteration runs, and the loop runs in order.
+    import decimal
+    import sys
+    sent = {_P}sent or {{}}
+    saved = []
+
+    def restore(saved):
+        for kind, value in reversed(saved):
+            if kind == "numpy":
+                numpy = sys.modules["numpy"]
+                numpy.seterr(**value[0])
+                numpy.set_printoptions(**value[1])
+            else:
+                decimal.setcontext(value)
+        saved.clear()
+
+    trying = "NumPy"
+    try:
+        if "numpy" in sent:
+            # By a computed name: a static import would make NumPy a
+            # requirement of every job that runs a divided loop.
+            import importlib
+            numpy = importlib.import_module(sent["numpy"][2])
+            saved.append(("numpy", (numpy.geterr(), numpy.get_printoptions())))
+            numpy.seterr(**sent["numpy"][0])
+            numpy.set_printoptions(**sent["numpy"][1])
+        trying = "decimal"
+        if "decimal" in sent:
+            saved.append(("decimal", decimal.getcontext()))
+            decimal.setcontext(sent["decimal"].copy())
+    except Exception as error:
+        restore(saved)
+        raise RuntimeError(
+            {_UNLOADABLE!r} + "its %s settings cannot be made the caller's there "
+            "(%s)" % (trying, {_P}cls(type(error), "__name__"))
+        ) from None
+
+    def done():
+        restore(saved)
+        return []
+
+    return done
+
+
+def {_P}global_index():
+    # {{id: [(module, path), ...]}} for every object that is the value of a
+    # global of a module loaded here (path ``(name,)``), or of an attribute
+    # of a class such a module defines (``(class, name)``): what a piece is
+    # sent of these travels as a reference to them, so ``x is m.MISSING``
+    # holds where it runs as it does here. Numbers and strings (no
+    # identity worth keeping), modules, classes and functions (which
+    # pickle by name already) are not indexed; nor is ``__main__``, which
+    # a worker does not have; nor a tuple or frozenset of such values (the
+    # empty tuple is one object that thousands of class attributes hold,
+    # and no code tells such values apart by identity).
+    import sys
+    import types
+    atomic = (int, float, complex, str, bytes, bool, type(None), range)
+
+    def valued(value):
+        return type(value) in atomic or (
+            type(value) in (tuple, frozenset)
+            and all(type(e) in atomic for e in value)
+        )
+
+    named = (
+        types.ModuleType, type, types.FunctionType, types.BuiltinFunctionType,
+        types.MethodType, types.MethodWrapperType, types.MethodDescriptorType,
+        types.WrapperDescriptorType, types.GetSetDescriptorType,
+        types.MemberDescriptorType, staticmethod, classmethod, property,
+    )
+    index = {{}}
+    for module_name, module in list(sys.modules.items()):
+        if (
+            module is None
+            or module_name in ("__main__", "__mp_main__")
+            or getattr(module, "__spec__", None) is None
+        ):
+            continue
+        try:
+            space = dict(vars(module))
+        except TypeError:
+            continue
+        for key, value in space.items():
+            if type(key) is not str or key.startswith("__"):
+                continue
+            if {_P}isa(value, type):
+                if (
+                    {_P}cls(value, "__module__") == module_name
+                    and {_P}cls(value, "__flags__") & 512
+                ):
+                    for attribute, held in list({_P}cls(value, "__dict__").items()):
+                        if (
+                            type(attribute) is str
+                            and not attribute.startswith("__")
+                            and not valued(held)
+                            and not {_P}isa(held, named)
+                        ):
+                            index.setdefault(id(held), []).append(
+                                (module_name, (key, attribute))
+                            )
+                continue
+            if valued(value) or {_P}isa(value, named):
+                continue
+            index.setdefault(id(value), []).append((module_name, (key,)))
+    return index
+
+
+def {_P}global_state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}code=True):
+    # The state digest of a module's global: a function by what it is
+    # (where its code is defined, the code itself, its defaults and what its
+    # closure holds), not by its pickle, which names it and nothing else --
+    # so ``hm.LOSS = hm.loss_b`` and a changed default are both seen.
+    # The code is printed field by field, a nested code object by its own
+    # print: its repr holds its address, and a frozenset constant's its
+    # process's hash order. Without ``code``, a function's code is left out
+    # (``module_globals``' lax digests, "lax:"; see ``lax_state``).
+    import hashlib
+    import types
+    value = {_P}value
+    named = {_P}named(value)
+    if named is not None:
+        return named
+    if type(value) in (staticmethod, classmethod):
+        # In a class's __dict__: by the function it wraps.
+        inner = {_P}global_state(value.__func__, {_P}limit, {_P}code)
+        return None if inner is None else "%s %s" % (type(value).__name__, inner)
+    if type(value) is property:
+        parts = [
+            {_P}global_state(part, {_P}limit, {_P}code) if part is not None else "-"
+            for part in (value.fget, value.fset, value.fdel)
+        ]
+        return None if None in parts else "property " + " ".join(parts)
+    if type(value) is not types.FunctionType:
+        return {_P}state(value, {_P}limit)
+
+    def constant(c):
+        if type(c) is types.CodeType:
+            return code_print(c)
+        if type(c) is frozenset:
+            return "frozenset(%s)" % sorted(constant(e) for e in c)
+        if type(c) is tuple:
+            return "(%s)" % ",".join(constant(e) for e in c)
+        return repr(c)
+
+    def code_print(code):
+        return "code(%r,%r,%r,%r,%s,%r,%r)" % (
+            code.co_qualname, code.co_filename, code.co_firstlineno,
+            code.co_code, constant(code.co_consts), code.co_names,
+            code.co_varnames,
+        )
+
+    digest = hashlib.sha1(("function %s %s " % (
+        value.__module__, value.__qualname__
+    )).encode())
+    if {_P}code:
+        digest.update(code_print(value.__code__).encode())
+    cells = []
+    for cell in value.__closure__ or ():
+        try:
+            cells.append(cell.cell_contents)
+        except ValueError:
+            cells.append(("empty cell",))
+    held = (value.__defaults__, value.__kwdefaults__, tuple(cells))
+    if any(held):
+        held_state = {_P}state(held)
+        if held_state is None:
+            return None
+        digest.update(held_state.encode())
+    return digest.hexdigest()
+
+
+def {_P}named(value):
+    # A class, a module or a builtin function (not one bound to an object):
+    # what it is, by its name -- pickled by name too, so a piece's module
+    # holding another under that global is given the caller's. None for
+    # anything else.
+    import types
+    if {_P}isa(value, types.ModuleType):
+        return "named module %s" % (getattr(value, "__name__", None),)
+    if {_P}isa(value, type):
+        return "named class %s %s" % (
+            {_P}cls(value, "__module__"), {_P}cls(value, "__qualname__"),
+        )
+    if type(value) is types.BuiltinFunctionType and (
+        value.__self__ is None or {_P}isa(value.__self__, types.ModuleType)
+    ):
+        return "named builtin %s %s" % (
+            getattr(value, "__module__", None), value.__qualname__,
+        )
+    return None
+
+
+def {_P}lax_state({_P}value, {_P}like=None, {_P}limit={_STATE_LIMIT}):
+    # The digest of a module's global to compare with ``like``, made the
+    # way ``like`` was. A global the loop does not reach as an object is
+    # digested without its functions' code ("lax:"): a module whose code is
+    # changed as it is imported (pytest rewrites a test module's asserts)
+    # would otherwise differ in every fresh process; a function rebound to
+    # another (``hm.LOSS = hm.loss_b``), or given other defaults, still
+    # differs. A function whose code was edited in its file after the
+    # caller imported it is seen only when the loop reaches its module.
+    if {_P}like is None or {_P}like.startswith("lax:"):
+        digest = {_P}global_state({_P}value, {_P}limit, False)
+        return None if digest is None else "lax:" + digest
+    return {_P}global_state({_P}value, {_P}limit)
+
+
+def {_P}module_names({_P}objects):
+    # The names of the modules among ``objects``.
+    import types
+    return frozenset(
+        obj.__name__ for obj in {_P}objects
+        if {_P}isa(obj, types.ModuleType) and type(obj.__name__) is str
+    )
+
+
+def {_P}module_globals(
+    {_P}reached=frozenset(), {_P}only=None, {_P}exclude=None, {_P}names=None
+):
+    # Every global of every module of the caller's project that is loaded
+    # here, and every attribute of a class such a module defines: a piece
+    # compares each with what its own process holds and puts the caller's
+    # in its place where it differs (``unpack``), however the loop reads it
+    # (``getattr``, ``vars``, ``sys.modules``, ``importlib``, a rebound
+    # function). Returns ([(bindings, value, digest)], why). A value that cannot be
+    # compared (more than {_STATE_LIMIT} objects, or one that cannot be
+    # read) in a module the loop reaches as an object (``reached``: handed
+    # it, or a value it reaches holds it) is ``why``, and the loop runs in
+    # order; in any other module it is left out -- as is one of more than
+    # {_LAX_LIMIT} objects -- and a piece reads its own process's value:
+    # reached only by a name computed at run time, it is among what no
+    # check sees. A class or a builtin function is compared by its name.
+    # Not compared: a module, and left as the piece's process has them: a
+    # value a library module holds too (the library's state), other than a
+    # function, and what is the process's own by nature -- locks, threads,
+    # context variables, loggers and their handlers, an ABC's caches.
+    # Only the modules in ``only`` (and ``reached``) when it is given, none
+    # of those in ``exclude``; the names of the modules read are appended
+    # to ``names`` when it is given.
+    import logging
+    import sys
+    import threading
+    import types
+    library, _ = {_P}libraries()
+    import contextvars
+    own = (
+        contextvars.ContextVar,
+        types.ModuleType, type, threading.Thread, threading.Event,
+        threading.Condition, threading.Semaphore, threading.local,
+        logging.Logger, logging.Handler, logging.PlaceHolder, logging.Manager,
+        type(threading.Lock()), type(threading.RLock()),
+    )
+    project = []
+    library_held = set()
+    import os
+    for name, module in list(sys.modules.items()):
+        filename = getattr(module, "__file__", None)
+        if module is None or name in ("__main__", "__mp_main__"):
+            continue
+        # A module whose file is not a real path (``torch.ops``'s is
+        # "_ops.py") is not taken for one of the project's.
+        if (
+            type(filename) is not str
+            or not os.path.isabs(filename)
+            or library(filename)
+        ):
+            try:
+                library_held.update(map(id, dict(vars(module)).values()))
+            except TypeError:
+                pass
+            continue
+        if {_P}only is not None and name not in {_P}only and name not in {_P}reached:
+            continue
+        if {_P}exclude is not None and name in {_P}exclude:
+            continue
+        project.append((name, module))
+        if {_P}names is not None:
+            {_P}names.append(name)
+    grouped = {{}}
+    found = []
+
+    def add(binding, value):
+        # A class, a builtin function, a function: compared by what it is
+        # (``global_state``), wherever else it is held. Not a module: a
+        # package's submodules are its attributes only where they were
+        # imported, and pytest binds ``@py_builtins`` in what it rewrites.
+        by_name = not {_P}isa(value, types.ModuleType) and (
+            {_P}named(value) is not None or type(value) is types.FunctionType
+        )
+        if {_P}isa(value, own) and not by_name:
+            return
+        if type(value) in (int, float, complex, str, bytes, bool, type(None)):
+            # Compared by value: a small int or an interned string is one
+            # object shared with whatever else holds it.
+            found.append(([binding], value))
+        elif id(value) in library_held and not by_name:
+            return
+        elif id(value) in grouped:
+            grouped[id(value)][0].append(binding)
+        else:
+            grouped[id(value)] = ([binding], value)
+            found.append(grouped[id(value)])
+
+    for name, module in project:
+        try:
+            space = dict(vars(module))
+        except TypeError:
+            continue
+        for key, value in space.items():
+            if type(key) is not str or key.startswith("__"):
+                continue
+            if {_P}isa(value, type):
+                add((name, (key,)), value)
+                if {_P}cls(value, "__module__") != name:
+                    continue
+                for attribute, held in list({_P}cls(value, "__dict__").items()):
+                    if (
+                        type(attribute) is str
+                        and not attribute.startswith("__")
+                        and not attribute.startswith("_abc_")
+                        and not {_P}isa(held, (
+                            types.MemberDescriptorType,
+                            types.GetSetDescriptorType,
+                        ))
+                    ):
+                        add((name, (key, attribute)), held)
+                continue
+            add((name, (key,)), value)
+    compared = []
+    import warnings
+    for bindings, value in found:
+        reached = any(name in {_P}reached for name, _ in bindings)
+        # A module the loop does not reach as an object is compared within
+        # a smaller budget ({_LAX_LIMIT} objects a value): every call digests
+        # every global of every such module, and a big one would cost each
+        # call what digesting it costs. A container longer than that is not
+        # digested at all.
+        limit = {_STATE_LIMIT} if reached else {_LAX_LIMIT}
+        if not reached:
+            try:
+                if (
+                    {_P}isa(value, (list, tuple, dict, set, frozenset))
+                    and len(value) > limit
+                ):
+                    continue
+            except Exception:
+                pass
+        # What digesting a value warns (itertools' pickling is deprecated)
+        # is not the loop's warning.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if reached:
+                digest = {_P}global_state(value, limit)
+            else:
+                digest = {_P}lax_state(value, None, limit)
+        if digest is not None:
+            compared.append((tuple(bindings), value, digest))
+            continue
+        if not reached:
+            continue
+        why = []
+        {_P}state(value, {_P}why=why)
+        return [], "%s.%s (a %s) %s, so it could not be compared with a piece's" % (
+            bindings[0][0], ".".join(bindings[0][1]),
+            {_P}cls(type(value), "__name__"),
+            why[0] if why else "cannot be read",
+        )
+    return compared, None
+
+
+def {_P}packing({_P}env, {_P}chunks, {_P}reached=frozenset(), {_P}only=None):
+    # What the pieces are sent in place of ``env`` and each chunk, so that
+    # an object a module's global holds here (``hm.MISSING``, a class's
+    # ``END``, ``dataclasses.MISSING``) is that module's object where the
+    # piece runs, as ``x is hm.MISSING`` needs; and so that each global of
+    # the caller's project modules (``module_globals``) is what it is here.
+    # Each such object is written as a reference into one table (bindings,
+    # state digest, the object pickled by value when no bigger than
+    # {_SHIP_LIMIT} bytes), and a piece loads the table before anything of
+    # it runs (``unpack``), so a piece that cannot is found before any
+    # piece has run.
+    #
+    # The table is worked out here, before anything is sent, by pickling
+    # ``env`` and the chunks once without their arrays' data; the bytes a
+    # piece is sent are made when the backend pickles it (``__reduce__``),
+    # under whatever it pickles with -- a job's project modules by value.
+    # ``env`` and ``chunks`` come back as they are when nothing in them or
+    # in the project's modules is such an object, or when they cannot be
+    # pickled here (the backend says why). Returns (env, chunks, why):
+    # ``why`` says why the loop cannot be divided, and then it runs in
+    # order before anything has run.
+    import io
+    import pickle
+    import sys
+    import types
+    try:
+        from cloudpickle import Pickler as base
+    except ImportError:
+        base = pickle.Pickler
+    atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
+    index = {_P}global_index()
+    state = {_P}global_state
+    like = {_P}lax_state
+    unpack = {_P}unpack
+    numpy = sys.modules.get("numpy")
+    ndarray = numpy.ndarray if numpy is not None else ()
+    # Bound here: a name with two leading underscores is mangled inside a
+    # class body.
+    is_a = {_P}isa
+    # [(bindings, object, required)]. ``required``: "sent" for an object
+    # the values a piece is sent hold, which it must load; "reached" for a
+    # global of a module the loop reaches as an object, which it must load
+    # where that module exists; "" for any other global, put in place where
+    # it can be (``unpack``).
+    found = []
+    numbers = {{}}  # id(object) -> its number in ``found``
+    rank = {{"": 0, "reached": 1, "sent": 2}}
+
+    class Back(pickle.Unpickler):
+        # The round trip checked here: a nested reference is the object.
+        def persistent_load(self, token):
+            return found[token[1]][1]
+
+    by_name = (type({_P}isa), staticmethod, classmethod, property)
+
+    def note(bindings, obj, required, digest=None):
+        # The number of ``obj`` in the table, or None when its state cannot
+        # be digested or its pickle does not keep it.
+        key = id(obj) if type(obj) not in atomic else None
+        if key is not None and key in numbers:
+            number = numbers[key]
+            if number is not None and rank[required] > rank[found[number][3]]:
+                digest = found[number][2]
+                if digest.startswith("lax:"):
+                    # Held by what is sent: compared with its code too.
+                    digest = state(obj)
+                    if digest is None:
+                        return None
+                found[number] = (*found[number][:2], digest, required)
+            return number
+        if digest is None:
+            digest = state(obj)
+        number = None
+        if digest is not None:
+            if type(obj) in atomic or type(obj) in by_name:
+                # A value; or a function, or one a class wraps, which is
+                # digested by its code (``global_state``), not its pickle.
+                kept = True
+            else:
+                try:
+                    copy = Back(io.BytesIO(Discover.dumps(obj, obj))).load()
+                    kept = like(copy, digest) == digest
+                except Exception:
+                    kept = False
+            if kept:
+                number = len(found)
+                found.append((bindings, obj, digest, required))
+        if key is not None:
+            numbers[key] = number
+        return number
+
+    class Discover(base):
+        # Pickles to nothing but the references it meets; an array's data
+        # is not copied (an object array is: it can hold a sentinel).
+        def __init__(self, file, skip=None, sent=""):
+            super().__init__(file, protocol=4)
+            self.skip = skip
+            self.sent = sent
+
+        @classmethod
+        def dumps(cls, obj, skip, sent=""):
+            buffer = io.BytesIO()
+            cls(buffer, skip, sent).dump(obj)
+            return buffer.getvalue()
+
+        def persistent_id(self, obj):
+            if type(obj) in atomic or obj is self.skip:
+                return None
+            bindings = index.get(id(obj))
+            if bindings:
+                number = note(tuple(bindings), obj, self.sent)
+                if number is not None:
+                    return ("clustrix-ref", number)
+            elif self.sent and ndarray and is_a(obj, ndarray):
+                if not obj.dtype.hasobject:
+                    return ("array",)
+            return None
+
+    import warnings
+    # The globals of ``only``'s project modules (every one when None): a
+    # piece reports those of any other it has (``uncovered``).
+    forced, why = {_P}module_globals({_P}reached, {_P}only)
+    if why is not None:
+        return {_P}env, {_P}chunks, why
+    for bindings, obj, digest in forced:
+        reached = any(name in {_P}reached for name, _ in bindings)
+        if type(obj) not in atomic:
+            bindings = tuple(dict.fromkeys(bindings + tuple(index.get(id(obj), ()))))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            number = note(bindings, obj, "reached" if reached else "", digest)
+        if number is None and reached:
+            return {_P}env, {_P}chunks, (
+                "%s.%s (a %s) does not keep its state when pickled, so it could "
+                "not be compared with a piece's" % (
+                    bindings[0][0], ".".join(bindings[0][1]),
+                    {_P}cls(type(obj), "__name__"),
+                )
+            )
+    try:
+        # What pickling a value warns (itertools' pickling is deprecated) is
+        # not the loop's warning; the backend's own pickling reports it.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            Discover.dumps({_P}env, {_P}env, "sent")
+            for chunk in {_P}chunks:
+                Discover.dumps(chunk, chunk, "sent")
+    except Exception:
+        return {_P}env, {_P}chunks, None
+    if not found:
+        return {_P}env, {_P}chunks, None
+    objects = [entry[1] for entry in found]
+    numbered = {{id(obj): n for n, obj in enumerate(objects) if type(obj) not in atomic}}
+    made = []  # the table, made once, at the first pickling
+
+    class Send(base):
+        def __init__(self, file, skip=None):
+            super().__init__(file, protocol=4)
+            self.skip = skip
+
+        def persistent_id(self, obj):
+            if type(obj) in atomic or obj is self.skip:
+                return None
+            number = numbered.get(id(obj))
+            return None if number is None else ("clustrix-ref", number)
+
+    def dumps(obj, skip):
+        buffer = io.BytesIO()
+        Send(buffer, skip).dump(obj)
+        return buffer.getvalue()
+
+    def defined_there(bindings, obj):
+        # A class, or a function with no defaults or closure, that a module
+        # the loop does not reach defines under this very name: its digest
+        # is its name, so a piece's process importing that module has it
+        # as it is here, and pickling it for every call (every project
+        # module's definitions) is what the call would wait for.
+        if type(obj) is types.FunctionType:
+            if obj.__defaults__ or obj.__kwdefaults__ or obj.__closure__:
+                return False
+        elif not {_P}isa(obj, type):
+            return False
+        module = {_P}cls(obj, "__module__") if {_P}isa(obj, type) else obj.__module__
+        qualname = (
+            {_P}cls(obj, "__qualname__") if {_P}isa(obj, type) else obj.__qualname__
+        )
+        return any(
+            binding[0] == module and tuple(binding[1]) == (qualname,)
+            for binding in bindings
+        )
+
+    def row(bindings, obj, digest, required):
+        # Sent by its digest alone when its pickle is too big, or when it
+        # cannot be pickled (a piece whose own differs is then not run).
+        if not required and defined_there(bindings, obj):
+            return (bindings, digest, None, required)
+        try:
+            by_value = dumps(obj, obj)
+        except Exception:
+            by_value = None
+        if by_value is not None and len(by_value) > (
+            {_SHIP_LIMIT} if required else {_LAX_SHIP_LIMIT}
+        ):
+            by_value = None
+        return (bindings, digest, by_value, required)
+
+    # Made here, where what pickling a value warns can be kept from the
+    # caller's warnings. An object the values sent hold is pickled again
+    # when they are, under what the backend pickles with (a job's project
+    # modules by value): where its module is missing, that copy is the one
+    # the piece uses.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rows = [row(*entry) for entry in found]
+
+    def table():
+        if not made:
+            made.append(tuple(
+                row(*entry) if entry[3] == "sent" else rows[number]
+                for number, entry in enumerate(found)
+            ))
+        return made[0]
+
+    # One dict for every part of a piece: a piece's env and items are
+    # pickled together (a local worker's task, a job's arguments), so they
+    # share it there, and a reference both hold is one object in both.
+    loaded = {{}}
+
+    # What the backend is handed is still a mapping and sequences, with the
+    # same entries (``map_chunks(body, env, chunks)``); pickled, each is
+    # ``unpack`` of its bytes.
+    class PackedEnv(dict):
+        clustrix_packed = True
+        env = True
+
+        def __init__(self, value):
+            dict.__init__(self, value)
+            self.value = value
+
+        def kept(self):
+            # Here, the objects the references name are the caller's own.
+            return dict(self.value, **{{{_REFS!r}: tuple(objects)}})
+
+        def __reduce__(self):
+            return (
+                unpack,
+                (dumps(self.value, self.value), table(), loaded, True),
+            )
+
+    class PackedItems(list):
+        clustrix_packed = True
+        env = False
+
+        def __init__(self, value):
+            list.__init__(self, value)
+            self.value = value
+
+        def kept(self):
+            return self.value
+
+        def __reduce__(self):
+            return (
+                unpack,
+                (dumps(self.value, self.value), table(), loaded, False),
+            )
+
+    return (
+        PackedEnv({_P}env),
+        [PackedItems(chunk) for chunk in {_P}chunks],
+        None,
+    )
+
+
+def {_P}unpacked({_P}value):
+    # A value ``packing`` made, where it was never pickled (a backend that
+    # runs the piece in this process): the value itself.
+    if getattr(type({_P}value), "clustrix_packed", False):
+        return {_P}value.kept()
+    return {_P}value
+
+
+def {_P}resolve({_P}bindings, {_P}each=False):
+    # The object the bindings name here, imported if no binding's module
+    # is loaded (the caller has it loaded); every loaded binding must name
+    # the same object -- with ``each``, the list of what each loaded
+    # binding names instead. None when the module does not exist here at
+    # all (a project module on a cluster, whose code travels by value): the
+    # caller's object is then used by value. Raises
+    # RuntimeError({_UNLOADABLE!r} ...) otherwise.
+    import importlib
+    import sys
+
+    def follow(module, path):
+        obj = module
+        for step in path:
+            # A class's attribute is its __dict__ entry, as it was indexed
+            # (``global_index``): a classmethod, not the bound method.
+            if isinstance(obj, type) and step in obj.__dict__:
+                obj = obj.__dict__[step]
+            else:
+                obj = getattr(obj, step)
+        return obj
+
+    try:
+        found = [
+            follow(sys.modules[name], path)
+            for name, path in {_P}bindings
+            if sys.modules.get(name) is not None
+        ]
+        if not found:
+            name, path = {_P}bindings[0]
+            try:
+                module = importlib.import_module(name)
+            except ModuleNotFoundError as error:
+                parts = name.split(".")
+                if error.name in {{".".join(parts[:n]) for n in range(1, len(parts) + 1)}}:
+                    return None
+                raise
+            found.append(follow(module, path))
+    except Exception as error:
+        raise RuntimeError(
+            {_UNLOADABLE!r} + "%s.%s cannot be found there (%s)" % (
+                {_P}bindings[0][0], ".".join({_P}bindings[0][1]),
+                {_P}cls(type(error), "__name__"),
+            )
+        ) from None
+    if {_P}each:
+        return found
+    if any(obj is not found[0] for obj in found):
+        raise RuntimeError(
+            {_UNLOADABLE!r} + "%s names different objects there" % ", ".join(
+                "%s.%s" % (name, ".".join(path)) for name, path in {_P}bindings
+            )
+        )
+    return found[0]
+
+
+def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}env=False):
+    # The value ``packing`` sent, where the piece runs. Every reference in
+    # the table is loaded first, whichever part names it, so a piece that
+    # cannot load one is found before anything of it runs: the object the
+    # module here holds under that name when its state is the caller's;
+    # when it is not, the caller's value, by value, put in the module's
+    # place (every binding) after checking it kept its state; when the
+    # module does not exist here, the caller's value by value. Any doubt
+    # raises RuntimeError({_UNLOADABLE!r} ...), before anything of the piece
+    # runs, and the loop runs in order. The bytes are the caller's, inside
+    # the payload the piece came in (a local worker's own pipe, or a job's
+    # inputs, which the caller wrote and the job's code is read from too):
+    # unpickling them trusts nothing that payload did not already hold.
+    import io
+    import pickle
+    import sys
+    state = {_P}lax_state  # made as the caller's digest was
+    resolve = {_P}resolve
+    refs, loaded = {_P}refs, {_P}loaded
+    library, _ = {_P}libraries()
+
+    def where(bindings):
+        return "%s.%s" % (bindings[0][0], ".".join(bindings[0][1]))
+
+    claimed = {{}}  # id(object) -> the reference it was loaded for
+
+    class Refs(pickle.Unpickler):
+        def persistent_load(self, token):
+            return load(token[1])
+
+    def load(number):
+        # Raises when the object cannot be established here.
+        if number in loaded:
+            return loaded[number]
+        bindings, digest, by_value, _ = refs[number]
+        named = resolve(bindings, True)
+        # Where the caller's bindings name one object and the module's here
+        # do not (``hm.LOSS = hm.loss_b`` in the caller), the one whose
+        # state is the caller's is put under the others' names too.
+        for candidate in named or ():
+            if id(candidate) in claimed and claimed[id(candidate)] != number:
+                # Already another reference's object (``A = []; B = A`` in
+                # the file, two lists in the caller).
+                continue
+            if state(candidate, digest) == digest:
+                if any(other is not candidate for other in named):
+                    put(bindings, candidate)
+                loaded[number] = candidate
+                claimed[id(candidate)] = number
+                return candidate
+        here = named[0] if named else None
+        if by_value is None:
+            raise RuntimeError(
+                {_UNLOADABLE!r} + "%s holds another value there, and the "
+                "caller's cannot be pickled or is too big to send "
+                "({_SHIP_LIMIT} bytes at most)" % where(bindings)
+            )
+        theirs = Refs(io.BytesIO(by_value)).load()
+        if state(theirs, digest) != digest:
+            if theirs is here:
+                # Pickled by name (a module's function): what it holds
+                # here -- its defaults, closure, attributes -- is not what
+                # it holds in the caller, and cannot be sent with it.
+                raise RuntimeError(
+                    {_UNLOADABLE!r} + "%s holds other state there (its "
+                    "defaults or what it encloses), which is not sent with "
+                    "it" % where(bindings)
+                )
+            raise RuntimeError(
+                {_UNLOADABLE!r} + "%s does not keep its state when sent"
+                % where(bindings)
+            )
+        if here is not None:
+            put(bindings, theirs)
+        loaded[number] = theirs
+        claimed[id(theirs)] = number
+        return theirs
+
+    def put(bindings, obj):
+        # ``obj`` under every binding whose module is loaded here: a
+        # project module's only, never a library's.
+        for name, _ in bindings:
+            filename = getattr(sys.modules.get(name), "__file__", None)
+            if type(filename) is not str or library(filename):
+                raise RuntimeError(
+                    {_UNLOADABLE!r} + "%s, a library's, holds another "
+                    "value there" % where(bindings)
+                )
+        try:
+            for name, path in bindings:
+                owner = sys.modules.get(name)
+                if owner is None:
+                    continue
+                for step in path[:-1]:
+                    owner = getattr(owner, step)
+                setattr(owner, path[-1], obj)
+        except Exception as error:
+            raise RuntimeError(
+                {_UNLOADABLE!r} + "%s holds another value there, and "
+                "the caller's cannot be put in its place (%s)" % (
+                    where(bindings), {_P}cls(type(error), "__name__"),
+                )
+            ) from None
+
+    # ``required`` (``packing``): "sent", what the values sent hold, is
+    # loaded whatever it takes. A global of a module this process does not
+    # have (a project module on a cluster, where the loop's code travels by
+    # value with what it names) is not; one of a module the loop reaches as
+    # an object ("reached") is loaded where the module exists. Any other
+    # global is put in place where its module is loaded here, and left as
+    # it is when it cannot be; its module is not imported for it (each
+    # worker would import every module of the project): if the piece
+    # imports it while it runs, it is compared then (``late``).
+    pending = []
+    import warnings
+    # What digesting a value warns is not the loop's warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for number in range(len(refs)):
+            bindings, digest, _, required = refs[number]
+            if required == "sent":
+                load(number)
+            elif required:
+                if resolve(bindings, True) is not None:
+                    load(number)
+            elif not any(sys.modules.get(name) is not None for name, _ in bindings):
+                pending.append((bindings, digest))
+            else:
+                try:
+                    load(number)
+                except Exception:
+                    pass
+    value = Refs(io.BytesIO({_P}blob)).load()
+    if {_P}env:
+        # For the overlap witness's copy of an item, which keeps these
+        # objects as themselves (``witness_items``), and for ``late``.
+        value = dict(
+            value,
+            **{{{_REFS!r}: tuple(loaded.values()), {_PENDING!r}: tuple(pending)}},
+        )
+    return value
+
+
+def {_P}module_closure({_P}names):
+    # ``names`` and every project module their globals hold, or hold a
+    # function or class of, again and again: the modules a piece's process
+    # imports when it loads what the loop reaches.
+    import sys
+    import types
+    library, _ = {_P}libraries()
+    seen = set({_P}names)
+    pending = list(seen)
+    while pending:
+        module = sys.modules.get(pending.pop())
+        filename = getattr(module, "__file__", None)
+        if module is None or type(filename) is not str or library(filename):
+            continue
+        try:
+            space = dict(vars(module))
+        except TypeError:
+            continue
+        for value in space.values():
+            if {_P}isa(value, types.ModuleType):
+                other = getattr(value, "__name__", None)
+            elif type(value) is types.FunctionType:
+                other = value.__module__
+            elif {_P}isa(value, type):
+                other = {_P}cls(value, "__module__")
+            else:
+                continue
+            if type(other) is str and other not in seen and other in sys.modules:
+                seen.add(other)
+                pending.append(other)
+    return frozenset(seen)
+
+
+def {_P}uncovered({_P}covered):
+    # The globals of the project modules this process has whose globals the
+    # table did not hold (``covered``; None: it held every one): (their
+    # names, {{(module, path): lax digest}}). The caller compares them with
+    # its own after the piece ran, and runs the loop in order where one
+    # differs (``run``); it covers these modules from the next call on.
+    if {_P}covered is None:
+        return None
+    names = []
+    compared, _ = {_P}module_globals((), None, {_P}covered, names)
+    digests = {{}}
+    for bindings, _, digest in compared:
+        for binding in bindings:
+            digests[(binding[0], tuple(binding[1]))] = digest
+    return (tuple(names), digests)
+
+
+def {_P}uncovered_reason({_P}covered):
+    # For an error a piece raised: ``uncovered`` as one reason not to trust
+    # it, which the caller reads and settles (``run``) -- a string, as every
+    # reason travels with the error.
+    import json
+    try:
+        found = {_P}uncovered({_P}covered)
+    except Exception:
+        return ["the globals of the modules it had, which could not be read"]
+    if not found or not found[0]:
+        return []
+    return [{_UNCOVERED!r} + json.dumps([
+        list(found[0]),
+        [[name, list(path), digest] for (name, path), digest in found[1].items()],
+    ])]
+
+
+def {_P}late({_P}pending):
+    # The globals of the caller's project modules that this piece imported
+    # while it ran and that are not what they are in the caller: computed
+    # with them, the piece's result may not be a direct call's.
+    import sys
+    found = []
+    for bindings, digest in {_P}pending:
+        if not any(sys.modules.get(name) is not None for name, _ in bindings):
+            continue
+        try:
+            same = {_P}lax_state({_P}resolve(bindings), digest) == digest
+        except Exception:
+            same = False
+        if not same:
+            found.append(
+                "%s.%s, of a module the piece imported while it ran, is not "
+                "what it is here" % (bindings[0][0], ".".join(bindings[0][1]))
+            )
+    return found
+
+
 def {_P}reaches_source({_P}source, {_P}env, {_P}read):
     # Why the loop body may change what the object the loop runs over holds,
     # or None: a reader (a name the body reads, or what the code it calls
@@ -4043,7 +5038,11 @@ def {_P}generators({_P}names, {_P}env, {_P}attributes, {_P}shared=None,
                 # Its metaclass: a property there is read through the class.
                 stack.append((label, type(obj), None))
                 for key, value in space.items():
-                    if not (key.startswith("__") and key.endswith("__")):
+                    # ``_abc_impl``: an ABC's subclass caches, which the abc
+                    # machinery keeps in each process for itself.
+                    if key != "_abc_impl" and not (
+                        key.startswith("__") and key.endswith("__")
+                    ):
                         hold(
                             "the class attribute %s of %s"
                             % (key, {_P}cls(obj, "__qualname__")),
@@ -4243,7 +5242,7 @@ def {_P}speak({_P}quiet):
     caught.__exit__(None, None, None)
 
 
-def {_P}witness_items({_P}table, {_P}items):
+def {_P}witness_items({_P}table, {_P}items, {_P}kept=()):
     # The next piece's first item, as a list of one, for this piece to run
     # once more after its own -- or None: no table (the loop's calls are not
     # safe to repeat), the last piece, or a first item that cannot be told
@@ -4258,12 +5257,33 @@ def {_P}witness_items({_P}table, {_P}items):
     found = [entry[2] for entry in {_P}table if (entry[0], entry[1]) == key]
     if len(found) != 1:
         return None
+    # An object a module's global holds stays itself in the copy, as it
+    # does in what a piece is sent: ``kept``, what ``unpack`` loaded as
+    # references (``x is hm.MISSING``).
+    import io
+    import pickle
     try:
-        from cloudpickle import dumps, loads
+        from cloudpickle import Pickler as base
     except ImportError:
-        from pickle import dumps, loads
+        base = pickle.Pickler
+    index = {{id(obj): obj for obj in {_P}kept}}
+    kept = []
+
+    class Keep(base):
+        def persistent_id(self, obj):
+            if id(obj) in index:
+                kept.append(obj)
+                return len(kept) - 1
+            return None
+
+    class Back(pickle.Unpickler):
+        def persistent_load(self, number):
+            return kept[number]
+
     try:
-        return [loads(dumps(found[0]))]
+        buffer = io.BytesIO()
+        Keep(buffer, protocol=4).dump(found[0])
+        return [Back(io.BytesIO(buffer.getvalue())).load()]
     except Exception:
         return None
 
@@ -4605,10 +5625,16 @@ def _generate(
         for node in ast.walk(stmt)
     )
     body_statements: List[ast.stmt] = _parse_statements(f"""
-            {_P}env = dict({_P}env)
+            {_P}env = dict({_P}unpacked({_P}env))
+            {_P}items = {_P}unpacked({_P}items)
             {_P}here = {_P}env.pop({_HERE!r}, {{}})
             {_P}witness = {_P}env.pop({_WITNESS!r}, None)
             {_P}filters = {_P}env.pop({_WARNINGS!r}, None)
+            {_P}settings = {_P}env.pop({_SETTINGS!r}, None)
+            {_P}refs = {_P}env.pop({_REFS!r}, ())
+            {_P}pending = {_P}env.pop({_PENDING!r}, ())
+            {_P}covered = {_P}env.pop({_COVERED!r}, None)
+            {_P}body.__globals__.update({_P}env.pop({_GLOBALS!r}, {{}}))
             """)
     body_statements.extend(_bind_from_env(body_names))
     body_statements.extend(_parse_statements(f"""
@@ -4633,6 +5659,11 @@ def _generate(
             {_P}marks = []
             {_P}first = None
             {_P}warnings_done = {_P}watch_warnings({_P}filters)
+            try:
+                {_P}settings_done = {_P}apply_settings({_P}settings)
+            except BaseException:
+                {_P}warnings_done()
+                raise
             """))
     # The iteration that raises is recorded on the exception (``mark``), so
     # the caller is told which item it was; the piece's other results are
@@ -4657,6 +5688,8 @@ def _generate(
                 if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
                     {_P}changed.append({_RNG!r})
                 {_P}changed.extend({_P}warnings_done())
+                {_P}changed.extend({_P}settings_done())
+                {_P}changed.extend({_P}late({_P}pending))
                 {_P}shared_after = {{}}
                 {_P}changed.extend({_P}moved(
                     {_P}generators_before,
@@ -4684,12 +5717,14 @@ def _generate(
                 pass
             except BaseException as {_P}error:
                 {_P}warnings_done()
+                {_P}settings_done()
                 {_P}mark(
                     {_P}error,
                     {_P}at,
                     {_P}items,
                     {_P}state_changes,
                     {_P}unlike_here
+                    + {_P}uncovered_reason({_P}covered)
                     + ([{_HANDED!r}] if {_HANDED_MARK!r} in {_P}marks else []),
                 )
                 raise
@@ -4717,6 +5752,7 @@ def _generate(
             if {_P}first is None and {_P}at == 0 and {_P}witness is not None:
                 {_P}first = {_P}state(list({_P}log))
             {_P}changed = {_P}state_changes()
+            {_P}theirs = {_P}uncovered({_P}covered)
             if {_P}stale({_P}log, {_P}marks, {_P}known):
                 {_P}changed.append({_STALE!r})
             if {_HANDED_MARK!r} in {_P}marks:
@@ -4727,7 +5763,7 @@ def _generate(
             if {_P}problem is not None:
                 {_P}changed.append({_P}problem)
             {_P}witnessed = None
-            {_P}again = {_P}witness_items({_P}witness, {_P}items)
+            {_P}again = {_P}witness_items({_P}witness, {_P}items, {_P}refs)
             """))
     # The overlap witness: the next piece's first iteration, run here after
     # this piece's own, into a log of its own, its output thrown away. The
@@ -4777,6 +5813,7 @@ def _generate(
                 {_P}seconds,
                 {{
                     "unlike": {_P}unlike_here,
+                    "globals": {_P}theirs,
                     "first": {_P}first,
                     "witness": {_P}witnessed,
                 }},
@@ -4838,9 +5875,13 @@ def _generate(
     keeps_statements = _parse_statements(f"""
             {_P}shared = {{}}
             {_P}reads = set({attributes!r})
+            {_P}visited = []
             {_P}generators(
-                {outer_names!r}, {_P}env, {attributes!r}, {_P}shared, {_P}reads
+                {outer_names!r}, {_P}env, {attributes!r}, {_P}shared, {_P}reads,
+                True, {_P}visited,
             )
+            {_P}reached = {_P}module_names({_P}visited)
+            del {_P}visited
             {_P}values = [(n, {_P}env[n]) for n in {body_names!r} if n in {_P}env]
             {_P}values.extend(sorted({_P}outside({outer_names!r}, {_P}env).items()))
             {_P}why = {_P}unkept(
@@ -4848,10 +5889,10 @@ def _generate(
                 {_P}pieces,
             )
             if {_P}why is not None:
-                return {_P}why, {{}}
+                return {_P}why, {{}}, {_P}reached
             return None, {_P}here_states(
                 {_P}fingerprint({_P}shared, sorted({_P}shared))
-            )
+            ), {_P}reached
             """)
     keeps = _function(f"{_P}keeps", [f"{_P}env", f"{_P}pieces=()"], keeps_statements)
 
@@ -5496,8 +6537,9 @@ class SplitFunctions:
     #: whose pickle does not keep its state, state the loop reaches that
     #: cannot be read, or a value or a piece's items too big to compare --
     #: or None; and the digests of the state the loop reaches here, which
-    #: each piece compares with its own before it runs.
-    keeps: Callable[..., Tuple[Optional[str], Dict[str, str]]]
+    #: each piece compares with its own before it runs; and the names of the
+    #: modules the loop reaches as objects (``__cx_module_globals``).
+    keeps: Callable[..., Tuple[Optional[str], Dict[str, str], FrozenSet[str]]]
 
 
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
@@ -5654,6 +6696,123 @@ def _raised_by_an_iteration(error: BaseException) -> bool:
     """Whether ``error`` was raised by the loop's code in an iteration
     (:func:`_iteration_mark`)."""
     return _iteration_mark(error) is not None
+
+
+#: NumPy's floating-point error handling and print options as a process
+#: that imports it starts with (an option NumPy adds later and this does not
+#: list counts as changed when it is not None).
+_NUMPY_ERRORS = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
+_NUMPY_PRINT_OPTIONS = {
+    "edgeitems": 3,
+    "threshold": 1000,
+    "floatmode": "maxprec",
+    "precision": 8,
+    "suppress": False,
+    "linewidth": 75,
+    "nanstr": "nan",
+    "infstr": "inf",
+    "sign": "-",
+    "formatter": None,
+    "legacy": False,
+    "override_repr": None,
+}
+
+
+def _body_globals(body: Callable) -> Dict[str, Any]:
+    """The globals the divided loop's body names, other than modules and
+    clustrix's own: what the body's pickle carries by value along with it."""
+    names: Set[str] = set()
+    pending = [body.__code__]
+    while pending:
+        code = pending.pop()
+        names.update(
+            str(instruction.argval)
+            for instruction in dis.get_instructions(code)
+            if instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME")
+        )
+        pending.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
+    space = body.__globals__
+    return {
+        name: space[name]
+        for name in sorted(names)
+        if name in space
+        and not name.startswith("__")
+        and not isinstance(space[name], types.ModuleType)
+    }
+
+
+def _uncovered_differ(
+    module_globals: Callable[..., Any], reports: Sequence[Any]
+) -> List[str]:
+    """The globals pieces reported for modules the table did not cover
+    (``__cx_uncovered``) that are not what they are here. A global only
+    one side has is not compared, as before a piece runs (``__cx_unpack``
+    keeps the piece's own where the caller's cannot be found there)."""
+    names: Set[str] = set()
+    theirs: Dict[Tuple[str, Tuple[str, ...]], str] = {}
+    for report in reports:
+        if report:
+            names.update(report[0])
+            theirs.update(report[1])
+    if not names:
+        return []
+    _SEEN_MODULES.update(names)
+    here = [name for name in names if sys.modules.get(name) is not None]
+    # ``module_globals`` keeps what digesting warns from the caller.
+    compared, _ = module_globals((), frozenset(here))
+    mine = {
+        (binding[0], tuple(binding[1])): digest
+        for bindings, _, digest in compared
+        for binding in bindings
+    }
+    return sorted(
+        "%s.%s, of a module a piece had that was not compared before it ran, "
+        "is not what it is here" % (binding[0], ".".join(binding[1]))
+        for binding, digest in theirs.items()
+        if binding in mine and mine[binding] != digest
+    )
+
+
+def _settle_uncovered(
+    mark: Tuple[Any, ...], module_globals: Callable[..., Any]
+) -> Tuple[Any, ...]:
+    """``mark`` with the report of an errored piece's uncovered globals
+    (``_UNCOVERED``) replaced by what differs from this process's, if
+    anything does."""
+    reasons = [r for r in mark[3] if not r.startswith(_UNCOVERED)]
+    reports = []
+    for reason in mark[3]:
+        if reason.startswith(_UNCOVERED):
+            try:
+                names, digests = json.loads(reason[len(_UNCOVERED) :])
+                reports.append((names, {(m, tuple(path)): d for m, path, d in digests}))
+            except Exception:  # noqa: BLE001 - malformed: not trusted
+                reasons.append("the globals of the modules it had, unreadable")
+    reasons.extend(_uncovered_differ(module_globals, reports))
+    return mark[:3] + (tuple(reasons),)
+
+
+def _library_settings() -> Dict[str, Any]:
+    """The settings of libraries this process has loaded that change what
+    the same code computes, for a piece to run under (``__cx_apply_settings``):
+    NumPy's floating-point error handling and print options, and this
+    thread's ``decimal`` context. A library not loaded here is not sent, and
+    a piece leaves it as its own process has it. These are the settings
+    compared; other process-wide state of a library is not."""
+    settings: Dict[str, Any] = {}
+    numpy = sys.modules.get("numpy")
+    if numpy is not None:
+        errors, options = numpy.geterr(), numpy.get_printoptions()
+        # Sent only when they are not NumPy's defaults, which a process that
+        # imports it has: a piece then imports NumPy only when it needs to.
+        if errors != _NUMPY_ERRORS or any(
+            options[key] != _NUMPY_PRINT_OPTIONS.get(key) for key in options
+        ):
+            settings["numpy"] = (errors, options, "numpy")
+    decimal = sys.modules.get("decimal")
+    if decimal is not None:
+        settings["decimal"] = decimal.getcontext().copy()
+    return settings
 
 
 def _first_piece_iteration(
@@ -5933,7 +7092,7 @@ def run(
             on_unsplit(len(items), time.perf_counter() - started)
         return result
 
-    def checked() -> Tuple[Optional[str], Dict[str, Any], List[Sequence[Any]]]:
+    def checked() -> Tuple[Optional[str], Any, List[Sequence[Any]]]:
         """(why the loop is not divided or None, the pieces' environment,
         the pieces). Only clustrix's checks run here, no code of the loop's,
         so whatever raises is a check that failed."""
@@ -5962,13 +7121,15 @@ def run(
             return undivided, {}, []
         body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
         chunks = chunk(items, jobs)
-        unkept, caller_states = split.keeps(body_env, chunks)
+        unkept, caller_states, reached = split.keeps(body_env, chunks)
         if unkept is not None:
             return unkept, {}, []
         body_env[_HERE] = caller_states
         # The filters a direct call's iterations would run under, for a
         # piece wherever it runs (a job's process starts with its own).
         body_env[_WARNINGS] = (list(warnings.filters), warnings.defaultaction)  # type: ignore[attr-defined]
+        body_env[_SETTINGS] = _library_settings()
+        body_env[_GLOBALS] = _body_globals(split.body)
         unwitnessed = calls.why_not_witnessed()
         if unwitnessed is None:
             body_env[_WITNESS] = _witness_table(
@@ -5976,34 +7137,72 @@ def run(
             )
         else:
             logger.debug("%s: no overlap witness: %s", name, unwitnessed)
-        return None, body_env, chunks
+        # The globals the table holds: those of the modules the loop reaches,
+        # the modules they import, and any a piece of an earlier call had.
+        helpers = split.body.__globals__
+        seeds = set(reached)
+        seeds.add(getattr(func, "__module__", None) or "__main__")
+        for value in body_env.values():
+            if isinstance(value, types.ModuleType):
+                seeds.add(value.__name__)
+            elif isinstance(value, (types.FunctionType, type)):
+                seeds.add(getattr(value, "__module__", None) or "__main__")
+        covered = helpers[f"{_P}module_closure"](seeds) | frozenset(_SEEN_MODULES)
+        body_env[_COVERED] = covered
+        # A worker that loads these keeps them for a later call.
+        _SEEN_MODULES.update(covered)
+        sent_env, sent_chunks, unpacked = helpers[f"{_P}packing"](
+            body_env, chunks, reached, covered
+        )
+        if unpacked is not None:
+            return unpacked, {}, []
+        return None, (sent_env, sent_chunks), chunks
 
     try:
-        undivided, body_env, chunks = checked()
-    except Exception as error:
+        undivided, sent, chunks = checked()
+    except Exception as check_error:
         # A metaclass, a property or a pickle's ``__reduce__`` of the
         # user's raised while a check read it. The loop runs in order, as
         # a direct call runs it; the error's type alone is said, since its
         # text can hold a value.
         undivided = (
             "clustrix could not check what the loop reads "
-            f"({type(error).__name__} was raised while it looked)"
+            f"({type(check_error).__name__} was raised while it looked)"
         )
+        # The traceback, for whoever debugs clustrix: at DEBUG only, as the
+        # error's text can hold a value.
+        logger.debug("%s: %s", name, undivided, exc_info=True)
     if undivided is not None:
         return unsplit(undivided)
+    failure: Optional[BaseException] = None
     try:
-        results = map_chunks(split.body, body_env, chunks)
-    except CannotShip as error:
-        return unsplit(str(error))
-    except NotFromAnIteration:
-        # Running the loop in order would meet the same failure again (a
-        # second environment build, after the first timed out).
-        raise
-    except BaseException as error:
+        results = map_chunks(split.body, *sent)
+    except BaseException as caught:
         # BaseException: a ``class Stop(BaseException)``, KeyboardInterrupt
         # or GeneratorExit the loop's own code raises is its error like any
         # other, and a direct call leaves what it collected before it.
-        mark = _iteration_mark(error, take=True)
+        # Handled below, outside this block: the loop run again in order
+        # inside it would raise its own error with this one as its context
+        # (``__context__``), a chain a direct call's error does not have.
+        failure = caught
+    if failure is not None:
+        raised = failure
+        if isinstance(raised, CannotShip):
+            return unsplit(str(raised))
+        if isinstance(raised, NotFromAnIteration):
+            # Running the loop in order would meet the same failure again (a
+            # second environment build, after the first timed out).
+            raise raised
+        mark = _iteration_mark(raised, take=True)
+        if (
+            mark is None
+            and type(raised) is RuntimeError
+            and str(raised).startswith(_UNLOADABLE)
+        ):
+            # A job could not load its piece (``__cx_unpack``): every piece
+            # loads the same references before running anything, so none
+            # has run. A local worker says so as NotLoadable instead.
+            return unsplit(str(raised)[len(_UNLOADABLE) :])
         if mark is None:
             # Not the loop's own error: a result that failed verification, a
             # host key that did not match, a connection or a job that ended,
@@ -6011,7 +7210,7 @@ def run(
             # Raised as it is, with no second run -- which could go to the
             # same host, or end this process as it ended a worker -- so the
             # call's jobs are still cancelled.
-            raise
+            raise raised
         collected = tuple(parallel_plan.chosen.accumulators)  # type: ignore[union-attr]
         handed_in = {f"argument {key}": value for key, value in arguments.items()}
         may_raise = parallel_plan.postpones_what_may_raise or bool(
@@ -6037,6 +7236,7 @@ def run(
             # which error comes first is still only known by running the
             # loop in order -- where the rest of the work runs.
             return invoke(split.rest, env, in_order)
+        mark = _settle_uncovered(mark, split.body.__globals__[f"{_P}module_globals"])
         if mark[3]:
             # The piece that raised had changed, or started from, state a
             # direct call's iterations would not have: the checks that would
@@ -6048,7 +7248,7 @@ def run(
                 "the pieces did besides computing (writing a file, calling a "
                 "service) happened in that attempt as well.",
                 name,
-                type(error).__name__,
+                type(raised).__name__,
                 "the piece changed or started from " + "; ".join(sorted(set(mark[3]))),
             )
             try:
@@ -6064,7 +7264,7 @@ def run(
         # is the answer. What the pieces printed is not shown: the backend
         # shows it only with the error it came with.
         where = _first_piece_iteration(
-            error, mark, chunks, split.body.__globals__[f"{_P}item_digest"]
+            raised, mark, chunks, split.body.__globals__[f"{_P}item_digest"]
         )
         if where is None:
             logger.warning(
@@ -6073,14 +7273,14 @@ def run(
                 "what the iterations before it changed. The loop is being "
                 "run again in order, and what that does is the result.",
                 name,
-                type(error).__name__,
+                type(raised).__name__,
             )
             try:
                 return invoke(split.rest, env, in_order)
             except CannotShip as unshipped:
                 return whole(str(unshipped))
-        if hasattr(error, "add_note"):
-            error.add_note(
+        if hasattr(raised, "add_note"):
+            raised.add_note(
                 f"Raised in {where} of the loop in {name}, which clustrix "
                 "had divided among processes; the results of the other "
                 "iterations are not returned. If an iteration can only "
@@ -6088,7 +7288,7 @@ def run(
                 "To keep the other results, catch the exception inside the "
                 "loop body and collect it with them."
             )
-        raise
+        raise raised
 
     blobs: List[tuple] = []
     modified: Set[str] = set()
@@ -6103,6 +7303,12 @@ def run(
         modified.update(changed)
         named.update(used)
         unlike.update(extra["unlike"])
+    unlike.update(
+        _uncovered_differ(
+            split.body.__globals__[f"{_P}module_globals"],
+            [result[4].get("globals") for result in results],
+        )
+    )
     witnessed = _witness_disagrees(chunks, [result[4] for result in results])
     if _HANDED in modified:
         return unsplit(_HANDED)

@@ -601,13 +601,28 @@ def _operator_sites(stmt: ast.stmt) -> List[Site]:
                 else ("__enter__", "__exit__")
             )
             for item in node.items:
-                if isinstance(item.context_expr, ast.Call):
+                made = item.context_expr
+                if isinstance(made, ast.Call):
                     # Made by the call on this line (``Image.open(p)``,
                     # ``open(p)``), so entered and left by the iteration
-                    # that made it: its __exit__ closes the iteration's
-                    # own object. The call itself is classified as a call.
+                    # that made it, and the call itself is classified as a
+                    # call. What entering and leaving it run is still read
+                    # when the call makes one of the project's classes
+                    # (``with Rec(x):``, whose __enter__ may write a file);
+                    # see ``_Reader.operator`` for the "made:" operators.
+                    path = _operand(made.func)
+                    if path is not None:
+                        found.append(
+                            Site(
+                                line,
+                                path,
+                                (),
+                                tuple(f"made:{name}" for name in entered),
+                                ast.unparse(made)[:40],
+                            )
+                        )
                     continue
-                on(item.context_expr, line, *entered)
+                on(made, line, *entered)
         elif isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
             on(node.test, line, "__bool__", "__len__")
         elif isinstance(node, ast.BoolOp):
@@ -1183,6 +1198,29 @@ class _Reader:
         first = path[0]
         if first[0] == "name" and first[1] in scope.inline:
             # A function or class the body defines: its own code is read.
+            return
+        if site.operator and site.operator[0].startswith("made:"):
+            # ``with C(...):``: a project class's __enter__/__exit__ are
+            # read; what anything else makes (a library's ``open``, a
+            # project function's return value) is classified as the call
+            # it is, except a project function's result, whose type is
+            # not known: its methods are looked for in every project class.
+            methods = tuple(name[len("made:") :] for name in site.operator)
+            found, value = (
+                _peek(path, scope)
+                if first[0] == "name" and first[1] not in scope.unknowable
+                else (False, None)
+            )
+            if found and isinstance(value, type):
+                if _is_project(value):
+                    self.methods_of(value, methods, where, depth, True)
+                return
+            if found and not _is_project(value):
+                return
+            for name in methods:
+                if name not in self.untyped:
+                    self.untyped[name] = where
+                    self.untyped_shown[name] = site.shown
             return
         typed = (
             first[0] == "name"

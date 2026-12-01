@@ -15,7 +15,10 @@ the call classification must see before the overlap witness re-runs an
 iteration; R for a collector read back through code the body calls; X for
 an error the first piece raised from state a direct call does not start
 from; P for a proxy whose iteration is its target's; B for a BaseException
-the loop raises) and the review rows it stands for.
+the loop raises; C1-C5 for the families of review C: identity of a
+module's object, a source changed as the loop goes, a project module's
+global read dynamically, warnings recorded under each action, an
+exception's chain) and the review rows it stands for.
 
 Nothing here runs a loop. :mod:`tests.property.differential` writes cases
 to files and runs them in fresh interpreters.
@@ -878,6 +881,166 @@ SIBLINGS: Dict[str, str] = {
         "def scaled(x):\n    return x * CONFIG['scale']\n"
     ),
 }
+
+#: Review C's route families (``WHOLE_CASES`` entries, kind "C1".."C5").
+#: Each is a whole module; ``{sibling}`` is its project module.
+
+# C1: an object a module's global holds, met as an item, must be that
+# object in a piece: ``x is S``, ``x in {S}``, ``d[S]``.
+_C1_SENTINELS = {
+    "project": ("import {sibling}", "{sibling}.MISSING"),
+    "dataclasses": ("import dataclasses", "dataclasses.MISSING"),
+    "inspect": ("import inspect", "inspect.Parameter.empty"),
+    "enum": ("import {sibling}", "{sibling}.Color.RED"),
+}
+for _kind, (_import, _s) in _C1_SENTINELS.items():
+    for _test, _expr in (
+        ("is", "x is S"),
+        ("in_set", "x in {S}"),
+        ("dict_key", "TABLE.get(x, -1)"),
+    ):
+        WHOLE_CASES[f"c1_{_kind}_{_test}"] = (
+            "C1",
+            "C1",
+            f"{_import}\nS = {_s}\nTABLE = {{S: 1}}\n"
+            "def f(xs):\n    out = []\n    for x in xs:\n"
+            f"        out.append(repr({_expr}))\n    return out\n"
+            "ARGS = lambda: ([S if i % 3 == 0 else i for i in range(N_ITEMS)],)\n"
+            "observe = lambda: None\n",
+            None,
+        )
+        SIBLINGS[f"c1_{_kind}_{_test}"] = (
+            "import enum\nMISSING = object()\n"
+            "class Color(enum.Enum):\n    RED = 1\n    BLUE = 2\n"
+        )
+
+# C2: the object the loop runs over, grown or shrunk as it goes by a
+# helper with no source; a direct call iterates what it holds then (or
+# raises, for a mapping or a deque changed while iterated).
+_C2_SOURCES = {
+    "list_subclass": "class L(list):\n    pass\nmake = lambda: L(range(N_ITEMS))",
+    "dict_subclass": "class D(dict):\n    pass\n"
+    "make = lambda: D((i, i) for i in range(N_ITEMS))",
+    "ordered_dict": "import collections\n"
+    "make = lambda: collections.OrderedDict((i, i) for i in range(N_ITEMS))",
+    "deque": "import collections\nmake = lambda: collections.deque(range(N_ITEMS))",
+    "user_sequence": "class Seq:\n    def __init__(self, items):\n"
+    "        self.items = list(items)\n"
+    "    def __len__(self):\n        return len(self.items)\n"
+    "    def __getitem__(self, i):\n        return self.items[i]\n"
+    "    def append(self, v):\n        self.items.append(v)\n"
+    "    def pop(self):\n        return self.items.pop()\n"
+    "make = lambda: Seq(range(N_ITEMS))",
+}
+_C2_CHANGES = {
+    # A dict grows by a new key, anything else by appending.
+    "grown": "exec('def change_hidden(s, x):\\n"
+    "    if len(s) < 2 * N_ITEMS:\\n"
+    "        if isinstance(s, dict):\\n"
+    "            s[len(s) + 100] = x\\n"
+    "        else:\\n"
+    "            s.append(x)\\n', globals())\n",
+    "shrunk": "exec('def change_hidden(s, x):\\n"
+    "    if len(s) > N_ITEMS // 2:\\n"
+    "        if isinstance(s, dict):\\n"
+    "            s.popitem()\\n"
+    "        else:\\n"
+    "            s.pop()\\n', globals())\n",
+}
+for _source, _make in _C2_SOURCES.items():
+    for _change, _helper_src in _C2_CHANGES.items():
+        WHOLE_CASES[f"c2_{_source}_{_change}"] = (
+            "C2",
+            "C2",
+            f"{_make}\n{_helper_src}"
+            "def f(s):\n    out = []\n    for x in s:\n"
+            "        out.append(repr(x))\n        change_hidden(s, x)\n"
+            "    return out, len(s)\n"
+            "ARGS = lambda: (make(),)\nobserve = lambda: None\n",
+            None,
+        )
+
+# C3: a project module's global the caller changed after importing it,
+# read in the loop other than as ``module.NAME``.
+_C3_READS = {
+    "getattr_constant": "getattr(M, 'SCALE')",
+    "getattr_computed": "getattr(M, 'SC' + 'ALE')",
+    "attrgetter": "GET(M)",
+    "partial_getattr": "PART()",
+    "vars": "vars(M)['SCALE']",
+    "module_dict": "M.__dict__['SCALE']",
+    "import_module": "importlib.import_module(NAME).SCALE",
+    "rebound_function": "M.LOSS(1)",
+}
+for _read, _expr in _C3_READS.items():
+    WHOLE_CASES[f"c3_{_read}"] = (
+        "C3",
+        "C3",
+        "import functools, importlib, operator\n"
+        "import {sibling} as M\nNAME = '{sibling}'\n"
+        "GET = operator.attrgetter('SCALE')\n"
+        "PART = functools.partial(getattr, M, 'SCALE')\n"
+        "def f(xs):\n    out = []\n    for x in xs:\n"
+        f"        out.append(x * {_expr})\n    return out\n"
+        "def ARGS():\n    M.SCALE = 5\n    M.LOSS = M.loss_b\n"
+        "    return (list(range(N_ITEMS)),)\n"
+        "def observe():\n    M.SCALE = 1\n    M.LOSS = M.loss_a\n",
+        None,
+    )
+    SIBLINGS[f"c3_{_read}"] = (
+        "SCALE = 1\n"
+        "def loss_a(x):\n    return x + 1\n"
+        "def loss_b(x):\n    return x * 100\n"
+        "LOSS = loss_a\n"
+    )
+
+# C4: a body that records the warnings it raises, under each action the
+# caller set, as a filter and as ``warnings.defaultaction``.
+for _action in ("default", "once", "module", "always", "ignore", "error"):
+    for _how, _setup in (
+        ("filter", f"warnings.simplefilter({_action!r})"),
+        (
+            "defaultaction",
+            f"warnings.resetwarnings()\n    warnings.defaultaction = {_action!r}",
+        ),
+    ):
+        WHOLE_CASES[f"c4_{_how}_{_action}"] = (
+            "C4",
+            "C4",
+            "import warnings\n"
+            "def warn(x):\n    warnings.warn('same text', UserWarning)\n"
+            "    if x % 2:\n        warnings.warn('odd %d' % x, UserWarning)\n"
+            "def f(xs):\n    counts = []\n    for x in xs:\n"
+            "        with warnings.catch_warnings(record=True) as seen:\n"
+            "            warn(x)\n"
+            "        counts.append(len(seen))\n    return counts\n"
+            f"def ARGS():\n    {_setup}\n    return (list(range(N_ITEMS)),)\n"
+            "def observe():\n    warnings.defaultaction = 'default'\n",
+            None,
+        )
+
+# C5: an error raised with a cause, with an implicit context, and with
+# its context suppressed, in the first piece's iteration or a later one's.
+_C5_RAISES = {
+    "from_cause": "raise ValueError('outer %d' % x) from KeyError('inner')",
+    "implicit_context": "try:\n                {}['k']\n"
+    "            except KeyError:\n"
+    "                raise ValueError('outer %d' % x)",
+    "from_none": "try:\n                {}['k']\n"
+    "            except KeyError:\n"
+    "                raise ValueError('outer %d' % x) from None",
+}
+for _where, _at in (("first", "0"), ("later", "N_ITEMS - 2")):
+    for _kind, _raise in _C5_RAISES.items():
+        WHOLE_CASES[f"c5_{_kind}_{_where}"] = (
+            "C5",
+            "C5",
+            "def f(xs):\n    out = []\n    for x in xs:\n"
+            f"        if x == {_at}:\n            {_raise}\n"
+            "        out.append(x)\n    return out\n"
+            "ARGS = lambda: (list(range(N_ITEMS)),)\nobserve = lambda: None\n",
+            None,
+        )
 
 N_ITEMS = 8
 

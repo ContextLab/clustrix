@@ -653,6 +653,33 @@ Remote jobs:
 
 ### Fixed
 
+- **A divided loop's pieces see the caller's module state and settings
+  (review C1, C3, C7).** `x is hm.MISSING`, with `hm.MISSING = object()`,
+  was false in every piece: the sentinel arrived as a copy. A project
+  module's global the caller set after importing it (`hm.SCALE = 5`), read
+  through `getattr`, `vars`, `importlib.import_module` or a rebound
+  function, was the file's value in a piece. The caller's `np.seterr`,
+  `np.set_printoptions` and `decimal` context were not the pieces'. Every
+  object a module's global holds now travels as a reference into one table
+  that each piece loads before its first iteration, and each project
+  module's globals are put in the worker's module (state checked) or, when
+  that cannot be done, the loop runs in order; the three settings are
+  applied around each piece. Where a piece's process cannot load the table,
+  a piece elsewhere may already have run: `docs/source/parallel_loops.rst`
+  says which cases. The table holds the globals of the modules the loop
+  reaches, those they import and those an earlier call's pieces had; a
+  piece reports any other project module it has, compared after it ran
+  (where one differs the loop runs again in order). A class or builtin
+  function the caller bound to a global (`hm.MODE = dict`) is compared by
+  name, two globals the caller holds apart stay apart, and an
+  `async_submit` call computes under the caller's `decimal` context. A
+  `SystemExit` raised in an iteration is raised in the
+  caller locally and on `ssh`/`slurm` (verified on the local SLURM
+  container), the first piece's directly and a later piece's by running the
+  loop in order; an undivided job's `sys.exit` is still a job failure. A
+  numpy array a piece is sent is now seen by the dependency scan of an
+  ssh/slurm job (`utils._payload_import_names` reads a pickle held as
+  bytes).
 - **A loop over what a helper changes gives the direct call's answer.** A
   loop over an array (or its `.flat`, a view of it, a Series over it) whose
   body changed it through a helper the analysis cannot read returned stale

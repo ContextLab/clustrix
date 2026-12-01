@@ -154,7 +154,9 @@ try:
         _ser.dump(result, f, protocol=4)
     
 except BaseException as e:
-    if isinstance(e, SystemExit):
+    if isinstance(e, SystemExit) and getattr(
+        globals().get('func'), '__name__', None
+    ) not in ('__cx_pre', '__cx_body', '__cx_post', '__cx_rest'):
         raise
     print('VENV2 - Error during execution:', str(e))
     traceback.print_exc()

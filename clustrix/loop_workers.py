@@ -120,6 +120,13 @@ THREAD_COUNT_VARIABLES = (
 #: ``sys``.
 MARKS = "_clustrix_marks"
 
+#: How the error a piece raises while its values are loaded, before any of
+#: it runs, begins when an object a module's global holds in the caller
+#: cannot be found as that module's object there (``parallelize``'s
+#: ``__cx_unpack``). Its text names only modules and attributes, never a
+#: value, so it is passed on; the loop then runs in order.
+UNLOADABLE = "clustrix could not load a piece where it runs: "
+
 
 def remember_mark(error: BaseException, mark: Any) -> None:
     """Record ``mark`` as the iteration mark of ``error`` in this process."""
@@ -488,6 +495,7 @@ def worker_main() -> None:
             )
 
         interrupted.clear()
+        retire = False
         sys.__dict__.pop(MARKS, None)
         try:
             signal.signal(signal.SIGINT, interrupt)
@@ -524,6 +532,14 @@ def worker_main() -> None:
                     # Not the task's outcome: nothing of it has run. The
                     # parent decides where it runs instead.
                     outcome = ("unloadable", _unloadable_reason(unloadable))
+                    # Loading may have put some of the caller's module
+                    # values in this process's modules before it failed:
+                    # a worker in that state is not kept for another call.
+                    retire = isinstance(unloadable, RuntimeError) and str(
+                        unloadable
+                    ).startswith(UNLOADABLE)
+                    if retire:
+                        outcome = ("retired unloadable", outcome[1])
                 else:
                     # The caller's filters and defaultaction as they are (a
                     # compiled pattern keeps its case): a warning the caller
@@ -562,6 +578,8 @@ def worker_main() -> None:
         warnings.defaultaction = default_action  # type: ignore[attr-defined]
         _note_loaded_modules(loaded)
         _send(replies, reply)
+        if retire:
+            return
 
 
 #: Where installed packages and the standard library live: modules from
@@ -661,7 +679,10 @@ def _unloadable_reason(error: BaseException) -> str:
     """Why a task could not be unpickled, for :class:`NotLoadable`: the
     error's type, and the name that could not be found when pickle said
     which (a function of the script that pickles by name). Never the rest
-    of the error's text, which can hold a value."""
+    of the error's text, which can hold a value -- unless it is clustrix's
+    own (:data:`UNLOADABLE`), which names no value."""
+    if type(error) is RuntimeError and str(error).startswith(UNLOADABLE):
+        return str(error)[len(UNLOADABLE) :]
     said = f"{type(error).__name__} was raised while unpickling it"
     name = getattr(error, "name", None)
     if not isinstance(name, str) or not name.isidentifier():
@@ -762,6 +783,11 @@ class _Worker:
         if outcome[0] == "out of date":
             self.process.wait()
             raise _OutOfDate
+        if outcome[0] == "retired unloadable":
+            # The worker ends after this reply (``worker_main``): it may hold
+            # some of the caller's module values from the failed load.
+            self.process.wait()
+            return ("unloadable", *outcome[1:])
         return outcome
 
     def alive(self) -> bool:

@@ -118,6 +118,10 @@ INVENTORY = {
     ("loop_workers.py", "_survives_pickling"): "a pickle round trip in memory",
     ("loop_workers.py", "_Worker.run"): "a chunk result from a worker",
     ("loop_workers.py", "worker_main"): "the parent's pickled task on a pipe",
+    ("parallelize.py", "_settle_uncovered"): (
+        "the JSON a divided loop's errored piece put in its own iteration "
+        "mark: module names and digests, no configuration"
+    ),
     ("ssh_utils.py", "deploy_public_key"): "a public key file",
     ("ssh_utils.py", "find_ssh_keys"): "SSH key files",
     ("ssh_utils.py", "update_ssh_config"): "~/.ssh/config, rewritten",

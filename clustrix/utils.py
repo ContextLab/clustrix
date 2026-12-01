@@ -45,7 +45,7 @@ import paramiko
 import cloudpickle  # type: ignore
 
 from .config import ClusterConfig
-from .parallelize import NotFromAnIteration
+from .parallelize import SPLIT_FUNCTIONS, NotFromAnIteration
 
 logger = logging.getLogger(__name__)
 
@@ -1055,7 +1055,10 @@ def _payload_import_names(payload: bytes) -> Set[str]:
     went into it, so it is exactly what the worker will be asked for: every
     object stored by reference names its module in a ``GLOBAL`` or
     ``STACK_GLOBAL`` opcode, and a module stored as a value is the argument
-    of one of ``_MODULE_IMPORT_REDUCERS``. Nothing is executed.
+    of one of ``_MODULE_IMPORT_REDUCERS``. Nothing is executed. A bytes
+    value that is itself a whole pickle is read the same way: a divided
+    loop's pieces carry their values as one (``parallelize``'s
+    ``__cx_packing``), loaded where the piece runs.
     """
     names: Set[str] = set()
     memo: Dict[int, Any] = {}
@@ -1080,6 +1083,16 @@ def _payload_import_names(payload: bytes) -> Set[str]:
             continue
         elif op in ("MARK", "FRAME", "PROTO"):
             continue
+        elif (
+            op in ("SHORT_BINBYTES", "BINBYTES", "BINBYTES8")
+            and isinstance(arg, bytes)
+            and arg[:1] == b"\x80"
+        ):
+            # Bytes that only begin like a pickle hold no imports.
+            try:
+                names |= _payload_import_names(arg)
+            except Exception:  # nosec B110
+                pass
         elif op == "STACK_GLOBAL":
             module, attribute = (recent[-2:] + [None, None])[:2]
             if isinstance(module, str):
@@ -3244,14 +3257,22 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         exception it raises is reported -- a ``class Stop(BaseException)``,
         KeyboardInterrupt -- as a direct call would raise it; such a stage
         then ends with status 1. ``sys.exit()`` is not reported: it ends the
-        job with the function's status, as it ends a direct call's process.
+        job with the function's status, as it ends a direct call's process --
+        unless the function is a divided loop's generated code (a piece, or
+        the loop run in order; ``parallelize.SPLIT_FUNCTIONS``), whose exit is
+        reported for the caller to raise, as a direct call exits.
         SIGTERM, which cancels a job, raises nothing and reports nothing.
         """
         caught = "BaseException" if user_code else "Exception"
         return (
             [f"except {caught} as e:"]
             + (
-                ["    if isinstance(e, SystemExit):", "        raise"]
+                [
+                    "    if isinstance(e, SystemExit) and getattr(",
+                    "        globals().get('func'), '__name__', None",
+                    f"    ) not in {SPLIT_FUNCTIONS!r}:",
+                    "        raise",
+                ]
                 if user_code
                 else []
             )

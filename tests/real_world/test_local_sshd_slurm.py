@@ -752,3 +752,30 @@ def test_a_failing_chunk_stops_the_others_without_complaint(backend, caplog):
 
     assert time.monotonic() - started < 50, "it waited for the other chunks"
     assert "Could not cancel" not in caplog.text, caplog.text
+
+
+@pytest.mark.parametrize("at", [0, 5], ids=["first-piece", "later-piece"])
+def test_sys_exit_in_a_divided_loop_exits_as_a_direct_call_does(backend, at):
+    """Review C7: ``sys.exit(3)`` in an iteration ended the piece's job with
+    status 3 and no report, so the caller saw a job failure. A direct call
+    of the loop exits: the first piece's exit is raised as ``SystemExit(3)``;
+    a later piece's makes the loop run in order (as one job), whose exit is
+    raised the same way. An undivided job's ``sys.exit`` is still a job
+    failure (``test_a_function_that_exits_is_a_failure_that_says_so``)."""
+    configure(max_parallel_jobs=3, replicate_local_environment=False)
+
+    # ``raise SystemExit`` -- what ``sys.exit`` does -- written out: a call
+    # of ``sys.exit`` in the body is refused before the loop is divided.
+    def exits(values, stop_at):
+        out = []
+        for value in values:
+            if value == stop_at:
+                raise SystemExit(3)
+            out.append(value)
+        return out
+
+    with pytest.raises(SystemExit) as caught:
+        cluster(**RESOURCES)(exits)(list(range(6)), at)
+
+    print(f"stop at {at}: raised {caught.value!r}")
+    assert caught.value.code == 3

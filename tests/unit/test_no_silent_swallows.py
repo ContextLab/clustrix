@@ -728,6 +728,19 @@ JUSTIFIED_SWALLOWS = {
         "direct call raises; a note that cannot be attached is left off. "
         "The user's exception is raised either way."
     ),
+    ("loop_workers.py", "add_remote_traceback"): (
+        "Adding a note to an exception that has no __dict__ and refuses "
+        "__notes__: the note is the remote traceback, an aid to reading the "
+        "error, and the error itself is raised unchanged either way. Nothing "
+        "the caller acts on is lost."
+    ),
+    ("utils.py", "_payload_import_names"): (
+        "Bytes inside a pickle that begin with a pickle's protocol byte are "
+        "read as a nested pickle for the imports it names; bytes that only "
+        "begin like one (any user bytes value may) hold no imports, and the "
+        "outer pickle's own names are still all read. Nothing is missed "
+        "that a real nested pickle would have named."
+    ),
     ("loop_workers.py", "_survives_pickling"): (
         "A predicate: its whole answer is whether pickling and unpickling "
         "the value raises, and False is that answer. Both callers act on it "

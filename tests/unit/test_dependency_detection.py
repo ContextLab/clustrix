@@ -104,6 +104,18 @@ class TestPayloadImportNames:
             cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
         assert {"json", "textwrap"} <= _payload_import_names(payload)
 
+    def test_a_pickle_held_as_bytes_is_read_too(self):
+        """A divided loop's piece carries its values as a pickle inside the
+        payload, loaded where it runs. A numpy array in them was not seen,
+        and an ssh job built without numpy failed to load the piece."""
+        import decimal
+
+        inner = dill.dumps(decimal.Decimal("1.5"), protocol=4)
+        payload = dill.dumps({"values": inner, "plain": b"\x80 not a pickle"})
+        print(sorted(_payload_import_names(payload)))
+        assert "decimal" in _payload_import_names(payload)
+        assert "decimal" not in _payload_import_names(dill.dumps(b"\x80 x"))
+
     def test_an_object_stored_by_reference_names_its_module(self):
         payload = dill.dumps(importlib.metadata.version, protocol=4)
         assert "importlib" in _payload_import_names(payload)

@@ -160,7 +160,14 @@ for line in sys.stdin:
             # an outcome; an interrupt or an exit of this runner is not.
             if isinstance(error, (KeyboardInterrupt, SystemExit)):
                 raise
-            result = ("raised", type(error).__name__, str(error)[:200])
+            # The whole chain, as Python would print it (review C5).
+            chain, seen = [], error
+            while seen is not None and len(chain) < 6:
+                chain.append((type(seen).__name__, str(seen)[:200]))
+                seen = seen.__cause__ or (
+                    None if seen.__suppress_context__ else seen.__context__
+                )
+            result = ("raised",) + chain[0] + (tuple(chain[1:]),)
         shown = repr((result, module.observe()))
     except Exception as error:
         shown = "harness error: %s: %s" % (type(error).__name__, error)

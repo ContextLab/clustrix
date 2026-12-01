@@ -970,7 +970,13 @@ def test_a_generator_the_body_does_not_name_is_caught_at_run_time(func, where):
 
     assert result == expected
     assert len(reasons) == 1
-    assert f"a random number generator reachable from {where}" in reasons[0]
+    # Caught after the pieces ran, by the generator check; or (review C3)
+    # before any ran, when a reused worker's module holds the function
+    # with a generator in another state than the caller's.
+    assert (
+        f"a random number generator reachable from {where}" in reasons[0]
+        or f".{where} holds other state there" in reasons[0]
+    ), reasons
 
 
 def only_looks_at_a_generator(alphas):

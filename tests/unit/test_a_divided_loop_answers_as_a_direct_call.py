@@ -1215,6 +1215,282 @@ def test_a_project_module_s_changed_state_is_seen_however_the_body_reads_it(
     _assert_agrees(cases)
 
 
+def test_a_changed_global_that_cannot_be_sent_runs_the_loop_once_in_order(
+    tmp_path,
+):
+    """C3's invariant: when a project module's global the loop reaches is
+    not what the module's file makes it, and the caller's value cannot be
+    sent (it holds a lock, it is too big to digest here, or its pickle is
+    too big to send, which only the piece's process finds), the loop runs in
+    order before any piece runs -- so what it does besides computing (here,
+    a file written per iteration, named by the process writing it) happens
+    only in the caller's process. A piece that ran would leave a file named
+    by its worker's process."""
+    cases = _run(
+        tmp_path,
+        """
+        import os
+        import hm3, hm4, hm5
+
+
+        def holder(items, directory):
+            out = []
+            for x in items:
+                out.append(x * hm3.HOLDER.k)
+                with open("%s/%d-%d.txt" % (directory, x, os.getpid()), "w") as f:
+                    f.write(str(x))
+            return out
+
+
+        def many(items, directory):
+            out = []
+            for x in items:
+                out.append(x + len(hm4.MANY))
+                with open("%s/%d-%d.txt" % (directory, x, os.getpid()), "w") as f:
+                    f.write(str(x))
+            return out
+
+
+        def big(items, directory):
+            out = []
+            for x in items:
+                out.append(x + len(hm5.BIG))
+                with open("%s/%d-%d.txt" % (directory, x, os.getpid()), "w") as f:
+                    f.write(str(x))
+            return out
+
+
+        def writers(directory):
+            return sorted({name.split("-")[1] for name in os.listdir(directory)})
+
+
+        if __name__ == "__main__":
+            R = list(range(9))
+            for name, fn, change in (
+                ("holds a lock", holder,
+                 lambda: setattr(hm3, "HOLDER", hm3.Holder(5))),
+                ("too many to digest", many,
+                 lambda: setattr(hm4, "MANY", list(range(300_000)))),
+                ("too big to send", big,
+                 lambda: setattr(hm5, "BIG", b"x" * 2_000_000)),
+            ):
+                change()
+                directory = os.path.abspath(name.replace(" ", "_"))
+                os.mkdir(directory)
+                report(name, fn, lambda: (R, directory),
+                       writers=lambda: writers(directory),
+                       here="%d.txt" % os.getpid(),
+                       files=lambda: len(os.listdir(directory)))
+        """,
+        modules={
+            "hm3": """
+            import threading
+
+
+            class Holder:
+                def __init__(self, k):
+                    self.k = k
+                    self.lock = threading.Lock()
+
+
+            HOLDER = Holder(1)
+            """,
+            "hm4": """
+            MANY = []
+            """,
+            "hm5": """
+            BIG = b""
+            """,
+        },
+    )
+    _assert_agrees(cases)
+    assert len(cases) == 3
+    for case in cases:
+        assert case["direct"][0] == "returned", case
+        assert case["state"]["abandoned"], case
+        # Only the caller's process wrote: one file per iteration.
+        assert case["writers"] == [case["here"]], case
+        assert case["files"] == 9, case
+
+
+def test_classes_builtins_and_aliases_a_module_holds_are_the_callers(tmp_path):
+    """From the audit of C3. A project module's global the caller set to a
+    class (``hm.MODE = dict``) or a builtin function (``hm.ROUND =
+    math.ceil``) was left out of the table, so a piece read the file's.
+    Two globals the file binds to one list (``A = []; B = A``) and the
+    caller to two were one object in a piece. A global of the caller's
+    ``__main__`` named like an attribute the body reads (``x.lock``, with a
+    module-level ``lock = threading.Lock()``) was sent, and could not be."""
+    cases = _run(
+        tmp_path,
+        """
+        import math, operator, threading
+        import hm4
+
+        lock = threading.Lock()
+        GET_MODE = operator.attrgetter("MODE")
+        GET_ROUND = operator.attrgetter("ROUND")
+
+
+        def mode(items):
+            out = []
+            for x in items:
+                out.append(GET_MODE(hm4).__name__)
+            return out
+
+
+        def rounded(items):
+            out = []
+            for x in items:
+                out.append(GET_ROUND(hm4)(x + 0.5))
+            return out
+
+
+        def aliased(items):
+            out = []
+            for x in items:
+                out.append(hm4.A is hm4.B)
+            return out
+
+
+        class WithLock:
+            def __init__(self, k):
+                self.lock = k
+
+
+        def reads_lock(items):
+            out = []
+            for x in items:
+                out.append(x.lock + 1)
+            return out
+
+
+        if __name__ == "__main__":
+            hm4.MODE = dict
+            hm4.ROUND = math.ceil
+            hm4.B = []
+            R = lambda: list(range(9))
+            compare("a class", mode, lambda: (R(),))
+            compare("a builtin function", rounded, lambda: (R(),))
+            compare("two objects, one in the file", aliased, lambda: (R(),))
+            report("an attribute named like a global", reads_lock,
+                   lambda: ([WithLock(i) for i in range(9)],))
+        """,
+        modules={
+            "hm4": """
+            import math
+
+
+            class Opt:
+                pass
+
+
+            MODE = Opt
+            ROUND = math.floor
+            A = []
+            B = A
+            """,
+        },
+    )
+    _assert_agrees(cases)
+    named = cases[-1]
+    assert not named["state"]["abandoned"], named
+
+
+def test_a_module_a_piece_imports_that_no_table_covered_is_compared_after(
+    tmp_path,
+):
+    """A piece is sent the globals of the modules the loop reaches, those
+    they import, and those an earlier call's pieces had -- not every module
+    of the project, which cost each call a third of a second in a process
+    holding the test suite's. A module a piece imports while it runs and
+    no table held (here by unpickling an item, whose class's method reads
+    its module's ``SCALE``, set by the caller without naming the module)
+    is reported by the piece and compared here after it ran: it differs,
+    so the loop runs again in order, and the answer is the direct call's.
+    The next call's table holds that module's globals: the workers that
+    ran the first keep it, and the caller's ``SCALE`` is put in place
+    before the pieces run."""
+    cases = _run(
+        tmp_path,
+        """
+        import importlib, pickle, sys
+
+
+        def uses(items):
+            out = []
+            for blob in items:
+                out.append(pickle.loads(blob).scaled())
+            return out
+
+
+        def uses_again(items):
+            out = []
+            for blob in items:
+                out.append(pickle.loads(blob).scaled())
+            return out
+
+
+        def blobs():
+            return ([pickle.dumps(sys.modules["hm6"].Thing(x)) for x in range(9)],)
+
+
+        if __name__ == "__main__":
+            importlib.import_module("hm6").SCALE = 5
+            report("imported while it ran", uses, blobs)
+            report("loaded by an earlier call's piece", uses_again, blobs)
+        """,
+        modules={
+            "hm6": """
+            SCALE = 1
+
+
+            class Thing:
+                def __init__(self, x):
+                    self.x = x
+
+                def scaled(self):
+                    return self.x * SCALE
+            """,
+        },
+    )
+    _assert_agrees(cases)
+    for case in cases:
+        assert case["direct"] == ["returned", repr([x * 5 for x in range(9)])]
+    assert cases[0]["state"]["abandoned"], cases[0]
+    assert not cases[1]["state"]["abandoned"], cases[1]
+
+
+def test_an_async_call_computes_under_the_callers_decimal_context(tmp_path):
+    """From the audit of C3: with ``async_submit=True`` the call ran in a
+    pool thread, whose ``decimal`` context is its own (a context variable),
+    so the pieces computed with 28 digits where the caller had set 5."""
+    cases = _run(
+        tmp_path,
+        """
+        import decimal
+
+
+        def thirds(items):
+            out = []
+            for x in items:
+                out.append(str(decimal.Decimal(x) / 3))
+            return out
+
+
+        if __name__ == "__main__":
+            decimal.getcontext().prec = 5
+            direct = ["returned", repr(thirds(list(range(1, 10))))]
+            future = cluster(cores=3, async_submit=True)(thirds)(list(range(1, 10)))
+            divided = ["returned", repr(future.get_result(timeout=300))]
+            print(json.dumps({"case": "async decimal", "direct": direct,
+                              "divided": [divided]}), flush=True)
+        """,
+    )
+    _assert_agrees(cases)
+    assert "0.33333" in cases[0]["direct"][1]
+
+
 def test_library_settings_the_caller_made_are_the_pieces_settings(tmp_path):
     """C3, library state: ``np.seterr(divide="raise")`` makes a division by
     zero raise in a direct call; a piece's fresh NumPy returned inf. The

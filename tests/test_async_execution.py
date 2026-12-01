@@ -21,6 +21,7 @@ import pytest
 from clustrix import cluster, configure
 from clustrix.async_executor_simple import AsyncJobResult, SimpleAsyncClusterExecutor
 from clustrix.config import ClusterConfig
+from clustrix.loop_workers import REMOTE_TRACEBACK_NOTE
 from tests.ssh_server import LocalSSHServer
 
 #: Long enough that a wait on it only ends this way when something is broken.
@@ -375,12 +376,20 @@ class TestAsyncOverSSH:
 
         handle = remote_failure()
 
-        # Of its own type, with the remote traceback as its cause -- as the
-        # call raises it without async_submit.
+        # Of its own type, with the remote traceback as a note and its chain
+        # the function's own (none here) -- as the call raises it without
+        # async_submit.
         with pytest.raises(ValueError, match="raised on the far side") as raised:
             handle.get_result(timeout=120)
 
-        assert "raised on the far side" in str(raised.value.__cause__)
+        notes = [
+            note
+            for note in getattr(raised.value, "__notes__", [])
+            if note.startswith(REMOTE_TRACEBACK_NOTE)
+        ]
+        assert len(notes) == 1, raised.value.__notes__
+        assert "ValueError: raised on the far side" in notes[0]
+        assert raised.value.__cause__ is None
         assert handle.get_status() == "failed"
 
 
