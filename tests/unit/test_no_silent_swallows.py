@@ -719,6 +719,11 @@ JUSTIFIED_SWALLOWS = {
         "can be rebuilt on the other side. What cannot is sent as its type's "
         "name, message and traceback."
     ),
+    ("loop_piece.py", "_check_not_used"): (
+        "The loop is refused either way. Pickling an input only finds by which "
+        "name the pass reached the collector; one that cannot be pickled is "
+        "searched as far as it goes."
+    ),
     ("loop_piece.py", "failure_of"): (
         "An exception whose chain cannot be sent is sent without its chain, "
         "and one that cannot be sent at all is described by type and message. "
