@@ -151,6 +151,7 @@ from typing import (
     Callable,
     Dict,
     FrozenSet,
+    Iterator,
     List,
     Optional,
     Sequence,
@@ -641,7 +642,7 @@ def _occurrences(nodes: Sequence[ast.AST], name: str) -> int:
     )
 
 
-def _statements(body: Sequence[ast.stmt]):
+def _statements(body: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
     """Every statement in ``body`` at any control-flow depth, this scope only."""
     for stmt in body:
         yield stmt

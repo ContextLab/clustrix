@@ -844,7 +844,8 @@ class _Worker:
             # The worker ends after this reply (``worker_main``): it may hold
             # some of the caller's module values from the failed load.
             self.process.wait()
-            return ("unloadable", *outcome[1:])
+            _, reason, output = outcome
+            return "unloadable", reason, output
         return outcome
 
     def alive(self) -> bool:
