@@ -236,6 +236,22 @@ def isolate_config_dir(isolate_home):
 
 
 @pytest.fixture(autouse=True)
+def no_token_of_the_developer_s(request):
+    """Take the HuggingFace token of whoever runs the suite out of the
+    environment. clustrix finds one there, so the tests of "nothing is
+    configured" reported a token -- and sent it to HuggingFace to check it.
+    A test marked ``real_world`` keeps it: those are the ones that use it."""
+    names = ("HF_TOKEN", "HUGGINGFACE_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+    if request.node.get_closest_marker("real_world"):
+        names = ()
+    saved = {name: os.environ.pop(name) for name in names if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
 def reset_config():
     """Restore the global configuration singleton after every test.
 
