@@ -1470,14 +1470,7 @@ def _import_providers() -> Mapping[str, List[str]]:
         return cached
     providers: Dict[str, List[str]] = {}
     for dist in importlib_metadata.distributions():
-        names = (dist.read_text("top_level.txt") or "").split()
-        if not names:
-            tops = {
-                file.parts[0] if len(file.parts) > 1 else inspect.getmodulename(file)
-                for file in dist.files or []
-            }
-            names = [name for name in tops if name and "." not in name]
-        for name in names:
+        for name in _distribution_import_names(dist):
             providers.setdefault(name, []).append(dist.metadata["Name"])
     _PROVIDER_CACHE[cache_key] = providers
     while len(_PROVIDER_CACHE) > _DISTRIBUTION_CACHE_SIZE:
@@ -1690,8 +1683,8 @@ def get_unreproducible_requirements() -> Dict[str, str]:
 def _distribution_import_names(dist: Any) -> List[str]:
     """Top-level module names a distribution provides.
 
-    An empty result is not a neutral answer. The only caller,
-    :func:`unreproducible_module_owners`, uses this to *refuse* a submission
+    An empty result is not a neutral answer.
+    :func:`unreproducible_module_owners` uses this to *refuse* a submission
     that reaches into a package the worker cannot reinstall. A distribution
     whose metadata could not be read contributes no import names, the
     submission is allowed, and the job dies on the worker at ``import`` --
@@ -1728,11 +1721,10 @@ def _distribution_import_names(dist: Any) -> List[str]:
             )
             files = []
         for entry in files:
-            head = str(entry).replace("\\", "/").split("/")[0]
-            if head.endswith(".py"):
-                head = head[:-3]
-            if head and not head.endswith((".dist-info", ".egg-info")):
-                names.add(head)
+            head, *below = str(entry).replace("\\", "/").split("/")
+            # A file of its own is a module, compiled or not (``six.py``,
+            # ``_cffi_backend.cpython-312-darwin.so``).
+            names.add(head if below else inspect.getmodulename(head) or "")
     return sorted(n for n in names if n.isidentifier())
 
 

@@ -17,6 +17,7 @@ to be importable here".
 """
 
 import base64
+import importlib.machinery
 import importlib.metadata
 import json
 import os
@@ -31,6 +32,7 @@ import pytest
 
 from clustrix.utils import (
     _body_imports,
+    _distribution_import_names,
     _import_providers,
     _payload_import_names,
     local_module_registration_lines,
@@ -229,9 +231,25 @@ class TestImportProviders:
         sys.version_info < (3, 12), reason="the answer copied is Python 3.12's"
     )
     def test_it_is_what_the_standard_library_answers(self):
+        """Less the names no ``import`` can say: ``yaml-stubs`` and such."""
         ours = {name: sorted(d) for name, d in _import_providers().items()}
         theirs = importlib.metadata.packages_distributions()
-        assert ours == {name: sorted(d) for name, d in theirs.items()}
+        assert ours == {
+            name: sorted(d) for name, d in theirs.items() if name.isidentifier()
+        }
+
+    def test_a_package_that_is_one_compiled_file_is_found(self, tmp_path):
+        info = tmp_path / "lone-1.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text("Metadata-Version: 2.1\nName: lone\n")
+        suffix = importlib.machinery.EXTENSION_SUFFIXES[0]
+        for name in (f"_lone{suffix}", "plain.py"):
+            (tmp_path / name).touch()  # a file that is not there is not listed
+        (info / "RECORD").write_text(
+            f"_lone{suffix},,\nplain.py,,\nlone-1.0.dist-info/METADATA,,\n"
+        )
+        dist = importlib.metadata.PathDistribution(info)
+        assert _distribution_import_names(dist) == ["_lone", "plain"]
 
 
 class TestSerializeFunctionReportsWhatTheJobNeeds:
