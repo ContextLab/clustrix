@@ -931,7 +931,10 @@ def run_piece(
             ]
             reached = _Reached(body, given)
             _define_in_main(reached.defined)
-            watched = reached.generators + _values_to_watch(body, given)
+            values = _values_to_watch(body, given)
+            # The message names the generator rather than what holds it.
+            watched = [found for found in values if _is_generator(found[1])]
+            watched += reached.generators + values
             watched += [
                 (
                     "an item the loop goes over",
