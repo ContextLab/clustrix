@@ -981,11 +981,12 @@ class HFJobsManager:
 
     def _explain_refusal(self, refusal: Exception) -> None:
         """Add to HuggingFace's own message what to do about it."""
-        status = getattr(getattr(refusal, "response", None), "status_code", None)
+        if not isinstance(refusal, HfHubHTTPError):
+            return
+        status = refusal.response.status_code
         where = self._namespace() or "your own account"
         group = getattr(self.config, "hf_resource_group_id", None)
         if status in (402, 403) and _SPEND_LIMIT.search(str(refusal)):
-            assert isinstance(refusal, HfHubHTTPError)
             refusal.append_to_message(f"\n\n{SPEND_LIMIT_ADVICE}")
             return
         advice = {
@@ -1002,8 +1003,8 @@ class HFJobsManager:
                 if group
                 else ""
             ),
-        }.get(status or 0)
-        if advice and isinstance(refusal, HfHubHTTPError):
+        }.get(status)
+        if advice:
             refusal.append_to_message(f"\n\n{advice}")
 
     def recorded_job_problem(
