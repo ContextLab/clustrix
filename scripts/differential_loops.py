@@ -146,6 +146,7 @@ def main() -> int:
             )
             print(f"  direct:  {o.direct[:300]}")
             print(f"  divided: {o.divided[:300]}")
+            print(f"  shares:  {o.shares[0][:300]}\n           {o.shares[1][:300]}")
             for message in o.said[:2]:
                 print(f"  said:    {message[:200]}")
     return 1 if differing else 0

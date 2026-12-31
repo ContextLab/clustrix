@@ -506,6 +506,297 @@ ROUTES: Dict[str, Tuple[str, str, str, str, str, Optional[str]]] = {
     ),
 }
 
+#: Review F, invariants T and P (clustrix/AGENTS.md). Routes whose helper
+#: returns something a pickle does not bring back as it is: name -> (rows,
+#: setup, body, observe, needs). ``SOURCES()`` lists what the value came
+#: from, which the collector ``changed_after`` changes after the loop.
+_VALUES: Dict[str, Tuple[str, str, str, str, Optional[str]]] = {
+    "shared_nan": (
+        "F3",
+        "NAN = float('nan')",
+        "return [NAN, NAN, float('nan')]",
+        "None",
+        None,
+    ),
+    "library_nan": (
+        "F3",
+        "import math\nimport numpy as np",
+        "return (np.nan, math.nan, np.float64('nan'), float('nan'))",
+        "None",
+        "numpy",
+    ),
+    "nan_met_twice": (
+        "F3",
+        "NAN = float('nan')\nSEEN = [NAN, 1.0]",
+        "row = [NAN, float(x)]\nreturn (NAN in SEEN, row == [NAN, float(x)], row)",
+        "None",
+        None,
+    ),
+    "object_of_a_global": (
+        "F5",
+        "HELD = {'a': [1]}\nSOURCES = lambda: [HELD['a']]",
+        "return HELD['a']",
+        "HELD",
+        None,
+    ),
+    "object_in_a_new_one": (
+        "F5",
+        "HELD = [1]\nSOURCES = lambda: [HELD]",
+        "return {'x': x, 'held': (HELD, [HELD])}",
+        "HELD",
+        None,
+    ),
+    "object_of_a_closure": (
+        "F5",
+        "def outer():\n    cell = [1]\n    def inner(x):\n        return cell\n"
+        "    return inner\nINNER = outer()\nSOURCES = lambda: [INNER(0)]",
+        "return INNER(x)",
+        "INNER(0)",
+        None,
+    ),
+    "object_of_a_default": (
+        "F5",
+        "def inner(x, held=[1]):\n    return held\nSOURCES = lambda: [inner(0)]",
+        "return [inner(x)]",
+        "inner(0)",
+        None,
+    ),
+    "object_of_a_class": (
+        "F5",
+        "class Holder:\n    held = [1]\nSOURCES = lambda: [Holder.held]",
+        "return Holder().held",
+        "Holder.held",
+        None,
+    ),
+    "object_of_a_cache": (
+        "F5",
+        "import functools\n@functools.lru_cache(None)\ndef cached(k):\n"
+        "    return [k]\nSOURCES = lambda: [cached(0), cached(1)]",
+        "return cached(x % 2)",
+        "[cached(0), cached(1)]",
+        None,
+    ),
+    "object_of_an_instance": (
+        "F5",
+        "class Net:\n    def __init__(self):\n        self.held = [1]\n"
+        "NET = Net()\nSOURCES = lambda: [NET.held]",
+        "return (NET.held, x)",
+        "NET.held",
+        None,
+    ),
+    "tensor_with_a_graph": (
+        "F1",
+        "import torch\nW = torch.ones(2, requires_grad=True)",
+        "return (W * float(x)).sum()",
+        "W.grad",
+        "torch",
+    ),
+    "tensor_view": (
+        "F8",
+        "import torch\nT = torch.arange(6.0)\nSOURCES = lambda: [T]",
+        "return T[x % 4 : x % 4 + 2]",
+        "T",
+        "torch",
+    ),
+    "tensor_detached": (
+        "F8",
+        "import torch\nT = torch.arange(6.0)\nSOURCES = lambda: [T]",
+        "return T.detach()",
+        "T",
+        "torch",
+    ),
+    "tensor_of_its_own": (
+        "-",
+        "import torch",
+        "return torch.arange(3.0) * float(x)",
+        "None",
+        "torch",
+    ),
+    "tensors_that_share": (
+        "F8",
+        "import torch",
+        "t = torch.arange(4.0) + float(x)\nreturn (t, t[:2], t.detach())",
+        "None",
+        "torch",
+    ),
+    "array_view": (
+        "F8",
+        "import numpy as np\nA = np.arange(6.0)\nSOURCES = lambda: [A]",
+        "return A[x % 4 : x % 4 + 2]",
+        "A",
+        "numpy",
+    ),
+    "array_through_asarray": (
+        "F8",
+        "import numpy as np\nA = np.arange(6.0)\nSOURCES = lambda: [A]",
+        "return np.asarray(A)",
+        "A",
+        "numpy",
+    ),
+    "array_read_only": (
+        "F6",
+        "import numpy as np",
+        "a = np.arange(3.0) + x\na.flags.writeable = False\nreturn a",
+        "None",
+        "numpy",
+    ),
+    "masked_array": (
+        "F6",
+        "import numpy as np",
+        "a = np.ma.masked_greater(np.arange(4.0) + x % 3, 3)\n"
+        "a.harden_mask()\nreturn (a, np.ma.array([1.0, x]))",
+        "None",
+        "numpy",
+    ),
+    "state_left_out": (
+        "F6",
+        "class P:\n    def __init__(self, v):\n        self.v = v\n"
+        "        self.cache = {'a': v}\n    def __getstate__(self):\n"
+        "        return {'v': self.v, 'cache': None}\n    def __repr__(self):\n"
+        "        return 'P(%r)' % (vars(self),)",
+        "return P(x)",
+        "None",
+        None,
+    ),
+    "state_worked_out_again": (
+        "F6",
+        "MADE = []\nclass P:\n    def __init__(self, v):\n        self.v = v\n"
+        "        MADE.append(v)\n    def __reduce__(self):\n"
+        "        return (P, (self.v,))\n    def __repr__(self):\n"
+        "        return 'P(%r)' % (vars(self),)",
+        "return P(x)",
+        "None",
+        None,
+    ),
+    "error_with_a_cause": (
+        "F6",
+        "",
+        "try:\n    try:\n        raise KeyError(x)\n    except KeyError as inner:\n"
+        "        raise ValueError(x) from inner\nexcept ValueError as outer:\n"
+        "    return outer",
+        "None",
+        None,
+    ),
+    "address_in_a_set": (
+        "F4",
+        "class N:\n    pass\nHELD = [N() for _ in range(4)]\n"
+        "SKIP = {id(HELD[1]), id(HELD[2])}",
+        "return id(HELD[x % 4]) in SKIP",
+        "None",
+        None,
+    ),
+    "hash_in_a_set": (
+        "F4",
+        "class N:\n    pass\nHELD = [N() for _ in range(4)]\n"
+        "SKIP = {hash(HELD[1]), hash(HELD[2])}",
+        "return hash(HELD[x % 4]) in SKIP",
+        "None",
+        None,
+    ),
+}
+
+#: A library's setting of the whole process: name -> (setup, the call that
+#: sets it, how to read it, the call that puts it back, needs).
+_SETTERS: Dict[str, Tuple[str, str, str, str, Optional[str]]] = {
+    "sets_first_weekday": (
+        "import calendar",
+        "calendar.setfirstweekday(x % 7)",
+        "calendar.firstweekday()",
+        "calendar.setfirstweekday(0)",
+        None,
+    ),
+    "sets_time_zone_path": (
+        "import zoneinfo",
+        "zoneinfo.reset_tzpath(['/tmp/x'])",
+        "'/tmp/x' in zoneinfo.TZPATH",
+        "zoneinfo.reset_tzpath()",
+        None,
+    ),
+    "sets_a_logger": (
+        "import logging",
+        "logging.getLogger('{name}').propagate = False",
+        "logging.getLogger('{name}').propagate",
+        "None",
+        None,
+    ),
+    "registers_a_class": (
+        "import collections.abc\nclass Q:\n    pass",
+        "collections.abc.Sized.register(Q)",
+        "isinstance(Q(), collections.abc.Sized)",
+        "None",
+        None,
+    ),
+    "registers_an_implementation": (
+        "import functools\n@functools.singledispatch\ndef shown(v):\n"
+        "    return 'any'",
+        "shown.register(int)(lambda v: 'int')",
+        "shown(1)",
+        "None",
+        None,
+    ),
+    "sets_numpy_buffer": (
+        "import numpy as np",
+        "np.setbufsize(16 * (100 + x % 5))",
+        "np.getbufsize()",
+        "np.setbufsize(8192)",
+        "numpy",
+    ),
+    "sets_special_errors": (
+        "import scipy.special as sc",
+        "sc.seterr(domain='raise')",
+        "sc.geterr()['domain']",
+        "sc.seterr(domain='ignore')",
+        "scipy",
+    ),
+    "sets_interactive": (
+        "import matplotlib",
+        "matplotlib.interactive(True)",
+        "matplotlib.is_interactive()",
+        "matplotlib.interactive(False)",
+        "matplotlib",
+    ),
+    "sets_a_torch_hook": (
+        "import torch\nfrom torch.nn.modules import module as m",
+        "m.register_module_forward_hook(print)",
+        "len(m._global_forward_hooks)",
+        "m._global_forward_hooks.clear()",
+        "torch",
+    ),
+    "sets_argument_checks": (
+        "import torch",
+        "torch.distributions.Distribution.set_default_validate_args(False)",
+        "torch.distributions.Distribution._validate_args",
+        "torch.distributions.Distribution.set_default_validate_args(True)",
+        "torch",
+    ),
+}
+
+
+def _indented(body: str) -> str:
+    """A helper's body of several lines, as ``_helper`` puts it in place."""
+    return body.replace("\n", "\n    ")
+
+
+ROUTES.update(
+    {
+        name: ("T", rows, setup, _indented(body), observe, needs)
+        for name, (rows, setup, body, observe, needs) in _VALUES.items()
+    }
+)
+ROUTES.update(
+    {
+        name: (
+            "P",
+            "F7",
+            f"{setup}\ndef read():\n    found = {read}\n    {restore}\n    return found",
+            _indented(f"{call}\nreturn x"),
+            "read()",
+            needs,
+        )
+        for name, (setup, call, read, restore, needs) in _SETTERS.items()
+    }
+)
+
 #: name -> the call expression the loop body makes, given the helper's name.
 CARRIERS: Dict[str, str] = {
     "direct": "{h}(x)",
@@ -520,7 +811,47 @@ COLLECTORS: Dict[str, Tuple[str, str, str]] = {
     "append": ("out = []", "out.append({call})", "return out"),
     "dict": ("out = {}", "out[x] = {call}", "return sorted(out.items())"),
     "plus_equals": ("out = []", "out += [{call}]", "return out"),
+    # Review F: what the loop collects into is not only a container, and
+    # what it collected is written to once the loop is over.
+    "changed_after": ("out = []", "out.append({call})", "touch()\n    return out"),
+    "object_that_counts": (
+        "out = Results()",
+        "out.add(({call}, len(ADDED)))",
+        "return out.rows",
+    ),
+    "keys_that_count": (
+        "out = {}",
+        "out[Key(x)] = ({call}, len(HASHED))",
+        "return list(out.values())",
+    ),
 }
+
+#: What the collectors above use, in every case's module.
+_COLLECTING = """
+ADDED = []
+class Results:
+    def __init__(self):
+        self.rows = []
+    def add(self, row):
+        ADDED.append(1)
+        self.rows.append(row)
+HASHED = []
+class Key:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        HASHED.append(1)
+        return hash(str(self.v)) if isinstance(self.v, str) else 7
+    def __eq__(self, other):
+        return self.v == other.v
+SOURCES = lambda: []
+def touch():
+    for source in SOURCES():
+        if isinstance(source, list):
+            source.append(99)
+        else:
+            source[0] = 99
+"""
 
 #: name -> (class, review rows, the loop's iterable, setup). Routes whose
 #: state is the iterable itself: the loop runs over it, the body is plain.
@@ -1154,9 +1485,9 @@ def build_case(
         )
     kind, _rows, setup, body, observe, needs = ROUTES[route]
     setup = setup.replace("{name}", name).replace("{sibling}", sibling_name)
-    observe = observe.replace("{sibling}", sibling_name)
+    observe = observe.replace("{sibling}", sibling_name).replace("{name}", name)
     if body is not None:
-        body = body.replace("{sibling}", sibling_name)
+        body = body.replace("{sibling}", sibling_name).replace("{name}", name)
     if route == "caller_set_module_attribute":
         caller_setup = f"import {sibling_name}\n{sibling_name}.DT = 0.01\n"
     _ikind, _irows, iter_expr, iter_setup = ITERABLES[iterable]
@@ -1166,6 +1497,7 @@ def build_case(
         f"N_ITEMS = {n_items}",
         f"START = {start}",
         "import functools",
+        _COLLECTING,
         setup,
         iter_setup,
         _helper(route, body or ""),

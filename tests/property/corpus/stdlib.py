@@ -1450,7 +1450,9 @@ observe = lambda: open(LOG_PATH).read()
 import logging
 
 LOG_PATH = "out_stdlib_log_filehandler_module_level.log"
-logging.basicConfig(filename=LOG_PATH, filemode="w", level=logging.INFO, format="%(message)s")
+# Not basicConfig, which does nothing where another case set a handler.
+logging.getLogger().addHandler(logging.FileHandler(LOG_PATH, mode="w"))
+logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
 
 def f(words):
@@ -1458,11 +1460,12 @@ def f(words):
     for w in words:
         logger.info("%s has %d letters", w, len(w))
         lengths.append(len(w))
-    logging.getLogger().handlers[0].flush()
+    logging.getLogger().handlers[-1].flush()
     return lengths
 
 ARGS = lambda: ("alpha beta gamma delta epsilon zeta eta theta iota kappa".split(),)
-observe = lambda: open(LOG_PATH).read()
+# clustrix's own warning reaches the file too: only the loop's lines count.
+observe = lambda: [line for line in open(LOG_PATH) if " letters" in line]
 """,
     ),
     Loop(
