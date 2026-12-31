@@ -187,3 +187,144 @@ def test_other_picklers_see_no_difference(run, poolmod, tmp_path):
 
     data = serialize_function(job, (), {})
     assert run(data, tmp_path) == ("8", False)
+
+
+def test_the_pool_is_the_workers_not_the_callers(poolmod, monkeypatch):
+    """Submitted from a Mac, whose processes are spawned by default, and
+    loaded by an interpreter whose default is another."""
+    import multiprocessing.context as context
+
+    monkeypatch.setattr(
+        context._default_context, "_actual_context", context.SpawnContext()
+    )
+    data = serialize_function(poolmod.with_the_default_pool, ([1, 2, 3],), {})
+    code = (
+        "import sys,cloudpickle,multiprocessing\n"
+        "multiprocessing.set_start_method('forkserver')\n"
+        "f=cloudpickle.loads(sys.stdin.buffer.read())\n"
+        "print(f.__globals__['Pool'].__self__.get_start_method())\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], input=data["function"], capture_output=True
+    )
+    assert done.stdout.decode().strip() == "forkserver", done.stderr.decode()
+
+
+def _notebook(source):
+    namespace = {"__name__": "__main__"}
+    exec("import multiprocessing\nfork = 'fork'\n" + source, namespace)
+    return namespace
+
+
+@both_workers
+@pytest.mark.parametrize("name", ["f", "func", "a", "args", "p", "job"])
+def test_the_name_of_the_notebooks_function_does_not_matter(run, name, tmp_path):
+    """The worker's own program has variables of its own in ``__main__``."""
+    notebook = _notebook(
+        "def square(x):\n"
+        "    return x * x\n"
+        f"def {name}(values):\n"
+        "    with multiprocessing.get_context(fork).Pool(1) as pool:\n"
+        "        return pool.map(square, values)\n"
+    )
+    assert run(serialize_function(notebook[name], ([3],), {}), tmp_path) == [9]
+
+
+@both_workers
+@pytest.mark.parametrize("holder", ["key", "ordered", "namespace"])
+def test_a_helper_is_found_wherever_it_is_held(run, holder, tmp_path):
+    import collections
+    import types
+
+    notebook = _notebook(
+        "def square(x):\n"
+        "    return x * x\n"
+        "def job(held):\n"
+        "    square = next(iter(held)) if type(held) is dict else (\n"
+        "        held['f'] if hasattr(held, 'keys') else held.f)\n"
+        "    with multiprocessing.get_context(fork).Pool(1) as pool:\n"
+        "        return pool.map(square, [2])\n"
+    )
+    square = notebook["square"]
+    held = {
+        "key": {square: 0},
+        "ordered": collections.OrderedDict(f=square),
+        "namespace": types.SimpleNamespace(f=square),
+    }[holder]
+    assert run(serialize_function(notebook["job"], (held,), {}), tmp_path) == [4]
+
+
+@both_workers
+def test_looking_for_the_jobs_code_does_not_touch_its_arguments(run, poolmod, tmp_path):
+    def job(tally):
+        import os
+
+        return type(tally).looked.count(os.getpid())
+
+    data = serialize_function(job, (poolmod.Tally(),), {})
+    assert run(data, tmp_path) == 0
+
+
+@both_workers
+def test_an_installed_librarys_code_goes_to_a_spawned_process(run, tmp_path):
+    """A static method is found under its class as a wrapper of itself."""
+    import importlib.metadata
+
+    def job(func):
+        import multiprocessing
+
+        with multiprocessing.get_context("spawn").Pool(1) as pool:
+            return pool.map(func, ["A-B"])
+
+    data = serialize_function(job, (importlib.metadata.Prepared.normalize,), {})
+    assert run(data, tmp_path) == ["a_b"]
+
+
+@both_workers
+@pytest.mark.parametrize("method", ["spawn", "forkserver"])
+def test_a_module_imported_in_the_body_is_refused_not_waited_for(
+    run, method, poolmod, tmp_path
+):
+    def job(values, method):
+        import multiprocessing
+        import pickle
+
+        import poolmod as inside
+
+        with multiprocessing.get_context(method).Pool(1) as pool:
+            try:
+                return pool.map_async(inside.paired, values).get(20)
+            except pickle.PicklingError as exc:
+                return str(exc)
+
+    message = run(serialize_function(job, ([1], method), {}), tmp_path)
+    assert "get_context('fork')" in message, message
+
+
+@both_workers
+def test_a_worker_of_another_librarys_does_not_stop_a_forked_pool(
+    run, poolmod, tmp_path
+):
+    """joblib keeps its workers, which are new interpreters, after a call."""
+    pytest.importorskip("joblib")
+
+    def job(values):
+        import multiprocessing
+
+        import joblib
+
+        def through_joblib():
+            # The job's own code, which joblib sends by value.
+            tasks = (joblib.delayed(poolmod.paired_value)(v) for v in values)
+            return joblib.Parallel(n_jobs=2)(tasks)
+
+        first = through_joblib()
+        after = poolmod.main(values)
+        with multiprocessing.get_context("fork").Pool(2) as pool:
+            before = pool.map(poolmod.paired_value, values)
+            between = through_joblib()
+            again = pool.map(poolmod.paired_value, values)
+        return after, first == before == between == again == [2, 4, 6]
+
+    data = serialize_function(job, ([1, 2, 3],), {})
+    assert run(data, tmp_path) == ([101, 102, 103], True)

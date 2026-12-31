@@ -115,10 +115,12 @@ try:
         exec_data = _ser.load(f)
     
     _local_modules = exec_data.get('local_modules_bytes')
+    _shipped_modules = set()
     if _local_modules:
         import sys as _sys
         for _name, _module in _ser.loads(_local_modules).items():
-            _sys.modules.setdefault(_name, _module)
+            if _sys.modules.setdefault(_name, _module) is _module:
+                _shipped_modules.add(_name)
     # The caller's own bytes: dill first, cloudpickle when dill
     # cannot, which is the order the caller's serializer uses. When
     # neither can, both reasons are reported -- they usually differ,
@@ -137,65 +139,32 @@ try:
             ) from _second
     args = _ser.loads(exec_data['args_bytes'])
     kwargs = _ser.loads(exec_data['kwargs_bytes'])
-    def _number_shipped_code(roots):
-        import functools, multiprocessing.reduction, pickle, sys, types
-        code, numbers, seen, stack = [], {}, {}, list(roots)
-        def by_name(o):
-            found = sys.modules.get(o.__module__)
-            for part in o.__qualname__.split('.'):
+    def _number_shipped_code(shipped_modules):
+        import copyreg, gc, multiprocessing.reduction, pickle, sys, types
+        code, numbers = [], {}
+        def importable(name, qualname, o):
+            if type(name) is not str or name == '__main__' or name in shipped_modules:
+                return False
+            found = sys.modules.get(name)
+            for part in qualname.split('.'):
                 named = issubclass(type(found), (types.ModuleType, type))
                 found = vars(found).get(part) if named else None
+                if type(found) is staticmethod:
+                    found = found.__func__
             return found is o
-        while stack:
-            o = stack.pop()
-            if o is None or id(o) in seen or type(o) in (int, float, str, bytes, bool):
+        for o in gc.get_objects():
+            if type(o) is types.FunctionType:
+                name = o.__module__
+            elif issubclass(type(o), type) and type(o) not in copyreg.dispatch_table:
+                # Only a class made by a class statement says its module here.
+                name = vars(o).get('__module__')
+                if name is None:
+                    continue
+            else:
                 continue
-            seen[id(o)] = o
-            # type(o), never isinstance: a proxy may raise when asked its class.
-            kind = type(o)
-            if issubclass(kind, types.ModuleType):
-                if sys.modules.get(o.__name__) is not o:
-                    stack.extend(list(vars(o).values()))
-            elif kind is types.FunctionType:
-                if by_name(o):
-                    continue
+            if not importable(name, o.__qualname__, o):
                 numbers[id(o)] = len(code)
                 code.append(o)
-                stack += [o.__closure__, o.__defaults__, o.__kwdefaults__, vars(o)]
-                home = sys.modules.get(o.__module__)
-                if home is None or vars(home) is not o.__globals__:
-                    stack.append(o.__globals__)
-            elif issubclass(kind, type):
-                if by_name(o):
-                    continue
-                numbers[id(o)] = len(code)
-                code.append(o)
-                stack += list(vars(o).values()) + list(o.__bases__)
-            elif kind in (list, tuple, set, frozenset):
-                if len(o) <= 1000:
-                    stack += list(o)
-            elif kind in (dict, types.MappingProxyType):
-                if len(o) <= 1000:
-                    stack += list(o.values())
-            elif kind is types.CellType:
-                try:
-                    stack.append(o.cell_contents)
-                except ValueError:
-                    pass
-            elif kind is types.MethodType:
-                stack += [o.__func__, o.__self__]
-            elif kind in (staticmethod, classmethod):
-                stack.append(o.__func__)
-            elif kind is property:
-                stack += [o.fget, o.fset, o.fdel]
-            elif kind is functools.partial:
-                stack += [o.func, o.args, o.keywords]
-            elif not by_name(kind):
-                stack.append(kind)
-                try:
-                    stack.append(object.__getattribute__(o, '__dict__'))
-                except Exception:
-                    pass
         def shipped_code(number):
             return code[number]
         shipped_code.__module__ = '_clustrix_shipped'
@@ -211,7 +180,11 @@ try:
             started = [multiprocessing.context.get_spawning_popen()]
             started += [c._popen for c in list(multiprocessing.process._children)]
             for popen in started:
-                if popen is not None and popen.method != 'fork':
+                if (
+                    type(popen).__module__.startswith('multiprocessing.')
+                    and popen.method != 'fork'
+                    and popen.returncode is None
+                ):
                     raise pickle.PicklingError(
                         repr(o) + ' was sent with the job, and a process started by '
                         + popen.method + ' cannot load it. Use '
@@ -219,7 +192,7 @@ try:
                     )
             return shipped_code, (number,)
         multiprocessing.reduction.ForkingPickler.reducer_override = reducer_override
-    _number_shipped_code([func, args, kwargs])
+    _number_shipped_code(_shipped_modules)
     
     # Execute the function
     result = func(*args, **kwargs)

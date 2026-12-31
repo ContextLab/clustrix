@@ -29,7 +29,9 @@ from clustrix.hf_jobs import (
     HFJobsManager,
     _MISSING,
     _bootstrap_source,
+    _open_file,
     _opened,
+    _seal_file,
     _sealed,
     is_gpu_flavor,
 )
@@ -441,8 +443,11 @@ class TestAFunctionRaisingIsNotAJobFailure:
 BOOTSTRAP_KEY = "0" * 64
 
 
-def _run_real_bootstrap(func_data, extra_env=None, cwd="/"):
+def _run_real_bootstrap(func_data, extra_env=None, cwd="/", folder=None):
     """Run the shipped bootstrap on the payload ``submit_job`` would send.
+
+    ``folder`` stands where the job's bucket folder is mounted; without one
+    the job prints its result.
 
     ``cwd`` is ``/`` so nothing in this checkout is importable from the
     working directory. The pip step is satisfied from the local environment.
@@ -458,10 +463,11 @@ def _run_real_bootstrap(func_data, extra_env=None, cwd="/"):
         CLUSTRIX_PAYLOAD=base64.b64encode(_job_payload(func_data)).decode(),
         CLUSTRIX_HMAC_KEY=BOOTSTRAP_KEY,
         CLUSTRIX_PACKAGES="",
-        **(extra_env or {}),
     )
+    env.update(extra_env or {})
+    mount = [str(folder)] if folder else []
     return subprocess.run(
-        [sys.executable, "-c", _bootstrap_source()],
+        [sys.executable, "-c", _bootstrap_source(*mount)],
         capture_output=True,
         text=True,
         env=env,
@@ -601,6 +607,112 @@ class TestTheLogDoesNotShowTheResult:
         assert _opened("a" * 64, _sealed("a" * 64, b"same")) == b"same"
 
 
+class TestTheJobsFolder:
+    """Results and large arguments go through the job's own bucket folder."""
+
+    @pytest.fixture(autouse=True)
+    def _small_pieces(self, monkeypatch):
+        monkeypatch.setattr("clustrix.hf_jobs._PIECE", 1000)
+
+    @pytest.mark.parametrize("size", [0, 1, 700, 999, 1000, 1001, 25_000])
+    def test_what_is_sealed_opens(self, tmp_path, size):
+        import os
+
+        data = os.urandom(size)
+        _seal_file("k" * 64, "result", data, str(tmp_path / "file"))
+        sealed = (tmp_path / "file").read_bytes()
+        assert _open_file("k" * 64, "result", str(tmp_path / "file")) == data
+        assert size < 50 or data[:50] not in sealed
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            lambda b, step: b[:step],  # a whole piece missing from the end
+            lambda b, step: b[step:],  # and from the start
+            lambda b, step: b[step : 2 * step] + b[:step] + b[2 * step :],
+            lambda b, step: b + b[-step:],
+            lambda b, step: b[:-1],
+            lambda b, step: b"",
+            lambda b, step: b[:100] + bytes([b[100] ^ 1]) + b[101:],
+        ],
+    )
+    def test_a_changed_file_is_refused(self, tmp_path, change):
+        from cryptography.exceptions import InvalidTag
+
+        from clustrix.hf_jobs import _SEAL_OVERHEAD
+
+        path = tmp_path / "file"
+        _seal_file("k" * 64, "result", b"x" * 3000, str(path))
+        path.write_bytes(change(path.read_bytes(), 1000 + _SEAL_OVERHEAD))
+        with pytest.raises(InvalidTag):
+            _open_file("k" * 64, "result", str(path))
+
+    @pytest.mark.parametrize("key, name", [("j" * 64, "result"), ("k" * 64, "error")])
+    def test_another_jobs_file_or_another_file_is_refused(self, tmp_path, key, name):
+        from cryptography.exceptions import InvalidTag
+
+        _seal_file("k" * 64, "result", b"x", str(tmp_path / "file"))
+        with pytest.raises(InvalidTag):
+            _open_file(key, name, str(tmp_path / "file"))
+
+    def test_a_result_of_any_size_is_written_there_and_not_printed(self, tmp_path):
+        from clustrix.utils import serialize_function
+
+        def make(count):
+            print("printed by the function")
+            return b"x" * count
+
+        completed = _run_real_bootstrap(
+            serialize_function(make, (MAX_RESULT_BYTES + 5,), {}), folder=tmp_path
+        )
+        assert completed.returncode == 0, completed.stderr[-2000:]
+        assert [p.name for p in tmp_path.iterdir()] == ["result"]
+        data = _open_file(BOOTSTRAP_KEY, "result", str(tmp_path / "result"))
+        assert len(dill.loads(data)) == MAX_RESULT_BYTES + 5
+        assert completed.stdout.strip() == "printed by the function"
+
+    def test_an_exception_is_written_there(self, tmp_path):
+        from clustrix.utils import serialize_function
+
+        def refuse():
+            raise KeyError("the-private-answer")
+
+        _run_real_bootstrap(serialize_function(refuse, (), {}), folder=tmp_path)
+        data = _open_file(BOOTSTRAP_KEY, "error", str(tmp_path / "error"))
+        assert isinstance(dill.loads(data)["exception"], KeyError)
+
+    def test_arguments_too_large_for_a_secret_are_read_from_it(self, tmp_path):
+        from clustrix.hf_jobs import _job_payload
+        from clustrix.utils import serialize_function
+
+        payload = _job_payload(serialize_function(len, (b"x" * 300_000,), {}))
+        _seal_file(BOOTSTRAP_KEY, "payload", payload, str(tmp_path / "payload"))
+        completed = _run_real_bootstrap(
+            serialize_function(len, (b"",), {}),
+            extra_env={"CLUSTRIX_PAYLOAD": ""},
+            folder=tmp_path,
+        )
+        assert completed.returncode == 0, completed.stderr[-2000:]
+        data = _open_file(BOOTSTRAP_KEY, "result", str(tmp_path / "result"))
+        assert dill.loads(data) == 300_000
+
+    def test_a_folder_that_cannot_be_written_leaves_the_log(self, tmp_path):
+        import os
+
+        from clustrix.utils import serialize_function
+
+        if os.name == "nt" or os.geteuid() == 0:
+            pytest.skip("needs a directory its owner cannot write to")
+        tmp_path.chmod(0o500)
+        try:
+            completed = _run_real_bootstrap(
+                serialize_function(len, ("abc",), {}), folder=tmp_path
+            )
+        finally:
+            tmp_path.chmod(0o700)
+        assert _decoded_result(completed) == 3
+
+
 class TestAResultTheLogCannotHold:
     """HuggingFace keeps no log at all for a job that wrote too much of it:
     an 11 MB result came back as "produced no clustrix result marker" from a
@@ -624,6 +736,35 @@ class TestAResultTheLogCannotHold:
         assert "8.0 MB" in error["error"]
         assert "write it" in error["error"]
         assert len(completed.stdout) < 10_000
+
+    def test_so_is_an_exception(self):
+        from clustrix.utils import serialize_function
+
+        def refuse(count):
+            error = ValueError("the message")
+            error.details = b"x" * count
+            raise error
+
+        completed = _run_real_bootstrap(
+            serialize_function(refuse, (MAX_RESULT_BYTES + 1,), {})
+        )
+        error = _manager()._decode_between(
+            completed.stdout.splitlines(), ERROR_BEGIN, ERROR_END, BOOTSTRAP_KEY
+        )
+        assert "an exception too large to return" in error["error"]
+        assert "ValueError: the message" in completed.stderr
+        assert len(completed.stdout) < 10_000
+
+    def test_output_left_without_a_newline_does_not_hide_the_result(self):
+        from clustrix.utils import serialize_function
+
+        def job():
+            print("no newline", end="")
+            return 7
+
+        assert (
+            _decoded_result(_run_real_bootstrap(serialize_function(job, (), {}))) == 7
+        )
 
     def test_one_below_the_limit_is_returned(self):
         size = MAX_RESULT_BYTES - 1000
@@ -824,7 +965,7 @@ class TestAFailedCancelKeepsTheJob:
 
         manager = _manager(hf_namespace="tester")
         manager._api = HfApi(endpoint=jobs_api.url, token="fake-token")
-        manager._jobs["job-1"] = {"hmac_key": "k" * 64, "staged": None}
+        manager._jobs["job-1"] = {"hmac_key": "k" * 64, "folder": None}
         return manager
 
     def test_a_refused_cancel_keeps_the_job_and_its_key(self, jobs_api):

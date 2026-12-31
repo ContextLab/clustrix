@@ -627,11 +627,10 @@ these hand a credential to the authentication path; none of them writes to
 ``ClusterConfig``.
 
 *Variables clustrix sets for its own remote code.* ``CLUSTRIX_PACKAGES``,
-``CLUSTRIX_PAYLOAD``, ``CLUSTRIX_PAYLOAD_REPO``, ``CLUSTRIX_PAYLOAD_FILE`` and
+``CLUSTRIX_PAYLOAD`` and
 ``CLUSTRIX_HMAC_KEY`` are written into the HuggingFace container by the
-submitter and read back by the program running inside it. ``CLUSTRIX_PAYLOAD``
-and ``CLUSTRIX_HMAC_KEY`` are job secrets, which other members of an
-organization cannot read. In other words,
+submitter and read back by the program running inside it. All
+three are job secrets, which other members of an organization cannot read. In other words,
 these are an internal channel between the two halves of one
 submission, and you do not set them yourself.
 
@@ -852,9 +851,9 @@ file the rest of the configuration came from, and to no other host.
    keys are verified.
 
 ``hf_image``
-   A staged HuggingFace job hands ``CLUSTRIX_HF_TOKEN`` to its container as
-   a job secret, so naming the image is naming who receives your account
-   token. From an untrusted configuration it is removed when the file is
+   A HuggingFace job hands its container your function, its arguments and
+   the key its result is trusted by, as job secrets, so naming the image is
+   naming who receives them. From an untrusted configuration it is removed when the file is
    read, and the compiled-in default image is used.
 
 ``cluster_packages``, ``venv_post_install_commands``, ``module_loads``, ``pre_execution_commands``, ``environment_variables``, ``plain_environment_variables``
@@ -1255,11 +1254,6 @@ Field                         Status
                               the environments it built to the job-script
                               generator as an argument instead.
 ============================  ===========================================
-
-One field is read by code but is **not** a dataclass field:
-``hf_payload_repo``, which ``HFJobsManager._payload_repo`` looks up with
-``getattr``. Because ``configure()`` rejects unknown names, it cannot be set
-through the normal path; it defaults to ``<namespace>/clustrix-payloads``.
 
 
 A worked configuration

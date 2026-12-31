@@ -665,12 +665,17 @@ Remote jobs:
   job HuggingFace stopped carries the reason HuggingFace gives, with the
   settings for time and memory; a function killed with status -9 names memory
   as the likely cause.
-- **A HuggingFace result over 8 MB is reported.** The job completed and the
-  call failed with "produced no clustrix result marker", because HuggingFace
-  keeps nothing of a log that long.
-- **A HuggingFace payload between 128 KB and 256 KB is staged.** It was sent
-  as one environment variable, which cannot be over 128 KB, so the job was
-  refused.
+- **A HuggingFace job returns results, and takes arguments, of any size.**
+  Results came back through the job's log, and HuggingFace keeps nothing of a
+  log that is too long, so a job that returned 11 MB completed and the call
+  failed with "produced no clustrix result marker". Arguments between 128 KB
+  and 256 KB were refused. Both now go through the job's own folder in a
+  private bucket, encrypted, and the folder is deleted when the result has
+  arrived. A token that may not write to buckets still gets results up to 8 MB.
+- **An exception raised on HuggingFace Jobs is not raised again by the next
+  identical call.** The job counted as completed, so its record was taken back.
+- **`from multiprocessing import Pool` in a project module** no longer takes the
+  submitting machine's way of starting processes along to the worker.
 - **Dividing a loop no longer slows a hundredfold after a notebook
   traceback.** IPython's traceback display sets a ``parent`` attribute on
   every syntax node it reads, including the ``Load``/``Store`` objects that
@@ -967,9 +972,10 @@ The test suite and CI:
 - **A HuggingFace job no longer shows its function, arguments or result to
   the rest of an organization.** The payload was an environment variable, and
   the result was printed in the log as base64; members of an organization can
-  read both. The payload is now a job secret, a payload staged in a dataset is
-  encrypted (a deleted file stays in the dataset's git history), and so is the
-  result or exception in the log. What the function prints, and its traceback,
+  read both. The payload and the package list are now job secrets, and what is
+  stored in a bucket or printed for the caller is encrypted. No job is given
+  the account's token any more, and the payload has left the environment before
+  a package is installed. What the function prints, and its traceback,
   are still plain text there. `cryptography`, which `paramiko` already
   required, is now a direct dependency and is installed in the job.
 - **A trusted configuration file is read from the directory it was judged

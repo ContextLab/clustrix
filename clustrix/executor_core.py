@@ -232,7 +232,7 @@ class ClusterExecutor:
         :meth:`recorded_job_status` does.
         """
         if self.config.cluster_type == "huggingface":
-            return self._track_hf(record, record.data.get("hf_staged"))
+            return self._track_hf(record, record.data.get("hf_folder"))
         job_id = self._recorded_job_id(record)
         self.scheduler_manager.active_jobs[job_id] = record.job_info()
         self.active_jobs[job_id] = {"manager": "scheduler", "job_id": job_id}
@@ -250,15 +250,15 @@ class ClusterExecutor:
         if not job_id:
             raise ValueError("the record was never given a job id")
         problem = self.hf_jobs_manager.recorded_job_problem(
-            job_id, record.data.get("hf_staged")
+            job_id, record.data.get("hf_folder")
         )
         if problem is not None:
             raise ValueError(f"the job record {record.key[:12]} is refused: {problem}")
         return str(job_id)
 
-    def _track_hf(self, record: JobRecord, staged: Optional[Dict[str, str]]) -> str:
+    def _track_hf(self, record: JobRecord, folder: Optional[Dict[str, str]]) -> str:
         job_id = self._recorded_hf_id(record)
-        self.hf_jobs_manager.track(job_id, record.data["result_key"], staged)
+        self.hf_jobs_manager.track(job_id, record.data["result_key"], folder)
         self.active_jobs[job_id] = {"manager": "huggingface", "job_id": job_id}
         self.records[job_id] = record
         return job_id
@@ -266,8 +266,8 @@ class ClusterExecutor:
     def _adopt_hf(self, record: JobRecord) -> Optional[str]:
         """:meth:`adopt` for HuggingFace Jobs: no directory, only the API.
 
-        The job's logs, where its signed result is, outlast the job, so a
-        delivered result can be reused as long as HuggingFace keeps them.
+        A delivered result is in the job's folder only when the call that
+        collected it also asked for reuse (``keep_files``).
         """
         try:
             job_id = self._recorded_hf_id(record)
@@ -284,8 +284,15 @@ class ClusterExecutor:
             record.save(state=FAILED)
             return None
         delivered = record.state == DELIVERED
-        # A delivered job's staged payload was removed when it was delivered.
-        self._track_hf(record, None if delivered else record.data.get("hf_staged"))
+        self._track_hf(record, record.data.get("hf_folder"))
+        if status == "completed" and not self.hf_jobs_manager.has_result(job_id):
+            logger.info(
+                "The result of the HuggingFace Job recorded for this call (%s) "
+                "was deleted when it was delivered; submitting it again.",
+                job_id,
+            )
+            del self.active_jobs[job_id], self.records[job_id]
+            return None
         logger.info(
             "%s HuggingFace Job %s, recorded for this call (status %s) instead "
             "of submitting it again.",
@@ -423,6 +430,9 @@ class ClusterExecutor:
                 record = self.records.pop(job_id, None)
                 if record is not None:
                     record.save(state=DELIVERED)
+                # After the record says so, as in _deliver.
+                if self.config.cleanup_on_success and job_id not in self.kept:
+                    self.hf_jobs_manager.discard(job_id)
                 return result
             elif manager_type == "scheduler":
                 # For scheduler jobs, delegate to wait_for_scheduler_result
@@ -435,23 +445,25 @@ class ClusterExecutor:
         return self._wait_for_scheduler_result(job_id)
 
     def _record_hf_failure(self, job_id: str) -> None:
-        """Record a HuggingFace Job as failed -- only if HuggingFace says so.
+        """Record a HuggingFace Job as failed -- only if HuggingFace says so,
+        or the job reported the exception its function raised.
 
         Anything else that stopped the wait (the network, a result over
         ``max_result_bytes``) leaves the record submitted, so the result can
         still be collected. Never over a cancellation.
         """
-        record = self.records.get(job_id)
+        if not self.hf_jobs_manager.raised(job_id):
+            try:
+                status = self.hf_jobs_manager.get_job_status(job_id)
+            except Exception as error:  # noqa: BLE001 - the wait's error matters more
+                logger.info("Could not ask for %s's status: %s", job_id, error)
+                return
+            if status != "failed":
+                return
+        self.hf_jobs_manager.discard(job_id)
+        record = self.records.pop(job_id, None)
         if record is None:
             return
-        try:
-            status = self.hf_jobs_manager.get_job_status(job_id)
-        except Exception as error:  # noqa: BLE001 - the wait's error matters more
-            logger.info("Could not ask for %s's status: %s", job_id, error)
-            return
-        if status != "failed":
-            return
-        self.records.pop(job_id, None)
         now = JobRecord.load(record.key, self.config)
         if now is None or now.state != CANCELLED:
             record.save(state=FAILED)

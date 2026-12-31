@@ -2,6 +2,8 @@
 
 import functools
 import multiprocessing
+import os
+from multiprocessing import Pool
 
 OFFSET = None
 
@@ -45,3 +47,28 @@ def pairs(values):
     with multiprocessing.get_context("fork").Pool(2) as pool:
         found = pool.map(paired, values)
     return [pair.value for pair in found], all(type(p) is Pair for p in found)
+
+
+def with_the_default_pool(values):
+    """``Pool`` is a method of the default context of the machine it was
+    imported on, whose start method is that machine's."""
+    with Pool(2) as pool:
+        return pool.map(paired_value, values)
+
+
+def paired_value(x):
+    return x * 2
+
+
+class Tally:
+    """Notes which process looked at its attributes."""
+
+    looked = []
+
+    def __reduce__(self):
+        return Tally, ()
+
+    @property
+    def __dict__(self):
+        type(self).looked.append(os.getpid())
+        return {}

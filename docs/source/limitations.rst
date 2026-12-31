@@ -246,19 +246,32 @@ Payload size limits
 
 The object graph walk is capped at 2,000,000 nodes; beyond that
 ``WalkTooLargeError`` is raised and the job is refused rather than shipped with
-an unknown payload. On the HuggingFace backend, an encoded payload over 120 KB
-is automatically staged through a private dataset repo instead of a job
-secret, which cannot hold more than 128 KB -- this is handled for you, but it
-does mean the payload exists, encrypted, in a Hub repo under your namespace.
-The file is deleted when the job's result is collected and stays in the
-repo's git history.
+an unknown payload.
 
-A HuggingFace job returns at most 8 MB. The result comes back through the
-job's log, and HuggingFace keeps nothing of a log that is too long: a 9 MB
-result was read back, and an 11 MB one left an empty log. A larger result
-raises ``RemoteExecutionError`` naming its size; have the function write it to
-a dataset instead. What the function prints is in the same log, so one that
-prints megabytes can lose its result.
+
+Large arguments and results on HuggingFace
+------------------------------------------
+
+Each HuggingFace job has a folder of its own in a private bucket,
+``<namespace>/clustrix-jobs``, which clustrix makes the first time. The job
+writes its result there, and arguments too large for a job secret (over
+120 KB) travel there too, so neither has a size limit of HuggingFace's: a
+300 MB file took about 20 seconds to come back. ``max_result_bytes`` (1 GB by
+default) is the limit on what is downloaded; a larger result stays in the
+folder, and ``clustrix.resume(KEY)`` collects it once the limit is raised.
+
+* The files are encrypted with a key made for the job, and the job sees no
+  folder but its own. No HuggingFace token is put in the container.
+* The folder is deleted when the result, or the function's exception, has
+  reached you, and when the job is cancelled. It is kept with
+  ``reuse_results=True``, with ``cleanup_on_success=False``, and when nobody
+  collects the result; delete it from the bucket's page.
+* **The token has to be allowed to write to buckets in the namespace.** If it
+  is not, clustrix says so and the result comes back through the job's log
+  instead, up to 8 MB. HuggingFace keeps nothing of a log that is too long: a
+  9 MB result was read back, and an 11 MB one left an empty log. What the
+  function prints is in the same log, so in this case a function that prints
+  megabytes can lose its result.
 
 
 What other members of a HuggingFace organization can see
@@ -266,17 +279,18 @@ What other members of a HuggingFace organization can see
 
 A job submitted with ``hf_namespace="some-org"`` belongs to the organization,
 and its page, environment and log are open to members who may view its jobs.
-Clustrix sends the function and its arguments as a job secret, whose value
-HuggingFace does not show; encrypts a payload it has to stage; and encrypts the
-result, or the exception, that comes back through the log. The key is made for
-each job and is itself a job secret.
+Clustrix sends the function and its arguments, and the list of packages, as
+job secrets, whose values HuggingFace does not show, and encrypts what it
+stores in the bucket or prints.
 
 In plain sight are:
 
 * whatever the function prints, and the traceback of an exception it raises;
-* the names of the packages that are installed, the image, the hardware and
-  the time limit;
+* the image, the hardware and the time limit;
 * anything the function itself writes to a place the organization can read.
+
+A member who may write to the bucket can delete a job's folder. A file they
+changed is refused.
 
 
 .. _limitation-pools:
@@ -288,20 +302,23 @@ A function may run its own project's functions, and helpers defined in the
 notebook, in ``multiprocessing.Pool`` or ``ProcessPoolExecutor``, although the
 worker cannot import the modules they come from. This works for processes that
 are *forked*, which is how Python starts them on Linux up to 3.13. A process
-started by ``spawn`` or ``forkserver`` begins without the job's code, and
-sending it one of those functions raises a ``PicklingError`` that says so; use
-``multiprocessing.get_context("fork")``.
+started by ``spawn`` or ``forkserver`` begins without the job's code. While
+``multiprocessing`` has one running, sending any process one of those functions
+raises a ``PicklingError`` that says so; use
+``multiprocessing.get_context("fork")``. A function the job itself makes while
+it runs, inside another function, can be sent to no pool, as in ordinary
+Python. joblib sends code by value and is not affected.
 
 
 Some results can only be collected by the process that submitted them
 ----------------------------------------------------------------------
 
-On ``ssh`` and ``slurm`` each job's HMAC key is kept in its record,
+On ``ssh``, ``slurm`` and HuggingFace Jobs each job's key is kept in its record,
 ``~/.clustrix/jobs/<key>.json`` (mode 0600, written before submission), so a
 later process collects a result its submitter never did: an identical call
 takes the job back, and ``clustrix.resume(KEY)`` collects it by key (see
 :doc:`api/public_api`). Without a record the key lives only in the
-submitting process. There is none on HuggingFace Jobs, when the
+submitting process. There is none when the
 configuration directory was redirected (``CLUSTRIX_CONFIG_DIR``), when the
 configuration came from an untrusted source, or when the call's arguments
 could not be keyed (a warning says so). Then, if your interpreter exits

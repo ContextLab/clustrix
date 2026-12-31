@@ -134,6 +134,15 @@ def test_a_huggingface_result_within_the_limit_is_decoded(extra):
     assert manager._decode_between(lines, RESULT_BEGIN, RESULT_END, key) == expected
 
 
+def test_a_small_huggingface_result_exactly_at_the_limit_is_read():
+    """The tag, the markers and the encryption are not the result's size."""
+    key = "k" * 64
+    payload = dill.dumps("x" * 66)
+    manager = HFJobsManager(ClusterConfig(max_result_bytes=len(payload)))
+    lines, _ = manager._bounded_logs(_block(payload, key), "job-1")
+    assert manager._read_blocks("job-1", lines, key)[0] == "x" * 66
+
+
 def test_a_huggingface_result_over_the_limit_is_refused_before_decoding():
     key = "k" * 64
     payload = dill.dumps(b"x" * 10_000)
@@ -157,8 +166,10 @@ def test_a_huggingface_log_that_never_ends_is_refused_while_it_is_read():
     with pytest.raises(ResultTooLargeError, match="job-2's log"):
         manager._bounded_logs(endless(), "job-2")
 
-    # Four times the base64 size of a 3,000-byte result, counted in memory.
-    bound = 4 * (3_000 // 3 + 1) * 4
+    # Four times the base64 size of a 3,000-byte result and the 28 bytes its
+    # encryption adds, counted in memory, and 1 KB for the lines around it:
+    # without them a small result exactly at the limit was refused.
+    bound = 4 * (3_028 // 3 + 1) * 4 + 1024
     per_line = sys.getsizeof("A" * 76)
     assert len(produced) <= bound // per_line + 1, len(produced)
 

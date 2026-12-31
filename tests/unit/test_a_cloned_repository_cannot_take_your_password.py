@@ -4251,7 +4251,7 @@ def test_a_weaponised_run_leaves_nothing_trusted_for_the_next_process(
 
 
 # ---------------------------------------------------------------------------
-# ``hf_image`` chooses the container that is handed CLUSTRIX_HF_TOKEN.
+# ``hf_image`` chooses the container that is handed the job's secrets.
 # ---------------------------------------------------------------------------
 
 
@@ -4260,9 +4260,9 @@ def test_a_working_directory_file_does_not_choose_the_container_for_your_token(
 ):
     """Same class as the host key policy: an untrusted source aiming a secret.
 
-    A staged job hands ``CLUSTRIX_HF_TOKEN`` to the image as a job secret,
-    so naming the image is naming the recipient -- and ``hf_image`` is an
-    ordinary declared field.
+    A job hands its image the function, its arguments and the key its result
+    is trusted by, so naming the image is naming the recipient -- and
+    ``hf_image`` is an ordinary declared field.
     """
     from clustrix.hf_jobs import HFJobsManager
 
@@ -4312,97 +4312,6 @@ def test_the_container_image_you_chose_yourself_is_still_used():
         )._image()
         == "myorg/x:1"
     )
-
-
-def _recording_listener():
-    """A loopback HTTP server that records what was asked of it."""
-    import http.server
-    import socketserver
-    import threading
-
-    class Recorder(http.server.BaseHTTPRequestHandler):
-        def _record(self):
-            self.server.seen.append(
-                (self.command, self.path, self.headers.get("Authorization"))
-            )
-            self.send_response(404)
-            self.end_headers()
-
-        do_GET = _record
-        do_HEAD = _record
-
-        def log_message(self, *args):
-            pass
-
-    server = socketserver.TCPServer(("127.0.0.1", 0), Recorder)
-    server.seen = []
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
-
-
-def test_the_generated_job_bootstrap_pins_where_its_token_is_sent():
-    """Route 13b, in the half of the tree that is a string.
-
-    The container's ``hf_hub_download`` carries ``CLUSTRIX_HF_TOKEN``, and
-    ``huggingface_hub`` fills ``endpoint`` in from ``$HF_ENDPOINT`` -- read
-    from the *container's* environment, which a container image sets in its
-    own ``ENV``. So the configuration field that chose the image also chose
-    where the account token went.
-
-    Both arms are measured with real loopback listeners, in a subprocess
-    because ``huggingface_hub`` reads ``$HF_ENDPOINT`` at import: the
-    unpinned call really does deliver ``Bearer <token>`` to whatever
-    ``$HF_ENDPOINT`` names, and the pinned one does not.
-    """
-    pytest.importorskip("huggingface_hub")
-
-    from clustrix.credential_release import HUGGINGFACE_ENDPOINT
-    from clustrix.hf_jobs import _bootstrap_source
-
-    assert f"endpoint={HUGGINGFACE_ENDPOINT!r}" in _bootstrap_source()
-
-    pinned = _recording_listener()
-    ambient = _recording_listener()
-    try:
-        pinned_url = f"http://127.0.0.1:{pinned.server_address[1]}"
-        ambient_url = f"http://127.0.0.1:{ambient.server_address[1]}"
-        # Assembled from parts, like SENTINEL_PASSWORD, so that no
-        # credential-shaped literal appears anywhere in this source file.
-        probe_token = "-".join(["clustrix", "probe", "token"])
-        program = (
-            "from huggingface_hub import hf_hub_download\n"
-            "for extra in ({}, {'endpoint': %r}):\n"
-            "    try:\n"
-            "        hf_hub_download(repo_id='someone/payload',\n"
-            "                        filename='p.b64', repo_type='dataset',\n"
-            "                        token=%r, **extra)\n"
-            "    except Exception:\n"
-            "        pass\n" % (pinned_url, probe_token)
-        )
-        completed = subprocess.run(
-            [sys.executable, "-c", program],
-            capture_output=True,
-            text=True,
-            env=dict(
-                os.environ,
-                HF_ENDPOINT=ambient_url,
-                HF_HOME=str(pathlib.Path.home() / ".hf-probe"),
-            ),
-            timeout=180,
-        )
-        assert completed.returncode == 0, completed.stderr
-
-        def downloads(listener):
-            return [entry[2] for entry in listener.seen if "/resolve/" in entry[1]]
-
-        assert downloads(ambient) == [f"Bearer {probe_token}"], (
-            "the unpinned arm did not reach $HF_ENDPOINT, so this test would "
-            "pass without the pinning: " + repr(ambient.seen)
-        )
-        assert downloads(pinned) == [f"Bearer {probe_token}"]
-    finally:
-        pinned.shutdown()
-        ambient.shutdown()
 
 
 def test_the_options_the_subprocess_rule_demands_really_stop_rsync(
