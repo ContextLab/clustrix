@@ -2720,6 +2720,7 @@ def {_P}digest_pickler({_P}file, active=None):
     except ImportError:
         from pickle import Pickler
     torch = sys.modules.get("torch")
+    numpy = sys.modules.get("numpy")
     # Bound here: a name with two leading underscores is mangled inside a
     # class body, so the method could not reach the helper by its own name.
     class_attribute = {_P}cls
@@ -2744,6 +2745,16 @@ def {_P}digest_pickler({_P}file, active=None):
             return NotImplemented if parent is None else parent(obj)
 
         def persistent_id(self, obj):
+            # A plain dtype cannot change, and is one object or several as
+            # NumPy happens to make them: a pandas 2 frame's object columns
+            # share one, its pickled copy's have one each.
+            if (
+                numpy is not None
+                and is_a(obj, numpy.dtype)
+                and obj.num < 24
+                and obj.names is obj.subdtype is obj.metadata is None
+            ):
+                return ("clustrix-dtype", obj.str)
             # A set pickles in the order its elements' hashes give, which a
             # string's hash seed (one per process) decides: written as its
             # elements' own digests, sorted, so that one set digests the
@@ -3229,7 +3240,6 @@ def {_P}listed({_P}items, {_P}source):
             if (
                 definer is None
                 or name_of(definer) not in table
-                or table[name_of(definer)]["immutable"]
             ):
                 continue
             key = name_of(definer)
@@ -3250,12 +3260,10 @@ def {_P}listed({_P}items, {_P}source):
                     )
         if owner is not None:
             held.extend(getattr(owner, "__dict__", {{}}).values())
-        if table[key]["reads_at_start"] or any(
-            table.get(name_of(c), {{}}).get("immutable")
-            for c in {_P}cls(type(obj), "__mro__")
-        ):
-            # It cannot change, or what it reads is read as the first item
-            # is produced, as listing produces it: the body may reach it.
+        if table[key]["reads_at_start"] or {_P}steady_index(obj):
+            # What it reads is read as the first item is produced, as
+            # listing produces it, or a change to it is seen and the loop
+            # run in order goes over it again: the body may reach it.
             held = []
         if table[key]["seeded"] and owner is not None:
             seed = getattr(owner, "random_state", 0)
@@ -7336,6 +7344,30 @@ def {_P}opened({_P}items):
     return {_P}items
 
 
+def {_P}steady_index({_P}obj):
+    # Whether an object is a pandas Index a body that reaches it may still
+    # be divided over. One can be changed in place (``np.asarray(df.columns)
+    # [2] = "z"``; pandas 2's ``.values`` too), and a direct call then meets
+    # the new label. So: iterating it again must run only pandas' and
+    # NumPy's code over what it holds (the loop run in order goes over it,
+    # not over the list), and the change must show in its pickle (the
+    # pieces' digests). A MultiIndex iterates tuples it keeps beside the
+    # codes it pickles, where a change shows nowhere.
+    import sys
+    pandas = sys.modules.get("pandas")
+    if pandas is None or not {_P}isa({_P}obj, pandas.Index):
+        return False
+    top = lambda kind: str({_P}cls(kind, "__module__")).split(".")[0]
+    return (
+        not {_P}isa({_P}obj, pandas.MultiIndex)
+        and top(type({_P}obj)) == "pandas"
+        and all(
+            top(type(held)) in ("pandas", "numpy", "builtins")
+            for held in vars({_P}obj).values()
+        )
+    )
+
+
 def {_P}again({_P}source, {_P}items):
     # What a loop run in order iterates, when it is not the list the items
     # were copied into: the object the loop runs over, if iterating it again
@@ -7357,6 +7389,8 @@ def {_P}again({_P}source, {_P}items):
     import array
     import collections
     import sys
+    if {_P}steady_index({_P}source):
+        return {_P}source
     if {_P}items is not {_P}source:
         return None
     plain = dict()

@@ -131,7 +131,7 @@ class _Table(NamedTuple):
     calls_nothing_it_is_handed: FrozenSet[str]
     #: By prefix: the operator methods safe on what it makes; None is all.
     operators: Dict[str, Optional[FrozenSet[str]]]
-    #: Iterables a loop may list first: name -> {"seeded", "immutable",
+    #: Iterables a loop may list first: name -> {"seeded",
     #: "reads_at_start"}.
     listable: Dict[str, Dict[str, bool]]
 
@@ -167,7 +167,6 @@ def _table() -> _Table:
         {
             name: {
                 "seeded": bool(entry.get("seeded")),
-                "immutable": bool(entry.get("immutable")),
                 "reads_at_start": bool(entry.get("reads_at_start")),
             }
             for name, entry in data["listable"].items()
@@ -199,9 +198,8 @@ def _operator_entries(data: Dict[str, Any]) -> Dict[str, Optional[FrozenSet[str]
 def listable_iterables() -> Dict[str, Dict[str, bool]]:
     """The library iterables a loop may list before its first iteration
     (``library_calls.json`` ``listable``), each with whether it draws from
-    ``self.random_state`` ("seeded"), whether it is a class whose
-    instances cannot change ("immutable") and whether it reads what it is
-    given when the first item is asked for ("reads_at_start")."""
+    ``self.random_state`` ("seeded") and whether it reads what it is given
+    when the first item is asked for ("reads_at_start")."""
     return {name: dict(entry) for name, entry in _table().listable.items()}
 
 

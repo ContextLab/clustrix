@@ -1747,7 +1747,7 @@
   }
  },
  "listable": {
-  "_about": "Library iterables whose items a divided loop may list before its first iteration, though they are produced as the loop goes: iterating them reads only the object they were made from and changes nothing outside it, so producing every item first gives the items a sequential run would get. Keyed by the class that defines __iter__ (an object of it, or of a subclass from the same package, whose attributes are all of that package, numpy or builtins) or by the generator function (module.qualname; its self, if any, of that package). 'seeded': the producer draws from self.random_state when self.shuffle is true or absent, so it is listed only when random_state is an int. 'immutable': a class whose instances (subclasses included) cannot change, so the body may reach one; it names no __iter__ of its own. 'reads_at_start': the producer reads everything it is given when the first item is asked for (the number of samples, the folds), which is when listing reads it too, so the body may reach what it was given. Each entry's reason is the source read; the body must not reach the object or what it holds (checked when the loop runs), or the loop runs in order.",
+  "_about": "Library iterables whose items a divided loop may list before its first iteration, though they are produced as the loop goes: iterating them reads only the object they were made from and changes nothing outside it, so producing every item first gives the items a sequential run would get. Keyed by the class that defines __iter__ (an object of it, or of a subclass from the same package, whose attributes are all of that package, numpy or builtins) or by the generator function (module.qualname; its self, if any, of that package). 'seeded': the producer draws from self.random_state when self.shuffle is true or absent, so it is listed only when random_state is an int. The body may reach a pandas Index (not a MultiIndex) it runs over: __cx_steady_index in parallelize.py. 'reads_at_start': the producer reads everything it is given when the first item is asked for (the number of samples, the folds), which is when listing reads it too, so the body may reach what it was given. Each entry's reason is the source read; the body must not reach the object or what it holds (checked when the loop runs), or the loop runs in order.",
   "pandas.core.groupby.groupby.BaseGroupBy": {
    "reason": "__iter__ is self._grouper.get_iterator(self._selected_obj): yields (key, the rows of that group) taken from the frame; the grouping is computed once, at the first item either way"
   },
@@ -1756,6 +1756,9 @@
   },
   "pandas.RangeIndex": {
    "reason": "__iter__ yields from the range it holds"
+  },
+  "pandas.core.indexes.range.RangeIndex": {
+   "reason": "__iter__ yields from the range it holds (its name in pandas 2)"
   },
   "pandas.core.generic.NDFrame": {
    "reason": "DataFrame __iter__ is iter(self._info_axis): its column labels"
@@ -1787,10 +1790,6 @@
   "sklearn.model_selection._split.TimeSeriesSplit._split": {
    "reason": "yields consecutive index ranges; draws nothing It reads its inputs when the first item is asked for: n_samples = _num_samples(X), and the folds (_iter_test_indices / _make_test_folds / _iter_indices compute them, or the sizes they slice by, before the first yield), so a change the body makes to X, y or groups reaches no later item.",
    "reads_at_start": true
-  },
-  "pandas.Index": {
-   "reason": "an Index cannot be changed in place (no public setter changes its values; assigning df.columns or a new column replaces the Index object), so a body that reaches it cannot change the items it is producing",
-   "immutable": true
   },
   "pandas.core.indexes.range.RangeIndex.__iter__": {
    "reason": "yields from self._range (iter(df.index) in Series.items, itertuples)"
