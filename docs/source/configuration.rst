@@ -1116,7 +1116,7 @@ HuggingFace Jobs (``cluster_type="huggingface"``)
      - ``None``
      - A resource group of the ``hf_namespace`` organization to bill jobs to,
        so that the group's monthly spending limit applies. See
-       :ref:`hf-resource-groups`. Honoured **only from a configuration you
+       :ref:`Spending limits <hf-resource-groups>`. Honoured **only from a configuration you
        chose**.
    * - ``hf_token``
      - ``None``

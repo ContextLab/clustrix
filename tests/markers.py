@@ -4,6 +4,8 @@ import os
 
 import pytest
 
+from clustrix import job_records
+
 #: For tests whose point is that clustrix handles a file it is *denied*.
 #: The superuser is denied nothing -- a ``chmod 000`` file reads normally --
 #: so under root (most containers, some CI images) there is no refusal to
@@ -30,3 +32,11 @@ _POSIX_MODE_REASON = (
 )
 
 requires_posix_modes = pytest.mark.skipif(os.name == "nt", reason=_POSIX_MODE_REASON)
+
+#: For a test of what a job record does: none is kept on Windows, where
+#: test_on_windows_no_record_is_written_or_read (tests/unit/test_job_records.py)
+#: says what happens instead.
+requires_job_records = pytest.mark.skipif(
+    bool(job_records.records_refused_on(os.name)),
+    reason=job_records.NO_RECORDS_ON_WINDOWS,
+)

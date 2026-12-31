@@ -31,6 +31,7 @@ import pytest
 
 from clustrix.utils import (
     _body_imports,
+    _import_providers,
     _payload_import_names,
     local_module_registration_lines,
     required_distributions,
@@ -222,6 +223,27 @@ class TestRequiredDistributions:
         assert "clustrix" not in {
             name.lower() for name in required_distributions({"clustrix"})
         }
+
+
+class TestImportProviders:
+    """Which installed distribution provides an importable name."""
+
+    def test_numpy_is_found_on_every_python(self):
+        """NumPy ships no ``top_level.txt``, the only thing Python 3.10's
+        ``packages_distributions()`` reads: with
+        ``replicate_local_environment=False`` jobs there were sent without it.
+        """
+        dist = importlib.metadata.distribution("numpy")
+        print("top_level.txt:", dist.read_text("top_level.txt"))
+        assert _import_providers()["numpy"] == ["numpy"]
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12), reason="the answer copied is Python 3.12's"
+    )
+    def test_it_is_what_the_standard_library_answers(self):
+        ours = {name: sorted(d) for name, d in _import_providers().items()}
+        theirs = importlib.metadata.packages_distributions()
+        assert ours == {name: sorted(d) for name, d in theirs.items()}
 
 
 class TestSerializeFunctionReportsWhatTheJobNeeds:

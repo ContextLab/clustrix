@@ -857,6 +857,14 @@ Remote jobs:
   `_member_type_`), so each piece imported that module. And a module global
   that is an `exec` namespace differed from every worker's once IPython had
   added `display` to the interpreter's builtins.
+- On Python 3.10, a job with `replicate_local_environment=False` was sent
+  without NumPy, pandas, SciPy, scikit-learn and any other package that ships
+  no `top_level.txt`.
+- Unpacking a declared data package into the default cache created
+  `~/.clustrix` readable by other accounts (0755), and every other part of
+  clustrix then warned about it. Each folder it makes is now 0700.
+- The warning that a remote directory's ACL could not be read is given once for
+  each path and host in a process; it was repeated three times for every job.
 - **A function that runs its own project's code in a process pool works in a
   job.** `multiprocessing` pickles functions by name, and the worker has no
   module of that name, so `pool.map` failed with `PicklingError: Can't pickle

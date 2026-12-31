@@ -397,7 +397,7 @@ def _bootstrap_source(mount: str = JOB_MOUNT) -> str:
         "    print(base64.encodebytes(b).decode(),end='')\n"
         "    print(end)\n"
         # The job's files, in pieces: _seal_file and _open_file, again.
-        f"_dir,_piece='{mount}',{_PIECE}\n"
+        f"_dir,_piece={mount!r},{_PIECE}\n"
         "def _label(name,i,last):\n"
         "    return (name+':'+str(i)+':'+str(int(last))).encode()\n"
         "def _pieces(size,step):\n"

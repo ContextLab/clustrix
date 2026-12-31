@@ -421,6 +421,22 @@ def test_the_default_debug_log_is_outside_the_repository(
     assert log.path.name.startswith("verify_cluster_usecases-")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_the_default_debug_log_makes_every_folder_private(
+    redaction, tmp_path, monkeypatch
+):
+    """The configuration folder was made 0755, and clustrix then warned about
+    it during the run whose log this is."""
+    monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "cfg"))
+    before = os.umask(0o022)
+    try:
+        redaction.DebugLog("probe").close()
+    finally:
+        os.umask(before)
+    for folder in (tmp_path / "cfg", tmp_path / "cfg" / "verify-logs"):
+        assert folder.stat().st_mode & 0o777 == 0o700, folder
+
+
 def test_every_failure_site_in_the_script_reports_in_full():
     """A FAIL line printed with _said alone would again say only the type."""
     text = (SCRIPT.parent / "verify_cluster_usecases.py").read_text(encoding="utf-8")

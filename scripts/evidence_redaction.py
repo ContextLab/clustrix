@@ -141,7 +141,11 @@ class DebugLog:
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             path = str(directory / f"{script}-{stamp}-{os.getpid()}.log")
         self.path = Path(path).expanduser()
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Imported here: the redaction itself needs nothing but the standard
+        # library, and both scripts put the repository on sys.path first.
+        from clustrix.profile_manager import _mkdir_private
+
+        _mkdir_private(self.path.parent)
         # O_EXCL: never append to, or follow a link to, a file already there.
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         # backslashreplace: an unencodable message must not fail the report.
