@@ -788,8 +788,9 @@ def test_a_listed_series_holding_a_foreign_object_is_refused_by_name():
     series = pandas.Series([1, 2])
     series.__dict__["extra"] = Plain()
 
+    named = pandas.Series.__module__  # "pandas" since pandas 3
     assert lazy(iter(series), series).endswith(
-        "(pandas.Series holds a test_loop_helpers.Plain)"
+        f"({named}.Series holds a test_loop_helpers.Plain)"
     )
 
 
@@ -1252,7 +1253,9 @@ def test_iterating_an_object_that_is_iterated_again_runs_no_python_code(index):
 
     def profile(frame, event, arg):
         if event == "call":
-            calls.append(frame.f_code.co_qualname)
+            # ``co_qualname`` is 3.11's: the method's class and its name.
+            owner = type(frame.f_locals["self"]).__name__
+            calls.append(f"{owner}.{frame.f_code.co_name}")
 
     sys.setprofile(profile)
     try:

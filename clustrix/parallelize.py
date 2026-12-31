@@ -4099,7 +4099,8 @@ def {_P}global_state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}code=True):
 
     def code_print(code):
         return "code(%r,%r,%r,%r,%s,%r,%r)" % (
-            code.co_qualname, code.co_filename, code.co_firstlineno,
+            getattr(code, "co_qualname", code.co_name),  # 3.11+
+            code.co_filename, code.co_firstlineno,
             code.co_code, constant(code.co_consts), code.co_names,
             code.co_varnames,
         )

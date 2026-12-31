@@ -4268,9 +4268,10 @@ def writes_into_slices_of_an_array(n):
 def test_a_write_through_a_tuple_of_slices_is_replayed_with_those_slices():
     import numpy as np
 
-    assert split_run(writes_into_slices_of_a_key, [1, 2, 3]) == (
-        writes_into_slices_of_a_key([1, 2, 3])
-    )
+    if sys.version_info >= (3, 12):  # a slice can be a dict's key since then
+        assert split_run(writes_into_slices_of_a_key, [1, 2, 3]) == (
+            writes_into_slices_of_a_key([1, 2, 3])
+        )
     assert np.array_equal(
         split_run(writes_into_slices_of_an_array, 5), writes_into_slices_of_an_array(5)
     )

@@ -653,6 +653,8 @@ Remote jobs:
 
 ### Fixed
 
+- **On Python 3.10 a loop whose code reaches a function was run in order for
+  no reason**, with "could not check what the loop reads (AttributeError)".
 - **A loop that asks for an object's address, or changes a library's setting,
   runs in order.** `id(x)`, `hash(x)` and `sys.getrefcount(x)` answered for a
   piece's copy; `calendar.setfirstweekday`, `np.setbufsize`,
