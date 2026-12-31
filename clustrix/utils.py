@@ -1454,9 +1454,13 @@ _PROVIDER_CACHE: "collections.OrderedDict[Tuple[str, ...], Mapping[str, List[str
 def _import_providers() -> Mapping[str, List[str]]:
     """Top-level import name -> the distributions that provide it.
 
-    ``importlib.metadata.packages_distributions()`` stats every file of every
-    installed distribution (tens of thousands), which took most of a second
-    and was called twice for every job submitted. It is cached exactly as
+    What ``importlib.metadata.packages_distributions()`` answers from Python
+    3.12 on, on every version. Python 3.10's reads ``top_level.txt`` alone,
+    which NumPy, pandas, SciPy and scikit-learn do not ship, so a job there
+    was sent without them.
+
+    Reading every file list takes most of a second and is needed twice for
+    every job submitted. It is cached exactly as
     :func:`_distribution_records` is, by ``sys.path``, so the two agree about
     which environment they describe.
     """
@@ -1464,7 +1468,17 @@ def _import_providers() -> Mapping[str, List[str]]:
     cached = _PROVIDER_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    providers = importlib_metadata.packages_distributions()
+    providers: Dict[str, List[str]] = {}
+    for dist in importlib_metadata.distributions():
+        names = (dist.read_text("top_level.txt") or "").split()
+        if not names:
+            tops = {
+                file.parts[0] if len(file.parts) > 1 else inspect.getmodulename(file)
+                for file in dist.files or []
+            }
+            names = [name for name in tops if name and "." not in name]
+        for name in names:
+            providers.setdefault(name, []).append(dist.metadata["Name"])
     _PROVIDER_CACHE[cache_key] = providers
     while len(_PROVIDER_CACHE) > _DISTRIBUTION_CACHE_SIZE:
         _PROVIDER_CACHE.popitem(last=False)

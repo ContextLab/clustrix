@@ -653,6 +653,9 @@ Remote jobs:
 
 ### Fixed
 
+- On Python 3.10, a job with `replicate_local_environment=False` was sent
+  without NumPy, pandas, SciPy, scikit-learn and any other package that ships
+  no `top_level.txt`.
 - Unpacking a declared data package into the default cache created
   `~/.clustrix` readable by other accounts (0755), and every other part of
   clustrix then warned about it. Each folder it makes is now 0700.
