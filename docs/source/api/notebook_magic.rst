@@ -180,7 +180,8 @@ Controls
        below.
 
 **Advanced settings** adds: "Install my local packages on the
-worker" (``replicate_local_environment``), "Delete job files on the host
+worker" (``replicate_local_environment``; until you change it, it shows the
+default of the chosen backend, off for Hugging Face), "Delete job files on the host
 after success" (``cleanup_on_success``), Packages to install for the job
 (``cluster_packages``, one per line), Modules to load, the two
 environment-variable fields described below, Shell commands to run before
@@ -364,8 +365,7 @@ their configurations this way. ``apply()`` raises
 ``clustrix.configurator(url)`` does the same with the configuration at ``url``
 in the form, through ``load_url``; ``sha256=`` pins it. A problem with the file
 is shown in the Result box instead of being raised.
-``show_widget()`` is another name for it. ``create_modern_cluster_widget()``
-returns the container without displaying it.
+``create_modern_cluster_widget()`` returns the container without displaying it.
 
 .. autoclass:: clustrix.ModernClustrixWidget
    :members: get_widget, display, set_status, load_url, show_url, apply

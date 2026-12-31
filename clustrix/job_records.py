@@ -89,6 +89,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from .config import (
     config_dir_is_default,
     get_config_dir,
+    mirrors_local_environment,
     write_text_securely,
 )
 
@@ -782,7 +783,7 @@ def _key_settings(config) -> Dict[str, Any]:
         elif name == "cluster_packages":
             value = sorted(str(v) for v in value or ())
         elif name == "replicate_local_environment":
-            value = bool(True if value is None else value)
+            value = mirrors_local_environment(config)
         elif isinstance(value, (list, tuple)):
             # In the order given: commands and lines run in that order.
             value = [str(v) for v in value]

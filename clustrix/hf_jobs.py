@@ -58,12 +58,14 @@ from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .config import mirrors_local_environment
 from .credential_release import huggingface_client_kwargs
 from .pip_failure import pip_failure
 from .utils import (
     ResultTooLargeError,
     job_requirements,
     local_module_registration_lines,
+    missing_module_note,
     serializer_requirements,
     shipped_code_in_pools_lines,
 )
@@ -764,27 +766,26 @@ class HFJobsManager:
         return configured
 
     def _extra_packages(
-        self, job_config: Dict[str, Any], func_data: Optional[Dict[str, Any]] = None
+        self, job_config: Dict[str, Any], requirements: Optional[Dict[str, str]] = None
     ) -> List[str]:
         """Packages to pip install in the container before the function runs.
 
         Two sources, both the same fields the SSH and SLURM backends read, so a
         dependency declared once works on every backend:
 
-        * the local environment when ``replicate_local_environment`` is on,
-          else only what the function was found to import
-          (:func:`clustrix.utils.job_requirements`), and either way minus
-          anything in ``excluded_packages`` but the serializers. The
-          container starts from a bare Python image. With the setting off,
-          this backend used to install only the serializers, so a function
-          importing numpy could not run;
+        * ``requirements``, from :func:`clustrix.utils.job_requirements`:
+          what the function was found to import, or the local environment
+          when ``replicate_local_environment`` was set. Minus anything in
+          ``excluded_packages`` but the serializers. The container starts
+          from a bare Python image. With the setting off, this backend used
+          to install only the serializers, so a function importing numpy
+          could not run;
         * ``cluster_packages``, for anything the local environment does not
           have. Entries may be bare names, pinned specs, or the dict form the
           SSH path accepts for pip options.
 
         Unlike the cluster backends, containers are ephemeral: this reinstalls
-        on every job. Set ``replicate_local_environment=False`` when the
-        function only needs the standard library.
+        on every job, which is why it does not mirror unless told to.
         """
         excluded = {
             str(name).lower()
@@ -796,9 +797,7 @@ class HFJobsManager:
         serializers = serializer_requirements()
         packages: List[str] = [
             f"{name}=={version}"
-            for name, version in sorted(
-                job_requirements(self.config, func_data or {}).items()
-            )
+            for name, version in sorted((requirements or {}).items())
             if name in serializers or name.lower() not in excluded
         ]
 
@@ -1083,7 +1082,9 @@ class HFJobsManager:
             or DEFAULT_TIMEOUT
         )
         image = self._image()
-        packages = "\n".join(self._extra_packages(job_config, func_data))
+        packages = "\n".join(
+            self._extra_packages(job_config, job_requirements(self.config, func_data))
+        )
         if len(encoded) > MAX_PAYLOAD_BYTES:
             # Say which part is big. The old message blamed "closing over" the
             # data, which is wrong as often as not: a module-level table in the
@@ -1560,6 +1561,12 @@ class HFJobsManager:
             self._jobs[job_id]["raised"] = True
         original = error.get("exception") if isinstance(error, dict) else None
         if isinstance(original, BaseException):
+            if isinstance(original, ModuleNotFoundError) and original.name:
+                note = missing_module_note(original.name, self.config)
+                if hasattr(original, "add_note"):
+                    original.add_note(note)
+                else:  # Python 3.10
+                    logger.error("%s", note)
             return original
         return RemoteExecutionError(
             f"HuggingFace Job {job_id} raised {error['error']}\n"
@@ -1634,10 +1641,11 @@ class HFJobsManager:
             )
         )
         packages, reason = pip_failure(lines)
-        if getattr(self.config, "replicate_local_environment", True):
+        if mirrors_local_environment(self.config):
             advice = (
-                "This job was given every package installed on this machine. To "
-                "install only what the function imports, use "
+                "This job was given every package installed on this machine, because "
+                "replicate_local_environment is on. To install only what the "
+                "function imports, use "
                 "clustrix.configure(replicate_local_environment=False), or untick "
                 f"'{CLONE_ENVIRONMENT_LABEL}' in the widget's advanced settings. "
                 "A package the function needs all the same can be named in "

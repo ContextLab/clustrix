@@ -674,25 +674,22 @@ class TestPackages:
 
         from IPython.core.interactiveshell import InteractiveShell
 
-        from clustrix.utils import serialize_function
+        from clustrix.utils import job_requirements, serialize_function
 
         shell = InteractiveShell()
         assert shell.run_cell(cell).success
         payload = serialize_function(shell.user_ns["total"], (4,), {})
-        packages = _manager(replicate_local_environment=False)._extra_packages(
-            {}, payload
+        manager = _manager()  # HuggingFace, and nobody said to mirror
+        packages = manager._extra_packages(
+            {}, job_requirements(manager.config, payload)
         )
         print(packages)
         assert f"numpy=={importlib.metadata.version('numpy')}" in packages
         assert {p.split("==")[0] for p in packages} == {"numpy", "dill", "cloudpickle"}
         assert _decoded_result(_run_real_bootstrap(payload)) == 6
-        leaner = _manager(
-            replicate_local_environment=False, excluded_packages=["NumPy", "dill"]
-        )
-        assert {p.split("==")[0] for p in leaner._extra_packages({}, payload)} == {
-            "dill",
-            "cloudpickle",
-        }
+        leaner = _manager(excluded_packages=["NumPy", "dill"])
+        packages = leaner._extra_packages({}, job_requirements(leaner.config, payload))
+        assert {p.split("==")[0] for p in packages} == {"dill", "cloudpickle"}
 
 
 class TestTheJobsFolder:

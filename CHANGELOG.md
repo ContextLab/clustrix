@@ -254,7 +254,15 @@ Other API:
   `clustrix.config.load_config(path)` to read a file.
 - **`display_modern_widget()` is now `clustrix.configurator()`.** The old name
   is removed. *Migration:* call `clustrix.configurator()`.
-- **`configurator()` and `show_widget()` return `None`.** They used
+- **`show_widget()` is removed.** *Migration:* call `clustrix.configurator()`.
+- **HuggingFace Jobs install only what the function imports.** They used to
+  install every package of the local environment, in every job. `ssh` and
+  `slurm` still do by default. A `replicate_local_environment` that was set
+  holds on every backend, and a `true` in a file saved by an earlier version
+  counts as set. *Migration:* name a package that is not detected in
+  `cluster_packages`, or set `configure(replicate_local_environment=True)`;
+  remove the setting from an old file to get the new default.
+- **`configurator()` returns `None`.** It used
   to return the container, which showed the widget twice when the call ended
   a cell. *Migration:* construct `ModernClustrixWidget()` to keep a handle.
 - **`%clustrix status` returns `None`.** It used to return the configuration,
@@ -559,9 +567,10 @@ Remote jobs:
 
 ### Changed
 
-- The widget's built-in HuggingFace profiles have "Install my local packages on
-  the worker" off. The default of `replicate_local_environment`, and profiles
-  already saved, are unchanged.
+- The widget's "Install my local packages on the worker" shows the default of
+  the backend on screen until it is changed.
+- A `ModuleNotFoundError` from a HuggingFace job says how to have the package
+  installed, as those from `ssh` and `slurm` jobs do.
 - **How the remote environment is built on `ssh` and `slurm`.** The build
   downloads uv 0.13.10 into `<remote_work_dir>/tools/`, verifying the
   archive's SHA-256 against a digest in `clustrix.utils.UV_ARCHIVES` (Linux

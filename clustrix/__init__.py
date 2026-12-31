@@ -38,7 +38,6 @@ from .modern_notebook_widget import (
     ModernClustrixWidget,
     create_modern_cluster_widget,
     configurator,
-    show_widget,
 )
 
 # Imported unconditionally: ``%load_ext clustrix`` looks for
@@ -91,7 +90,6 @@ __all__ = [
     "ModernClustrixWidget",
     "create_modern_cluster_widget",
     "configurator",
-    "show_widget",
     "load_ipython_extension",
 ]
 

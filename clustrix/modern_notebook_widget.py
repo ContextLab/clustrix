@@ -56,6 +56,8 @@ from .config import (
     display_url,
     get_config,
     get_config_dir,
+    mirrors_local_environment,
+    replication_was_given,
     shown_key,
     split_config_kwargs,
     split_plain_environment_variable,
@@ -249,6 +251,10 @@ MAX_PLAUSIBLE_CORES = 4096
 #: each ssh or slurm job (``config._CoresNotGiven``). An empty CPUs field.
 UNSET_CORES = ClusterConfig().default_cores
 
+#: ``replicate_local_environment`` as nobody set it: the checkbox then shows
+#: what the backend on screen does (``config.mirrors_local_environment``).
+UNSET_REPLICATION = ClusterConfig().replicate_local_environment
+
 
 def _cores_given(value: Any) -> bool:
     """Whether a ``default_cores`` value is one somebody chose.
@@ -265,10 +271,16 @@ def _comparable(data: Mapping[str, Any]) -> Dict[str, Any]:
     The unset ``default_cores`` equals 4 under ``==``, but only a 4 that was
     written caps a local loop at four workers, so the two must not compare
     equal: Revert, the header pill and adopting the live configuration all
-    ask this question.
+    ask this question. The unset ``replicate_local_environment`` equals
+    ``True`` in the same way, and is not that on HuggingFace.
     """
     cores = data.get("default_cores")
-    return {**data, "default_cores": (_cores_given(cores), cores)}
+    mirror = data.get("replicate_local_environment")
+    return {
+        **data,
+        "default_cores": (_cores_given(cores), cores),
+        "replicate_local_environment": (replication_was_given(mirror), mirror),
+    }
 
 
 def _is_walltime(text: str) -> bool:
@@ -522,6 +534,9 @@ class ModernClustrixWidget:
         # one in the menu since; see _config_data_from_widgets.
         self._packages_with_options: List[Any] = []
         self._flavor_unset = True
+        # Whether the profile on screen, or the user since, chose whether the
+        # local packages are installed; if not, the backend decides.
+        self._replication_given = False
         self.widgets: Dict[str, Any] = {}
 
         self._create_controls()
@@ -1079,6 +1094,8 @@ class ModernClustrixWidget:
             # A flavor chosen in the menu is saved even when it is the one
             # an unset profile was showing.
             self._flavor_unset = False
+        if change.get("owner") is self.widgets["clone_env"]:
+            self._replication_given = True
         # Whatever the console says was about the form as it was.
         self._clear_result()
         self._mark_invalid(())
@@ -1100,6 +1117,8 @@ class ModernClustrixWidget:
         def show(key: str, visible: bool) -> None:
             w[key].layout.display = None if visible else "none"
 
+        if not self._replication_given:
+            self._show_replication(UNSET_REPLICATION)
         show("remote_section", cluster_type in ("ssh", "slurm"))
         show("hf_section", cluster_type == "huggingface")
         # HuggingFace Jobs takes its size from the hardware choice and its
@@ -1114,6 +1133,21 @@ class ModernClustrixWidget:
         w["backend_hint"].value = html.escape(
             BACKEND_DESCRIPTIONS.get(cluster_type, "")
         )
+
+    def _show_replication(self, value: Any) -> None:
+        """Tick the local-packages box if a job of the backend on screen gets
+        them, ``value`` being the setting."""
+        shown = ClusterConfig(
+            cluster_type=self.widgets["cluster_type"].value,
+            replicate_local_environment=value,
+        )
+        previous = self._suspend_profile_capture
+        self._suspend_profile_capture = True
+        try:
+            self.widgets["clone_env"].value = mirrors_local_environment(shown)
+        finally:
+            self._suspend_profile_capture = previous
+        self._replication_given = replication_was_given(value)
 
     def _on_cluster_type_change(self, change) -> None:
         self._update_ui_for_cluster_type()
@@ -2500,7 +2534,11 @@ class ModernClustrixWidget:
             "hf_token": self.secret("hf_token") or None,
             "hf_allow_gpu_flavors": bool(w["hf_allow_gpu"].value),
             # Advanced
-            "replicate_local_environment": bool(w["clone_env"].value),
+            "replicate_local_environment": (
+                bool(w["clone_env"].value)
+                if self._replication_given
+                else UNSET_REPLICATION
+            ),
             "cleanup_on_success": bool(w["cleanup"].value),
             "plain_environment_variables": self._plain_environment_variables(),
             # Malformed lines are reported by validation; the valid ones are
@@ -2586,7 +2624,9 @@ class ModernClustrixWidget:
         w["hf_allow_gpu"].value = bool(data.get("hf_allow_gpu_flavors"))
 
         # Advanced
-        w["clone_env"].value = bool(data.get("replicate_local_environment", True))
+        self._show_replication(
+            data.get("replicate_local_environment", UNSET_REPLICATION)
+        )
         w["cleanup"].value = bool(data.get("cleanup_on_success", True))
         w["plain_env_vars"].value = "\n".join(
             data.get("plain_environment_variables") or []
@@ -2634,7 +2674,3 @@ def configurator(url: Optional[str] = None, sha256: Optional[str] = None) -> Non
     if url is not None:
         form.show_url(url, sha256=sha256)
     form.display()
-
-
-#: Another name for :func:`configurator`.
-show_widget = configurator

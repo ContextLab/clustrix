@@ -243,7 +243,8 @@ be installed is listed in ``<key>/.clustrix_skipped``.
 
 The first build of an environment downloads a Python and every package; the
 message says how many packages and whether they are the whole local
-environment (``replicate_local_environment=True``, the default) or only what
+environment (``replicate_local_environment=True``, the default on ``ssh``
+and ``slurm``) or only what
 the job imports. Submit again: nothing of the stopped build is used, but every
 package that finished downloading is kept in ``tools/uv-cache`` (a package
 that was still downloading starts over). Or raise ``venv_setup_timeout``
@@ -381,12 +382,19 @@ environment from only the packages the job was found to need.
 
 **"... could not be installed for HuggingFace Job ..."**
 
-pip failed on that package before the function ran. By default a job is given
-every package installed on your machine, needed or not. Set
+pip failed on that package before the function ran. If
+``replicate_local_environment`` was set to ``True``, the job was given every
+package installed on your machine, needed or not. Set
 ``configure(replicate_local_environment=False)`` (in the widget, untick "Install
-my local packages on the worker") to install only what the function imports, and
-name anything that misses in ``cluster_packages``. pip's own output is in the
-exception's ``error_log``.
+my local packages on the worker") to install only what the function imports,
+which is the default on this backend, and name anything that misses in
+``cluster_packages``. pip's own output is in the exception's ``error_log``.
+
+**"The job could not import ..."**
+
+The package was not seen in the function's imports, for example because it is
+imported by name at run time. Name it in ``cluster_packages``, or install
+everything with ``configure(replicate_local_environment=True)``.
 
 **"... does not look like a HuggingFace token"**
 

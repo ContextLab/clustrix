@@ -1010,26 +1010,26 @@ FROM_ANYONE = {"cluster_type", "hf_flavor", "hf_job_timeout"} | {
 
 @pytest.fixture
 def opened(served, monkeypatch):
-    """What ``configurator(...)`` displayed: the form, found in the process
-    by the container IPython was given."""
-    from clustrix import modern_notebook_widget as module
+    """The form a ``configurator(...)`` call made, found among this
+    process's live objects: the call itself returns nothing."""
+    import gc
+
+    from clustrix.modern_notebook_widget import ModernClustrixWidget
+
+    def forms():
+        return [o for o in gc.get_objects() if type(o) is ModernClustrixWidget]
 
     root, server, _ = served
     # As a machine whose trusted certificates include the server's.
     monkeypatch.setenv("SSL_CERT_FILE", str(root.parent / "cert.pem"))
-    shown = []
-    show = module.ModernClustrixWidget.display
-    monkeypatch.setattr(
-        module.ModernClustrixWidget,
-        "display",
-        lambda form: (shown.append(form), show(form)),
-    )
 
     def start(url, **arguments):
         from clustrix import configurator
 
+        before = forms()
         assert configurator(url, **arguments) is None
-        return shown[-1]
+        (form,) = [f for f in forms() if not any(f is b for b in before)]
+        return form
 
     return start
 

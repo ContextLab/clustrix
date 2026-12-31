@@ -986,12 +986,15 @@ Paths and the remote environment
        and took 317 s on an idle test cluster -- and later jobs with the same
        packages reuse it; see :ref:`two-venv`.
    * - ``replicate_local_environment``
-     - ``True``
+     - not set: ``True`` on ``ssh`` and ``slurm``, ``False`` on
+       ``huggingface``
      - ``True``: mirror every installed ``name==version`` into the remote
        execution environment (and into the HuggingFace container). ``False``:
        install only the packages the job was detected to need -- the ones the
        serialized function and the project code shipped with it import --
-       plus ``cluster_packages``.
+       plus ``cluster_packages``. Left unset, it follows ``cluster_type``,
+       also when that is changed later, and is not written to a saved file.
+       A value you set, or one in a file, holds on every backend.
    * - ``excluded_packages``
      - ``[]``
      - Names to leave out of either set. A package that cannot be

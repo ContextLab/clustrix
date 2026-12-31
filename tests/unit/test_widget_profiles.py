@@ -878,18 +878,21 @@ class TestGlancingAtAnotherBackend:
 
 
 def test_the_huggingface_templates_install_only_what_is_imported():
-    """And nothing else that is built in, or that was saved before, does."""
+    """And no other built-in profile does."""
     built_in = ProfileManager.BUILTIN_PROFILES
     form = ModernClustrixWidget()
     for name in built_in:
         form.widgets["profile_dropdown"].value = name
         assert form.widgets["clone_env"].value is (not name.startswith("HuggingFace"))
-    assert ClusterConfig().replicate_local_environment is True
 
 
 def test_a_huggingface_profile_saved_before_keeps_what_it_had():
     name = "HuggingFace Jobs (CPU)"
-    ProfileManager().save_profile(name, ClusterConfig(cluster_type="huggingface"))
+    # Every earlier version wrote the setting into the file, as ``true``.
+    ProfileManager().save_profile(
+        name,
+        ClusterConfig(cluster_type="huggingface", replicate_local_environment=True),
+    )
     form = ModernClustrixWidget()
     form.widgets["profile_dropdown"].value = name
     assert form.widgets["clone_env"].value is True

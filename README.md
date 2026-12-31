@@ -189,9 +189,10 @@ argument. `@cluster(no_data=[...])` keeps a path out. The full rules are in
 The function is serialized by value, so functions defined in a script, a
 notebook or the REPL work. Modules from your own project are sent with it.
 The packages the function imports are detected and installed in an
-environment on the remote host, which is cached and reused. By default the
-whole local environment is mirrored; `configure(replicate_local_environment=False)`
-installs only what was detected. On `ssh` and `slurm` clustrix builds that
+environment on the remote host, which is cached and reused. On `ssh` and
+`slurm` the whole local environment is mirrored by default;
+`configure(replicate_local_environment=False)` installs only what was detected,
+which is the default on `huggingface`. On `ssh` and `slurm` clustrix builds that
 environment itself, under `remote_work_dir`, from a Python of your minor
 version that it downloads; no Python or conda on the remote host is used.
 

@@ -47,7 +47,6 @@ from clustrix.modern_notebook_widget import (  # noqa: E402
     _merge_environment_edit,
     create_modern_cluster_widget,
     configurator,
-    show_widget,
 )
 from clustrix.widget_style import STYLESHEET  # noqa: E402
 from tests.ssh_server import LocalSSHServer  # noqa: E402
@@ -177,8 +176,9 @@ class TestTheForm:
         widget twice: once from display(), once as the cell's result."""
         assert configurator() is None
 
-    def test_show_widget_is_the_same_function(self):
-        assert show_widget is configurator
+    def test_the_old_name_is_gone(self):
+        assert not hasattr(clustrix, "show_widget")
+        assert "show_widget" not in clustrix.__all__
 
     def test_displaying_the_widget_object_returns_nothing(self):
         assert ModernClustrixWidget().display() is None

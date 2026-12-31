@@ -267,6 +267,40 @@ class TestAResultThatCanNeverBeRead:
                 )
 
 
+def test_only_what_is_imported_is_installed_unless_told_to_mirror(hub):
+    """The whole environment was installed into every job's empty container."""
+    unset = clustrix.ClusterConfig().replicate_local_environment
+    clustrix.configure(replicate_local_environment=unset)
+
+    @clustrix.cluster()
+    def six():
+        import numpy
+
+        return int(numpy.arange(4).sum())
+
+    assert six() == 6
+    clustrix.configure(replicate_local_environment=True)
+    assert six() == 6
+    few, all_of_them = [{p.split("==")[0] for p in asked} for asked in hub.packages]
+    print(few, len(all_of_them))
+    assert few == {"numpy", "dill", "cloudpickle"}
+    assert few < all_of_them and "paramiko" in all_of_them
+
+
+def test_a_module_the_job_did_not_have_says_how_to_add_it(hub, caplog):
+    @clustrix.cluster()
+    def by_name():
+        import importlib
+
+        return importlib.import_module("zq9_not_there").__name__
+
+    with pytest.raises(ModuleNotFoundError) as caught:
+        by_name()
+    told = "\n".join([*getattr(caught.value, "__notes__", []), caplog.text])
+    print(told)
+    assert "clustrix.configure(cluster_packages=['zq9_not_there'])" in told
+
+
 def test_the_widgets_test_job_installs_none_of_the_local_packages(hub):
     """Its function needs none, and one that will not install stopped it."""
     from clustrix.modern_notebook_widget import ModernClustrixWidget

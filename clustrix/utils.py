@@ -45,7 +45,7 @@ import dill  # type: ignore
 import paramiko
 import cloudpickle  # type: ignore
 
-from .config import ClusterConfig
+from .config import ClusterConfig, mirrors_local_environment
 from .parallelize import NotFromAnIteration
 
 logger = logging.getLogger(__name__)
@@ -1615,20 +1615,50 @@ def serializer_requirements() -> Dict[str, str]:
     return pins
 
 
+def missing_module_note(module: str, config: Any) -> str:
+    """What to do about a module the job could not import.
+
+    The environment holds what clustrix found imported in the function and
+    the code shipped with it, or everything installed here; an import it
+    cannot see -- ``importlib.import_module(name)``, a plugin loaded by
+    string -- is not installed unless asked for.
+    """
+    top = module.split(".")[0]
+    distributions = _import_providers().get(top) or []
+    if distributions:
+        requirement = distributions[0]
+        found = f"; here it comes from the distribution {requirement!r}"
+    else:
+        requirement = top
+        found = "; it is not installed on this machine either"
+    note = (
+        f"The job could not import {module!r}{found}. clustrix installs what it "
+        f"sees imported, and a module imported by name at run time (importlib, "
+        f"__import__, a plugin) is not seen. Name it in cluster_packages: "
+        f"clustrix.configure(cluster_packages=[{requirement!r}])."
+    )
+    if distributions and not mirrors_local_environment(config):
+        note += (
+            " Or have every package of this machine installed: "
+            "clustrix.configure(replicate_local_environment=True)."
+        )
+    return note
+
+
 def job_requirements(config: Any, func_data: Dict[str, Any]) -> Dict[str, str]:
     """The packages a job's environment is built from, on every backend.
 
-    By default the whole local environment, which cannot miss anything the
-    function needs. With ``replicate_local_environment=False`` it is the set
-    the function, its arguments and the project-local code shipped with it
+    The whole local environment where that is mirrored
+    (:func:`clustrix.config.mirrors_local_environment`), which cannot miss
+    anything the function needs. Otherwise it is the set the function, its arguments and the project-local code shipped with it
     were found to import, closed over their dependencies -- a small
-    environment that builds in seconds. That setting used to install nothing
-    at all, so a function importing numpy could not run.
+    environment that builds in seconds. That used to install nothing at all,
+    so a function importing numpy could not run.
 
     Either way the serializers are pinned at the versions that wrote the
     payload (:func:`serializer_requirements`).
     """
-    if getattr(config, "replicate_local_environment", True):
+    if mirrors_local_environment(config):
         return func_data.get("requirements") or {}
     return {
         **(func_data.get("required_packages") or {}),
@@ -1827,7 +1857,7 @@ def _environment_key(
             ";".join(
                 f"{name}=={version}" for name, version in sorted(requirements.items())
             ),
-            f"replicate={bool(getattr(config, 'replicate_local_environment', True))}",
+            f"replicate={mirrors_local_environment(config)}",
             "excluded=" + ",".join(excluded),
             "extra=" + ",".join(extra),
             "post=" + "\n".join(post_install),
@@ -2699,7 +2729,7 @@ def setup_two_venv_environment(
         ),
     )
 
-    replicating = bool(getattr(config, "replicate_local_environment", True))
+    replicating = mirrors_local_environment(config)
     building, advice = _build_description(
         python_version, len(mirrored), replicating, config
     )

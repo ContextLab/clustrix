@@ -12,7 +12,7 @@ import time
 import logging
 from typing import Dict, Any, List, Optional
 
-from .utils import _import_providers, loads_remote_payload, verify_signed_payload
+from .utils import loads_remote_payload, missing_module_note, verify_signed_payload
 
 logger = logging.getLogger(__name__)
 
@@ -172,30 +172,6 @@ class JobFailedError(RuntimeError):
                 self.error_log,
             ),
         )
-
-
-def _missing_module_note(module: str) -> str:
-    """What to do about a module the job could not import.
-
-    The environment holds what clustrix found imported in the function and
-    the code shipped with it (or, by default, everything installed here); an
-    import it cannot see -- ``importlib.import_module(name)``, a plugin
-    loaded by string -- is not installed unless asked for.
-    """
-    top = module.split(".")[0]
-    distributions = _import_providers().get(top) or []
-    if distributions:
-        requirement = distributions[0]
-        found = f"; here it comes from the distribution {requirement!r}"
-    else:
-        requirement = top
-        found = "; it is not installed on this machine either"
-    return (
-        f"The job could not import {module!r}{found}. clustrix installs what it "
-        f"sees imported, and a module imported by name at run time (importlib, "
-        f"__import__, a plugin) is not seen. Name it in cluster_packages: "
-        f"clustrix.configure(cluster_packages=[{requirement!r}])."
-    )
 
 
 def describe_exit_status(status: str) -> str:
@@ -901,7 +877,7 @@ class SchedulerStatusManager:
         else:
             notes[0] += "."
         if isinstance(exception, ModuleNotFoundError) and exception.name:
-            notes.append(_missing_module_note(exception.name))
+            notes.append(missing_module_note(exception.name, self.config))
         return notes
 
     def _unpickled_exception(
