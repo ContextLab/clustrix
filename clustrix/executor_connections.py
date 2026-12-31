@@ -12,7 +12,16 @@ import shlex
 import threading
 import time
 from contextlib import contextmanager
-from typing import Callable, Iterator, Optional, Sequence, Tuple, TypeVar
+from typing import (
+    Callable,
+    Iterable,
+    Iterator,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    TypeVar,
+)
 
 import paramiko
 
@@ -21,6 +30,29 @@ from clustrix.ssh_security import configure_host_key_policy
 from clustrix.work_root import WorkRootRefused, facts_script, judge, parse_facts
 
 logger = logging.getLogger(__name__)
+
+#: The (path, host) pairs :func:`warn_of_unread_acls` has named already.
+_UNREAD_ACLS_NAMED: Set[Tuple[str, Optional[str]]] = set()
+
+
+def warn_of_unread_acls(paths: Iterable[str], host: Optional[str]) -> None:
+    """Say, once a process for each path and host, that an ACL went unread.
+
+    The check runs for the work directory, ``tools/`` and ``envs/`` of every
+    job, and all of them share the ancestor whose ACL cannot be read.
+    """
+    for path in paths:
+        if (path, host) in _UNREAD_ACLS_NAMED:
+            continue
+        _UNREAD_ACLS_NAMED.add((path, host))
+        logger.warning(
+            "%s on %s has an ACL that could not be read (no getfacl "
+            "or nfs4_getfacl there), so whether another account can "
+            "write to it was not checked.",
+            path,
+            host,
+        )
+
 
 #: Seconds a remote command or SFTP transfer may go without the host sending
 #: anything before it is abandoned. Generous, because a command that hashes
@@ -573,14 +605,7 @@ class ConnectionManager:
                 "used through a link. Remove the link.",
                 only_the_directory=True,
             )
-        for path in judge(facts, build_directory):
-            logger.warning(
-                "%s on %s has an ACL that could not be read (no getfacl "
-                "or nfs4_getfacl there), so whether another account can "
-                "write to it was not checked.",
-                path,
-                self.config.cluster_host,
-            )
+        warn_of_unread_acls(judge(facts, build_directory), self.config.cluster_host)
         self.execute_remote_command(f"chmod 700 {shlex.quote(facts.root)}", check=True)
         return facts.root
 

@@ -696,6 +696,14 @@ class DataPackage:
             if self._materialised is not None and Path(self._materialised).is_dir():
                 return self._materialised
             dest = str(self._default_dest(config))
+            try:
+                from clustrix.profile_manager import _mkdir_private
+            except ImportError:
+                pass  # a worker, as in _default_dest: below its job directory
+            else:
+                # The mkdir below gives its mode to the last folder only, so
+                # ~/.clustrix itself would be left open to other accounts.
+                _mkdir_private(Path(dest))
         root = Path(dest)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
 

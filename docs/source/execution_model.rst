@@ -719,7 +719,7 @@ changed.
 
 Where ``ls`` shows an ACL that its tool (``getfacl``; ``nfs4_getfacl`` on
 NFS) cannot read, the check goes on, judging the mode bits, and a WARNING
-names the path and the host:
+names the path and the host, once for each in a Python process:
 
 .. code-block:: text
 

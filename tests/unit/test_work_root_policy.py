@@ -17,6 +17,7 @@ import subprocess
 
 import pytest
 
+from clustrix.executor_connections import warn_of_unread_acls
 from clustrix.work_root import WorkRootRefused, facts_script, judge, parse_facts
 
 NONCE = "0123456789abcdef"
@@ -682,6 +683,18 @@ def test_on_nfs4_an_unread_acl_is_warned_about_whatever_ls_shows():
             root="/h/w",
         )
         assert judge(facts) == ["/h"], mode
+
+
+def test_an_unread_acl_is_said_once_for_each_path_and_host(caplog):
+    """The check runs for the job root, ``tools/`` and ``envs/`` of every job,
+    and each run repeated the same sentence about the same ancestor."""
+    host = "once.example.edu"
+    with caplog.at_level("WARNING", logger="clustrix.executor_connections"):
+        for _ in range(3):
+            warn_of_unread_acls(["/h", "/h/w"], host)
+        warn_of_unread_acls(["/h"], "other." + host)
+    said = [record.getMessage().split(" has an ACL")[0] for record in caplog.records]
+    assert said == [f"/h on {host}", f"/h/w on {host}", f"/h on other.{host}"]
 
 
 def test_on_nfs4_an_unread_acl_is_never_a_barrier():
