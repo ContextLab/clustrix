@@ -65,10 +65,6 @@ def _word(text: str) -> Pattern[str]:
 
 
 def _is_address(host: str) -> bool:
-    """An IP address, or the name a reverse lookup asks for (``getfqdn()``
-    can give one): its first label is a digit or two, not a short name."""
-    if host.lower().rstrip(".").endswith(".arpa"):
-        return True
     try:
         ipaddress.ip_address(host)
         return True
@@ -225,7 +221,10 @@ class Redactor:
         key = host.lower()
         self._names.setdefault(key, label)
         self.raw.add(key)
-        if "." in host and not _is_address(host):
+        # The name a reverse lookup asks for (``getfqdn()`` can give one)
+        # starts with a digit or two of an address, not with a short name.
+        reverse = key.rstrip(".").endswith(".arpa")
+        if "." in host and not _is_address(host) and not reverse:
             short = key.split(".", 1)[0]
             self._names.setdefault(short, label)
             self.raw.add(short)
