@@ -116,6 +116,7 @@ Written 2026-11-29 at 608ff75, after three adversarial reviews and the persona s
 | 22 | review 3, `r1` mutdefault, `r2` kwdefault | a mutable default, a keyword-only one too | S |
 | 23 | review 3, `r2` importmod, localimport | a module imported inside a helper (`import m`, `import_module("m")`), `m.counter += 1` | S |
 | 24 | review 3, `r2` queue, `r5` queue | a module-global `queue.Queue` read with `.get()` | U |
+| 25 | the `__builtins__` of a namespace a module global holds (`exec(code, NS)`) | digested as what they hold other than the process's own builtins (`__cx_state`): replacements, additions and removals are seen; what was changed on `builtins` itself (IPython adds `get_ipython`) is the process's own | an entry changed on `builtins` itself is not compared, as for a module's `__builtins__` |
 | 25 | review 3, `r2` grad, grad_arg | `.grad` accumulated by `backward()` (torch does not pickle `.grad`) | V |
 | 26 | review 3, `r1` torchview, `r2` torch2np, torchview_arg | a torch view of a NumPy or torch collector (`from_numpy`, `.numpy()`, `.view`) | M |
 | 27 | review B (5b42079), `probesB/p13` | a collector a module global holds, read back through a helper, a property, a method or a metaclass property | R |
