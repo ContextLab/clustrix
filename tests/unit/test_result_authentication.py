@@ -279,7 +279,9 @@ def _virtualenv(path: Path, *, with_this_environments_packages: bool) -> Path:
     import site
     import venv
 
-    venv.EnvBuilder(with_pip=False).create(path)
+    # Links, as ``python -m venv`` makes on POSIX: a copied interpreter does
+    # not find a libpython kept beside it (a uv-managed CPython on macOS).
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(path)
     if with_this_environments_packages:
         made = subprocess.run(
             [
