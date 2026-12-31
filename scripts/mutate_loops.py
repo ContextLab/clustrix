@@ -1,11 +1,8 @@
 #!/usr/bin/env python
-"""Mutation testing of the code clustrix generates for a divided loop.
+"""Mutation testing of loop division.
 
-mutmut cannot reach the run-time checks of loop division: they are the
-``__cx_*`` helpers in ``parallelize._HELPERS_SOURCE``, a string compiled
-into every split module, and mutmut leaves string contents alone. This
-script mutates that program the way mutmut mutates Python, one change per
-mutant:
+One change at a time is made to a copy of ``clustrix/parallelize.py`` or
+``clustrix/loop_piece.py``:
 
 * a comparison flipped (``==``/``!=``, ``<``/``<=``, ``>``/``>=``, ``is``/
   ``is not``, ``in``/``not in``);
@@ -21,25 +18,23 @@ mutant:
 String constants are not mutated: they are messages, and the tests that
 read one would only be measuring its wording.
 
-Each mutant is run against the same pytest selection (``--tests``), with
-``-x``, in its own process with a fresh HOME. The mutant reaches the run
-through this file's pytest plugin (``-p mutate_loop_helpers``), which
-replaces ``parallelize._HELPERS_SOURCE`` before any test runs; workers get
-the split module from the caller, so they run the mutant too. A mutant that
-no test fails on survives; each survivor needs a killing test or a written
-reason it is equivalent.
+Each change is run against the same tests (``--tests``), with ``-x``, in a
+copy of the package and the tests with a fresh HOME. A change that no test
+fails on survives; each survivor needs a killing test or a written reason
+why it changes nothing.
 
-    python scripts/mutate_loop_helpers.py --list
-    python scripts/mutate_loop_helpers.py --jobs 4 --out results.jsonl
-    python scripts/mutate_loop_helpers.py --sample 600 --seed 1 --jobs 4
-    python scripts/mutate_loop_helpers.py --only 17 203      # rerun two
+    python scripts/mutate_loops.py --list
+    python scripts/mutate_loops.py --sample 200 --seed 1 --jobs 4 --out results.jsonl
+    python scripts/mutate_loops.py --only loop_piece:17 parallelize:203
 """
 
 import argparse
 import ast
 import json
 import os
+import queue
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,16 +44,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENV_VAR = "CLUSTRIX_MUTATED_HELPERS"
+MODULES = ("loop_piece", "parallelize")
 
 DEFAULT_TESTS = [
     "tests/unit/test_parallelize.py",
-    "tests/unit/test_loop_calls.py",
-    "tests/unit/test_cluster_splits_loops.py",
-    "tests/property/test_loop_corpus.py",
-    "tests/unit/test_property_parallelize.py",
-    "tests/property/test_differential_loops.py",
-    "tests/unit/test_loop_helpers.py",
+    "tests/unit/test_divided_loops.py",
+    "tests/unit/test_reachable_generators.py",
+    "tests/unit/test_findings.py",
 ]
 
 _COMPARE_SWAP = {
@@ -167,83 +159,75 @@ class _Dropper(ast.NodeTransformer):
         return node
 
 
-def original_source():
-    sys.path.insert(0, str(ROOT))
-    from clustrix import parallelize
-
-    return parallelize._HELPERS_SOURCE
+def source_of(module):
+    return (ROOT / "clustrix" / f"{module}.py").read_text(encoding="utf-8")
 
 
-def mutants(source):
-    """[(index, line, description, mutated source)] for every mutant that
-    compiles and differs from the original."""
-    sys.path.insert(0, str(ROOT))
-    from clustrix import parallelize
-
-    base = ast.parse(source)
-    baseline = ast.dump(base)
-    count = len(_sites(base))
-    out = []
-    for index in range(count):
-        tree = parallelize._clone(base)
-        node, (kind, extra) = _sites(tree)[index]
-        what = _apply(node, kind, extra)
-        if what is None:
-            continue
-        if kind == "drop":
-            _Dropper(node).visit(tree)
-        ast.fix_missing_locations(tree)
-        if ast.dump(tree) == baseline:
-            continue
-        text = ast.unparse(tree)
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                compile(text, "<mutant>", "exec")
-        except SyntaxError:
-            continue
-        line = source.splitlines()[node.lineno - 1].strip()
-        out.append((index, node.lineno, f"{kind}: {what}", line, text))
-    return out
+def mutant(module, index):
+    """``(name, line number, description, line, mutated source)`` of one
+    change, or None if it changes nothing or does not compile."""
+    source = source_of(module)
+    tree = ast.parse(source)
+    baseline = ast.dump(tree)
+    node, (kind, extra) = _sites(tree)[index]
+    number = node.lineno
+    what = _apply(node, kind, extra)
+    if what is None:
+        return None
+    if kind == "drop":
+        _Dropper(node).visit(tree)
+    ast.fix_missing_locations(tree)
+    if ast.dump(tree) == baseline:
+        return None
+    text = ast.unparse(tree)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            compile(text, "<mutant>", "exec")
+    except SyntaxError:
+        return None
+    line = source.splitlines()[number - 1].strip()
+    return f"{module}:{index}", number, f"{kind}: {what}", line, text
 
 
-def run_one(mutant, tests, timeout, python):
-    index, lineno, what, line, text = mutant
-    with tempfile.TemporaryDirectory(prefix="mutant.") as scratch:
-        path = Path(scratch) / "helpers.py"
-        path.write_text(text)
-        home = Path(scratch) / "home"
-        home.mkdir()
-        env = dict(
-            os.environ,
-            HOME=str(home),
-            PYTHONPATH=os.pathsep.join([str(ROOT), str(ROOT / "scripts")]),
-            **{ENV_VAR: str(path)},
-        )
-        started = time.time()
-        try:
-            done = subprocess.run(
-                [python, "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
-                + ["-p", "mutate_loop_helpers", *tests],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            code = done.returncode
-            tail = done.stdout.strip().splitlines()[-3:]
-        except subprocess.TimeoutExpired:
-            code, tail = "timeout", []
-    killer = next((t for t in tail if t.startswith("FAILED ")), "")
+def run_one(change, copies, tests, timeout, python):
+    """What the tests say of ``change``, run in one of ``copies``."""
+    name, number, what, line, text = change
+    module = name.partition(":")[0]
+    root = copies.get()
+    target = root / "clustrix" / f"{module}.py"
+    started = time.time()
+    try:
+        target.write_text(text, encoding="utf-8")
+        with tempfile.TemporaryDirectory() as home:
+            environment = dict(os.environ, HOME=home, PYTHONPATH=str(root))
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            command = [python, "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
+            try:
+                done = subprocess.run(
+                    [*command, *tests],
+                    cwd=root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                outcome = {0: "survived", 1: "killed"}.get(
+                    done.returncode, f"killed (pytest exit {done.returncode})"
+                )
+                said = [r for r in done.stdout.splitlines() if r.startswith("FAILED")]
+            except subprocess.TimeoutExpired:
+                outcome, said = "timeout", []
+    finally:
+        target.write_text(source_of(module), encoding="utf-8")
+        copies.put(root)
     return {
-        "index": index,
-        "line": lineno,
-        "what": what,
+        "mutant": name,
+        "line": number,
+        "change": what,
         "source": line,
-        "killed": code != 0,
-        "code": code,
-        "by": killer or (tail[-1] if tail else ""),
+        "outcome": outcome,
+        "by": said[:1],
         "seconds": round(time.time() - started, 1),
     }
 
@@ -251,57 +235,61 @@ def run_one(mutant, tests, timeout, python):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--sample", type=int, default=0)
+    parser.add_argument("--only", nargs="*", help="MODULE:INDEX ...")
+    parser.add_argument("--sample", type=int)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--only", type=int, nargs="*")
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--timeout", type=float, default=900)
     parser.add_argument("--tests", nargs="*", default=DEFAULT_TESTS)
-    parser.add_argument("--timeout", type=int, default=900)
-    parser.add_argument("--out", default="-")
-    args = parser.parse_args()
+    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument("--out", type=Path)
+    options = parser.parse_args()
 
-    every = mutants(original_source())
-    print(f"{len(every)} mutants of the generated helpers", file=sys.stderr)
-    if args.list:
-        for index, lineno, what, line, _ in every:
-            print(f"{index:5} line {lineno:5} {what:28} {line[:80]}")
+    names = options.only or [
+        f"{module}:{index}"
+        for module in MODULES
+        for index in range(len(_sites(ast.parse(source_of(module)))))
+    ]
+    if options.sample:
+        names = random.Random(options.seed).sample(names, options.sample)
+    split = [name.partition(":") for name in names]
+    changes = [mutant(module, int(index)) for module, _, index in split]
+    changes = [change for change in changes if change is not None]
+    if options.list:
+        for name, number, what, line, _ in changes:
+            print(f"{name} line {number}  {what}  {line}")
         return 0
-    chosen = every
-    if args.only:
-        chosen = [m for m in every if m[0] in set(args.only)]
-    elif args.sample and args.sample < len(every):
-        chosen = sorted(random.Random(args.seed).sample(every, args.sample))
-        print(f"sampled {len(chosen)} (seed {args.seed})", file=sys.stderr)
-    out = sys.stdout if args.out == "-" else open(args.out, "a")
-    survived = 0
-    with ThreadPoolExecutor(args.jobs) as pool:
-        results = pool.map(
-            lambda m: run_one(m, args.tests, args.timeout, sys.executable), chosen
-        )
-        for n, result in enumerate(results, 1):
-            survived += not result["killed"]
-            out.write(json.dumps(result) + "\n")
-            out.flush()
-            print(
-                f"{n}/{len(chosen)} {'killed ' if result['killed'] else 'SURVIVED'}"
-                f" #{result['index']} line {result['line']} {result['what']}",
-                file=sys.stderr,
-            )
-    print(f"{len(chosen)} run, {survived} survived", file=sys.stderr)
+
+    results = []
+    with tempfile.TemporaryDirectory() as scratch:
+        copies = queue.Queue()
+        for number in range(options.jobs):
+            root = Path(scratch) / str(number)
+            for part in ("clustrix", "tests", "scripts"):
+                shutil.copytree(ROOT / part, root / part)
+            shutil.copy(ROOT / "pyproject.toml", root)
+            copies.put(root)
+        with ThreadPoolExecutor(options.jobs) as threads:
+            jobs = [
+                threads.submit(
+                    run_one,
+                    change,
+                    copies,
+                    options.tests,
+                    options.timeout,
+                    options.python,
+                )
+                for change in changes
+            ]
+            for job in jobs:
+                results.append(job.result())
+                print(json.dumps(results[-1]), flush=True)
+                if options.out:
+                    with options.out.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(results[-1]) + "\n")
+    survived = sum(result["outcome"] == "survived" for result in results)
+    print(f"{len(results)} changes, {survived} survived")
     return 1 if survived else 0
-
-
-# -- the pytest plugin (-p mutate_loop_helpers) ------------------------------
-
-
-def pytest_configure(config):
-    path = os.environ.get(ENV_VAR)
-    if not path:
-        raise RuntimeError(f"-p mutate_loop_helpers needs {ENV_VAR}")
-    from clustrix import parallelize
-
-    parallelize._HELPERS_SOURCE = Path(path).read_text()
-    parallelize._helper_statements.cache_clear()
 
 
 if __name__ == "__main__":

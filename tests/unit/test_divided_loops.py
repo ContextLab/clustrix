@@ -4,10 +4,12 @@ What comes back is what a direct call gives, in loop order; the mistakes the
 documentation says clustrix notices raise the error it says they raise.
 """
 
+import ast
 import collections
 import contextlib
 import io
 import itertools
+import linecache
 import logging
 import os
 import random
@@ -695,7 +697,7 @@ class Token(str):
 
 
 class Quiet(UserWarning):
-    TOKEN = "carried by the class"
+    extra = "carried by the class"
 
 
 class Quieter(Quiet):
@@ -710,7 +712,7 @@ def warns_of_a_class_of_its_own(xs):
 
 def test_the_caller_s_filters_hold_in_a_pass_and_only_names_are_sent():
     action = Token("ignore")
-    action.secret = "carried by the text"
+    action.extra = "carried by the text"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         warnings.filters.insert(0, (action, None, Quiet, None, 0))
@@ -751,3 +753,57 @@ def test_what_carries_the_pieces_is_run_to_its_end():
 
     assert parallelize.plan(diverges).run(([1, 2, 3],), {}, 2, carry) == [1, 2, 3]
     assert finished == [True]
+
+
+def set_on_one_branch_and_read_on_the_same(xs):
+    out = []
+    for x in xs:
+        if x % 2:
+            half = x // 2
+        if x % 2:
+            out.append(half)
+    return out
+
+
+def test_a_name_that_only_some_passes_set_is_not_refused():
+    """Whether it has a value when it is read depends on the items."""
+    assert on(2, set_on_one_branch_and_read_on_the_same)(range(7)) == [0, 1, 2]
+
+
+def test_a_local_division_is_logged_at_info(caplog):
+    with caplog.at_level("INFO", logger="clustrix.decorator"):
+        on(3, diverges)([1, 2, 3, 4])
+    assert "diverges: running its loop as 3 pieces" in caplog.text
+
+
+def test_a_message_says_notebook_cell_and_not_its_temporary_file():
+    source = "def f(xs):\n    for x in xs:\n        break\n"
+    name = "/tmp/ipykernel_12/345.py"
+    linecache.cache[name] = (len(source), None, source.splitlines(True), name)
+    space = {}
+    exec(compile(source, name, "exec"), space)
+    with pytest.raises(LoopError, match=r"f \(a notebook cell\): line 3"):
+        cluster(parallel=True)(space["f"])
+
+
+def test_planning_does_not_copy_a_tree_another_tool_linked_to():
+    """IPython's traceback display sets ``parent`` on every node it reads.
+
+    ``ast.parse`` shares its ``Load`` and ``Store`` objects among all trees
+    (before Python 3.13 or so), so a copy of one statement would follow the
+    link and copy a whole foreign module.
+    """
+
+    class Heavy:
+        def __deepcopy__(self, memo):
+            raise AssertionError("copied what another tool attached to a node")
+
+    tree = ast.parse("a = b")
+    nodes = [tree.body[0].value.ctx, tree.body[0].targets[0].ctx]
+    for node in nodes:
+        node.parent = Heavy()
+    try:
+        assert on(2, diverges)([1, 2, 3]) == diverges([1, 2, 3])
+    finally:
+        for node in nodes:
+            del node.parent

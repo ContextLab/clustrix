@@ -21,7 +21,6 @@ comes here.
 import ast
 import builtins
 import contextvars
-import copy
 import dis
 import importlib.util
 import inspect
@@ -72,6 +71,12 @@ _ATOMS = (int, float, complex, str, bytes, type(None))
 _FUTURE_FLAGS = 0
 for _name in __future__.all_feature_names:
     _FUTURE_FLAGS |= getattr(__future__, _name).compiler_flag
+
+
+def _file_of(function: Callable) -> str:
+    """Where ``function`` is, as a message says it."""
+    name = function.__code__.co_filename
+    return "a notebook cell" if "ipykernel_" in name else name
 
 
 class LoopError(ValueError):
@@ -410,6 +415,27 @@ def _same_code(one: types.CodeType, other: types.CodeType) -> bool:
 # --------------------------------------------------------------------------
 
 
+def _copied(node: Any) -> Any:
+    """A copy of a syntax node, by its syntax fields only.
+
+    Not ``copy.deepcopy``: IPython's traceback display sets a ``parent`` on
+    the nodes it reads, among them the ``Load`` and ``Store`` objects that
+    ``ast.parse`` shares among all trees, and a deep copy follows it into a
+    whole foreign module.
+    """
+    if isinstance(node, list):
+        return [_copied(item) for item in node]
+    if not isinstance(node, ast.AST):
+        return node
+    return type(node)(
+        **{
+            name: _copied(getattr(node, name))
+            for name in (*node._fields, *node._attributes)
+            if hasattr(node, name)
+        }
+    )
+
+
 def _text(node: ast.AST) -> str:
     text = ast.unparse(node)
     return f"`{text}`" if len(text) <= 60 else f"`{text[:57]}...`"
@@ -580,7 +606,7 @@ class _Body(ast.NodeTransformer):
                 f"statement. Compute the value first, then write it in a "
                 f"statement of its own.",
             )
-        original = copy.deepcopy(node)
+        original = _copied(node)
         values: List[ast.expr] = []
         node.value = _hole(node.value, values)
         for part in parts:
@@ -593,7 +619,7 @@ class _Body(ast.NodeTransformer):
         root = target.id if whole else self._collection(target)  # type: ignore[union-attr]
         if root is None:
             return node
-        original = copy.deepcopy(node)
+        original = _copied(node)
         values: List[ast.expr] = []
         _fill_index(target, values)
         node.value = _hole(node.value, values)
@@ -605,7 +631,7 @@ class _Body(ast.NodeTransformer):
             return node
         method, base = call.func.attr, call.func.value
         plain = not any(isinstance(a, ast.Starred) for a in call.args)
-        original = copy.deepcopy(node)
+        original = _copied(node)
         values: List[ast.expr] = []
         if (
             method in _COLLECTING
@@ -736,9 +762,7 @@ def plan(func: Callable) -> LoopPlan:
     try:
         return _planned(func, definition)  # type: ignore[arg-type]
     except LoopError as error:
-        raise LoopError(
-            f"{func.__name__} ({func.__code__.co_filename}): {error}"
-        ) from None
+        raise LoopError(f"{func.__name__} ({_file_of(func)}): {error}") from None
 
 
 def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
@@ -796,7 +820,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
     transformer = _Body(own, modules)
     hoisted = [n for part in body for n in ast.walk(part) if isinstance(n, ast.Global)]
     if is_statement:
-        body = [transformer.visit(copy.deepcopy(part)) for part in body]
+        body = [transformer.visit(_copied(part)) for part in body]
     _check_reads(loop, iterable, body, transformer)
     _check_writes(body, transformer)
     _check_names(own, target, body, before, after, is_statement, loop)
@@ -1212,7 +1236,7 @@ class _Run:
         for (events, failure), (first, _) in zip(outcomes, self._edges()):
             if failure is not None and failure[0] == "refused":
                 raise LoopError(
-                    f"{self.plan.name} ({self.plan.body.__code__.co_filename}), "
+                    f"{self.plan.name} ({_file_of(self.plan.body)}), "
                     f"the loop at line {self.plan.line}: {failure[1]}"
                 )
             if isinstance(events, bytes):

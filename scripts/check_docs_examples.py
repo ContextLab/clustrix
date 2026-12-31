@@ -113,6 +113,7 @@ import doctest
 import importlib
 import inspect
 import io
+import linecache
 import json
 import os
 import signal
@@ -584,10 +585,11 @@ def run_block(block: CodeBlock, namespace: dict, scratch_dir: Path) -> Result:
     try:
         os.chdir(scratch_dir)
         with contextlib.redirect_stdout(stdout_buf):
-            code = compile(
-                block.content, f"{block.source_file}:{block.line_no}", "exec"
-            )
-            exec(code, namespace)
+            name = f"{block.source_file}:{block.line_no}"
+            # As IPython does for a cell: parallel=True reads the source.
+            lines = block.content.splitlines(keepends=True)
+            linecache.cache[name] = (len(block.content), None, lines, name)
+            exec(compile(block.content, name, "exec"), namespace)
         return Result(block, "runnable", True, "executed OK")
     except SystemExit as e:
         # A documented example that calls sys.exit() would otherwise terminate

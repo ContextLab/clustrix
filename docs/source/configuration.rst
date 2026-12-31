@@ -559,8 +559,8 @@ configuration trusted. ``import_profile`` and
 ``hf_flavor`` and ``hf_timeout`` (:ref:`decorator-extras`), ``data`` and
 ``no_data`` (:doc:`input_files`). ``cores``, ``memory``, ``time`` and
 ``partition`` override ``default_cores``, ``default_memory``,
-``default_time`` and ``default_partition``; ``parallel`` overrides
-``auto_parallel``. Any other keyword -- ``cluster_type``, ``queue``,
+``default_time`` and ``default_partition``. ``parallel=True`` divides the
+function's loop (:doc:`parallel_loops`); no setting does. Any other keyword -- ``cluster_type``, ``queue``,
 ``hf_token`` or ``key_file`` among them -- is reported as having no effect;
 ``environment=`` raises. ``cluster_type=`` is also told where to set the
 backend and where the call ran (``the backend is set with
@@ -1048,17 +1048,12 @@ Execution behaviour
    * - Field
      - Default
      - Effect
-   * - ``auto_parallel``
-     - ``True``
-     - Divide a qualifying top-level loop among worker processes (locally)
-       or jobs (remotely). The function's return value is unchanged. See
-       :doc:`parallel_loops`, including what cannot be checked.
-       ``@cluster(parallel=...)`` overrides it per function.
    * - ``async_submit``
      - ``False``
      - Return an ``AsyncJobResult`` immediately instead of blocking. Locally
-       a loop is divided as in a direct call; on a cluster, loop
-       division and automatic input staging do not apply to such a call.
+       a loop marked ``parallel=True`` is divided as in a direct call. On a
+       cluster the two together raise ``ValueError``, and automatic input
+       staging does not apply to such a call.
        The job runs under a copy of the configuration taken at submission,
        and a ``huggingface`` one runs on HuggingFace Jobs.
    * - ``job_poll_interval``

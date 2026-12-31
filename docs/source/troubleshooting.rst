@@ -294,19 +294,19 @@ that legitimately runs longer, or set it to ``None`` to wait indefinitely.
 Polling starts one second apart and backs off to ``job_poll_interval``
 (30 seconds), which is the longest gap between checks.
 
-**"@cluster(cores=N) has no effect here: ... has no loop that can be split"**
+**"@cluster(cores=N) has no effect here"**
 
-Locally, ``cores`` is the number of worker processes a loop is divided among.
-The function has no loop that qualifies, so it ran once in the calling
-process. ``print(clustrix.explain(function))`` gives the line and the reason;
-:doc:`parallel_loops` lists what qualifies.
+Locally, ``cores`` is the number of worker processes the loop of a function
+marked ``parallel=True`` is divided among. This function is not marked, so it
+ran once in the calling process. If no pass of its loop depends on another,
+add ``parallel=True``; see :doc:`parallel_loops`.
 
-**"<function>: not split -- ..."**
+**LoopError**
 
-A loop passed the source analysis and then failed a run-time check (a shared
-value was modified, or the global random state moved). The loop ran once, in
-order, and the result is the sequential one. Nothing needs fixing unless you
-wanted the parallel run.
+The function is marked ``parallel=True`` and its loop cannot be divided, or a
+check failed while it ran. The message gives the line and what to change.
+:doc:`parallel_loops` lists the rules. Without ``parallel=True`` the function
+runs whole.
 
 **FileNotFoundError on the cluster for a file that exists locally**
 
@@ -382,12 +382,10 @@ environment from only the packages the job was found to need.
 When the answer looks wrong rather than missing
 -----------------------------------------------
 
-- A divided loop returns what the sequential loop returns, with one
-  exception that no check can see: side effects outside the values the loop
-  was given (a module-level cache, files, a database, GPU random state)
-  happen in an unspecified order and, locally, in worker processes. If a
-  result depends on such state, use ``@cluster(parallel=False)``. See
-  :ref:`parallel-loops-unseen`.
+- A function marked ``parallel=True`` gives wrong results when its passes are
+  not independent in a way Clustrix cannot check, for example when one reads
+  a file another wrote. Compare a small run with and without the mark, and
+  see :ref:`parallel-loops-unseen`.
 - Passing a keyword to ``@cluster`` that it does not recognise is accepted and
   **ignored**, with a warning -- ``cluster_type``, ``hf_token`` and
   ``key_file`` included, which are configuration settings. If a setting

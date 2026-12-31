@@ -69,9 +69,8 @@ How it works, in one paragraph
 ``@cluster`` wraps your function. When you call the wrapper, Clustrix decides
 between local and remote execution (the default, ``cluster_type="local"``,
 runs it on this machine; ``ssh`` or ``slurm`` without a ``cluster_host``
-raises). If the function has a top-level loop whose iterations
-are independent, the loop is divided among worker processes or jobs
-(:doc:`parallel_loops`); on ``ssh`` and ``slurm`` the local files the call
+raises). If you mark the function ``parallel=True``, its loop is divided
+among worker processes or jobs (:doc:`parallel_loops`); on ``ssh`` and ``slurm`` the local files the call
 names are staged first (:doc:`input_files`). For remote execution it pickles the
 function *by value* using ``dill(recurse=True)`` with a ``cloudpickle``
 fallback, so closures, nested functions and module-level globals the body
@@ -87,8 +86,8 @@ One consequence is worth stating up front: **serialization does not need your
 function's source code.** In other words, a function you typed into a REPL, a
 notebook cell, or built with ``exec`` serializes and runs correctly, because
 dill and cloudpickle work from the compiled code object rather than from text.
-Only loop division needs the source: when it is not available the function
-runs as one unit.
+Only ``parallel=True`` needs the source, and raises an error when there is
+none.
 
 .. _what-clustrix-is-not:
 
@@ -128,9 +127,9 @@ cluster. Passing a 200 GB array as an *argument* is worse still, since it
 would be pickled into the payload. See :doc:`input_files` and
 :doc:`data_packages`.
 
-**It does not prove a loop safe to divide.** It reads the source, refuses
-what it can see is unsafe, and checks shared values at run time. It cannot
-see side effects outside the values the loop was given. See
+**It does not find out for you whether a loop can be divided.** With
+``parallel=True`` you say that it can. Clustrix checks what it can and raises
+an error when it finds otherwise. It does not see everything; see
 :ref:`parallel-loops-unseen`.
 
 .. _alternatives:
@@ -195,12 +194,12 @@ joblib
 
 ``joblib.Parallel`` parallelizes a loop that you rewrite as a generator of
 ``delayed`` calls. Clustrix divides a plain ``for`` loop in place: with no
-cluster configured, ``@cluster(cores=N)`` runs the iterations of a qualifying
-top-level loop in ``N`` worker processes and returns what the function would
-have returned. joblib gives you more control (backends, batching, shared
+cluster configured, ``@cluster(parallel=True, cores=N)`` runs the passes of the
+function's loop in ``N`` worker processes. In both, you are the one who says
+that the passes are independent. joblib gives you more control (backends, batching, shared
 memory) and works on any expression you can write as a call; Clustrix handles
-only the loop shapes described in :doc:`parallel_loops`, and a function with
-no such loop runs once, with a warning that ``cores`` had no effect.
+only the loop shapes described in :doc:`parallel_loops`, and raises an error
+for any other.
 
 The difference that does favour Clustrix is reach. joblib's backends are
 processes and threads on the current machine, and its distributed backends

@@ -19,85 +19,25 @@ Loop parallelisation
 
 :doc:`parallel_loops` is the full account. In short:
 
-* Only a ``for`` loop, or a statement that is a single-``for`` comprehension,
-  at the top level of the decorated function is considered. Not a ``while``
-  loop, not a loop in a helper function, not a loop under ``if``, ``with`` or
-  ``try``. At most one loop per function is divided.
-* A loop is not divided when an iteration uses a value from the previous
-  one, contains ``break`` or ``return``, assigns a name that is used after
-  the loop, changes something the function did not create, or uses the
-  global ``random``, NumPy or torch generator at all (seeding it included)
-  -- in the body, or in a function of your project the body calls, read
-  from its source. A value the body passes to such a function that changes
-  it in place (``train_epoch(model, opt, X, y)`` calling ``opt.step()``) is
-  not read-only either. :func:`clustrix.explain` names the line and the
-  reason.
-* Run-time checks fingerprint, around each piece, the values the loop
-  reads and all the state it can reach through the functions of your
-  project it calls: their module globals, closure cells, defaults and
-  keyword defaults, own attributes, the modules they import (``import m``,
-  ``from m import x``, ``import_module("m")`` with a literal name), and the
-  ``__dict__`` of every class of your project reached (the class of each
-  value reached among them); tensors with their ``.grad``. A change, a
-  moved random generator (``random.Random``, NumPy ``Generator`` /
-  ``RandomState``, ``torch.Generator`` when torch is loaded, the global
-  ones), or an array or tensor sharing memory with what the loop collects
-  into, falls back to the sequential loop. State that cannot be read (a
-  queue, a lock, an open file: anything that cannot be pickled) keeps the
-  loop in order, naming it, as does a value whose pickle does not keep its
-  state. A project function whose source changes a module global or a
-  closure variable (``global X``, ``nonlocal n``, ``STATE["n"] += 1``,
-  ``next(COUNTER)``) refuses the loop before it runs.
-* **No check sees state the search does not reach**: a project module
-  imported by a computed name, a global reached through
-  ``sys.modules[name]`` or a frame (``inspect.currentframe()``), the
-  internals of the standard library and of installed packages (their module
-  globals, class attributes, caches and random generators), a function's
-  cache (``functools.lru_cache``, treated as code: a list a cached function
-  returns and the loop appends to is each worker's own), the part of a
-  library object its pickle leaves out (a ``logging.Logger`` travels as its
-  name; ``LOG.setLevel(...)`` in the loop is a listed stateful call and
-  keeps it in order), state held only
-  by C code, a file, a database, a GPU's random state, the umask, a job's
-  interpreter flags, the hash seed, torch's thread count, and a library
-  function replaced by another library's (``json.dumps = orjson.dumps``).
-  The settings carried to every piece, and the closed list a job's are
-  checked against, are in :doc:`parallel_loops`.
-* **The overlap witness catches some of that, after the pieces ran.** When
-  every call the loop makes is to your project's code or to a library
-  function clustrix lists as safe (``clustrix/library_calls.json``),
-  and every function such a call is handed is too,
-  each piece runs the next piece's first item once more after its own, with
-  its output, logging and warnings thrown away, and the caller compares what
-  that iteration wrote with what it wrote as the first of its own piece. A
-  difference -- a list behind an ``lru_cache``, a global reached through
-  ``sys.modules`` or a frame, a logger's level -- runs the loop in order.
-  It looks at one iteration at each boundary between pieces: a dependence
-  that does not change that iteration's result is not seen. A loop that
-  calls something with effects outside the process (writes a file, opens a
-  socket, starts a process, uses a database), a function whose value
-  differs between processes or moments anyway (``os.getpid()``, a clock,
-  ``id()``), or a function clustrix does not know gets no witness.
-* **A worker imports your project's modules from their files.** A value you
-  set on one before the call (``model.DT = 0.01``) is not what a helper
-  reading ``model.DT`` sees in a worker. Each piece compares the state it
-  can reach with the caller's, and the loop then runs in order, but only
-  after the pieces have run: what they did besides computing happened
-  twice. Pass such a setting as an argument instead.
-* **A value of more than 100000 objects** (a list of that many lists, say)
-  that the loop reads or reaches is not divided over: its state is too big
-  to compare, and the loop runs in order. Side effects of that kind happen once per iteration, in an
-  unspecified order, and locally in a worker process rather than in the
-  caller.
+* No loop is divided unless the function is marked ``parallel=True``. With the
+  mark, you say that no pass depends on another.
+* One loop per function: the first ``for`` statement at the top level of the
+  function, or else the first list, dictionary or set comprehension. Not a
+  ``while`` loop, not a loop in a helper function, not a loop under ``if``,
+  ``with`` or ``try``.
+* A loop that cannot be divided raises ``clustrix.LoopError``. It is not run
+  in order instead.
+* Only what the loop collects in the ways listed there comes back. Each piece
+  works on copies, so other changes to objects are lost.
+* Not everything is checked. Passes that share a file, a database, a counter
+  in a module you import or a GPU's random state give wrong results
+  without an error (:ref:`parallel-loops-unseen`).
 * There are no SLURM job arrays. Each piece of a divided loop is a separate
-  ``sbatch`` submission, at most ``max_parallel_jobs`` at once. A job costs
-  seconds of submission and start-up whatever it does; a divided run whose
-  jobs cost far more than their work is reported, and the next call runs
-  the loop as one job.
-* On ``ssh`` and ``slurm``, code before the loop that makes or changes files
-  by a relative path (``os.makedirs("results")``) keeps the function one
-  job, with a warning: that code would run in a job directory the pieces do
-  not share.
+  ``sbatch`` submission, at most ``max_parallel_jobs`` of them. A job costs
+  seconds of submission and start-up whatever it does; when that is most of
+  the time a divided loop took, a warning says so.
+* The code before the loop runs on your machine. A directory it makes
+  (``os.makedirs("results")``) is not on the cluster; make it in the loop.
 * ``@cluster(gpus=1)`` has been run on an ``ssh`` host with eight RTX A6000s
   and on a GPU partition of a university SLURM cluster, and HuggingFace Jobs
   with ``hf_flavor="t4-small"`` computed on a ``Tesla T4`` with torch
@@ -112,7 +52,7 @@ Loop parallelisation
   Not run: more than two GPUs per job, a divided loop with ``gpus=2`` on
   SLURM, and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does
   nothing.
-* Locally, a function with no loop that can be divided runs once in the
+* Locally, a function that is not marked ``parallel=True`` runs once in the
   calling process whatever ``cores`` says, and a warning says so.
 
 .. _limitation-input-files:
@@ -143,8 +83,8 @@ A function defined in the REPL, in a notebook cell, or by ``exec()``
 serializes and runs correctly. Dill and cloudpickle serialize by value, so
 the worker never needs the source text.
 
-What needs the source is loop division. When the source is not available the
-function runs as one unit, and :func:`clustrix.explain` says so:
+Only ``parallel=True`` needs the source. Without it, a loop cannot be found
+or divided, and :func:`clustrix.explain` says so:
 
 .. code-block:: python
 
@@ -170,12 +110,11 @@ function runs as one unit, and :func:`clustrix.explain` says so:
 
 .. code-block:: text
 
-   sourceless:
-     not analysed: its source is not available (could not get source code)
+   The loop cannot be divided. sourceless: Python has no source for it (could not get source code), and the loop is found by reading the source. Define the function in a file or a notebook cell.
    still runs: [0, 1, 2]
 
 A function defined in a Jupyter cell or an IPython prompt does have source
-available, and its loop is divided.
+available, and its loop can be divided.
 
 
 Editable installs, git checkouts and local source trees
@@ -550,15 +489,6 @@ Smaller sharp edges
 * ``cluster_type="ssh"`` **or** ``"slurm"`` **with no** ``cluster_host``
   **raises** ``ValueError`` when a decorated function is called; it does not
   run on this machine instead.
-* **A call that changes process state, or one clustrix does not list,
-  keeps the loop in order.** ``matplotlib.pyplot``, ``logging``,
-  ``os.chdir``, ``np.seterr``, seeding and other calls listed ``stateful``
-  in ``clustrix/library_calls.json`` would change only each worker's
-  process; an unlisted library call cannot be told apart from one that
-  does. ``@cluster(trust=["mylib"])`` makes ``mylib``'s unlisted calls count
-  as safe: that is your assertion, and nothing checks it. The table is a
-  list, not an analysis: a listed function that does more than the table
-  says is a mistake in the table.
 * **Unknown** ``@cluster`` **keywords are warned about, not rejected.** The
   warning goes to the ``clustrix.decorator`` logger on every call, so a typo in
   a keyword name is easy to miss if nothing is watching that logger. This is
@@ -573,7 +503,7 @@ Smaller sharp edges
   builds a Python environment there; later jobs with the same requirements
   reuse it.
 * **Printed output of a remote job is not shown.** It is in the job's log
-  files on the cluster.
+  files on the cluster. What the passes of a divided loop print is shown.
 
 
 See also

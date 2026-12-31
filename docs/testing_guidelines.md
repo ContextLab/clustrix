@@ -73,8 +73,8 @@ def test_local_execution():
 
 The backend is chosen by `configure`, not by the decorator: `cluster_type` is
 not a `@cluster` keyword and passing it there is ignored with a warning. On
-the `local` backend `cores=2` is the number of worker processes a top-level
-loop of the function is divided among; a function with no such loop runs
+the `local` backend `cores=2` is the number of worker processes the loop of a
+function marked `parallel=True` is divided among; any other function runs
 once, in the caller's process, and a warning says so.
 
 ### 2. Integration Tests

@@ -28,13 +28,13 @@ Linux or macOS on x86_64 or arm64, with `bash` and `tar`.
 
 ## Quickstart
 
-With nothing configured, `@cluster` runs on this machine, and a loop whose
-iterations are independent is divided among worker processes:
+With nothing configured, `@cluster` runs on this machine. With
+`parallel=True` the function's loop is divided among worker processes:
 
 ```python
 from clustrix import cluster
 
-@cluster(cores=2)
+@cluster(parallel=True, cores=2)
 def squares(values):
     out = []
     for v in values:
@@ -76,16 +76,16 @@ The first connection to a new host needs its key in `known_hosts`; see
 
 The four sections below are what the library does beyond that. Every output
 shown in this file was produced by running the example: the local ones on a
-4-CPU Linux machine (the quickstart on a Mac), the remote ones against a real
+4-CPU Linux machine (the quickstart and section 1 on a Mac), the remote ones against a real
 `sshd` and a single-node SLURM installation, with the host name, user and
 paths replaced by placeholders afterwards. The first job on a new host builds
 a Python environment there (27 s in our run); later jobs reuse it (3 s).
 
-## 1. A loop is divided automatically
+## 1. A loop is divided where you ask for it
 
-If the decorated function has a `for` loop whose iterations do not depend on
-each other, Clustrix runs the iterations in parallel and returns exactly what
-the function would have returned. Nothing about the function changes.
+If no pass of your loop depends on another pass, say so with `parallel=True`.
+Clustrix then runs the passes at the same time and gives you the results in
+loop order. Without `parallel=True` a function runs whole.
 
 ```python
 import math
@@ -94,7 +94,7 @@ from clustrix import cluster, configure
 
 configure(cluster_type="local")
 
-@cluster(cores=4)
+@cluster(parallel=True, cores=4)
 def simulate(seeds):
     totals = []
     for seed in seeds:
@@ -109,39 +109,37 @@ print(simulate(range(8)))
 ```
 
 ```text
-simulate:
-  line 11: `for seed in seeds` -- SPLIT
-      collected in order: totals
-      private to each iteration: i, seed, total
-  code before the loop runs in the caller
-  code after the loop runs in the caller
-1.0707961452150196
+simulate: the loop at line 10 can be divided.
+Brought back, in loop order:
+  line 14: `totals.append(total)`
+Each pass is given a copy of: nothing but the item
+Whether the passes are independent is for you to know: with parallel=True you say that they are.
+1.0707961452150199
 ```
 
-`clustrix.explain(function)` reports the decision without running anything.
-When a loop cannot be divided it names the line and the reason:
+Clustrix checks what it can. When it finds that a pass depends on another, it
+stops with an error that says where and what to change:
 
 ```text
-running_total:
-  line 11: `for value in values` -- not split
-      line 12: total is read before the iteration assigns it, so it carries a value from the previous iteration
+LoopError: running_total (totals.py): line 5: `total` is read before this pass gives it a value, so it is carried from one pass to the next. Give it a value in each pass first. To add up a total, write `total += ...` and read it after the loop.
 ```
+
+It cannot check everything, so read
+[the rules](https://clustrix.readthedocs.io/en/latest/parallel_loops.html)
+before you mark a loop. The short version: a pass uses nothing an earlier pass
+computed, changes nothing it was given, and makes its own random generator.
 
 Where the pieces run depends on the backend:
 
-- **Locally**, `cores` is the number of worker processes (`cores=-1` uses
-  every CPU available to the process). With neither `cores` nor a
-  `default_cores` given, a loop is divided among every CPU available to the
+- **Locally**, `cores` is the number of worker processes. `cores=-1`, or
+  neither `cores` nor `default_cores`, uses every CPU available to the
   process. When `nvidia-smi` lists GPUs and `gpus` is not given, each worker
-  is started with one of them in `CUDA_VISIBLE_DEVICES`, in turn. The first
-  call of a function divides its loop and measures what an iteration costs;
-  a later call whose loop is too short to be worth dividing (under about
-  0.2 s of work) runs in the calling process. `async_submit=True` returns at
-  once and runs the same divided loop.
+  is started with one of them in `CUDA_VISIBLE_DEVICES`, in turn.
+  `async_submit=True` returns at once and runs the same divided loop.
 - **On `ssh` and `slurm`**, each piece is one job with the resources the
-  decorator names, at most `max_parallel_jobs` of them. The same function as
-  eight iterations on SLURM with `max_parallel_jobs=4`, returning the job ID
-  each iteration saw:
+  decorator names, at most `max_parallel_jobs` of them. A loop of
+  eight passes on SLURM with `max_parallel_jobs=4`, returning the job ID
+  each pass saw:
 
   ```text
   [(0, '196'), (1, '196'), (2, '197'), (3, '197'), (4, '198'), (5, '198'), (6, '199'), (7, '199')]
@@ -228,20 +226,15 @@ about notebooks that save widget state.
 
 Loop division:
 
-- Only a `for` loop (or a statement that is a single-`for` comprehension) at
-  the top level of the decorated function is considered. A loop inside a
-  helper the function calls, or nested under `if`/`with`/`try`, is not divided.
-- A loop is not divided when an iteration uses a value from the previous one,
-  contains `break` or `return`, assigns a variable that is used after the
-  loop, changes anything the function did not create, or uses the global
-  `random`/NumPy generator at all (seeding included). The function then runs
-  as one unit, with a message saying why.
-- The analysis reads source code and cannot see what a called function does.
-  Run-time checks catch a shared object being modified and the global random
-  state moving, and fall back to the sequential loop. **Nothing detects state
-  outside the values the loop was given**: a module-level cache, a file, a
-  database, or a GPU's random state. Such side effects still happen once per
-  iteration, in an unspecified order. This is not a proof of safety.
+- A loop is divided only with `parallel=True`: the first `for` loop at the top
+  level of the function, or else the first comprehension. A loop inside a
+  helper, or nested under `if`/`with`/`try`, is not found, and the call raises
+  `LoopError`.
+- **Not everything about a marked loop is checked.** Passes that share a file, a
+  database, a counter in a module you import, an attribute of a class or a
+  GPU's random state give wrong results without an error.
+- The pieces work on copies. Only what the loop collects (`out.append(v)`,
+  `out[k] = v`, `total += v` and similar) comes back.
 - There are no SLURM job arrays yet: each piece of a divided loop is its own
   `sbatch` submission.
 

@@ -1040,8 +1040,8 @@ def _divide_remotely(
     # pieces than there are devices for.
     device_groups: Optional[List[str]] = None
     if gpu_devices is not None and executor.config.cluster_type == "ssh":
-        device_groups = gpu_device_groups(gpu_devices, job_config["gpus"], pieces)
-        pieces = len(device_groups)
+        groups = gpu_device_groups(gpu_devices, job_config["gpus"], pieces)
+        device_groups, pieces = groups, len(groups)
 
     def staged(items: Sequence[Any], given: Dict[str, Any]) -> tuple:
         # The items under the loop variable's name: ``for path in names``
@@ -1455,6 +1455,7 @@ def _divide_locally(
         function: Callable, argument_lists: List[tuple]
     ) -> Generator[Any, None, None]:
         calls = [(*arguments, True) for arguments in argument_lists]
+        logger.info("%s: running its loop as %d pieces.", plan.name, len(calls))
         with contextlib.closing(pool.imap(function, calls, workers)) as outcomes:
             try:
                 for events, failure, _ in outcomes:

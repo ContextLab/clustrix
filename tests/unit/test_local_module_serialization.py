@@ -153,7 +153,7 @@ class TestFailuresAreLoudNotSilent:
         (package / "util.py").write_text("import threading\nLOCK = threading.Lock()\n")
         monkeypatch.syspath_prepend(str(tmp_path))
         # A module of this name imported by an earlier session in this process
-        # (pytest.main run twice, as mutmut does) is from a directory since
+        # (pytest.main run twice in one process) is from a directory since
         # deleted: its source cannot be read. Import this one.
         for name in ("lockpkg", "lockpkg.util"):
             monkeypatch.delitem(sys.modules, name, raising=False)
@@ -183,7 +183,7 @@ class TestFailuresAreLoudNotSilent:
         )
         monkeypatch.syspath_prepend(str(tmp_path))
         # A module of this name imported by an earlier session in this process
-        # (pytest.main run twice, as mutmut does) is from a directory since
+        # (pytest.main run twice in one process) is from a directory since
         # deleted: its source cannot be read. Import this one.
         for name in ("okpkg", "okpkg.util"):
             monkeypatch.delitem(sys.modules, name, raising=False)

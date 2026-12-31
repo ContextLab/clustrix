@@ -59,11 +59,12 @@ What it does
 - **Runs a function elsewhere.** The function is serialized by value, so
   functions defined in a script, a notebook or the REPL work, and modules
   from your own project travel with it.
-- **Divides a loop automatically.** A top-level ``for`` loop whose iterations
-  are independent is run in parallel: among ``cores`` worker processes
-  locally, as one job per piece on ``ssh`` and ``slurm``. The function
-  returns what it would have returned. :func:`clustrix.explain` prints the
-  decision. See :doc:`parallel_loops`, including what it cannot check.
+- **Divides a loop where you ask for it.** With ``@cluster(parallel=True)``
+  the passes of a function's loop run in parallel: among ``cores`` worker
+  processes locally, as one job per piece on ``ssh`` and ``slurm``. Results
+  come back in loop order. You say that the passes are independent; Clustrix
+  checks what it can and stops with an error when it finds they are not. See
+  :doc:`parallel_loops`, including what it cannot check.
 - **Stages input files automatically** on ``ssh`` and ``slurm``. A local file
   the call names is uploaded once and made available at the path the code
   uses. See :doc:`input_files`, including its limits. Files a job writes are
@@ -87,10 +88,11 @@ What it does
 What it does not do
 -------------------
 
-- It does not divide a loop that is inside a helper function, nested under
-  ``if``/``with``/``try``, or whose iterations depend on each other.
-- It cannot see side effects outside the values a loop was given (module
-  state, files, databases, GPU random state).
+- It does not divide a loop without ``parallel=True``, or one that is inside
+  a helper function or nested under ``if``/``with``/``try``.
+- It cannot check everything about a loop you mark: passes that share a file,
+  a database, a counter in a module you import or GPU random state are not
+  noticed.
 - It does not use SLURM job arrays. ``@cluster(gpus=N)`` requests GPUs;
   ``gpus=1`` has been run on an ``ssh`` host with eight RTX A6000s and on a
   GPU partition of a university SLURM cluster, and HuggingFace Jobs with

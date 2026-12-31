@@ -204,12 +204,28 @@ Backends and configuration:
 
 Loop division and local execution:
 
+- **A loop is divided only where you write `@cluster(parallel=True)`.** In 0.1
+  every decorated function's loop was a candidate. A function without the mark
+  now runs whole, on every backend. *Migration:* add `parallel=True` to
+  functions whose loop passes do not depend on one another, after reading the
+  rules in the parallel-loops guide.
+- **`parallel=True` divides the loop or raises.** A loop that cannot be
+  divided raises `clustrix.LoopError` (a `ValueError`) when the function is
+  decorated, and a check that fails while it runs raises the same error. It
+  is never run in order instead. *Migration:* the message names the line and
+  what to change; or leave out `parallel=True`.
+- **The `auto_parallel` setting is removed.** `configure(auto_parallel=...)`
+  and `ClusterConfig(auto_parallel=...)` raise an error that names
+  `parallel=True`. A saved file that holds the setting still loads, and the
+  setting is ignored.
 - **A divided loop returns the function's own return value.** The old
   protocol is gone: `@cluster` no longer passes `_chunk_range_<var>`,
   `_chunk_index` or `_parallel_<var>` keywords, and never returns a list of
   per-chunk results. *Migration:* delete those parameters and the code that
-  merged chunk results; write the loop plainly. Check the decision with
-  `print(clustrix.explain(function))`.
+  merged chunk results; write the loop plainly.
+- **`async_submit=True` with `parallel=True` raises on `ssh`, `slurm` and
+  `huggingface`.** *Migration:* leave out one of the two. On `local` the two
+  work together.
 - **`clustrix.loop_analysis` is deleted**, with `detect_loops`,
   `detect_loops_in_function`, `find_parallelizable_loops`, `LoopAnalyzer` and
   `analyze_function_loops`. *Migration:* `clustrix.explain(function)`.
@@ -283,8 +299,8 @@ Remote jobs:
   back silently to an environment containing only the serializers.
 - **`replicate_local_environment=False` installs the packages the job was
   detected to need.** It used to install nothing.
-- **A SLURM job is named after its function**, not `clustrix`; a chunk of a
-  divided loop is `<function>.body`. *Migration:* anything that selects jobs
+- **A SLURM job is named after its function**, not `clustrix`; a piece of a
+  divided loop is `<function>.loop`. *Migration:* anything that selects jobs
   with `squeue --name=clustrix` needs another selector, such as `--user`.
 - **A result larger than `max_result_bytes` (default 1,000,000,000) is
   refused, not read.** On `ssh` and `slurm` the size of `result.pkl` or
@@ -392,41 +408,36 @@ Remote jobs:
   configuration is then trusted as `configure()` is. At most five redirects,
   followed by clustrix, https only. Tested against a real HTTPS server on
   127.0.0.1.
-- **Automatic loop parallelisation** (`clustrix.parallelize`). A top-level
-  `for` loop, or a single-`for` comprehension statement, whose iterations are
-  independent is divided: among `cores` worker processes locally (`cores=-1`
-  uses every CPU available to the process), or into one job per piece, at
-  most `max_parallel_jobs`, on `ssh` and `slurm`. Writes to collected values
-  are replayed in iteration order, so the result is the sequential one.
-  Objects that existed before the loop are collected as themselves, not as
-  copies. Limits: only a top-level loop of the decorated function. No split
-  when a value is carried between iterations, on `break`, on `return` in the
-  loop, when a value assigned in the loop is used or deleted after it, when
-  the loop changes anything the function did not create, on any direct use of
-  the global random generators (seeding included), or when a function defined
-  before the loop reads a variable assigned later. Not analysed at all: a
-  function with a `global` or `nonlocal` statement, one wrapped by another
-  decorator, a method using `super()` or a class-private name, a function
-  whose file changed after import. Run-time checks catch a value the loop
-  reads that can reach what it collects into, a modified shared value, moved
-  global random state (`random`, NumPy, and torch's CPU generator), a collected value that cannot be copied, and a
-  function created in the loop that outlives its iteration; each falls back
-  to the sequential loop. A loop over a generator, `map`, a file or another
-  one-shot iterator runs in order (wrap it in `list(...)` to have it
-  divided). Inside the loop's own `try`/`with`, only `acc.append(v)`,
-  `acc.appendleft(v)` and `acc[k] = v` are postponed, and only on an exact
-  `list`/`deque` or `dict`; any other write there (`counts[k] += 1` under
-  `except KeyError`, `extend`, `add`, `total += v`) is refused. No check sees module
-  caches, files, databases, GPU random state, process-wide settings such as
-  the `decimal` context, or an object whose pickle omits its state. The
-  checks cost time proportional to the data the loop reads (about 2 s per
-  million small objects). There are no SLURM job arrays. One job per piece on
-  HuggingFace Jobs follows from the same code path and was **not run**.
-- **`clustrix.explain(function)`** returns the decision and, for a loop that
-  is not divided, the line and the reason.
-- **Local timing.** A function's first local call divides its loop and
-  measures it; later calls divide only when the loop is long enough to be
-  worth it (about 0.2 s of work, `decorator.MIN_SECONDS_WORTH_DIVIDING`).
+- **`@cluster(parallel=True)` divides a loop.** With it you say that no pass
+  of the function's loop depends on another pass. The first top-level `for`
+  loop, or else the first comprehension, is divided among `cores` worker
+  processes locally (`cores=-1`, or no `cores` and no `default_cores`, uses
+  every CPU available to the process), or into one job per piece, at most
+  `max_parallel_jobs`, on the other backends. What the passes collect
+  (`out.append(v)`, `out[k] = v`, `total += v` and similar) is brought back
+  and applied in loop order, by the function's own statements on the caller's
+  own objects. The code before and after the loop runs in the caller.
+  - *What stops with a `LoopError`:* a name that carries a value from one pass
+    to the next; `break`, `return`, `yield` and `for ... else`; reading what
+    the loop collects; an unseeded global random generator (`random`, NumPy,
+    torch on the CPU); a random generator made outside the loop, also when a
+    helper function uses it; a changed array, data frame, tensor, container or
+    iterator that was made before the loop; something that cannot be pickled;
+    a loop variable used after the loop.
+  - *What gives a warning:* another object, made before the loop, that a pass
+    changed. The change is lost.
+  - *What is not noticed:* passes that share a file, a database, state kept by
+    an imported module or on a class, or a GPU's random state. The result can
+    then be wrong without an error.
+  - An exception from a pass arrives as its own type, with a note that says
+    which pass it was and the worker's traceback.
+  - Comparing the inputs before and after costs time proportional to their
+    size (about 0.12 s for 80 MB per piece on the development Mac).
+  - Over HuggingFace Jobs each piece is one job, by the same code. That was
+    **not run**.
+- **`clustrix.explain(function)`** says what `parallel=True` would do with a
+  function's loop: the lines that are brought back and what each pass is given
+  a copy of, or why the loop cannot be divided.
 - **`@cluster(gpus=N)`**: GPUs per job. `--gres=gpu:N` on SLURM; on `ssh`
   and locally, each piece of a divided loop is given its own devices through
   `CUDA_VISIBLE_DEVICES` and no more pieces run at once than there are
@@ -621,8 +632,6 @@ Remote jobs:
   error, warnings reach the caller's warning filters, and an exception
   arrives as its own type even when its class cannot be rebuilt from its
   arguments.
-- **A loop that reads something which cannot be pickled runs in order
-  locally** instead of failing.
 - Notebook widget: environment variables are two fields. **Environment
   variables** (`plain_environment_variables`) is shown exactly as typed,
   saved with the profile on Apply, exported and imported with it, and copied
@@ -653,210 +662,6 @@ Remote jobs:
 
 ### Fixed
 
-- **On Python 3.10 a loop whose code reaches a function was run in order for
-  no reason**, with "could not check what the loop reads (AttributeError)".
-- **A loop that asks for an object's address, or changes a library's setting,
-  runs in order.** `id(x)`, `hash(x)` and `sys.getrefcount(x)` answered for a
-  piece's copy; `calendar.setfirstweekday`, `np.setbufsize`,
-  `matplotlib.style.use`, `Sized.register` and the like changed the worker
-  and not the caller. Settings of the loaded libraries, and every logger's,
-  are now compared around each piece and with the caller's. A function
-  compiled by Cython is looked up by its own name; any of them used to pass.
-- **A divided loop makes a write after the loop only on an exact type whose
-  write is known to do nothing else**: a built-in container, a number, text,
-  an array, a tensor, a pandas object's sum, a logger with library handlers,
-  a plain attribute, and now `df[col] = values`. A method of a class of the
-  project's (`results.add(x)`), or of any other object, could change what the
-  loop's other calls read, and was made too late: such a loop runs in order.
-  A warning a postponed write raises now names the write's own line, and a
-  variable from before the loop lives until the call returns.
-- **What a divided loop collects is checked to be what comes back.** A
-  tensor's graph, a view's sharing, an object a cache or a class also holds,
-  an exception's traceback, a masked array's hard mask, a read-only array's
-  flag or a value a class's pickle leaves out could be lost on the way from a
-  worker. What cannot come back whole now makes the loop run in order, and the
-  message says so; a NaN stays one object wherever it was one.
-- **Code after a divided loop reads the module's globals, and the closure's
-  variables, as they are when it runs.** It ran on copies taken when the
-  call started, so it missed what a helper called after the loop had set.
-- **A divided loop answers as a direct call in more of the ways review E
-  found it did not.** An object both an item (or an argument) and held by
-  a module global, or by two globals, was two objects in a piece
-  (`x in m.REG` over `list(m.REG)` was false): a piece's values and items
-  are now one pickle, and a sharing that cannot be kept keeps the loop in
-  order. A piece ran under its own recursion limit, `int_max_str_digits`,
-  locale, pandas options, matplotlib `rcParams`, torch default dtype and
-  (locally) interpreter flags: each is now the caller's. A library function
-  the caller replaced with one of its own (`json.dumps = my_dumps`) was the
-  library's in a worker: such a loop runs in order. An error's top-level
-  `args` that were the piece's items or values are the caller's own objects
-  again. A warning under the default filter was shown on every call, and a
-  `DeprecationWarning` from `__main__` (`datetime.utcnow()`) not at all; a
-  call over a generator kept every later call over a list in order. A
-  loop calling a scikit-learn metric (`mean_squared_error`, `f1_score`)
-  was refused, and so was every later divided loop in the process: the
-  function's digest included sets whose order each process's hash seed
-  decides.
-- **A divided loop's pieces see the caller's module state and settings
-  (review C1, C3, C7).** `x is hm.MISSING`, with `hm.MISSING = object()`,
-  was false in every piece: the sentinel arrived as a copy. A project
-  module's global the caller set after importing it (`hm.SCALE = 5`), read
-  through `getattr`, `vars`, `importlib.import_module` or a rebound
-  function, was the file's value in a piece. The caller's `np.seterr`,
-  `np.set_printoptions` and `decimal` context were not the pieces'. Every
-  object a module's global holds now travels as a reference into one table
-  that each piece loads before its first iteration, and each project
-  module's globals are put in the worker's module (state checked) or, when
-  that cannot be done, the loop runs in order; the three settings are
-  applied around each piece. Where a piece's process cannot load the table,
-  a piece elsewhere may already have run: `docs/source/parallel_loops.rst`
-  says which cases. The table holds the globals of the modules the loop
-  reaches, those they import and those an earlier call's pieces had; a
-  piece reports any other project module it has, compared after it ran
-  (where one differs the loop runs again in order). A job on a host is
-  sent, by value, only the module globals the loop's code reads by a name
-  written in it: a name a function resolves in its own module, an
-  attribute named on a module or on a top-level class of your project
-  (``Settings.N``; not ``self.N``) -- not ``cfg.KEY`` on an ordinary
-  object, nor anything found by a name computed at run time, nor a
-  module's or class's other globals, nor what only the code before or
-  after the loop reads, nor an attribute whose owner depends on a branch
-  (``(tag or cfg).KEY``): never, say, a
-  token a module holds -- and no digest of anything, nor any key: the job digests the state its
-  own modules hold and its loop reaches, returns that in its signed
-  result, and the caller compares. So on ``ssh``/``slurm``/HuggingFace a
-  difference is found after the pieces ran, and anything they did besides
-  computing happens again when the loop runs in order (local workers still
-  check before any piece runs). A loop whose helper imports a project
-  module inside its body now runs divided on a host (the module is sent
-  with each piece, as with an undivided job; each piece raised
-  ``ModuleNotFoundError`` before), and a module's ``__builtins__`` is no
-  longer taken for a difference. A loop that calls a function or class
-  its module imported from a project module (``from helpers import
-  scale``) runs divided on a host too. A job's pieces get the caller's
-  warning filters with a project warning category as its name, matched by
-  name there, never the class with what it holds; the next piece's first
-  iteration, run again to check for hidden state, runs under those filters
-  too (outside them, a loop under an ``"error"`` filter was run again as an
-  undivided job, under the host's filters). NumPy print options are sent
-  as plain values; with a ``formatter`` or ``override_repr`` function set,
-  a loop is not divided on a remote backend. A warning filter with a
-  message pattern, or a dataclass handed in, no longer leaves a call
-  without a job record. A class or builtin
-  function the caller bound to a global (`hm.MODE = dict`) is compared by
-  name, two globals the caller holds apart stay apart, and an
-  `async_submit` call computes under the caller's `decimal` context. A
-  `SystemExit` raised in an iteration is raised in the
-  caller locally and on `ssh`/`slurm` (verified on the local SLURM
-  container), the first piece's directly and a later piece's by running the
-  loop in order; an undivided job's `sys.exit` is still a job failure. A
-  numpy array a piece is sent is now seen by the dependency scan of an
-  ssh/slurm job (`utils._payload_import_names` reads a pickle held as
-  bytes).
-- **A loop over what a helper changes gives the direct call's answer.** A
-  loop over an array (or its `.flat`, a view of it, a Series over it) whose
-  body changed it through a helper the analysis cannot read returned stale
-  values: every in-order run iterated the items listed before the loop, and
-  the check of what the body can reach missed the array behind a flat
-  iterator, a dict behind its view, and arrays sharing memory. An in-order
-  run now iterates the object itself when iterating it again runs no Python
-  code: exactly a `list`, `tuple`, `range`, `str`, `bytes`, `bytearray`,
-  `dict` or one of its views, `set`, `frozenset`, `deque`, `defaultdict`,
-  `array.array` or `ndarray` (not a subclass, a Series, an `OrderedDict`,
-  whose iteration hashes each key, or a proxy). What a producer reads is not
-  listed when the body can reach it (`np.may_share_memory` for arrays).
-
-- **Clustrix's checks no longer read an object's attributes through its
-  class's code.** A module whose `__getattr__` raises (`torch.classes` once
-  anything looked up `torch.classes.<name>`), a class whose metaclass
-  `__getattribute__` raises, or a property over a slot stopped the job, or
-  a divided loop, with an error a direct call never raises. A module's and
-  a class's attributes are now read through `ModuleType`'s and `type`'s own
-  slots, and types are told by `type(x)`, not `isinstance`. The checks still
-  pickle what the loop reads to fingerprint it, which runs that value's
-  `__reduce__`, `__reduce_ex__` or `__getstate__` (and, before Python 3.11,
-  its `__getattr__("__getstate__")`); a `__reduce__` with side effects can
-  make clustrix report that the loop changed the value and run it in order.
-  Where a check meets an error (`inspect.getattr_static` on such a class, a
-  pickle that raises), the loop runs in order and gives the direct answer.
-
-- **An error only a later piece meets is not raised.** A piece after the
-  first starts without what the iterations before it changed, so it could
-  raise where a direct call returns. Only the first piece's error is now
-  raised (with the note naming its iteration); any other error an iteration
-  raised runs the loop again in order, and what that does is the answer.
-  Notes such as "iteration 3 or 7 (which one could not be told)" are gone
-  with it. Only an error the loop's own code raised in an iteration is
-  answered so: a result that fails its HMAC check, a host key that does not
-  match, a lost connection, a failed or cancelled job or a worker that died
-  is raised as it is, with no second job.
-
-- **A first piece's error is trusted only when its result would have
-  been.** The first piece's error was raised as the direct call's without
-  the checks its success must pass. A lambda over the caller's seeded
-  `random` raised where a direct call returns: a worker's generator is not
-  the caller's. So did a project module the caller set up after importing
-  (`cfgmod.setup(3)`), which a worker imports afresh. The piece now runs
-  those checks when it raises (what it reads, the random generators, the
-  module globals it reaches, the caller's state of them), and an error from
-  a piece that fails one runs the loop again in order, with a warning naming
-  why. Which iteration raised, and what those checks found, now travel
-  beside the exception rather than on it: an error whose pickle drops its
-  attributes (`json.JSONDecodeError`, a `__reduce__` returning
-  `(cls, args)`) or that refuses `setattr` lost them, and was raised as it
-  was, including one only a later piece met.
-
-- **A collector read back through code the body calls is seen.** `out` held
-  in a module global and read back through a helper, a property, a method or
-  a metaclass property (`HOLDER["out"] = out`, then `len(seen())`) gave
-  `[0, 0, ...]` with no warning, or a `KeyError`: a piece does not perform
-  its writes. The aliasing check now searches what the code the body calls
-  reaches, as the generator and state checks do, and the loop runs in order.
-  That includes a dict behind a bound method (`BOUND = HOLDER.get`), a
-  `functools.partial`'s arguments and a `functools.singledispatch` helper.
-
-- **A `BaseException` the loop raises is handled like any other error.** A
-  `class Stop(BaseException)`, `KeyboardInterrupt` or `GeneratorExit` raised
-  in an iteration left the caller's collector empty where a direct call
-  leaves what came before it, and one at the first item of a piece escaped
-  the overlap witness. On `ssh`/`slurm` such an error left no report, and
-  the caller got a generic job failure; it is now raised as itself. Ctrl-C
-  and SIGTERM still stop the call and cancel its jobs, also when a local
-  worker receives the signal, or a SLURM job receives SIGINT.
-
-- **A proxy is iterated as what it wraps.** A `types.MappingProxyType` (or
-  a `weakref.proxy`) over a mapping whose `__iter__` is Python was listed
-  ahead of the loop, or iterated a second time when the loop ran in order: a
-  mapping that hands its keys out once came back empty, one that raises half
-  way raised before any iteration. Such a proxy is asked for its iterator
-  once, and judged by it.
-
-- **A warning made an error is raised where a direct call raises it.** Under
-  `warnings.simplefilter("error")` a local worker recorded the warning and
-  the caller raised it after every piece had run, with nothing collected.
-  Workers now apply the caller's filters, and a filter by module
-  (`-W error::UserWarning:__main__`) matches the loop's own module. A
-  filter whose category cannot be pickled no longer stops a loop it cannot
-  affect. An iteration's error that cannot
-  be pickled is no longer raised as the `RuntimeError` describing it: the
-  loop runs in order and raises the real one.
-
-- **A value pickled by a name only the script knows no longer fails the
-  call.** An `lru_cache` function of the script, or a `__reduce__` returning
-  a global's name, could not be loaded by a local worker (`AttributeError:
-  Can't get attribute ... on __main__`). The loop now runs in order in the
-  calling process, and says why.
-- **A divided loop that collects data frames works with pandas 2.** It raised
-  `LookupError: clustrix could not find '_metadata' on a DataFrame`; Python
-  3.10 has no later pandas.
-- **A loop that makes an `io.StringIO` or `io.BytesIO` is divided.** Either
-  was taken for a class of yours put in the library's place.
-- **A divided loop is no longer run in order for state it has nothing to do
-  with.** An `object()` among the items was sent as a reference to any project
-  module's global or class attribute that holds the class `object` (an enum's
-  `_member_type_`), so each piece imported that module. And a module global
-  that is an `exec` namespace differed from every worker's once IPython had
-  added `display` to the interpreter's builtins.
 - On Python 3.10, a job with `replicate_local_environment=False` was sent
   without NumPy, pandas, SciPy, scikit-learn and any other package that ships
   no `top_level.txt`.
@@ -931,17 +736,6 @@ Remote jobs:
   nothing set `CUDA_VISIBLE_DEVICES` for a job run whole. It is now given
   the first `N` devices the host lists (two such calls at once are both
   given them; there is no scheduler on a plain host).
-- **A loop that imported NumPy for the first time was never divided.** The
-  run-time check on the global random state hashed NumPy's generator only
-  when NumPy was already loaded, so a loop whose iterations ran
-  `import torch` (which imports NumPy) had no NumPy state before the piece
-  and one after, and was run in order for "changing the global random
-  number generator". NumPy is now imported, when installed, before the
-  state is taken; a helper that seeds it is still caught. torch, now part of
-  the check, is imported the same way.
-- **On Python 3.10 a nested function containing a comprehension, lambda or
-  inner `def` was never divided**: its source check compared qualified-name
-  constants that differ before 3.11, and refused it as "not its source".
 - **A shadowed copy of a package set the remote pin.** When one distribution
   was installed twice on `sys.path` (Colab ships numpy 2.4.6 and a Debian
   numpy 1.26.4), the last copy found was pinned, and uv compiled the older one
@@ -979,7 +773,7 @@ Execution returned a wrong or fabricated answer:
   so a loop over `range(n)` silently did a tenth of the work; and the
   analyser reported `total += i` as parallelizable and returned `[]` for any
   method or closure. All of it — `clustrix.loop_analysis` and the chunk
-  protocol — is replaced by `clustrix.parallelize` (see "Breaking changes").
+  protocol — is replaced by `@cluster(parallel=True)` (see "Breaking changes").
 - **Environment replication silently dropped a third of the environment.**
   Every freeze line containing `@` was skipped; with `uv` on `PATH`, every
   conda-built package is rendered `name @ file:///...`, so 187 of 563
@@ -1011,24 +805,6 @@ Execution returned a wrong or fabricated answer:
   job, and its result, are no longer held for the life of the process.
 - A local worker pool could exceed its size, and a decorated function called
   from inside a divided loop divided again in every worker.
-- **A divided loop could return something a direct call does not.** Each
-  of these passed every check: `out.extend(row)` followed by
-  `row.append(99)` collected the changed row (each logged write is now
-  fingerprinted, and a change runs the loop in order); `out[row.pop()] =
-  row.pop()` evaluated the key before the value; `out[i] = i` under
-  `except IndexError` raised after the loop (see the `try`/`with` rule in
-  "Added"); torch's CPU generator was not checked (it is now, and
-  `torch.rand`/`randn`/`manual_seed`/... without `generator=` in the body
-  are refused); identity was lost through `__slots__`; a NumPy view of an
-  array the loop was handed came back as a copy (such a loop now runs in
-  order); an iterable with its own Python `__iter__` was listed before the
-  loop (it is asked for its iterator once, and a generator runs in order);
-  on `ssh`/`slurm` a postponed write that raised gave a different exception
-  from a direct call; and `del big` or `scale += 1` after the loop raised
-  `UnboundLocalError`.
-- When an iteration of a divided local loop raised and the loop was run
-  again in order, the workers' printed output was shown as well as the
-  rerun's.
 - **Kept local workers used stale code.** A worker now adopts the caller's
   `sys.path` with each task, and one whose imported project module changed
   on disk hands the task to a fresh worker, so a module edited and reloaded
@@ -1190,16 +966,9 @@ The test suite and CI:
 
 ### Security
 
-- **What a divided loop's job is sent of the caller's settings is a closed
-  list (reviews of review E).** Every setting is checked for exact keys and
-  exact value types before it is sent; anything else changed (a NumPy
-  `formatter`, a pandas `styler` option, the `figure.hooks` rcParam, which
-  names modules to import, a non-string `warnings.defaultaction`) keeps
-  the loop in one job. A warning category is sent as a class only if it is
-  one of the interpreter's own; any other goes by name, never with what its
-  class holds; a filter's pattern goes as a copy of its text and flags,
-  never the pattern object. A read through a class attribute (`Settings.N`) no longer
-  sends the class with every attribute it holds.
+- **What a divided loop's job is sent of the caller's settings** is the
+  warning filters, as text. A warning category of your own goes by name, never
+  as a class.
 - **A HuggingFace job no longer shows its function, arguments or result to
   the rest of an organization.** The payload was an environment variable, and
   the result was printed in the log as base64; members of an organization can
@@ -1515,10 +1284,9 @@ The test suite and CI:
 - **GPU paths not run:** more than two GPUs per job (`gpus=3` or more), a
   divided loop with `gpus=2` on SLURM, and any HuggingFace GPU flavor other
   than `t4-small`. What was run is under `@cluster(gpus=N)` in "Added".
-- Only a `for` loop at the top level of the decorated function is divided,
-  and only when it can be read from source. The run-time checks behind the
-  analysis do not see state outside the values the loop was handed; see
-  "What no check sees" in the parallel-loops guide.
+- Only a loop at the top level of a function marked `parallel=True` is
+  divided. Not every dependence between passes is noticed; see "What is not
+  checked" in the parallel-loops guide.
 - On `ssh` and `slurm` each piece of a divided loop is its own job; there
   are no SLURM job arrays.
 - Output files a job writes are not brought back, only the return value.

@@ -161,7 +161,8 @@ clustrix/
 ├── clustrix/                  # the package
 │   ├── __init__.py           # public API (__all__)
 │   ├── decorator.py          # @cluster
-│   ├── parallelize.py        # loop division: plan, explain, run
+│   ├── parallelize.py        # @cluster(parallel=True): plan, explain
+│   ├── loop_piece.py         # what runs where a piece of the loop runs
 │   ├── loop_workers.py       # local worker processes for a divided loop
 │   ├── auto_stage.py         # automatic staging of input files (ssh, slurm)
 │   ├── staging.py            # declared data packages

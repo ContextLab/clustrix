@@ -77,9 +77,9 @@ The order of operations on a call
 4. Decide sync or async (``async_submit``).
 5. On ``ssh`` and ``slurm``, stage the local input files the call names
    (:doc:`input_files`).
-6. If loop division is on and the function has a loop that qualifies, divide
-   it: each piece then goes through steps 7--11 as its own job
-   (:doc:`parallel_loops`). Otherwise the whole function is one job.
+6. If the function is marked ``parallel=True``, divide its loop: each piece
+   then goes through steps 7--11 as its own job (:doc:`parallel_loops`).
+   Otherwise the whole function is one job.
 7. Serialize the function, its arguments and the environment description.
 8. Submit: create the remote job directory, upload the payload, build or
    reuse the remote environment, generate and submit a job script.
@@ -168,20 +168,19 @@ direction: a call with ``cluster_type="ssh"`` or ``"slurm"`` and no
    (configure(cluster_host=...)), or configure(cluster_type='local') to run
    on this machine.
 
-Local execution then splits again:
+Local execution then depends on the mark:
 
-* ``auto_parallel`` off (or ``parallel=False``) -> ``func(*args, **kwargs)``,
-  directly, with no serialization at all.
-* ``auto_parallel`` on -> the function's source is analysed once
-  (``clustrix.parallelize.plan``). If a top-level loop qualifies, the code
-  before the loop runs in the calling process, the loop's items are cut into
-  ``cores`` contiguous pieces that run in worker subprocesses
-  (``clustrix.loop_workers``), and the recorded writes are replayed in order
-  before the code after the loop runs. The return value is the function's
-  own. If no loop qualifies, the function is called directly. When ``gpus``
-  was not given and ``nvidia-smi`` lists GPUs this process may use, each
-  worker is started with one of them in ``CUDA_VISIBLE_DEVICES``, in turn.
-  See :doc:`parallel_loops`.
+* without ``parallel=True`` -> ``func(*args, **kwargs)``, directly, with no
+  serialization at all. The function's source is not read.
+* with ``parallel=True`` -> the loop was found when the decorator ran
+  (``clustrix.parallelize.plan``). The code before the loop runs in the
+  calling process, the loop's items are cut into ``cores`` contiguous pieces
+  that run in worker subprocesses (``clustrix.loop_workers``), and what the
+  passes collected is written in loop order, before the code after the loop
+  runs. A loop that cannot be divided raises ``clustrix.LoopError``. When
+  ``gpus`` was not given and ``nvidia-smi`` lists GPUs this process may use,
+  each worker is started with one of them in ``CUDA_VISIBLE_DEVICES``, in
+  turn. See :doc:`parallel_loops`.
 
 With ``async_submit=True`` the same happens on a thread of a shared pool and
 the call returns a handle at once; ``handle.get_result()`` waits for it.
@@ -858,10 +857,8 @@ and the three programs of :ref:`two-venv`.
 called directly, with no function. A job submitted through ``@cluster`` is
 named after the function, reduced to letters, digits and ``_ . -`` and cut to
 48 characters, so ``squeue`` and ``sacct`` say which analysis a row belongs
-to. A piece of a divided loop is named after the function the loop is in,
-then the piece: ``sweep_thresholds.body`` is a chunk of iterations,
-``.pre`` and ``.post`` the code around the loop, ``.rest`` the loop run whole.
-The chunk number is not part of the name.
+to. A piece of a divided loop is named after the function the loop is in:
+``sweep_thresholds.loop``. The number of the piece is not part of the name.
 
 Three settings are pasted into that script unquoted, because quoting would
 break what they mean, and are therefore validated instead:
