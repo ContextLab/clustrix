@@ -653,6 +653,14 @@ Remote jobs:
 
 ### Fixed
 
+- **A divided loop makes a write after the loop only on an exact type whose
+  write is known to do nothing else**: a built-in container, a number, text,
+  an array, a tensor, a pandas object's sum, a logger with library handlers,
+  a plain attribute, and now `df[col] = values`. A method of a class of the
+  project's (`results.add(x)`), or of any other object, could change what the
+  loop's other calls read, and was made too late: such a loop runs in order.
+  A warning a postponed write raises now names the write's own line, and a
+  variable from before the loop lives until the call returns.
 - **What a divided loop collects is checked to be what comes back.** A
   tensor's graph, a view's sharing, an object a cache or a class also holds,
   an exception's traceback, a masked array's hard mask, a read-only array's

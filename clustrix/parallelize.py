@@ -153,6 +153,7 @@ from typing import (
     FrozenSet,
     Iterator,
     List,
+    NamedTuple,
     Optional,
     Sequence,
     Set,
@@ -285,6 +286,10 @@ _HERE = f"{_P}here"
 #: piece's first item keyed by the piece before it: ``[(length, digest of
 #: its first item, the next piece's first item)]``.
 _WITNESS = f"{_P}witness"
+#: The variables ``pre`` had, held while the call runs.
+_ALIVE = f"{_P}alive"
+#: What each value the loop logs must be for its write to be made later.
+_WANTED = f"{_P}wanted"
 #: The key of a piece's ``env`` that holds the caller's warning filters and
 #: ``defaultaction``, which the piece's iterations run under.
 _WARNINGS = f"{_P}warnings"
@@ -472,6 +477,10 @@ class ParallelPlan:
     #: when the collector is a list or deque ("sequence") or a dict
     #: ("mapping"): ``out[i] = v`` on a list raises IndexError.
     conditional_writes: Tuple[Tuple[str, str], ...] = ()
+    #: The parts that run the user's statements, as ``_here`` runs them.
+    code_here: Optional[types.CodeType] = None
+    #: Every write to a collector, in the order of the log's numbers.
+    collector_writes: Tuple["_Write", ...] = ()
     #: The same, for the writes inside ``try`` or ``with``. A collector of
     #: another type there means the split is not made at all.
     guarded_writes: Tuple[Tuple[str, str], ...] = ()
@@ -993,6 +1002,9 @@ def _site_for(stmt: ast.stmt) -> _Site:
     # appears in what is written, the write depends on earlier iterations.
     if _occurrences([stmt], root) != expected_root_mentions:
         raise _NotASite
+    # The write's own line, for a warning or an error it raises.
+    ast.copy_location(replay, stmt)
+    ast.fix_missing_locations(replay)
     return _Site(stmt=stmt, root=root, payloads=payloads, replay=replay)
 
 
@@ -1936,6 +1948,7 @@ _CONTAINER_METHODS = frozenset(
 _LOGGING_METHODS = frozenset(
     "debug info warning warn error exception critical fatal log".split()
 )
+_LOGS = tuple(sorted(_LOGGING_METHODS))
 
 
 def _passed_objects(call: ast.Call) -> Set[str]:
@@ -1987,6 +2000,93 @@ def _passes_what_is_read(site: "_Site", body: Sequence[ast.stmt]) -> Set[str]:
         and node.id in passed
         and id(node) not in inside
     }
+
+
+class _Write(NamedTuple):
+    """A write to a collector, as ``__cx_postponable`` reads it.
+
+    ``steps`` lead from ``root`` to what is written: ``"[]"`` into an item,
+    any other string the attribute of that name. ``operation`` is ("call",
+    method), ("item", ""), ("attribute", name) or ("add", ""), an augmented
+    assignment. ``slots`` are the log record's fields it uses, last the ones
+    it needs: a call's arguments, an assignment's value first and key last.
+    """
+
+    root: str
+    steps: Tuple[str, ...]
+    operation: Tuple[str, str]
+    slots: Tuple[int, ...]
+
+
+def _write_of(site: "_Site") -> _Write:
+    stmt = site.stmt
+    slots = tuple(range(1, len(site.payloads) + 1))
+    target: Any
+    if isinstance(stmt, ast.Expr):
+        assert isinstance(stmt.value, ast.Call)  # nosec B101 - _site_for
+        assert isinstance(stmt.value.func, ast.Attribute)  # nosec B101
+        target, operation = stmt.value.func.value, ("call", stmt.value.func.attr)
+    elif isinstance(stmt, ast.AugAssign):
+        target, operation = stmt.target, ("add", "")
+    else:
+        assert isinstance(stmt, ast.Assign)  # nosec B101 - _site_for
+        target = stmt.targets[0]
+        if isinstance(target, ast.Subscript):
+            target, operation = target.value, ("item", "")
+        elif isinstance(target, ast.Attribute):
+            target, operation = target.value, ("attribute", target.attr)
+        else:
+            operation = ("add", "")
+    steps: List[str] = []
+    while not isinstance(target, ast.Name):
+        assert isinstance(target, (ast.Attribute, ast.Subscript))  # nosec B101
+        steps.insert(0, "[]" if isinstance(target, ast.Subscript) else target.attr)
+        target = target.value
+    return _Write(site.root, tuple(steps), operation, slots)
+
+
+def _postponed_writes(
+    writes: Tuple[_Write, ...], env: Dict[str, Any], helpers: Dict[str, Any]
+) -> Tuple[Optional[str], Dict[int, Dict[int, Any]]]:
+    """Why a write the loop makes cannot be made after it instead, or None;
+    and, by the write's number, what each value logged for it must be."""
+    wanted: Dict[int, Dict[int, Any]] = {}
+    for number, write in enumerate(writes):
+        if write.root not in env:
+            continue  # unbound: the write raises, as a direct call's does
+        why, needs = helpers[f"{_P}postponable"]([env[write.root]], *write[1:])
+        if why is not None:
+            return (
+                f"the loop collects into {write.root}, which {why}; only a "
+                "change to a built-in container, a number, an array, a "
+                "tensor, a pandas column or a logger is known to do nothing "
+                "else, so it is not made after the loop"
+            ), {}
+        wanted.setdefault(number, {}).update(needs)
+        # ``groups[k] = []`` and then ``groups[k].append(v)``: what one write
+        # puts there another goes into.
+        for later, other in enumerate(writes):
+            depth = len(write.steps) + 1
+            if (
+                write.operation[0] == "item"
+                and other.root == write.root
+                and other.steps[: len(write.steps)] == write.steps
+                and (other.steps[depth - 1 : depth] == ("[]",))
+            ):
+                wanted[number][write.slots[0]] = (
+                    later,
+                    other.steps[depth:],
+                    other.operation,
+                    other.slots,
+                )
+            elif (
+                write.operation[0] == "item"
+                and other.root == write.root
+                and other.steps == write.steps
+                and other.operation[0] == "add"
+            ):
+                wanted[number][write.slots[0]] = "operand"
+    return None, wanted
 
 
 def _may_be_deferred(stmt: ast.stmt, guard: Optional[str]) -> bool:
@@ -2410,6 +2510,7 @@ _LISTABLE = loop_calls.listable_iterables()
 #: Functions the generated code calls. They are compiled into the same
 #: module as ``pre``/``body``/``post`` rather than imported, so a worker
 #: without clustrix can still run them.
+_CHANGES = tuple(sorted(_MUTATING_METHODS))
 _HELPERS_SOURCE = f"""
 def {_P}cls({_P}kind, {_P}name):
     # An attribute of a class, read through ``type``'s own slot for it, so
@@ -5159,14 +5260,13 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer=None,
     # sent as a copy, it is the same. One without object columns holds no
     # object the loop was handed, so it is pickled whole, and the arrays
     # inside it are not taken for views (``d.assign(z=...)`` shares d's).
+    # Before pandas 3 its columns' arrays can be written through to, so they
+    # are looked at like any other (``shared_view``); an index's cannot.
     pandas = sys.modules.get("pandas")
-    frames = ()
+    frames, copies_on_write = (), True
     if pandas is not None:
-        try:
-            if int(pandas.__version__.split(".")[0]) >= 3:
-                frames = (pandas.DataFrame, pandas.Series)
-        except ValueError:
-            pass
+        frames = (pandas.DataFrame, pandas.Series)
+        copies_on_write = int(pandas.__version__.split(".")[0]) >= 3
 
     def plain_frame(obj):
         if not frames or not any(type(obj) is t for t in frames) or obj.attrs:
@@ -5202,6 +5302,11 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer=None,
             if kind is float or kind is complex:
                 token = ("nan", len(numbers), repr(obj), kind is float)
             elif plain_frame(obj):
+                if not copies_on_write:
+                    for block in obj._mgr.blocks:
+                        held = getattr(block.values, "_ndarray", block.values)
+                        if is_a(held, ndarray):
+                            arrays[id(held)] = held
                 token = ("whole", len(numbers), whole(obj))
             else:
                 parts = rebuilt(obj)
@@ -6645,6 +6750,370 @@ def {_P}kinds({_P}env, {_P}required):
     return None
 
 
+def {_P}side_effect_free({_P}function, {_P}seen=()):
+    # Whether the bytecode of a Python function shows it to compute from
+    # what it is handed and nothing else: for the few calls a postponed
+    # write makes by itself (a key's ``__hash__`` and ``__eq__``, a
+    # defaultdict's factory). It may store only its own variables, and
+    # name only the built-ins and types below; anything else is a no.
+    import collections
+    import dis
+    import types
+    if type({_P}function) is not types.FunctionType:
+        return type({_P}function) in (
+            types.WrapperDescriptorType, types.MethodDescriptorType
+        )
+    if {_P}libraries()[0]({_P}function.__code__.co_filename):
+        return True
+    if {_P}function in {_P}seen:
+        return True
+    allowed = {{id(value) for value in (
+        hash, isinstance, issubclass, type, len, abs, round, sorted, repr, min,
+        max, sum, any, all, zip, enumerate, map, range, tuple, list, dict, set,
+        frozenset, int, float, complex, str, bytes, bool, NotImplemented,
+        collections.defaultdict, collections.deque, collections.Counter,
+        collections.OrderedDict,
+    )}}
+    space = {_P}function.__globals__
+    builtin = space.get("__builtins__", {{}})
+    builtin = builtin if type(builtin) is dict else vars(builtin)
+    pending = [{_P}function.__code__]
+    while pending:
+        code = pending.pop()
+        for step in dis.get_instructions(code):
+            name = step.argval
+            if step.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                value = space.get(name, builtin.get(name))
+                if value is not None and id(value) in allowed:
+                    continue
+                if type(value) is types.ModuleType and value.__name__ == "numpy":
+                    continue
+                return False
+            if "ATTR" in step.opname or "METHOD" in step.opname:
+                if not step.opname.startswith("LOAD"):
+                    return False
+                if type(name) is str and (
+                    name in {_CHANGES!r} or name == "random"
+                ):
+                    return False
+            if step.opname.startswith(("STORE_", "DELETE_")) and (
+                "FAST" not in step.opname
+            ) or step.opname.startswith("IMPORT_"):
+                return False
+        pending.extend(c for c in code.co_consts if type(c) is types.CodeType)
+    return True
+
+
+def {_P}postponable({_P}holders, {_P}steps, {_P}operation, {_P}slots, {_P}key=None):
+    # Why making a write later could run code that is not on this list, or
+    # None (invariant P, clustrix/AGENTS.md), and what each value the loop
+    # logs for it must be: (why, {{slot: kind}}), for ``unlisted``.
+    # ``holders`` are what the write starts from: a collector, or the values
+    # the loop put in one. ``steps`` lead from there to what is written:
+    # "[]" into an item, any other the attribute of that name.
+    import collections
+    import logging
+    import sys
+    import types
+    cls, pure, library_class = {_P}cls, {_P}side_effect_free, {_P}libraries()[1]
+    numpy = sys.modules.get("numpy")
+    torch = sys.modules.get("torch")
+    pandas = sys.modules.get("pandas")
+    arrays = () if numpy is None else (numpy.ndarray,)
+    tensors = () if torch is None else (torch.Tensor,)
+    frames = () if pandas is None else (pandas.DataFrame,)
+    mappings = (dict, collections.defaultdict, collections.OrderedDict,
+                collections.Counter)
+    ordered = (list, collections.deque)
+    containers = ordered + mappings + (set,)
+    kind_of = lambda obj, kinds: any(type(obj) is kind for kind in kinds)
+
+    def is_a(obj):
+        return "is a %s.%s" % (
+            cls(type(obj), "__module__"), cls(type(obj), "__qualname__")
+        )
+
+    def plain_attribute(obj, name):
+        # Whether reading and setting it runs no code of the object's.
+        mro = cls(type(obj), "__mro__")
+        for own, default in (
+            ("__setattr__", object), ("__getattribute__", object),
+        ):
+            for klass in mro:
+                if own in cls(klass, "__dict__"):
+                    if klass is not default:
+                        return False
+                    break
+        for klass in mro:
+            member = cls(klass, "__dict__").get(name)
+            if member is not None:
+                return type(member) is types.MemberDescriptorType or not (
+                    hasattr(type(member), "__set__")
+                )
+        return type(getattr(obj, "__dict__", None)) is dict
+
+    current = list({_P}holders)
+    how, name = {_P}operation
+    wanted = {{}}
+    # The log's fields that hold the indexes the steps go by.
+    indexes = list({_P}slots[1:] if how in ("item", "attribute") else {_P}slots)
+    for step in {_P}steps:
+        inside = []
+        if step == "[]":
+            wanted[indexes.pop(0)] = (
+                "index" if current and not any(kind_of(o, mappings) for o in current)
+                else "hashed"
+            )
+        for obj in current:
+            if step != "[]":
+                if library_class(type(obj)) or not plain_attribute(obj, step):
+                    return "%s, whose .%s could run code when it is read" % (
+                        is_a(obj), step
+                    ), {{}}
+                space = getattr(obj, "__dict__", {{}})
+                if step in space:
+                    inside.append(space[step])
+                elif hasattr(obj, step) and any(
+                    type(cls(k, "__dict__").get(step)) is types.MemberDescriptorType
+                    for k in cls(type(obj), "__mro__")
+                ):
+                    inside.append(getattr(obj, step))
+                else:
+                    return "%s, which does not hold .%s itself" % (is_a(obj), step), {{}}
+            elif kind_of(obj, mappings):
+                inside.extend(dict.values(obj))
+                factory = getattr(obj, "default_factory", None)
+                if factory is not None:
+                    if not (kind_of(factory, (type,)) and any(
+                        factory is t for t in containers + (int, float, str, tuple)
+                    )) and not pure(factory):
+                        return "has a default_factory that is not known to be pure", {{}}
+                    inside.append(factory())
+            elif kind_of(obj, ordered + (tuple,)):
+                inside.extend(obj)
+            elif kind_of(obj, arrays) and not obj.dtype.hasobject or kind_of(
+                obj, tensors
+            ):
+                inside.append(obj)
+            else:
+                return is_a(obj), {{}}
+        current = inside
+    for obj in current:
+        if how == "call":
+            if kind_of(obj, containers) and callable(getattr(type(obj), name, None)):
+                if name.startswith("_") or name == "sort":
+                    return "is changed by .%s()" % name, {{}}
+                if name in ("append", "appendleft", "clear", "reverse", "rotate"):
+                    continue
+                wanted[{_P}slots[-2]] = (
+                    "inserted" if name == "insert"
+                    else "iterated" if kind_of(obj, ordered) and "extend" in name
+                    else "values" if kind_of(obj, ordered)
+                    else "hashed"
+                )
+                wanted[{_P}slots[-1]] = "hashed"
+            elif kind_of(obj, (logging.Logger, logging.RootLogger,
+                               logging.LoggerAdapter)) and name in {_LOGS!r}:
+                logger = obj
+                while logger is not None:
+                    parts = [logger] + list(getattr(logger, "handlers", ()))
+                    parts += [getattr(p, "formatter", None) for p in parts]
+                    parts += [f for p in parts for f in getattr(p, "filters", ())]
+                    for part in parts:
+                        if part is not None and not library_class(type(part)):
+                            return "logs through a %s" % (
+                                cls(type(part), "__qualname__")
+                            ), {{}}
+                    logger = getattr(logger, "logger", None) or (
+                        logger.parent if getattr(logger, "propagate", False) else None
+                    )
+                wanted[{_P}slots[-2]] = wanted[{_P}slots[-1]] = "printed"
+            else:
+                return is_a(obj), {{}}
+        elif how == "attribute":
+            if library_class(type(obj)) or not plain_attribute(obj, name):
+                return "%s, whose .%s could run code when it is set" % (
+                    is_a(obj), name
+                ), {{}}
+        elif how == "item":
+            key, value = {_P}slots[-1], {_P}slots[0]
+            if kind_of(obj, mappings):
+                wanted[key] = "hashed"
+            elif kind_of(obj, ordered):
+                wanted[key] = "index"
+                if kind_of({_P}key, (slice,)):
+                    wanted[value] = "iterated"
+            elif kind_of(obj, arrays):
+                wanted[key] = "index"
+                if not obj.dtype.hasobject:
+                    wanted[value] = "operand"
+            elif kind_of(obj, tensors):
+                wanted[key], wanted[value] = "index", "operand"
+            elif kind_of(obj, frames) and not {_P}steps:
+                wanted[key], wanted[value] = "label", "operand"
+            else:
+                return is_a(obj), {{}}
+        elif not {_P}operand(obj):  # "add": ``acc += v``, ``acc = acc + v``
+            return is_a(obj), {{}}
+        else:
+            wanted[{_P}slots[-1]] = "operand"
+    if how == "add" and not current:
+        wanted[{_P}slots[-1]] = "operand"
+    return None, wanted
+
+
+def {_P}pure_key({_P}obj):
+    # Whether hashing an object and comparing it run only listed code.
+    import enum
+    kind = type({_P}obj)
+    if {_P}plain({_P}obj):
+        return True
+    if kind is tuple or kind is frozenset:
+        return all(map({_P}pure_key, {_P}obj))
+    if {_P}isa({_P}obj, enum.Enum) or {_P}libraries()[1](kind):
+        return True
+    for name in ("__hash__", "__eq__"):
+        for klass in {_P}cls(kind, "__mro__"):
+            member = {_P}cls(klass, "__dict__").get(name)
+            if member is not None:
+                if not {_P}side_effect_free(member):
+                    return False
+                break
+    if {_P}isa({_P}obj, tuple):
+        return all(map({_P}pure_key, tuple.__iter__({_P}obj)))
+    return True
+
+
+def {_P}operand({_P}obj):
+    # Whether arithmetic on an object runs only listed code: a number, a
+    # string, a container, an array, a tensor or a pandas object, exactly.
+    import collections
+    import datetime
+    import decimal
+    import fractions
+    import sys
+    kind = type({_P}obj)
+    if {_P}plain({_P}obj) or any(kind is t for t in (
+        float, complex, list, tuple, dict, set, frozenset, collections.deque,
+        collections.Counter, collections.defaultdict, collections.OrderedDict,
+        decimal.Decimal, fractions.Fraction, datetime.timedelta, datetime.date,
+        datetime.datetime, bytearray, slice,
+    )):
+        return True
+    numpy, pandas = sys.modules.get("numpy"), sys.modules.get("pandas")
+    torch, sparse = sys.modules.get("torch"), sys.modules.get("scipy.sparse")
+    if numpy is not None and issubclass(kind, (numpy.generic, numpy.ndarray)):
+        return {_P}libraries()[1](kind) and not {_P}obj.dtype.hasobject
+    if torch is not None and (kind is torch.Tensor or kind is torch.nn.Parameter):
+        return True
+    if sparse is not None and sparse.issparse({_P}obj):
+        return {_P}libraries()[1](kind)
+    if pandas is None:
+        return False
+    if any(kind is t for t in (pandas.Timestamp, pandas.Timedelta, pandas.Series,
+                               pandas.DataFrame)) or (
+        issubclass(kind, (pandas.Index, pandas.api.extensions.ExtensionArray))
+    ):
+        if not {_P}libraries()[1](kind):
+            return False
+        columns = {_P}obj.dtypes if kind is pandas.DataFrame else (
+            [getattr({_P}obj, "dtype", None)]
+        )
+        return not any(dtype == object for dtype in columns) or all(
+            {_P}plain(v) or type(v) is float
+            for v in ({_P}obj.to_numpy().ravel().tolist())
+        )
+    return False
+
+
+def {_P}unlisted({_P}log, {_P}wanted):
+    # Why a value the loop logged is not what its write needs it to be for
+    # the write to run only listed code when it is made (``postponable``).
+    if not {_P}wanted:
+        return []
+    import collections
+    import types
+    found = set()
+    plain, pure_key, operand = {_P}plain, {_P}pure_key, {_P}operand
+    listed = (list, tuple, set, frozenset, dict, collections.deque, str, bytes,
+              range, collections.Counter, collections.OrderedDict,
+              collections.defaultdict)
+
+    def is_label(key):
+        return plain(key) or type(key) is tuple and all(map(plain, key))
+
+    def iterated(value):
+        return any(type(value) is t for t in listed) or operand(value)
+
+    def is_index(key):
+        if type(key) is tuple or type(key) is list:
+            return all(map(is_index, key))
+        return plain(key) or key is Ellipsis or type(key) is slice or operand(key)
+
+    def printed(value):
+        if any(type(value) is t for t in listed) and type(value) is not str:
+            parts = list(value)
+            if isinstance(value, dict):
+                parts += list(dict.values(value))
+            return all(map(printed, parts))
+        kind = type(value)
+        if {_P}libraries()[1](kind):
+            return True
+        return all(
+            {_P}side_effect_free(getattr(kind, name))
+            for name in ("__str__", "__repr__", "__format__")
+        )
+
+    def fits(value, kind):
+        if kind == "operand":
+            return operand(value)
+        if kind == "index":
+            return is_index(value)
+        if kind == "label":
+            return is_label(value)
+        if kind == "iterated":
+            return all(map(iterated, value)) if type(value) is tuple else iterated(value)
+        if kind == "inserted":
+            return len(value) == 2 and is_index(value[0])
+        if kind == "values":
+            return all(map(plain, value))
+        if kind == "printed":
+            return printed(value)
+        # "hashed": a key, or a method's arguments: each is a key, or holds
+        # keys that are hashed when the method goes over it.
+        for part in (dict.values(value) if type(value) is dict else (value,)):
+            for one in part if type(part) is tuple else (part,):
+                if any(one_type is type(one) for one_type in listed):
+                    if not all(map(pure_key, one)):
+                        return False
+                elif not pure_key(one):
+                    return False
+        return True
+
+    wanted = {{number: dict(needs) for number, needs in {_P}wanted.items()}}
+    for record in {_P}log:
+        for slot, kind in {_P}wanted.get(record[0], {{}}).items():
+            if type(kind) is tuple:
+                # What a later write goes into: listed itself, all the way,
+                # and it says what that write's own values must be.
+                number, steps, operation, slots = kind
+                why, needs = {_P}postponable([record[slot]], steps, operation, slots)
+                if why is not None:
+                    found.add("a value that a later write goes into, which " + why)
+                wanted.setdefault(number, {{}}).update(needs)
+    for record in {_P}log:
+        for slot, kind in wanted.get(record[0], {{}}).items():
+            if type(kind) is not tuple and not fits(record[slot], kind):
+                found.add(
+                    "a %s.%s, whose own code a write to what it collects in "
+                    "would run after the loop" % (
+                        {_P}cls(type(record[slot]), "__module__"),
+                        {_P}cls(type(record[slot]), "__qualname__"),
+                    )
+                )
+    return sorted(found)
+
+
 def {_P}opened({_P}items):
     # An object whose items come from its own Python code -- a class with
     # ``__iter__`` (a generator method, say) or only ``__getitem__`` -- is
@@ -6834,6 +7303,14 @@ def _generate(
                 {_P}shared = {_P}aliases({_P}readable, {written!r}, (), {_P}items)
             if {_P}shared and {_P}inline:
                 return ("fallback", {_P}shared, {_P}rest({_P}found, {_P}items))
+            if not {_P}inline:
+                # Run here: what a direct call would hold until it returns
+                # stays held, for what only refers to it weakly (a pandas 2
+                # frame warns that it is a slice of one still there).
+                {_P}found[{_ALIVE!r}] = [
+                    {_P}held for {_P}name, {_P}held in locals().items()
+                    if not {_P}name.startswith({_P!r})
+                ]
             return ("env", {_P}found, {_P}items, {_P}shared, {_P}ordered)
             """))
     pre = _function(f"{_P}pre", [f"{_P}args", f"{_P}inline=False"], pre_body)
@@ -6869,6 +7346,7 @@ def _generate(
             {_P}caller_pid = {_P}env.pop({_CALLER_PID!r}, None)
             {_P}here = {_P}env.pop({_HERE!r}, {{}})
             {_P}witness = {_P}env.pop({_WITNESS!r}, None)
+            {_P}wanted = {_P}env.pop({_WANTED!r}, None)
             {_P}filters = {_P}env.pop({_WARNINGS!r}, None)
             {_P}settings = {_P}env.pop({_SETTINGS!r}, None)
             {_P}refs = {_P}env.pop({_REFS!r}, ())
@@ -7011,6 +7489,7 @@ def _generate(
             {_P}doubts, {_P}paths, {_P}by_name = {_P}uncertified(
                 {_P}log, {_P}known, {_P}classes, {_P}env, {_P}items, {_P}outer
             )
+            {_P}doubts += {_P}unlisted({_P}log, {_P}wanted)
             {_P}blob, {_P}used, {_P}problem = None, [], None
             if not {_P}doubts:
                 {_P}blob, {_P}used, {_P}problem = {_P}dump(
@@ -7676,6 +8155,7 @@ def plan(func: Callable) -> ParallelPlan:
             function, stmt, before, after, analysis, sites, parameters, defined_before
         )
         result.code = compile(module, f"<clustrix split of {name}>", "exec")
+        result.code_here = _code_here(module, func.__code__.co_freevars, name)
         result.chosen = analysis
         result.body_names = body_names
         result.post_names = post_names
@@ -7683,6 +8163,7 @@ def plan(func: Callable) -> ParallelPlan:
         result.postpones_what_may_raise = any(
             not _may_be_deferred(site.stmt, "guarded") for site in sites
         )
+        result.collector_writes = tuple(_write_of(site) for site in sites)
         kinds = [(site, _conditional_kind(site.stmt)) for site in sites]
         result.conditional_writes = tuple(
             sorted({(site.root, kind) for site, kind in kinds if kind is not None})
@@ -7809,6 +8290,39 @@ class SplitFunctions:
     keeps: Callable[..., Tuple[Optional[str], Dict[str, str], FrozenSet[str]]]
 
 
+#: The parts of a split that run the user's statements.
+_PARTS = ("pre", "body", "post", "rest", "whole")
+
+
+def _code_here(module: ast.Module, free: Tuple[str, ...], name: str) -> types.CodeType:
+    """The code of a function that holds ``_PARTS`` as nested functions, for
+    ``_here``: clustrix's own names, and the user's function's free ones, are
+    free variables in them, so their globals can be the user's module's."""
+    own = [
+        statement.name
+        for statement in module.body
+        if isinstance(statement, (ast.FunctionDef, ast.ClassDef))
+    ]
+    own.extend(sorted(_stored(module.body) - set(own)))
+    parts = [
+        statement
+        for statement in module.body
+        if isinstance(statement, ast.FunctionDef)
+        and statement.name in {f"{_P}{part}" for part in _PARTS}
+    ]
+    holder = _parse_statements(f"def {_P}here(): pass")[0]
+    assert isinstance(holder, ast.FunctionDef)  # nosec B101 - as written above
+    holder.args.args = [
+        ast.arg(arg=argument)
+        for argument in dict.fromkeys([*own, *free])
+        if argument not in {part.name for part in parts}
+    ]
+    holder.body = [*parts]
+    whole = ast.fix_missing_locations(ast.Module(body=[holder], type_ignores=[]))
+    compiled = compile(whole, f"<clustrix split of {name}>", "exec")
+    return next(c for c in compiled.co_consts if isinstance(c, types.CodeType))
+
+
 def _named_parts(
     parallel_plan: ParallelPlan, func: Callable, namespace: Dict[str, Any]
 ) -> Dict[str, Tuple[types.CodeType, types.CodeType]]:
@@ -7823,9 +8337,16 @@ def _named_parts(
         if qualname:
             renamed["co_qualname"] = qualname
         parts = {}
-        for part in ("pre", "body", "post", "rest", "whole"):
+        nested = {
+            constant.co_name: constant
+            for constant in (parallel_plan.code_here or code).co_consts
+            if isinstance(constant, types.CodeType)
+        }
+        for part in _PARTS:
             sent = namespace[f"{_P}{part}"].__code__.replace(**renamed)
-            parts[part] = (sent, _in_file(sent, code.co_filename))
+            here = nested[f"{_P}{part}"]
+            here = here.replace(**renamed)  # type: ignore[arg-type]
+            parts[part] = (sent, _in_file(here, code.co_filename))
         parallel_plan.named[key] = parts
     return parts
 
@@ -7870,7 +8391,7 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     # The frames the user's statements run in are named after the function,
     # as a direct call's is: ``sys._getframe(1).f_code.co_name`` in a helper,
     # a logging record's funcName, a traceback's "in ..." line.
-    live = _LiveGlobals(func, namespace)
+    cells = dict(zip(func.__code__.co_freevars, func.__closure__ or ()))
     for part, (sent, moved) in _named_parts(parallel_plan, func, namespace).items():
         generated = namespace[f"{_P}{part}"]
         generated.__code__ = sent
@@ -7878,7 +8399,17 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
         # a warning or a traceback names it, as a direct call's does. Sent
         # elsewhere it keeps the split's name, which names its job.
         _RUN_HERE[generated] = moved
-        _GLOBALS_HERE[generated] = live
+        # There it reads the module's own globals and the function's own
+        # cells, so it sees what a helper it calls sets in them, and a
+        # function it makes is as a direct call makes it. (What is sent has
+        # copies of both, as they are now.)
+        _SCOPE_HERE[generated] = (
+            func.__globals__,
+            tuple(
+                cells[name] if name in cells else types.CellType(namespace[name])
+                for name in moved.co_freevars
+            ),
+        )
     return SplitFunctions(
         pre=namespace[f"{_P}pre"],
         body=namespace[f"{_P}body"],
@@ -9092,45 +9623,16 @@ def _witness_disagrees(
     return None
 
 
-class _LiveGlobals(dict):
-    """The globals of a split function run here: the split's own names, and
-    for any other what the user's function would read at that moment -- its
-    closure's variable, else its module's global. ``bind`` copies both when
-    the call starts, and a helper the function calls may set one since.
-
-    Python looks a name up in the globals of a function through
-    ``__missing__`` when they are a subclass of dict, then in the builtins.
-    """
-
-    def __init__(self, func: Callable, namespace: Dict[str, Any]) -> None:
-        super().__init__(
-            (name, value) for name, value in namespace.items() if name.startswith("__")
-        )
-        self._space = func.__globals__
-        self._cells = dict(zip(func.__code__.co_freevars, func.__closure__ or ()))
-
-    def __missing__(self, name: str) -> Any:
-        if name in self._cells:
-            try:
-                return self._cells[name].cell_contents
-            except ValueError:  # an empty cell
-                raise KeyError(name) from None
-        return self._space[name]
-
-    def __contains__(self, name: object) -> bool:
-        return super().__contains__(name) or name in self._cells or name in self._space
-
-
 #: What ``_here`` runs for a split function: its code as compiled from the
 #: file of the user's function (``bind``).
 #: Weak, so a call's split functions go with the call.
 _RUN_HERE: "weakref.WeakKeyDictionary[Callable, types.CodeType]" = (
     weakref.WeakKeyDictionary()
 )
-#: The globals it reads there.
-_GLOBALS_HERE: "weakref.WeakKeyDictionary[Callable, _LiveGlobals]" = (
-    weakref.WeakKeyDictionary()
-)
+#: The globals it reads there, and the cells of its free variables.
+_SCOPE_HERE: (
+    "weakref.WeakKeyDictionary[Callable, Tuple[Dict[str, Any], Tuple[Any, ...]]]"
+) = weakref.WeakKeyDictionary()
 
 
 def _in_file(code: types.CodeType, filename: str) -> types.CodeType:
@@ -9149,12 +9651,9 @@ def _in_file(code: types.CodeType, filename: str) -> types.CodeType:
 def _here(function: Callable, *arguments: Any) -> Any:
     code = _RUN_HERE.get(function)
     if code is not None and type(function) is types.FunctionType:
+        space, closure = _SCOPE_HERE[function]
         moved = types.FunctionType(
-            code,
-            _GLOBALS_HERE[function],
-            function.__name__,
-            function.__defaults__,
-            function.__closure__,
+            code, space, function.__name__, function.__defaults__, closure
         )
         moved.__kwdefaults__ = function.__kwdefaults__
         function = moved
@@ -9323,6 +9822,7 @@ def run(
         tell(shared(outcome[1]))
         return outcome[2]
     _, env, items, aliases, again = outcome
+    alive = env.pop(_ALIVE, None)  # noqa: F841 - held until this returns
     # What every in-order run below iterates: the object the loop runs over
     # when it can run over it again as a direct call does (``again``), so
     # each item is read when the loop reaches it; else the listed items,
@@ -9392,7 +9892,13 @@ def run(
             ).why_not_divided_after()
         if undivided is not None:
             return undivided, {}, []
+        undivided, wanted = _postponed_writes(
+            parallel_plan.collector_writes, env, split.body.__globals__
+        )
+        if undivided is not None:
+            return undivided, {}, []
         body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
+        body_env[_WANTED] = wanted
         chunks = chunk(items, jobs)
         unkept, caller_states, reached = split.keeps(body_env, chunks)
         if unkept is not None:

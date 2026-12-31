@@ -3345,7 +3345,8 @@ def test_a_call_that_may_change_a_value_later_iterations_read_is_not_postponed()
     assert expected != [list(range(5))] * 10
 
 
-def test_the_reason_names_the_postponed_call_that_was_handed_a_value():
+def test_the_reason_names_the_collector_whose_call_is_not_postponed():
+    """A generator is not on the list of collectors, whatever it is handed."""
     reasons = []
     decks = [list(range(i, i + 10)) for i in range(10)]
     plan = parallelize.plan(shuffles_a_copy_of_each_deck)
@@ -3360,7 +3361,7 @@ def test_the_reason_names_the_postponed_call_that_was_handed_a_value():
     )
 
     assert len(reasons) == 1
-    assert "was handed a value that can change and that the loop reads" in reasons[0]
+    assert "collects into rng, which is a random.Random" in reasons[0]
 
 
 def shuffles_a_number_it_reads_again(seeds):
@@ -3374,12 +3375,31 @@ def shuffles_a_number_it_reads_again(seeds):
     return out
 
 
-def test_a_postponed_call_handed_only_numbers_is_still_split():
-    """``rng.seed(seed)`` may change what it is handed, but an int cannot
-    change: the loop is still split, and the call made after it, in order."""
+def test_a_generator_seeded_in_the_loop_runs_it_in_order():
+    """Its state is not a container's: only exact collectors are written to
+    after the loop (invariant P, clustrix/AGENTS.md)."""
     expected = shuffles_a_number_it_reads_again(list(range(9)))
 
     how, result = outcome_of(shuffles_a_number_it_reads_again, list(range(9)))
+
+    assert (how, result) == ("fallback", expected)
+
+
+def hands_a_number_it_reads_again(seeds):
+    book = {"seeds": []}
+    out = []
+    for seed in seeds:
+        book["seeds"].append(seed)
+        out.append(seed * 2)
+    return book, out
+
+
+def test_a_postponed_call_handed_only_numbers_is_still_split():
+    """What a listed collector's method is handed is read again, but an int
+    cannot change: the loop is still split, and the call made after it."""
+    expected = hands_a_number_it_reads_again(list(range(9)))
+
+    how, result = outcome_of(hands_a_number_it_reads_again, list(range(9)))
 
     assert (how, result) == ("split", expected)
 

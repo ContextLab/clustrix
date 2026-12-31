@@ -14,7 +14,6 @@ from tests.property.review_f import PROBES, as_case
 #: The step of the plan (clustrix/AGENTS.md, invariants T and P) that answers
 #: each finding not answered yet.
 WAITING = {
-    "F2": "step 4: only an exact collector's write is postponed",
     "F4": "step 5: id() and hash() keep a loop in order",
     "F7": "step 6: each safe name is audited, and process settings are probed",
 }

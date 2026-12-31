@@ -773,3 +773,64 @@ observe = lambda: None
     )
     assert not found.differs
     assert "cannot be put together here (LookupError: not here)" in str(found.said)
+
+
+def test_a_function_made_before_the_loop_is_as_a_direct_call_makes_it():
+    """Its globals are the module's own and its closure the call's: code that
+    looks at them (cloudpickle, clustrix) finds what a direct call's has."""
+    found = divided(
+        "made_before",
+        """
+from collections import defaultdict
+
+def outer():
+    held = [0]
+    def f(xs):
+        make = lambda: defaultdict(list)
+        see = lambda: held
+        out = []
+        for x in xs:
+            out.append(len(make()) + x)
+        return (out, make.__globals__ is globals_here(), make.__module__,
+                see() is held_here(), make.__globals__.get("defaultdict") is not None)
+    def held_here():
+        return held
+    globals()["held_here"] = held_here
+    return f
+
+def globals_here():
+    return globals()
+
+f = outer()
+ARGS = lambda: ([1, 2, 3, 4],)
+observe = lambda: None
+""",
+    )
+    assert not found.fell_back
+    assert not found.differs
+    assert "True" in found.direct and "False" not in found.direct
+
+
+def test_a_variable_from_before_the_loop_lives_until_the_call_returns():
+    found = divided(
+        "lives_on",
+        """
+import weakref
+
+class Owner:
+    pass
+
+def f(xs):
+    owner = Owner()
+    seen = weakref.ref(owner)
+    out = []
+    for x in xs:
+        out.append(x)
+    return out, seen() is not None
+
+ARGS = lambda: ([1, 2, 3, 4],)
+observe = lambda: None
+""",
+    )
+    assert not found.fell_back
+    assert not found.differs
