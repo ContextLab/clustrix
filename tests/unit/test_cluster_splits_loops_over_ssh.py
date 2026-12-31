@@ -479,6 +479,33 @@ def test_an_identical_call_takes_back_the_pieces_that_finished(ssh, tmp_path):
     assert jobs_submitted(ssh, before) == 1
 
 
+class Study:
+    def __init__(self):
+        self.results = []
+        self.scale = 3
+
+    def run(self, values, look):
+        results = self.results
+        for value in values:
+            if look:
+                try:
+                    len(self.results)
+                except Exception:
+                    pass
+            results.append(value * self.scale)
+        return self.results
+
+
+def test_a_list_of_the_object_the_loop_uses(ssh):
+    """``self`` is sent with a stand-in for the list, which says if a job
+    uses it. The job has unpickled the function and its arguments apart."""
+    configure(max_parallel_jobs=2)
+    run = cluster(parallel=True, cores=1)(Study.run)
+    assert run(Study(), [1, 2, 3], False) == [3, 6, 9]
+    with pytest.raises(LoopError, match="reaches it through `self`"):
+        run(Study(), [1, 2, 3], True)
+
+
 def test_a_helper_that_imports_a_project_module_in_its_body_runs_divided(
     ssh, tmp_path, monkeypatch
 ):

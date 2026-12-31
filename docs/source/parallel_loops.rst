@@ -222,14 +222,15 @@ Clustrix does not fall back to running the loop in order.
 
 *When the loop begins*:
 
-* what the loop collects into is not reached in another way: through a second
-  name, a function that uses it, an attribute of an object, or a view of the
-  same array;
 * the thing looped over does not yield one object again and again with other
   content, as a reader that fills one buffer does. Yield a copy each time.
 
 *While the loop runs*, in each piece:
 
+* what the loop collects into is not used in another way: through a second
+  name, a function, an attribute of an object, or a view of the same array.
+  ``results = self.results`` before the loop is fine as long as the passes do
+  not look at ``self.results``. An ``isinstance`` check of it is not noticed;
 * no unseeded global random generator, and no generator made before the loop,
   was used;
 * arrays, data frames, tensors, lists, dictionaries, sets and

@@ -1554,15 +1554,20 @@ class _Run:
         names = self.plan.inputs
         inputs = tuple(given.get(name) for name in names)
         missing = [i for i, name in enumerate(names) if name not in given]
-        for name, value in given.items():
-            for collector, into in self.collectors.items():
-                if _share_memory(value, into):
-                    raise _reads_a_collector(collector, f"`{name}`")
+        stands_for: Dict[int, Tuple[Any, Any]] = {}
+        for name, into in self.collectors.items():
+            if isinstance(into, (numbers.Number, *_ATOMS, tuple, frozenset)):
+                continue  # `total += v` makes a new one: the old one is as it was
+            for one in (into, *given.values()):
+                if one is into or _share_memory(one, into):
+                    stands_for.setdefault(id(one), (one, _PIECE._Collector(name)))
+        stand_ins = [stand_in for _, stand_in in stands_for.values()]
         sites = tuple(site.uses(self.collectors) for site in self.plan.sites)
         filters = _caller_filters()
         return [
             PieceArguments(
                 (
+                    stand_ins,
                     self.plan.body,
                     names,
                     inputs,
@@ -1574,7 +1579,7 @@ class _Run:
                     filters,
                     self.pack,
                 ),
-                self.collectors,
+                stands_for,
             )
             for low, high in self._edges()
         ]
@@ -1772,14 +1777,6 @@ def _piece_runner(name: str) -> Callable:
     return types.FunctionType(run.__code__, run.__globals__, f"{name}.loop")
 
 
-def _reads_a_collector(collector: str, route: str) -> LoopError:
-    return LoopError(
-        f"the loop collects into `{collector}`, and also reaches it through "
-        f"{route}. A pass cannot see what other passes collected. Collect into "
-        f"a list, dict or array that nothing else in the loop uses."
-    )
-
-
 def _share_memory(one: Any, other: Any) -> bool:
     if not (type(one).__name__ == type(other).__name__ == "ndarray"):
         return False
@@ -1819,33 +1816,52 @@ class _Sending(cloudpickle.Pickler):
     def reducer_override(self, value: Any) -> Any:
         if id(value) in self._one:
             return _PIECE.by_name, self._one[id(value)]
+        if _PIECE._is_collector(value):  # of a loop around this one
+            state = object.__getattribute__(value, "_state")
+            return type(value), (state["name"],)
         return super().reducer_override(value)
 
 
 class _SendingApart(_Sending):
-    """Raises if it meets something the loop collects into."""
+    """Pickles a stand-in (``loop_piece._Collector``) in place of everything
+    the loop collects into.
 
-    def __init__(self, sink: io.BytesIO, protocol: int, collectors: Dict[int, str]):
+    A pickle writes an object once and refers to it by its number after that,
+    and the pickler's memo says which number an object has. The arguments of a
+    piece begin with the stand-ins; when they are written, each object they
+    stand for is given the number of its stand-in.
+    """
+
+    def __init__(self, sink: io.BytesIO, protocol: int, arguments: "PieceArguments"):
         super().__init__(sink, protocol)
-        self._collectors = collectors
+        self._stands_for = arguments.stands_for
+        self._after = arguments[1]
+        self._written = False
 
-    def persistent_id(self, value: Any) -> None:
-        if id(value) in self._collectors:
-            raise _reads_a_collector(self._collectors[id(value)], "")
+    def persistent_id(self, value: Any) -> Optional[str]:
+        if value is self._after and not self._written:
+            self._written = True
+            memo = self.memo.copy()  # type: ignore[has-type]
+            for one, stand_in in self._stands_for.values():
+                # In its place, not beside it: the next number is the length.
+                memo[id(one)] = memo.pop(id(stand_in))[0], one
+            self.memo = memo
+        elif id(value) in self._stands_for and not self._written:
+            return "collector"  # why_not_sent, which loads nothing
+        return None
 
 
 class PieceArguments(tuple):
     """The arguments of one piece, and how to pickle them."""
 
-    _collectors: Dict[int, str]
+    #: id -> (an object the loop collects into, its stand-in)
+    stands_for: Dict[int, Tuple[Any, Any]]
 
-    def __new__(cls, values: Iterable[Any], collectors: Dict[str, Any]) -> Any:
+    def __new__(
+        cls, values: Iterable[Any] = (), stands_for: Optional[Dict] = None
+    ) -> Any:
         made = super().__new__(cls, values)
-        made._collectors = {
-            id(value): name
-            for name, value in collectors.items()
-            if not isinstance(value, (*_ATOMS, tuple))
-        }
+        made.stands_for = stands_for or {}
         return made
 
     def __reduce__(self) -> Tuple[Any, ...]:
@@ -1853,15 +1869,15 @@ class PieceArguments(tuple):
 
     def dumps(self, value: Any, protocol: int = 5) -> bytes:
         sink = io.BytesIO()
-        if self._collectors:
-            _SendingApart(sink, protocol, self._collectors).dump(value)
+        if self.stands_for:
+            _SendingApart(sink, protocol, self).dump(value)
         else:
             _Sending(sink, protocol).dump(value)
         return sink.getvalue()
 
     def why_not_sent(self, error: BaseException) -> LoopError:
         """The error for a piece that could not be pickled."""
-        body, names, inputs, _, items = self[:5]
+        _, body, names, inputs, _, items = self[:6]
         values = [(f"`{name}`", value) for name, value in zip(names, inputs)]
         values += [("an item the loop goes over", item) for item in items]
         values += [
@@ -1872,14 +1888,6 @@ class PieceArguments(tuple):
         for name, value in values:
             try:
                 self.dumps(value)
-            except LoopError:
-                for collector, place in self._collectors.items():
-                    alone = PieceArguments((), {})
-                    alone._collectors = {collector: place}
-                    try:
-                        alone.dumps(value)
-                    except LoopError:
-                        return _reads_a_collector(place, name)
             except Exception as reason:  # noqa: BLE001 - any failure is the answer
                 return LoopError(
                     f"the loop uses {name} (a {type(value).__name__}), which "
@@ -1901,7 +1909,7 @@ Dispatch = Callable[[Callable, List[PieceArguments]], Generator[Any, None, None]
 
 def _can_be_sent(value: Any) -> bool:
     try:
-        PieceArguments((), {}).dumps(value)
+        PieceArguments().dumps(value)
     except Exception:  # noqa: BLE001 - whatever pickling raises
         return False
     return True

@@ -5,11 +5,13 @@ what the undecorated function returns; the others must raise ``LoopError``.
 """
 
 import collections
+import copy
 import functools
 import inspect
 import itertools
 import logging
 import os
+import pickle
 import random
 import subprocess
 import sys
@@ -642,9 +644,7 @@ print(numpy.random.rand(), file=out)
 
 def test_what_is_sent_by_name_is_found_where_clustrix_is_not_installed():
     """A cluster job has no clustrix."""
-    sent = PieceArguments((), {}).dumps(
-        (NORMAL, python_random, np.random.seed, sys.stdout)
-    )
+    sent = PieceArguments().dumps((NORMAL, python_random, np.random.seed, sys.stdout))
     done = subprocess.run(
         [sys.executable, "-c", WITHOUT_CLUSTRIX], input=sent, capture_output=True
     )
@@ -741,6 +741,227 @@ def reads_a_view(xs):
 )
 def test_a_collector_reached_by_another_route_is_refused(function, route):
     refused(function, [1, 2, 3, 4], match=f"also reaches it through {route}")
+
+
+class Study:
+    def __init__(self):
+        self.results = []
+        self.scale = 3
+
+    def compute(self, x):
+        return x * self.scale
+
+    def run(self, xs):
+        results = self.results
+        for x in xs:
+            results.append(self.compute(x))
+        return self.results
+
+    def run_by_name(self, xs):
+        for x in xs:
+            self.results.append(x)
+
+
+def passes_it_on(xs):
+    out, seen = [], []
+
+    def ignore(value):
+        return value is None
+
+    alias = out
+    for x in xs:
+        kept = alias
+        out.append((x, ignore(kept), kept is not None, isinstance(3, int)))
+    return out, seen
+
+
+def in_an_array(xs):
+    table = np.zeros((4, 2))
+    owner = Holder(table)
+    owner.gain = 2
+    for x in xs:
+        table[x - 1] = x * owner.gain
+    return table
+
+
+def test_a_method_that_collects_into_a_list_of_its_object():
+    study = Study()
+    marked = cluster(parallel=True, cores=2)(Study.run)
+    assert marked(study, [1, 2, 3, 4]) == [3, 6, 9, 12]
+    assert study.results == [3, 6, 9, 12]
+    assert marked(study, [5]) == [3, 6, 9, 12, 15]
+    with pytest.raises(LoopError, match="collects into an attribute of `self`"):
+        cluster(parallel=True)(Study.run_by_name)
+
+
+@pytest.mark.parametrize("function", [passes_it_on, in_an_array])
+def test_a_collector_that_is_reached_and_not_used(function):
+    same(function, one_to_four)
+
+
+@cluster(parallel=True, cores=2)
+def scaled_by(holder, xs, look):
+    out = []
+    for x in xs:
+        out.append(x * holder.scale + (len(holder.results) if look else 0))
+    return out
+
+
+def divides_again_with_the_holder(xs, look):
+    out = []
+    holder = Holder(out)
+    holder.scale = 2
+    for x in xs:
+        out.append(scaled_by(holder, [x, 1], look))
+    return out
+
+
+def test_an_object_with_a_collector_given_to_a_loop_inside_a_pass():
+    same(divides_again_with_the_holder, lambda: ([1, 2, 3], False))
+    refused(divides_again_with_the_holder, [1, 2, 3], True, match="collects into `out`")
+
+
+def old_value_of_a_total(xs):
+    total = 0.5
+    start = total
+    for x in xs:
+        total += x + start
+    return total
+
+
+def test_the_value_a_total_had_before_the_loop_may_be_read():
+    same(old_value_of_a_total, one_to_four)
+
+
+USES = {
+    "attribute": lambda c: c.append,
+    "missing attribute": lambda c: hasattr(c, "nothing"),
+    "set attribute": lambda c: setattr(c, "x", 1),
+    "len": len,
+    "bool": lambda c: 1 if c else 0,
+    "not": lambda c: not c,
+    "list": list,
+    "iter": iter,
+    "sorted": sorted,
+    "for": lambda c: [v for v in c],
+    "item": lambda c: c[0],
+    "slice": lambda c: c[-3:],
+    "set item": lambda c: c.__setitem__(0, 1),
+    "in": lambda c: 3 in c,
+    "equal": lambda c: c == [],
+    "equal, reversed": lambda c: [] == c,
+    "less": lambda c: c < [1],
+    "hash": hash,
+    "in a set": lambda c: {c},
+    "add": lambda c: c + [1],
+    "add, reversed": lambda c: [1] + c,
+    "times": lambda c: 2 * c,
+    "negative": lambda c: -c,
+    "str": str,
+    "repr": repr,
+    "format": lambda c: f"{c}",
+    "percent": lambda c: "%s" % (c,),
+    "print": print,
+    "copy": copy.copy,
+    "deepcopy": copy.deepcopy,
+    "pickle": pickle.dumps,
+    "pickle inside": lambda c: pickle.dumps([c]),
+    "float": float,
+    "max": max,
+    "np.sum": np.sum,
+    "np.mean": np.mean,
+    "np.asarray": np.asarray,
+    "np.array of it": lambda c: np.array([c, c]),
+    "np.concatenate": lambda c: np.concatenate([np.ones(2), c]),
+    "np.isnan": np.isnan,
+    "array plus": lambda c: np.ones(2) + c,
+    "into an array": lambda c: np.ones(2).__setitem__(0, c),
+    "pd.Series": pd.Series,
+    "pd.DataFrame": pd.DataFrame,
+    "pd.concat": lambda c: pd.concat([pd.Series([1]), c]),
+}
+
+
+def uses_and_hides_it(xs, use):
+    out = []
+    alias = out
+    for x in xs:
+        try:
+            use(alias)
+        except Exception:
+            pass
+        out.append(x)
+    return out
+
+
+def uses_it(xs, use):
+    out = []
+    alias = out
+    for x in xs:
+        use(alias)
+        out.append(x)
+    return out
+
+
+def test_every_use_of_a_collector_is_seen():
+    """Also when the loop hides the error: numpy would otherwise make an
+    array of one object, and ``c == []`` would be False."""
+    missed = {}
+    for function in (uses_it, uses_and_hides_it):
+        divided = cluster(parallel=True, cores=1)(function)
+        for name, use in USES.items():
+            try:
+                missed[function.__name__, name] = divided([1, 2], use)
+            except LoopError as error:
+                if "reaches it through `alias`" not in str(error):
+                    missed[function.__name__, name] = str(error)
+    assert not missed
+
+
+TORCH_USES = {
+    "tensor": lambda torch, c: torch.tensor(c),
+    "as_tensor": lambda torch, c: torch.as_tensor(c),
+    "stack": lambda torch, c: torch.stack(c),
+    "cat": lambda torch, c: torch.cat(c),
+    "plus": lambda torch, c: torch.ones(2) + c,
+}
+
+
+@pytest.mark.parametrize("name", TORCH_USES)
+def test_torch_uses_of_a_collector_are_seen(name):
+    torch = pytest.importorskip("torch")
+    use = functools.partial(TORCH_USES[name], torch)
+    refused(uses_and_hides_it, [1, 2], use, match="reaches it through `alias`")
+
+
+def default_argument(xs):
+    out = []
+
+    def count(values=out):
+        return len(values)
+
+    for _ in xs:
+        out.append(count())
+    return out
+
+
+def collects_the_object_that_holds_it(xs):
+    out = []
+    holder = Holder(out)
+    for _ in xs:
+        out.append(holder)
+    return out
+
+
+@pytest.mark.parametrize(
+    "function, route",
+    [
+        (default_argument, "`count`"),
+        (collects_the_object_that_holds_it, ""),
+    ],
+)
+def test_other_routes_to_a_collector(function, route):
+    refused(function, [1, 2], match=f"also reaches it through {route}")
 
 
 def two_columns_of_one_table(xs):

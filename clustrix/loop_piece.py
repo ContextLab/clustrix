@@ -401,6 +401,8 @@ class _Digest(cloudpickle.Pickler):
 
     def persistent_id(self, value):
         kind = type(value)
+        if _is_collector(value):
+            return "collector"
         if kind in _ATOMS or isinstance(value, _CODE):
             return None
         if id(value) in self._global or kind is _Standard:
@@ -629,6 +631,121 @@ def _check_unchanged(watched, before, events):
                     "only filled in a cache, nothing is wrong.",
                 )
             )
+
+
+# --------------------------------------------------------------------------
+# What the loop collects into, reached in another way (check 3)
+# --------------------------------------------------------------------------
+
+
+def _reads_a_collector(name, route="another object"):
+    return (
+        f"the loop collects into `{name}`, and also reaches it through {route} "
+        f"and uses it. A pass cannot see what other passes collected. Collect "
+        f"into a list, dict or array that nothing else in the loop reads."
+    )
+
+
+def _use(self, *args, **kwargs):
+    """Every operation of a :class:`_Collector`."""
+    state = object.__getattribute__(self, "_state")
+    state["used"] = state["used"] or state["armed"]
+    raise _Refused(_reads_a_collector(state["name"]))
+
+
+class _Collector:
+    """In a pass, in the place of an object the loop collects into.
+
+    ``results = self.results`` is common and harmless while the loop uses only
+    the rest of ``self``. So the object is not refused when it is sent, but
+    when a pass uses it: a use raises, and is remembered in case the pass
+    catches that. ``x is None`` and ``isinstance`` cannot be seen. While it is
+    not ``armed``, clustrix's own look at the inputs is no use.
+    """
+
+    __slots__ = ("_state",)
+
+    def __init__(self, name):
+        state = {"name": name, "armed": False, "used": False}
+        object.__setattr__(self, "_state", state)
+
+    def __getattribute__(self, attribute):
+        if attribute == "__class__":
+            return _Collector
+        state = object.__getattribute__(self, "_state")
+        if state["armed"]:
+            _use(self)
+        if attribute.startswith("__"):
+            return object.__getattribute__(self, attribute)
+        raise AttributeError(_reads_a_collector(state["name"]))
+
+    def __reduce_ex__(self, protocol):
+        state = object.__getattribute__(self, "_state")
+        return _use(self) if state["armed"] else (_Collector, (state["name"],))
+
+    # Python and NumPy look these up on the class. Without them NumPy would
+    # make an array of one object, and say nothing.
+    for _name in """
+        len length_hint bool iter next reversed contains getitem setitem delitem
+        eq ne lt le gt ge hash str repr format bytes int float complex index
+        round trunc floor ceil neg pos abs invert call enter exit setattr delattr
+        dir sizeof copy deepcopy fspath buffer array array_ufunc array_function
+        array_namespace torch_function dataframe dlpack arrow_c_array
+        arrow_c_stream
+        add sub mul matmul truediv floordiv mod divmod pow lshift rshift and xor or
+        radd rsub rmul rmatmul rtruediv rfloordiv rmod rdivmod rpow rlshift
+        rrshift rand rxor ror
+        iadd isub imul imatmul itruediv ifloordiv imod ipow ilshift irshift iand
+        ixor ior
+    """.split():
+        locals()[f"__{_name}__"] = _use
+    del _name
+    __array_interface__ = property(_use)
+    __array_struct__ = property(_use)
+
+
+def _is_collector(value):
+    # By name: the job of a cluster has unpickled this module twice.
+    return type(value).__name__ == "_Collector"
+
+
+def _arm(stand_ins, armed):
+    for value in stand_ins:
+        object.__getattribute__(value, "_state")["armed"] = armed
+
+
+class _Meets(cloudpickle.Pickler):
+    """Whether pickling a value comes to ``wanted``."""
+
+    def __init__(self, wanted):
+        super().__init__(_Hash(), protocol=5)
+        self._wanted = wanted
+        self.met = False
+
+    def persistent_id(self, value):
+        self.met = self.met or value is self._wanted
+        return "collector" if _is_collector(value) else None
+
+
+def _check_not_used(stand_ins, body, given):
+    """Refuse the loop if a pass used one of ``stand_ins``."""
+    for wanted in stand_ins:
+        state = object.__getattribute__(wanted, "_state")
+        if not state["used"]:
+            continue
+        found = [(f"`{name}`", value) for name, value in given]
+        found += [
+            (f"the global `{name}`", body.__globals__[name])
+            for name in body.__code__.co_names
+            if name in body.__globals__
+        ]
+        for route, value in found:
+            meets = _Meets(wanted)
+            with contextlib.suppress(Exception):
+                meets.dump(value)
+            if meets.met:
+                raise _Refused(_reads_a_collector(state["name"], route))
+        raise _Refused(_reads_a_collector(state["name"], "an item the loop goes over"))
 
 
 # --------------------------------------------------------------------------
@@ -904,11 +1021,14 @@ def carried_name(error, body, assigned):
 
 
 def run_piece(
-    body, names, inputs, missing, items, held, assigned, sites, filters, pack
+    stand_ins, body, names, inputs, missing, items, held, assigned, sites, filters, pack
 ):
     """Run ``body`` over ``items``; return ``(events, writes, failure, seconds)``.
 
     Args:
+        stand_ins: The :class:`_Collector` objects among what follows. They
+            are the first argument, so that the pickle has them when it comes
+            to an object they stand for (``parallelize._SendingApart``).
         body: ``body(item, log, *inputs)``: one pass through the loop.
         names: The name of each of ``inputs``.
         inputs: The values the body reads.
@@ -962,11 +1082,16 @@ def run_piece(
             undo.callback(generators.restore)
             # In the body, ``if name is __cx_log__: del name``.
             arguments = [log if i in missing else v for i, v in enumerate(inputs)]
+            undo.callback(_arm, stand_ins, False)
+            _arm(stand_ins, True)
             started = time.perf_counter()
             for position, item in enumerate(items):
                 try:
                     body(item, log, *arguments)
                 except BaseException as error:  # noqa: BLE001 - raised in the caller
+                    _check_not_used(stand_ins, body, given)
+                    if isinstance(error, _Refused):
+                        raise  # by a stand-in of a loop around this one
                     name = carried_name(error, body, assigned)
                     if name is not None:
                         raise _Refused(
@@ -978,14 +1103,17 @@ def run_piece(
                         ) from None
                     failure = (*failure_of(error), position)
                     break
+                _check_not_used(stand_ins, body, given)
                 generators.check()
                 writes.check()
                 ends.append(len(events))
             seconds = time.perf_counter() - started
+            _arm(stand_ins, False)
             if failure is None:
                 _check_unchanged(watched, before, events)
         ends.append(len(events))
         joined, counts = _joined(events, ends)
+        _arm(stand_ins, True)  # collecting one is a use of it
         return (_packed(joined) if pack else joined, counts, failure, seconds)
     except _Refused as refusal:
         nothing = cloudpickle.dumps([]) if pack else []

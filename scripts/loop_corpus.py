@@ -14,6 +14,8 @@ divisible (its passes are independent) or dependent. Each runs as
 * ``equal``: divided, and equal to the direct call;
 * ``refused, check N``: a ``LoopError``, by the check of that number in
   ``CHECKS`` below;
+* ``one file written by passes that run at the same time``: divided, and equal
+  or not by chance (``RACES`` below);
 * ``different``: divided, and not equal. For a dependent loop, that is a rule
   of ``docs/source/parallel_loops.rst`` the user broke and no check sees. For
   a divisible one it has to be a difference the documentation lists, and the
@@ -47,6 +49,7 @@ CHECKS = {
     ],
     "3 (a collection is read in the pass)": [
         "and also collects into it",
+        "and also reaches it through",
         "goes over",
     ],
     "4 (the global random generator)": ["global generator of"],
@@ -79,6 +82,20 @@ DOCUMENTED = {
     "nx_add_weighted_edges_only": "a change to a graph made before the loop is lost, with the warning",
 }
 
+#: Dependent loops whose passes append to one file. Pieces run at the same
+#: time, so whether the lines are in order differs from run to run.
+RACES = {
+    "numpy_append_log_and_count",
+    "numpy_savetxt_append_one_file",
+    "pandas_append_shared_csv_log",
+    "scipy_append_results_file",
+    "sklearn_append_scores_one_csv",
+    "stdlib_append_file_read_back",
+    "stdlib_append_shared_csv",
+    "stdlib_log_filehandler",
+    "stdlib_log_filehandler_module_level",
+}
+
 
 def check_of(message):
     """The check a ``LoopError``'s message comes from."""
@@ -93,6 +110,8 @@ def classify(loop, outcome):
     if outcome.refused:
         check = check_of(outcome.refused)
         return f"refused, check {check}", check is not None
+    if loop.name in RACES:
+        return "one file written by passes that run at the same time", True
     warned = ", with the warning that a change is lost" if outcome.lost else ""
     if outcome.equal:
         return "equal" + warned, True

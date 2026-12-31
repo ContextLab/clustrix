@@ -13,11 +13,12 @@ Loops labelled divisible: 306
 
 Loops labelled dependent: 126
     38  refused, check 3 (a collection is read in the pass)
-    31  different
     26  refused, check 1 (a value carried between passes)
+    25  different
     16  refused, check 5 and 6 (something made before the loop is changed)
+     9  one file written by passes that run at the same time
      8  refused, check 4 (the global random generator)
-     5  equal
+     2  equal
      1  refused, check 2 (the loop ends early)
      1  refused, check 7 (a value that cannot be sent)
 
@@ -347,8 +348,8 @@ Each loop labelled dependent
   numpy_gradient_descent_epochs: refused, check 3 (a collection is read in the pass)
   numpy_power_iteration: refused, check 1 (a value carried between passes)
   numpy_matrix_power_cache: refused, check 3 (a collection is read in the pass)
-  numpy_append_log_and_count: different: rule 1 or 2 broken, not detectable
-  numpy_savetxt_append_one_file: equal
+  numpy_append_log_and_count: one file written by passes that run at the same time
+  numpy_savetxt_append_one_file: one file written by passes that run at the same time
   numpy_kalman_filter_1d: refused, check 1 (a value carried between passes)
   numpy_global_id_counter: refused, check 3 (a collection is read in the pass)
   numpy_previous_frame_difference: refused, check 1 (a value carried between passes)
@@ -365,12 +366,12 @@ Each loop labelled dependent
   scipy_kdtree_growing_point_set: refused, check 3 (a collection is read in the pass)
   scipy_global_seed_then_rvs: refused, check 4 (the global random generator)
   scipy_curve_fit_p0_from_previous: refused, check 1 (a value carried between passes)
-  scipy_append_results_file: different: rule 1 or 2 broken, not detectable
+  scipy_append_results_file: one file written by passes that run at the same time
   scipy_interpolator_cache: refused, check 3 (a collection is read in the pass)
   scipy_metropolis_chain: refused, check 1 (a value carried between passes)
   pandas_loc_cumulative_column: refused, check 3 (a collection is read in the pass)
   pandas_history_concat_zscore: refused, check 1 (a value carried between passes)
-  pandas_append_shared_csv_log: different: rule 1 or 2 broken, not detectable
+  pandas_append_shared_csv_log: one file written by passes that run at the same time
   pandas_groupby_day_over_day_change: refused, check 1 (a value carried between passes)
   pandas_global_counts_dict: refused, check 3 (a collection is read in the pass)
   pandas_iterrows_carry_last_valid: refused, check 1 (a value carried between passes)
@@ -392,7 +393,7 @@ Each loop labelled dependent
   sklearn_gbm_warm_start_estimators: refused, check 5 and 6 (something made before the loop is changed)
   sklearn_rf_warm_start_grow_forest: equal, with the warning that a change is lost
   sklearn_manual_bagging_shared_rng: refused, check 5 and 6 (something made before the loop is changed)
-  sklearn_append_scores_one_csv: different: rule 1 or 2 broken, not detectable
+  sklearn_append_scores_one_csv: one file written by passes that run at the same time
   sklearn_sgd_early_stopping_patience: refused, check 1 (a value carried between passes)
   sklearn_global_best_model: refused, check 3 (a collection is read in the pass)
   stdlib_running_balance: refused, check 3 (a collection is read in the pass)
@@ -400,10 +401,10 @@ Each loop labelled dependent
   stdlib_module_random_seed_once: refused, check 4 (the global random generator)
   stdlib_shuffle_shared_rng: refused, check 5 and 6 (something made before the loop is changed)
   stdlib_dedupe_seen_set: refused, check 3 (a collection is read in the pass)
-  stdlib_append_file_read_back: different: rule 1 or 2 broken, not detectable
-  stdlib_append_shared_csv: different: rule 1 or 2 broken, not detectable
-  stdlib_log_filehandler: equal
-  stdlib_log_filehandler_module_level: equal
+  stdlib_append_file_read_back: one file written by passes that run at the same time
+  stdlib_append_shared_csv: one file written by passes that run at the same time
+  stdlib_log_filehandler: one file written by passes that run at the same time
+  stdlib_log_filehandler_module_level: one file written by passes that run at the same time
   stdlib_log_level_switch_after_error: different: rule 1 or 2 broken, not detectable
   stdlib_previous_item_diff: refused, check 1 (a value carried between passes)
   stdlib_fibonacci_iterative: refused, check 1 (a value carried between passes)
