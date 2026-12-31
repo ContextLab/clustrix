@@ -26,6 +26,7 @@ from numpy.random import rand, seed as numpy_seed
 import clustrix.loop_workers
 from clustrix import LoopError, cluster
 from clustrix.config import configure
+from clustrix.parallelize import PieceArguments
 
 
 @pytest.fixture(autouse=True)
@@ -594,6 +595,31 @@ def test_generators_of_a_helper_module(tmp_path, monkeypatch):
 
     same(seeds_in_a_helper_module, one_to_four)
     refused(draws_from_a_helper, [1, 2, 3, 4], match="Random")
+
+
+WITHOUT_CLUSTRIX = """
+import sys
+sys.modules["clustrix"] = None
+import cloudpickle, numpy, random
+norm, draw, seed, out = cloudpickle.load(sys.stdin.buffer)
+seed(3)
+assert norm.random_state is numpy.random.mtrand._rand
+assert draw.__self__ is random._inst
+assert out is sys.stdout
+print(numpy.random.rand())
+"""
+
+
+def test_what_is_sent_by_name_is_found_where_clustrix_is_not_installed():
+    """A cluster job has no clustrix."""
+    sent = PieceArguments((), {}).dumps(
+        (NORMAL, python_random, np.random.seed, sys.stdout)
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", WITHOUT_CLUSTRIX], input=sent, capture_output=True
+    )
+    assert done.returncode == 0, done.stderr.decode()
+    assert float(done.stdout) == np.random.RandomState(3).rand()
 
 
 def singletons(xs, missing=NotImplemented, rest=...):

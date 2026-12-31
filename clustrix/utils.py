@@ -732,7 +732,7 @@ def _body_imports(obj: Any) -> Set[str]:
     """
     imports: Set[str] = set()
     seen: Set[int] = set()
-    arguments = {id(value) for value in obj} if type(obj) is tuple else set()
+    arguments = {id(value) for value in obj} if isinstance(obj, tuple) else set()
     stack = [obj]
     while stack:
         current = stack.pop()
@@ -1182,7 +1182,7 @@ def _dumps_by_value(
 def _encode_by_value(obj: Any, local_modules: List[Any]) -> bytes:
     """The bytes for ``obj``, with ``local_modules`` embedded rather than named."""
     # A piece of a divided loop pickles its arguments itself.
-    dumps = getattr(obj, "dumps", None)
+    dumps = getattr(obj, "dumps", None) if isinstance(obj, tuple) else None
     if local_modules:
         # No silent degradation here. Falling back to a by-reference payload
         # would produce exactly the ModuleNotFoundError this branch exists to
