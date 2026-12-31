@@ -820,6 +820,11 @@ Remote jobs:
   a global's name, could not be loaded by a local worker (`AttributeError:
   Can't get attribute ... on __main__`). The loop now runs in order in the
   calling process, and says why.
+- **A divided loop that collects data frames works with pandas 2.** It raised
+  `LookupError: clustrix could not find '_metadata' on a DataFrame`; Python
+  3.10 has no later pandas.
+- **A loop that makes an `io.StringIO` or `io.BytesIO` is divided.** Either
+  was taken for a class of yours put in the library's place.
 - **A divided loop is no longer run in order for state it has nothing to do
   with.** An `object()` among the items was sent as a reference to any project
   module's global or class attribute that holds the class `object` (an enum's

@@ -368,6 +368,30 @@ def divided(name, source):
     return found
 
 
+def test_frames_made_from_a_group_come_back():
+    """Unpickling a pandas 2 frame copies ``DataFrame._metadata``, the class's,
+    into its ``__dict__``; a piece then named a path the caller's frame did not
+    have, and the loop raised LookupError (Python 3.10, which has no pandas 3)."""
+    pytest.importorskip("pandas")
+    found = divided(
+        "group_frames",
+        """
+import pandas as pd
+
+def f(df):
+    parts = {}
+    for name, part in df.groupby("g"):
+        parts[name] = part.assign(z=part["v"] - part["v"].mean())
+    return {k: p.to_dict("list") for k, p in parts.items()}
+
+ARGS = lambda: (pd.DataFrame({"g": list("aabbcc"), "v": [0.0, 1, 2, 3, 4, 5]}),)
+observe = lambda: None
+""",
+    )
+    assert not found.fell_back
+    assert not found.differs
+
+
 def test_a_namespace_is_collected_by_a_divided_loop():
     found = divided(
         "namespaces",
@@ -378,6 +402,28 @@ def f(xs):
     out = []
     for x in xs:
         out.append(SimpleNamespace(x=x, rows=[x]))
+    return out
+
+ARGS = lambda: ([1, 2, 3, 4],)
+observe = lambda: None
+""",
+    )
+    assert not found.fell_back
+    assert not found.differs
+
+
+def test_a_class_of_a_builtin_module_is_the_library_s():
+    """``io.StringIO`` is ``_io``'s, which has no file: it was taken for one of
+    the project's put in its place, and the loop ran in order."""
+    found = divided(
+        "builtin_class",
+        """
+import io
+
+def f(xs):
+    out = []
+    for x in xs:
+        out.append(io.StringIO(f"{x},{x}").read().split(","))
     return out
 
 ARGS = lambda: ([1, 2, 3, 4],)

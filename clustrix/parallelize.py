@@ -5104,6 +5104,10 @@ def {_P}load({_P}blobs, {_P}env, {_P}items):
             member = {_P}cls(klass, "__dict__").get(key)
             if type(member) is types.MemberDescriptorType:
                 return member.__get__(obj, type(obj))
+            if member is not None and not hasattr(type(member), "__get__"):
+                # The class's own here; the copy had it in its __dict__,
+                # where its unpickling put it (pandas 2's ``_metadata``).
+                return member
         raise LookupError(
             "clustrix could not find %r on a %s that existed before the loop"
             % (key, {_P}cls(type(obj), "__name__"))
@@ -7754,6 +7758,11 @@ def _replaced_in_a_library(value: Any, library: Callable[[str], bool]) -> bool:
     else:
         return False
     module = sys.modules.get(module_name) if isinstance(module_name, str) else None
+    if module_name in sys.builtin_module_names:
+        # In the interpreter itself (``_io``), with no file.
+        name = _class_attribute(value, "__name__") if isinstance(value, type) else None
+        if name and getattr(module, name, None) is value:
+            return False
     filename = getattr(module, "__file__", None)
     return not (isinstance(filename, str) and filename and library(filename))
 
