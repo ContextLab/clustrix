@@ -30,7 +30,7 @@ ACCOUNT = "someone"
 
 class LocalJobs(HfApi):
     def __init__(self, root):
-        super().__init__(token="not-a-token")
+        super().__init__(token="example-token")
         self.root, self.jobs, self.problems = root, {}, {}
 
     def _fail_if_told(self, what):
@@ -110,7 +110,7 @@ def hub(tmp_path, monkeypatch):
     clustrix.configure(
         cluster_type="huggingface",
         cluster_host=None,
-        hf_token="not-a-token",
+        hf_token="example-token",
         hf_namespace=None,
         replicate_local_environment=False,
         cluster_packages=[],

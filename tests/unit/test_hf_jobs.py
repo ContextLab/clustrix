@@ -934,9 +934,9 @@ class TestAFailureSaysWhatToDo:
 
         server = _serve(status, {"error": said})
         try:
-            manager = _manager(hf_namespace="an-org", hf_token="not-a-token")
+            manager = _manager(hf_namespace="an-org", hf_token="example-token")
             url = f"http://127.0.0.1:{server.server_address[1]}"
-            manager._api = HfApi(endpoint=url, token="not-a-token")
+            manager._api = HfApi(endpoint=url, token="example-token")
             with pytest.raises(HfHubHTTPError) as refused:
                 manager.submit_job(serialize_function(len, ("abc",), {}), {})
         finally:
@@ -961,7 +961,7 @@ class TestAFailureSaysWhatToDo:
         try:
             manager = _manager(hf_namespace="an-org")
             url = f"http://127.0.0.1:{server.server_address[1]}"
-            manager._api = HfApi(endpoint=url, token="not-a-token")
+            manager._api = HfApi(endpoint=url, token="example-token")
             manager.track(job["id"], "k" * 64)
             with pytest.raises(RuntimeError) as stopped:
                 manager.wait_for_result(job["id"])

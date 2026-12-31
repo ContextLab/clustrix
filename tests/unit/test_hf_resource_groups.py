@@ -88,7 +88,7 @@ class _Hub:
             ClusterConfig(cluster_type="huggingface", hf_token="t", **settings)
         )
         url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        manager._api = HfApi(endpoint=url, token="not-a-token")
+        manager._api = HfApi(endpoint=url, token="example-token")
         return manager
 
 
