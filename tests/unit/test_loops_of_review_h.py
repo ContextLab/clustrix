@@ -26,7 +26,7 @@ from numpy.random import rand, seed as numpy_seed
 import clustrix.loop_workers
 from clustrix import LoopError, cluster
 from clustrix.config import configure
-from clustrix.parallelize import PieceArguments
+from clustrix.parallelize import PieceArguments, plan
 
 
 @pytest.fixture(autouse=True)
@@ -595,6 +595,36 @@ def test_generators_of_a_helper_module(tmp_path, monkeypatch):
 
     same(seeds_in_a_helper_module, one_to_four)
     refused(draws_from_a_helper, [1, 2, 3, 4], match="Random")
+
+
+def seeds_around_a_divided_loop(seeds):
+    out = []
+    for s in seeds:
+        np.random.seed(s)
+        total = marked_total([s, s + 1])
+        out.append(float(total[0] + np.random.rand()))
+    return out
+
+
+def test_seeding_is_seen_after_a_divided_loop_inside_a_pass():
+    same(seeds_around_a_divided_loop, one_to_four)
+
+
+def test_a_piece_leaves_the_seeding_functions_as_they_were():
+    """Also those a module has imported by name."""
+
+    def here(function, calls):
+        for arguments in calls:
+            yield function(*arguments)[:3]
+
+    before = np.random.seed, random.seed, numpy_seed, python_seed
+    plan(seeded_by_name).run(([1, 2],), {}, 2, here)
+    assert all(
+        now is then
+        for now, then in zip(
+            (np.random.seed, random.seed, numpy_seed, python_seed), before
+        )
+    )
 
 
 WITHOUT_CLUSTRIX = """

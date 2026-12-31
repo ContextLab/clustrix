@@ -43,9 +43,8 @@ def test_each_piece_of_a_divided_loop_names_the_function_it_came_from():
 
     def record(function, argument_lists):
         for arguments in argument_lists:
-            sent.append(serialize_function(function, (*arguments, False), {}))
-            events, failure, _ = function(*arguments, True)
-            yield events, failure
+            sent.append(serialize_function(function, arguments, {}))
+            yield function(*arguments)[:3]
 
     direct = simulate_market([1, 2])
     assert parallelize.plan(simulate_market).run(([1, 2],), {}, 2, record) == direct

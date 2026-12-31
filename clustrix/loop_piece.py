@@ -267,7 +267,6 @@ def _seeder(package, name):
         return function(*args, **kwargs)
 
     seed.called = None
-    setattr(place, name, seed)
     return seed
 
 
@@ -277,7 +276,9 @@ def by_name(kind, *names):
     if kind == "stream":
         return _Standard(*names)
     if kind == "seeder":
-        return _seeder(*names)
+        seeder = _seeder(*names)
+        setattr(sys.modules[_GENERATORS[names[0]][0]], names[1], seeder)
+        return seeder
     importlib.import_module(names[0].split()[0])
     return _global_generators()[names[0]]
 
@@ -295,6 +296,7 @@ class _GlobalGenerators:
         self._before = {}
         self._seeded = {}
         self._modules = {}
+        self._undo = []
         seeders = {}
         for name, (holder, state, functions, _) in _GENERATORS.items():
             if name not in used and not loaded.get(name, True):
@@ -304,16 +306,27 @@ class _GlobalGenerators:
             except ImportError:
                 continue
             self._modules[name] = module = importlib.import_module(name)
+            place = importlib.import_module(holder)
             for function in functions:
-                seeder = _seeder(name, function)
-                seeder.called = self._note
+                self._set(vars(place), function, _seeder(name, function))
+                seeder = getattr(place, function)
+                self._set(vars(seeder), "called", self._note)
                 seeders[id(seeder.__wrapped__)] = seeder
             self._before[name] = state(module)
         # ``from random import seed``: the function itself, not its module.
         for space in spaces:
             for name, value in list(space.items()):
                 if id(value) in seeders:
-                    space[name] = seeders[id(value)]
+                    self._set(space, name, seeders[id(value)])
+
+    def _set(self, space, name, value):
+        self._undo.append((space, name, space[name]))
+        space[name] = value
+
+    def restore(self):
+        """A piece may run inside a pass of another one, which has its own."""
+        for space, name, value in reversed(self._undo):
+            space[name] = value
 
     def _state(self, name):
         return _GENERATORS[name][1](self._modules[name])
@@ -923,7 +936,7 @@ def run_piece(
     writes = _Writes(events, sites)
     log = writes.log
     try:
-        with _captured(events, filters):
+        with _captured(events, filters), contextlib.ExitStack() as undo:
             given = [
                 (name, value)
                 for position, (name, value) in enumerate(zip(names, inputs))
@@ -944,6 +957,7 @@ def run_piece(
             ]
             before = [_state_of(value) for _, value in watched]
             generators = _GlobalGenerators(body, reached.spaces)
+            undo.callback(generators.restore)
             # In the body, ``if name is __cx_log__: del name``.
             arguments = [log if i in missing else v for i, v in enumerate(inputs)]
             started = time.perf_counter()
