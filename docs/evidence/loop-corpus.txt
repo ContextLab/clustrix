@@ -13,11 +13,11 @@ Loops labelled divisible: 306
 
 Loops labelled dependent: 126
     38  refused, check 3 (a collection is read in the pass)
-    29  different
+    32  different
     26  refused, check 1 (a value carried between passes)
     16  refused, check 5 and 6 (something made before the loop is changed)
      8  refused, check 4 (the global random generator)
-     7  equal
+     4  equal
      1  refused, check 2 (the loop ends early, or has an else)
      1  refused, check 7 (a value that cannot be sent)
 
@@ -347,7 +347,7 @@ Each loop labelled dependent
   numpy_gradient_descent_epochs: refused, check 3 (a collection is read in the pass)
   numpy_power_iteration: refused, check 1 (a value carried between passes)
   numpy_matrix_power_cache: refused, check 3 (a collection is read in the pass)
-  numpy_append_log_and_count: equal
+  numpy_append_log_and_count: different: rule 1 or 2 broken, not detectable
   numpy_savetxt_append_one_file: different: rule 1 or 2 broken, not detectable
   numpy_kalman_filter_1d: refused, check 1 (a value carried between passes)
   numpy_global_id_counter: refused, check 3 (a collection is read in the pass)
@@ -400,8 +400,8 @@ Each loop labelled dependent
   stdlib_module_random_seed_once: refused, check 4 (the global random generator)
   stdlib_shuffle_shared_rng: refused, check 5 and 6 (something made before the loop is changed)
   stdlib_dedupe_seen_set: refused, check 3 (a collection is read in the pass)
-  stdlib_append_file_read_back: equal
-  stdlib_append_shared_csv: equal
+  stdlib_append_file_read_back: different: rule 1 or 2 broken, not detectable
+  stdlib_append_shared_csv: different: rule 1 or 2 broken, not detectable
   stdlib_log_filehandler: equal
   stdlib_log_filehandler_module_level: equal
   stdlib_log_level_switch_after_error: different: rule 1 or 2 broken, not detectable

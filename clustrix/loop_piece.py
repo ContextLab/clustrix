@@ -14,6 +14,7 @@ cloudpickle only, and must not import clustrix.
 import array
 import collections
 import contextlib
+import copy
 import functools
 import hashlib
 import importlib
@@ -575,7 +576,8 @@ def _define_in_main(defined):
     """Make the script's functions and classes attributes of ``__main__``,
     which is not the script here. ``pickle``, and so ``torch.save`` and a
     process pool, finds them there by name."""
-    main = sys.modules["__main__"]
+    import __main__ as main
+
     for value in defined:
         if "." not in value.__qualname__:
             setattr(main, value.__qualname__, value)
@@ -695,8 +697,7 @@ class _Writes:
             return tuple(self._taken(site, word[7:], part) for part in value)
         if word == "shown":
             try:
-                # bandit B301: bytes this process has just written itself.
-                return cloudpickle.loads(cloudpickle.dumps(value))  # nosec B301
+                return copy.deepcopy(value)
             except Exception:  # noqa: BLE001 - _packed says what cannot be sent
                 return value
         if word == "items":

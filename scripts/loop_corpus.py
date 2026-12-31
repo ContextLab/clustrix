@@ -40,7 +40,7 @@ CHECKS = {
         "carried from one pass to the next",
         "has no value in this pass",
     ],
-    "2 (the loop ends early, or has an else)": [
+    "2 (the loop ends early)": [
         "`break` ends the loop early",
         "`return` inside the loop",
         "the loop has an `else`",

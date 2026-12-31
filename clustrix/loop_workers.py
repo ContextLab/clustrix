@@ -185,9 +185,11 @@ def rebuilt_error(failure: Tuple[str, bytes, str], where: str = "") -> BaseExcep
 def _defined_in_main(name: str, code: bytes) -> Any:
     """A function or class of the user's script, in a process started by a
     pass (``multiprocessing``), whose ``__main__`` is not the script."""
+    import __main__
+
     # bandit B301: from the worker that started this process.
     made = cloudpickle.loads(code)  # nosec B301
-    setattr(sys.modules["__main__"], name, made)
+    setattr(__main__, name, made)
     return made
 
 

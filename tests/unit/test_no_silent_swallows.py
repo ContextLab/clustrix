@@ -719,6 +719,15 @@ JUSTIFIED_SWALLOWS = {
         "can be rebuilt on the other side. What cannot is sent as its type's "
         "name, message and traceback."
     ),
+    ("loop_piece.py", "failure_of"): (
+        "An exception whose chain cannot be sent is sent without its chain, "
+        "and one that cannot be sent at all is described by type and message. "
+        "Its traceback goes with it as text each time."
+    ),
+    ("loop_piece.py", "_Writes._taken"): (
+        "A log argument that cannot be copied is sent as it is. If it cannot "
+        "be sent either, the piece stops with a LoopError that names it."
+    ),
     ("loop_workers.py", "worker_main"): (
         "Warnings are off only while the task is unpickled, which imports the "
         "caller's modules: the caller was shown what they warn about when it "
@@ -737,10 +746,10 @@ JUSTIFIED_SWALLOWS = {
         "Warnings are off only while clustrix's own few generated lines are "
         "parsed; they hold a call Python warns about, and nothing of the user's."
     ),
-    ("loop_workers.py", "add_remote_traceback"): (
+    ("loop_workers.py", "add_note"): (
         "Adding a note to an exception that has no __dict__ and refuses "
-        "__notes__: the note is the remote traceback, an aid to reading the "
-        "error, and the error itself is raised unchanged either way. Nothing "
+        "__notes__: the note is the remote traceback or the pass, an aid to "
+        "reading the error, and the error itself is raised unchanged either way. Nothing "
         "the caller acts on is lost."
     ),
     ("utils.py", "_payload_import_names"): (
