@@ -46,7 +46,7 @@ from clustrix.modern_notebook_widget import (  # noqa: E402
     _environment_problems,
     _merge_environment_edit,
     create_modern_cluster_widget,
-    display_modern_widget,
+    configurator,
     show_widget,
 )
 from clustrix.widget_style import STYLESHEET  # noqa: E402
@@ -175,8 +175,12 @@ class TestTheForm:
     def test_displaying_returns_nothing(self):
         """Returning the container made a cell ending in this call show the
         widget twice: once from display(), once as the cell's result."""
-        assert display_modern_widget() is None
-        assert show_widget is display_modern_widget
+        assert configurator() is None
+
+    def test_show_widget_is_the_same_function(self):
+        assert show_widget is configurator
+
+    def test_displaying_the_widget_object_returns_nothing(self):
         assert ModernClustrixWidget().display() is None
 
     def test_an_unknown_status_state_is_refused(self):

@@ -35,7 +35,7 @@ Root ANTI-PATTERNS apply in full — the two most likely to bite here: host-key 
 
 - No new module may read `cluster_type` as an enum — it is a plain `str`, validated against `SUPPORTED_CLUSTER_TYPES`.
 - No test-awareness in production code (checking whether an object is a test double, env sniffing for pytest).
-- No UI side effects at import time — widget display is opt-in (`%%remote`, `display_modern_widget()`, or `CLUSTRIX_AUTO_WIDGET=1`).
+- No UI side effects at import time — widget display is opt-in (`%%remote`, `configurator()`, or `CLUSTRIX_AUTO_WIDGET=1`).
 - No second loop analyser and no second widget.
 
 ## HOW A CONFIG VALUE ENTERS THE LIVE OBJECT

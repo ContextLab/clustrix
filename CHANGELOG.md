@@ -252,7 +252,9 @@ Other API:
   `clustrix.notebook_magic_widget` and `clustrix.notebook_magic_config`.
   *Migration:* `ModernClustrixWidget` (or `%%remote`) for the form,
   `clustrix.config.load_config(path)` to read a file.
-- **`display_modern_widget()` and `show_widget()` return `None`.** They used
+- **`display_modern_widget()` is now `clustrix.configurator()`.** The old name
+  is removed. *Migration:* call `clustrix.configurator()`.
+- **`configurator()` and `show_widget()` return `None`.** They used
   to return the container, which showed the widget twice when the call ended
   a cell. *Migration:* construct `ModernClustrixWidget()` to keep a handle.
 - **`%clustrix status` returns `None`.** It used to return the configuration,

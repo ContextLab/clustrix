@@ -2469,7 +2469,7 @@ def create_modern_cluster_widget(
     return ModernClustrixWidget(profile_manager).get_widget()
 
 
-def display_modern_widget() -> None:
+def configurator() -> None:
     """Display the configuration widget.
 
     Returns nothing, deliberately: it used to return the ipywidgets
@@ -2485,5 +2485,5 @@ def display_modern_widget() -> None:
     ModernClustrixWidget().display()
 
 
-#: Short public name for :func:`display_modern_widget`.
-show_widget = display_modern_widget
+#: Another name for :func:`configurator`.
+show_widget = configurator

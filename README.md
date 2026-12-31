@@ -207,6 +207,8 @@ In a Jupyter notebook:
 %%remote
 ```
 
+From Python, `clustrix.configurator()` shows the same widget.
+
 ![The configuration widget with the SLURM backend selected](docs/source/_static/widget/widget-slurm.png)
 
 The form is a draft of a saved profile. **Apply** saves it and makes
