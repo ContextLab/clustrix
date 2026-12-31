@@ -24,7 +24,7 @@ the page that documents it. The list on this page was compared with
        ``FileInfo``, ``DiskUsage``
      - :doc:`filesystem`
    * - ``ModernClustrixWidget``, ``create_modern_cluster_widget``,
-       ``configurator``, ``show_widget``,
+       ``configurator``,
        ``load_ipython_extension``
      - :doc:`notebook_magic`
    * - ``setup_ssh_keys``, ``setup_ssh_keys_with_fallback``,

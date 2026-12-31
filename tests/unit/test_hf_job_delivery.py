@@ -30,6 +30,7 @@ class LocalJobs(HfApi):
     def __init__(self, root):
         super().__init__(token="example-token")
         self.root, self.jobs, self.problems = root, {}, {}
+        self.packages = []
 
     def _fail_if_told(self, what):
         if self.problems.get(what):
@@ -71,6 +72,7 @@ class LocalJobs(HfApi):
     def run_job(self, *, command, secrets, volumes=None, **kwargs):
         self._fail_if_told("run_job")
         program = command[-1]
+        self.packages.append(secrets["CLUSTRIX_PACKAGES"].splitlines())
         if volumes:
             (volume,) = volumes
             folder = self.root / volume.source / volume.path
@@ -263,3 +265,57 @@ class TestAResultThatCanNeverBeRead:
                 HFJobsManager(ClusterConfig())._decode_between(
                     lines, RESULT_BEGIN, RESULT_END, key
                 )
+
+
+def test_only_what_is_imported_is_installed_unless_told_to_mirror(hub):
+    """The whole environment was installed into every job's empty container."""
+    unset = clustrix.ClusterConfig().replicate_local_environment
+    clustrix.configure(replicate_local_environment=unset)
+
+    @clustrix.cluster()
+    def six():
+        import numpy
+
+        return int(numpy.arange(4).sum())
+
+    assert six() == 6
+    clustrix.configure(replicate_local_environment=True)
+    assert six() == 6
+    few, all_of_them = [{p.split("==")[0] for p in asked} for asked in hub.packages]
+    print(few, len(all_of_them))
+    assert few == {"numpy", "dill", "cloudpickle"}
+    assert few < all_of_them and "paramiko" in all_of_them
+
+
+def test_a_module_the_job_did_not_have_says_how_to_add_it(hub, caplog):
+    @clustrix.cluster()
+    def by_name():
+        import importlib
+
+        return importlib.import_module("zq9_not_there").__name__
+
+    with pytest.raises(ModuleNotFoundError) as caught:
+        by_name()
+    told = "\n".join([*getattr(caught.value, "__notes__", []), caplog.text])
+    print(told)
+    assert "clustrix.configure(cluster_packages=['zq9_not_there'])" in told
+
+
+def test_the_widgets_test_job_installs_none_of_the_local_packages(hub):
+    """Its function needs none, and one that will not install stopped it."""
+    from clustrix.modern_notebook_widget import ModernClustrixWidget
+
+    clustrix.configure(replicate_local_environment=True)
+    form = ModernClustrixWidget()
+    assert form.widgets["clone_env"].value is True
+    before = clustrix.get_config().replicate_local_environment
+    name = form.widgets["profile_dropdown"].value
+    form.widgets["test_submit_btn"].click()
+    print(form.widgets["status_pill"].value, hub.packages)
+    assert "job completed" in form.widgets["status_pill"].value
+    (packages,) = hub.packages
+    assert {p.split("==")[0] for p in packages} == {"dill", "cloudpickle"}
+    # Neither what is on screen, nor saved, nor live is changed for it.
+    assert form.widgets["clone_env"].value is True
+    assert form.profile_manager.load_profile(name).replicate_local_environment is True
+    assert clustrix.get_config().replicate_local_environment is before is True

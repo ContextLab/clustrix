@@ -323,7 +323,10 @@ def test_close_leaves_no_thread_or_child_process_running(tmp_path):
         while not server._processes and time.monotonic() < deadline:
             time.sleep(0.05)
         assert server._processes, "the command never started"
+        # The client's own thread: paramiko's close() does not wait for it.
+        client_thread = client.get_transport()
         client.close()
+        client_thread.join(timeout=10)
 
     # Every *live* thread, not merely every tracked one. Asserting that no
     # tracked thread survives is vacuous -- the original defect was precisely

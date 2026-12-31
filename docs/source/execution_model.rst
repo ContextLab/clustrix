@@ -589,7 +589,8 @@ without GPUs.
 What is installed
 ~~~~~~~~~~~~~~~~~
 
-With ``replicate_local_environment=True`` (the default) the execution
+With ``replicate_local_environment=True`` (the default on ``ssh`` and
+``slurm``, but not on ``huggingface``) the execution
 environment mirrors every reproducible distribution installed locally. With
 ``False`` it contains only the packages the job was found to need: those the
 serialized function, its arguments and the project code shipped with it

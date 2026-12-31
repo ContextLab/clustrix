@@ -146,6 +146,45 @@ def default_cores_were_given(config: "ClusterConfig") -> bool:
     return type(config.default_cores) is not _CoresNotGiven
 
 
+class _ReplicationNotGiven(int):
+    """The default ``replicate_local_environment``, told apart from ``True``.
+
+    What :class:`_CoresNotGiven` is to ``default_cores``, and kept on the
+    configuration in the same way: it means different things by backend, so
+    which it means is decided when it is read, by
+    :func:`mirrors_local_environment`, and changing ``cluster_type`` later
+    changes it. (An ``int`` because ``bool`` cannot be subclassed.)
+    """
+
+    def __repr__(self) -> str:
+        return "<not given>"
+
+
+def replication_was_given(value: Any) -> bool:
+    """Whether a ``replicate_local_environment`` value is one somebody chose."""
+    return value is not None and type(value) is not _ReplicationNotGiven
+
+
+def mirrors_local_environment(config: Any) -> bool:
+    """Whether a job for ``config`` is given every package installed here.
+
+    The one definition; whatever installs, describes or records a job's
+    packages asks it. ``replicate_local_environment`` where somebody set it.
+    Where nobody did: yes on ssh and slurm, whose environments are built once
+    and reused, and no on HuggingFace, where every job installs its packages
+    anew. A job that is not mirrored gets what its function was found to
+    import, and ``cluster_packages``.
+    """
+    value = getattr(config, "replicate_local_environment", None)
+    if replication_was_given(value):
+        return bool(value)
+    return getattr(config, "cluster_type", None) != "huggingface"
+
+
+#: Defaults that only say nobody chose, and are never written to a file.
+_NOT_GIVEN = (_CoresNotGiven, _ReplicationNotGiven)
+
+
 def _refuse_a_host_for_this_machine(source: str) -> None:
     raise ValueError(
         f"{source} names a cluster_host together with cluster_type="
@@ -328,11 +367,12 @@ class ClusterConfig:
     pre_execution_commands: Optional[list] = None
 
     # Cluster-specific package and setup configuration
-    # The execution environment mirrors the local one by default: every
+    # Whether the execution environment mirrors the local one: every
     # distribution installed here is installed on the worker at the same
-    # version. A function that runs locally then runs remotely
-    # without anyone listing its dependencies by hand.
-    replicate_local_environment: bool = True
+    # version, so a function that runs locally runs remotely without anyone
+    # listing its dependencies by hand. Nobody having said, ssh and slurm
+    # mirror and huggingface does not (see mirrors_local_environment).
+    replicate_local_environment: bool = _ReplicationNotGiven(1)  # type: ignore
     # Names to leave out of that mirror -- platform-specific wheels that cannot
     # install on the cluster, or anything simply not needed there.
     excluded_packages: Optional[list] = None
@@ -896,6 +936,8 @@ def _validate_config_values(values: Mapping[str, Any], origin: str = "") -> None
         acceptable = isinstance(value, types) and (
             not isinstance(value, bool) or bool in types
         )
+        if bool in types and type(value) is _ReplicationNotGiven:
+            acceptable = True
         if not acceptable:
             raise ValueError(
                 f"{label(name)}={value!r} is not valid: expected "
@@ -1294,26 +1336,28 @@ def strip_secret_fields(config_data: dict) -> dict:
     * it is not a field whose values the user chooses and clustrix
       therefore cannot classify (``UNCLASSIFIABLE_FIELDS``).
 
-    A ``default_cores`` nobody set is left out as well: see
-    :func:`without_cores_nobody_gave`.
+    A ``default_cores`` or ``replicate_local_environment`` nobody set is left
+    out as well: see
+    :func:`without_what_nobody_gave`.
     """
     return {
         k: v
-        for k, v in without_cores_nobody_gave(config_data).items()
+        for k, v in without_what_nobody_gave(config_data).items()
         if k in PERSISTABLE_KEYS
         and k not in SECRET_FIELDS
         and k not in UNCLASSIFIABLE_FIELDS
     }
 
 
-def without_cores_nobody_gave(config_data: Mapping[str, Any]) -> Dict[str, Any]:
-    """``config_data`` less a ``default_cores`` that is only the default.
+def without_what_nobody_gave(config_data: Mapping[str, Any]) -> Dict[str, Any]:
+    """``config_data`` less the settings that only say nobody chose.
 
-    Written to a file it would be read back as somebody's choice, and a
-    choice of 4 limits this machine to four worker processes (see
-    :class:`_CoresNotGiven`).
+    Written to a file they would be read back as somebody's choice: 4 cores
+    limit this machine to four worker processes (:class:`_CoresNotGiven`),
+    and ``True`` mirrors this environment into every HuggingFace job
+    (:class:`_ReplicationNotGiven`).
     """
-    return {k: v for k, v in config_data.items() if type(v) is not _CoresNotGiven}
+    return {k: v for k, v in config_data.items() if type(v) not in _NOT_GIVEN}
 
 
 def without_defaults(config_data: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1321,15 +1365,18 @@ def without_defaults(config_data: Mapping[str, Any]) -> Dict[str, Any]:
 
     What a file holds is read back as somebody's choice, so a default written
     into it stays that value even after the default changes. Only
-    ``default_cores`` is judged by who set it rather than by its value: a 4
-    somebody chose is kept, and the 4 nobody chose is dropped (see
-    :func:`without_cores_nobody_gave`).
+    ``default_cores`` and ``replicate_local_environment`` are judged by who set
+    them rather than by their value: a 4 somebody chose is kept, and the 4
+    nobody chose is dropped (see
+    :func:`without_what_nobody_gave`).
     """
     defaults = asdict(ClusterConfig())
     return {
         k: v
-        for k, v in without_cores_nobody_gave(config_data).items()
-        if k == "default_cores" or k not in defaults or v != defaults[k]
+        for k, v in without_what_nobody_gave(config_data).items()
+        if k in ("default_cores", "replicate_local_environment")
+        or k not in defaults
+        or v != defaults[k]
     }
 
 

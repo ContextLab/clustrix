@@ -58,10 +58,14 @@ from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .config import mirrors_local_environment
 from .credential_release import huggingface_client_kwargs
+from .pip_failure import pip_failure
 from .utils import (
     ResultTooLargeError,
+    job_requirements,
     local_module_registration_lines,
+    missing_module_note,
     serializer_requirements,
     shipped_code_in_pools_lines,
 )
@@ -134,6 +138,48 @@ def job_namespace(config: Any) -> Optional[str]:
     return getattr(config, "hf_namespace", None) or getattr(config, "hf_username", None)
 
 
+#: ``hf_resource_group_id="auto"``: the one group the account has in
+#: ``hf_namespace``.
+AUTO_RESOURCE_GROUP = "auto"
+
+#: What "auto" was found to stand for, and when, by endpoint, digest of the
+#: token and organization. Every job record and data package asks, and
+#: HuggingFace limits how often an account may be looked up.
+_only_groups: Dict[Tuple[str, str, str], Tuple[float, Dict[str, str]]] = {}
+_ONLY_GROUP_SECONDS = 600
+
+
+def _named(groups: List[Dict[str, str]]) -> str:
+    return ", ".join(f"{group['name']} ({group['id']})" for group in groups)
+
+
+class SeveralResourceGroupsError(ValueError):
+    """``"auto"`` could stand for any of ``groups``, so none was used."""
+
+    def __init__(self, organization: str, groups: List[Dict[str, str]]):
+        super().__init__(organization, groups)
+        self.organization, self.groups = organization, groups
+
+    def __str__(self) -> str:
+        return (
+            f"This HuggingFace account has {len(self.groups)} resource groups in "
+            f"{self.organization}, so hf_resource_group_id={AUTO_RESOURCE_GROUP!r} "
+            f"does not say which one pays: {_named(self.groups)}. Set it to the id "
+            "of one of them, for example clustrix.configure("
+            f"hf_resource_group_id={self.groups[0]['id']!r}). Nothing was "
+            "submitted."
+        )
+
+
+def resource_group_id(config: Any) -> Optional[str]:
+    """The id of the group ``config`` names, with "auto" looked up."""
+    wanted = getattr(config, "hf_resource_group_id", None)
+    if wanted == AUTO_RESOURCE_GROUP:
+        group = HFJobsManager(config).resource_group()
+        return group["id"] if group else None
+    return wanted or None
+
+
 DEFAULT_TIMEOUT = "30m"
 
 #: A job that has only just finished may still be flushing its log stream.
@@ -167,8 +213,74 @@ JOB_FOLDER = re.compile(r"[0-9a-f]{32}")
 PAYLOAD_FILE, RESULT_FILE, ERROR_FILE = "payload", "result", "error"
 
 
-def _token_from_hf_cli_cache() -> Optional[str]:
-    """The token `hf auth login` writes, if there is one.
+class InvalidHuggingFaceTokenError(RuntimeError):
+    """What was found where a HuggingFace token belongs cannot be one."""
+
+
+#: A token travels in an HTTP header: one line of printable ASCII, no spaces.
+_TOKEN_SHAPE = re.compile(r"[\x21-\x7e]+")
+
+_REFUSAL_OF_IT = (
+    "{where} does not look like a HuggingFace token: it is not one line of "
+    "plain letters, digits and symbols without spaces. It was not sent, and no "
+    "other token was tried. Copy a token from "
+    "https://huggingface.co/settings/tokens, then {remedy}."
+)
+
+
+def checked_huggingface_token(token: Any, where: str, remedy: str) -> str:
+    """``token`` without the space around it, if it can be a token.
+
+    Raises :class:`InvalidHuggingFaceTokenError` with ``where`` it came from
+    and the ``remedy``. Unchecked, pasted text failed inside the HTTP client
+    with a ``UnicodeEncodeError`` that named neither. No part of the text is
+    in the error, nor in a variable of the frames it passes through.
+    """
+    token = str(token).strip()
+    if not _TOKEN_SHAPE.fullmatch(token):
+        del token  # not in a frame that a traceback may print
+        raise InvalidHuggingFaceTokenError(
+            _REFUSAL_OF_IT.format(where=where, remedy=remedy)
+        )
+    return token
+
+
+def huggingface_token(config: Any) -> Optional[str]:
+    """The token every HuggingFace client of clustrix is given, or ``None``.
+
+    The first of the ``hf_token`` setting, ``HF_TOKEN`` and the saved login
+    that is set at all; if that one is no token, this raises instead of
+    trying the next.
+    """
+    if getattr(config, "hf_token", None):
+        return checked_huggingface_token(
+            config.hf_token,
+            "The text in the hf_token setting",
+            "set it again: clustrix.configure(hf_token=...), or the Token field "
+            "of the widget",
+        )
+    if os.environ.get("HF_TOKEN"):
+        return checked_huggingface_token(
+            os.environ["HF_TOKEN"],
+            "The text in the HF_TOKEN environment variable",
+            "set HF_TOKEN to it. If a Colab secret supplies HF_TOKEN, correct "
+            "the secret and run the cell that reads it again",
+        )
+    saved = _token_from_hf_cli_cache()
+    if saved is None:
+        return None
+    try:
+        return checked_huggingface_token(
+            saved,
+            f"The saved HuggingFace login, the file {_hf_token_file()},",
+            "log in again with huggingface_hub.login() or `hf auth login`",
+        )
+    finally:
+        del saved  # not in a frame that a traceback may print
+
+
+def _hf_token_file() -> str:
+    """The file `hf auth login` writes.
 
     Looked for where ``huggingface_hub`` looks: ``HF_TOKEN_PATH`` names the
     file, ``HF_HOME`` its directory, ``XDG_CACHE_HOME`` the directory above.
@@ -180,8 +292,15 @@ def _token_from_hf_cli_cache() -> Optional[str]:
     cache = os.environ.get("XDG_CACHE_HOME") or os.path.join("~", ".cache")
     home = os.environ.get("HF_HOME") or os.path.join(cache, "huggingface")
     path = os.environ.get("HF_TOKEN_PATH") or os.path.join(home, "token")
+    return os.path.expandvars(os.path.expanduser(path))
+
+
+def _token_from_hf_cli_cache() -> Optional[str]:
+    """What the file `hf auth login` writes holds, if there is one."""
     try:
-        with open(os.path.expandvars(os.path.expanduser(path))) as handle:
+        # A byte that is not text is replaced, and so refused with the rest:
+        # a UnicodeDecodeError carries the file's content.
+        with open(_hf_token_file(), encoding="utf-8", errors="replace") as handle:
             return handle.read().strip() or None
     except OSError:
         return None
@@ -336,6 +455,18 @@ def _function_runner_source() -> str:
     )
 
 
+#: The widget's names for the settings that messages here point at.
+RESOURCE_GROUP_FIELD_LABEL = "Resource group ID"
+CLONE_ENVIRONMENT_LABEL = "Install my local packages on the worker"
+PACKAGES_LABEL = "Packages to install for the job"
+
+#: Lines of a job's log kept in :attr:`PackageInstallError.error_log`.
+_INSTALL_LOG_LINES = 2000
+
+#: The last line of a job whose packages could not be installed.
+PIP_FAILED = "clustrix: pip could not install the packages of this job"
+
+
 def _bootstrap_source(mount: str = JOB_MOUNT) -> str:
     """The program the container runs. ``mount`` is where the job's folder is.
 
@@ -377,7 +508,24 @@ def _bootstrap_source(mount: str = JOB_MOUNT) -> str:
         # config.cluster_packages asked for -- the same field the SSH and SLURM
         # backends honour, so a function is not tied to one backend.
         "_pkgs=['dill','cloudpickle','cryptography']+os.environ.pop('CLUSTRIX_PACKAGES','').splitlines()\n"
-        "subprocess.run([sys.executable,'-m','pip','install','-q']+_pkgs,check=True)\n"
+        # Nothing of pip in the log unless it fails, and then not the command
+        # or the list of packages: HuggingFace shows a job's log to its whole
+        # organization. What it printed about the last package it collected is
+        # what failed; older pips do not name that package in the error.
+        "_piplog=tempfile.TemporaryFile('w+',errors='replace')\n"
+        "_pip=subprocess.run([sys.executable,'-m','pip','install','--progress-bar','off']+_pkgs,"
+        "stdout=_piplog,stderr=subprocess.STDOUT)\n"
+        "if _pip.returncode:\n"
+        "    _piplog.seek(0)\n"
+        "    _said=_piplog.read().splitlines()\n"
+        "    _at=[0]+[_i for _i,_l in enumerate(_said) if _l.startswith(('Collecting ','Processing '))]\n"
+        # Each of these names packages that were no trouble.
+        "    _fine=('Downloading ','Using cached ','Installing collected packages')\n"
+        "    for _l in _said[_at[-1]:]:\n"
+        "        if not _l.strip().startswith(_fine):\n"
+        "            print(_l)\n"
+        f"    print('{PIP_FAILED}')\n"
+        "    sys.exit(1)\n"
         "import dill\n"
         "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n"
         f"_aes=AESGCM(hashlib.sha256({_SEAL_LABEL!r}+k).digest())\n"
@@ -547,6 +695,17 @@ class RemoteExecutionError(RuntimeError):
     """The remote function raised. Distinct from a transport problem."""
 
 
+class PackageInstallError(RuntimeError):
+    """A job ended because pip could not install one of its packages.
+
+    ``error_log`` is the job's log, which holds what pip said of it.
+    """
+
+    def __init__(self, message: str, error_log: str = ""):
+        super().__init__(message)
+        self.error_log = error_log
+
+
 class UnreadableResultError(RuntimeError):
     """What a job reported is there, and no later try will read it."""
 
@@ -572,13 +731,7 @@ class HFJobsManager:
                     "huggingface_hub is not installed. "
                     "Install it with: pip install huggingface_hub"
                 )
-            # The error used to say "or export HF_TOKEN" while reading only the
-            # config field, so following its own advice did not work. Honour
-            # the environment variable it names -- and the one the HuggingFace
-            # CLI itself writes.
-            token = getattr(self.config, "hf_token", None) or os.environ.get("HF_TOKEN")
-            if not token:
-                token = _token_from_hf_cli_cache()
+            token = huggingface_token(self.config)
             if not token:
                 raise RuntimeError(
                     "No HuggingFace token configured. Set hf_token in your "
@@ -620,36 +773,33 @@ class HFJobsManager:
         Two sources, both the same fields the SSH and SLURM backends read, so a
         dependency declared once works on every backend:
 
-        * the local environment, mirrored when ``replicate_local_environment``
-          is on, minus anything in ``excluded_packages``. The container starts
-          from a bare Python image, so without this a function importing numpy
-          fails here while running fine on a cluster;
+        * ``requirements``, from :func:`clustrix.utils.job_requirements`:
+          what the function was found to import, or the local environment
+          when ``replicate_local_environment`` was set. Minus anything in
+          ``excluded_packages`` but the serializers. The container starts
+          from a bare Python image. With the setting off, this backend used
+          to install only the serializers, so a function importing numpy
+          could not run;
         * ``cluster_packages``, for anything the local environment does not
           have. Entries may be bare names, pinned specs, or the dict form the
           SSH path accepts for pip options.
 
         Unlike the cluster backends, containers are ephemeral: this reinstalls
-        on every job. Set ``replicate_local_environment=False`` when the
-        function only needs the standard library.
+        on every job, which is why it does not mirror unless told to.
         """
         excluded = {
             str(name).lower()
             for name in (getattr(self.config, "excluded_packages", None) or [])
         }
-        packages: List[str] = []
-
-        if getattr(self.config, "replicate_local_environment", True):
-            for name, version in sorted((requirements or {}).items()):
-                if name.lower() not in excluded:
-                    packages.append(f"{name}=={version}")
-        else:
-            # The serializers are pinned whatever else is installed: the
-            # payload was written by these versions, and the bootstrap's own
-            # unpinned `dill` would otherwise be whatever the index has.
-            packages += [
-                f"{name}=={version}"
-                for name, version in sorted(serializer_requirements().items())
-            ]
+        # The serializers are pinned whatever else is installed: the
+        # payload was written by these versions, and the bootstrap's own
+        # unpinned `dill` would otherwise be whatever the index has.
+        serializers = serializer_requirements()
+        packages: List[str] = [
+            f"{name}=={version}"
+            for name, version in sorted((requirements or {}).items())
+            if name in serializers or name.lower() not in excluded
+        ]
 
         declared = job_config.get("cluster_packages")
         if not declared:
@@ -683,6 +833,19 @@ class HFJobsManager:
             )
         return flavor
 
+    def groups_in(self, organization: Optional[str]) -> List[Dict[str, str]]:
+        """The ``id`` and ``name`` of each group the token has there.
+
+        ``whoami`` lists them for a member whose role in the organization is
+        ``no_access`` too, and whose rights all come from a group.
+        """
+        return [
+            {"id": group["id"], "name": group["name"]}
+            for org in self._account().get("orgs") or []
+            if org.get("name") == organization
+            for group in org.get("resourceGroups") or []
+        ]
+
     def resource_group(self) -> Optional[Dict[str, str]]:
         """The ``id`` and ``name`` of the group jobs are billed to, or ``None``.
 
@@ -691,43 +854,82 @@ class HFJobsManager:
         accepted and billed to the organization, outside the group's spending
         limit (tried 2026-12-31). So a group that cannot be confirmed to be
         one of the token's own stops the submission.
+
+        :data:`AUTO_RESOURCE_GROUP` is the token's only group there. With
+        none, or several, it stops the submission: which one pays is not
+        guessed.
         """
         wanted = getattr(self.config, "hf_resource_group_id", None)
         if not wanted:
             return None
         organization = getattr(self.config, "hf_namespace", None)
+        if not organization:
+            raise ValueError(
+                "hf_resource_group_id needs hf_namespace, the organization the "
+                "group belongs to: without it HuggingFace ignores the group."
+            )
+        if wanted == AUTO_RESOURCE_GROUP:
+            self._group = self._only_group(organization)
+            return self._group
         if self._group is not None and self._group == {
             "id": wanted,
             "name": self._group["name"],
             "organization": organization,
         }:
             return self._group
-        if not organization:
-            raise ValueError(
-                "hf_resource_group_id needs hf_namespace, the organization the "
-                "group belongs to: without it HuggingFace ignores the group."
-            )
-        groups = [
-            group
-            for org in self._account().get("orgs", [])
-            if org.get("name") == organization
-            for group in org.get("resourceGroups") or []
-        ]
+        groups = self.groups_in(organization)
         for group in groups:
             if group["id"] == wanted:
-                self._group = {
-                    "id": group["id"],
-                    "name": group["name"],
-                    "organization": organization,
-                }
+                self._group = {**group, "organization": organization}
                 return self._group
-        yours = ", ".join(f"{g['name']} ({g['id']})" for g in groups) or "none"
         raise ValueError(
             f"{wanted!r} is not a resource group of {organization} that this "
             "HuggingFace token belongs to, so the job was not submitted: "
             "HuggingFace would have billed it to the organization, outside the "
-            f"group's spending limit. The token's groups there: {yours}."
+            "group's spending limit. The token's groups there: "
+            f"{_named(groups) or 'none'}."
         )
+
+    def _only_group(self, organization: str) -> Dict[str, str]:
+        """What :data:`AUTO_RESOURCE_GROUP` stands for in ``organization``."""
+        key = (
+            str(self.api.endpoint),
+            hashlib.sha256(str(self.api.token).encode()).hexdigest(),
+            organization,
+        )
+        when, group = _only_groups.get(key, (0.0, None))
+        if group is not None and time.monotonic() - when < _ONLY_GROUP_SECONDS:
+            return group
+        if group is not None:
+            self._whoami = None
+        groups = self.groups_in(organization)
+        if not groups:
+            raise ValueError(
+                f"hf_resource_group_id is {AUTO_RESOURCE_GROUP!r}, but this "
+                f"HuggingFace account has no resource group in {organization}. "
+                "Ask an administrator of the organization to add it to one, or "
+                "clear hf_resource_group_id to have jobs billed to "
+                f"{organization} itself. Nothing was submitted."
+            )
+        if len(groups) > 1:
+            raise SeveralResourceGroupsError(organization, groups)
+        group = {**groups[0], "organization": organization}
+        _only_groups[key] = (time.monotonic(), group)
+        logger.info(
+            "HuggingFace jobs are billed to resource group %s (%s), the only one "
+            "this account has in %s",
+            group["name"],
+            group["id"],
+            organization,
+        )
+        return group
+
+    def _group_shown(self) -> Optional[str]:
+        """The configured group for a message, without asking HuggingFace."""
+        wanted = getattr(self.config, "hf_resource_group_id", None)
+        if wanted == AUTO_RESOURCE_GROUP and self._group is not None:
+            return f"{self._group['name']} ({self._group['id']})"
+        return wanted
 
     # -- the job's folder -----------------------------------------------
 
@@ -761,6 +963,8 @@ class HFJobsManager:
 
     def _group_suffix(self) -> str:
         group = getattr(self.config, "hf_resource_group_id", None)
+        if group == AUTO_RESOURCE_GROUP:
+            group = self._only_group(self.config.hf_namespace)["id"]
         return f"-{group}" if group else ""
 
     def _new_folder(self) -> Optional[Dict[str, str]]:
@@ -879,7 +1083,7 @@ class HFJobsManager:
         )
         image = self._image()
         packages = "\n".join(
-            self._extra_packages(job_config, func_data.get("requirements"))
+            self._extra_packages(job_config, job_requirements(self.config, func_data))
         )
         if len(encoded) > MAX_PAYLOAD_BYTES:
             # Say which part is big. The old message blamed "closing over" the
@@ -985,7 +1189,7 @@ class HFJobsManager:
             return
         status = refusal.response.status_code
         where = self._namespace() or "your own account"
-        group = getattr(self.config, "hf_resource_group_id", None)
+        group = self._group_shown()
         if status in (402, 403) and _SPEND_LIMIT.search(str(refusal)):
             refusal.append_to_message(f"\n\n{SPEND_LIMIT_ADVICE}")
             return
@@ -1001,11 +1205,35 @@ class HFJobsManager:
                 f" Or resource group {group} has reached its spending limit for "
                 "the month: clustrix.huggingface_spending() shows it."
                 if group
-                else ""
+                else self._group_may_be_needed(refusal)
             ),
         }.get(status)
         if advice:
             refusal.append_to_message(f"\n\n{advice}")
+
+    def _group_may_be_needed(self, refusal: Any) -> str:
+        """More for a refusal to start a job, when no group is set and the
+        account has some: a member may be allowed jobs in a group alone."""
+        if "job.write" not in f"{refusal} {refusal.response.text}":
+            return ""
+        organization = self._namespace()
+        try:
+            groups = self.groups_in(organization)
+        except Exception as e:  # noqa: BLE001 - the refusal matters more
+            logger.info("Could not look up resource groups: %s", e)
+            return ""
+        if not groups:
+            return ""
+        value = repr(groups[0]["id"])
+        if len(groups) == 1:
+            value += f" or {AUTO_RESOURCE_GROUP!r}"
+        return (
+            " Another possible cause: this account may only be allowed to run "
+            "jobs inside a resource group, and hf_resource_group_id is not set. "
+            f"Its groups in {organization}: {_named(groups)}. To use one, set "
+            f"clustrix.configure(hf_resource_group_id=...) to {value}, or fill in "
+            f"'{RESOURCE_GROUP_FIELD_LABEL}' in the widget."
+        )
 
     def recorded_job_problem(
         self, job_id: Any, folder: Optional[Dict[str, Any]]
@@ -1333,6 +1561,12 @@ class HFJobsManager:
             self._jobs[job_id]["raised"] = True
         original = error.get("exception") if isinstance(error, dict) else None
         if isinstance(original, BaseException):
+            if isinstance(original, ModuleNotFoundError) and original.name:
+                note = missing_module_note(original.name, self.config)
+                if hasattr(original, "add_note"):
+                    original.add_note(note)
+                else:  # Python 3.10
+                    logger.error("%s", note)
             return original
         return RemoteExecutionError(
             f"HuggingFace Job {job_id} raised {error['error']}\n"
@@ -1389,11 +1623,49 @@ class HFJobsManager:
 
         if last_error is not None:
             raise last_error
+        if PIP_FAILED in map(str.strip, tail_lines[-3:]):
+            raise self._install_failure(job_id)
 
         tail = "\n".join(tail_lines) if tail_lines else "<no logs returned>"
         stage = str(getattr(info.status, "stage", "") or "unknown")
         reason = getattr(info.status, "message", None)
         raise RuntimeError(self._why_no_result(job_id, stage, reason, tail))
+
+    def _install_failure(self, job_id: str) -> PackageInstallError:
+        """Which package pip could not install, why, and what to change."""
+        log = self.api.fetch_job_logs(job_id=job_id, namespace=self._namespace())
+        lines = list(
+            collections.deque(
+                (line.rstrip("\n")[:_LOG_TAIL_LINE_CHARS] for line in log),
+                maxlen=_INSTALL_LOG_LINES,
+            )
+        )
+        packages, reason = pip_failure(lines)
+        if mirrors_local_environment(self.config):
+            advice = (
+                "This job was given every package installed on this machine, because "
+                "replicate_local_environment is on. To install only what the "
+                "function imports, use "
+                "clustrix.configure(replicate_local_environment=False), or untick "
+                f"'{CLONE_ENVIRONMENT_LABEL}' in the widget's advanced settings. "
+                "A package the function needs all the same can be named in "
+                f"cluster_packages ('{PACKAGES_LABEL}' in the widget)."
+            )
+        else:
+            advice = (
+                "The function imports it, something it imports needs it, or "
+                "cluster_packages names it. Name a version that can be installed "
+                f"in cluster_packages ('{PACKAGES_LABEL}' in the widget), and "
+                "leave out the version of this machine with excluded_packages."
+            )
+        return PackageInstallError(
+            f"{' and '.join(packages) or 'A package'} could not be installed for "
+            f"HuggingFace Job {job_id}{': ' + reason if reason else ''}. "
+            f"The function did not run.\n{advice}\n"
+            "What pip said is in this exception's .error_log, and in the job's log "
+            "on HuggingFace.",
+            "\n".join(lines),
+        )
 
     def _why_no_result(
         self, job_id: str, stage: str, reason: Optional[str], tail: str
@@ -1409,7 +1681,7 @@ class HFJobsManager:
             # A job stopped at its group's limit ends like this, with no
             # message: nothing HuggingFace returns says which it was.
             advice = "It was canceled, and clustrix did not cancel it."
-            group = getattr(self.config, "hf_resource_group_id", None)
+            group = self._group_shown()
             if group:
                 advice += (
                     f" Resource group {group} may have reached its spending limit "

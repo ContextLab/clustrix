@@ -128,6 +128,14 @@ name, from ``hf_token``, ``HF_TOKEN`` or the token ``hf auth login`` cached.
    def total(values):
        return sum(values)
 
+The container starts empty, so every job installs its packages: those the
+function imports, and ``cluster_packages``. With
+``configure(replicate_local_environment=True)`` it is every package installed
+on your machine. When one cannot be
+installed the job ends with ``clustrix.hf_jobs.PackageInstallError``, which names
+it and gives the reason. The ``slim`` image has no C compiler, so a package
+published only as C source cannot be installed there.
+
 The hardware is the flavor, not ``gpus``: a flavor that does not start with
 ``cpu-`` is refused unless ``hf_allow_gpu_flavors=True``. Input files are not
 staged automatically on this backend; send data with a

@@ -7,7 +7,12 @@ import sys
 
 import dill
 
-from clustrix.config import ClusterConfig, get_config, configure
+from clustrix.config import (
+    ClusterConfig,
+    get_config,
+    configure,
+    mirrors_local_environment,
+)
 from clustrix.utils import (
     get_environment_requirements,
     get_unreproducible_requirements,
@@ -175,4 +180,4 @@ class TestBackwardCompatibility:
         assert config.remote_work_dir == "/scratch/user"
 
         # New fields should have defaults.
-        assert config.replicate_local_environment is True
+        assert mirrors_local_environment(config) is True

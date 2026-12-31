@@ -90,6 +90,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from .config import (
     config_dir_is_default,
     get_config_dir,
+    mirrors_local_environment,
     write_text_securely,
 )
 
@@ -690,7 +691,10 @@ def target_of(config) -> Dict[str, Any]:
     if config.cluster_type == "huggingface":
         target["hf_namespace"] = getattr(config, "hf_namespace", None)
         target["hf_username"] = getattr(config, "hf_username", None)
-        group = getattr(config, "hf_resource_group_id", None)
+        from .hf_jobs import resource_group_id  # it imports huggingface_hub
+
+        # The group itself, never "auto": what that stands for can change.
+        group = resource_group_id(config)
         if group:  # only then, so that earlier records keep their target
             target["hf_resource_group_id"] = group
     return target
@@ -787,7 +791,7 @@ def _key_settings(config) -> Dict[str, Any]:
         elif name == "cluster_packages":
             value = sorted(str(v) for v in value or ())
         elif name == "replicate_local_environment":
-            value = bool(True if value is None else value)
+            value = mirrors_local_environment(config)
         elif isinstance(value, (list, tuple)):
             # In the order given: commands and lines run in that order.
             value = [str(v) for v in value]

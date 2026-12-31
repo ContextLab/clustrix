@@ -659,6 +659,42 @@ class TestPackages:
         assert asked[-2:] == ["numpy >= 2", "a ; python_version>'3'"]
         assert "" not in asked
 
+    @pytest.mark.parametrize(
+        "cell",
+        [
+            "import numpy as np\ndef total(n):\n    return int(np.arange(n).sum())",
+            "def total(n):\n    import numpy\n    return int(numpy.arange(n).sum())",
+        ],
+    )
+    def test_with_replication_off_what_a_notebook_function_imports_is_installed(
+        self, cell
+    ):
+        """Only the serializers were, so numpy was missing in the container."""
+        import importlib.metadata
+
+        from IPython.core.interactiveshell import InteractiveShell
+        from traitlets.config import Config
+
+        from clustrix.utils import job_requirements, serialize_function
+
+        # No history: its open SQLite file cannot be deleted on Windows.
+        quiet = Config()
+        quiet.HistoryManager.enabled = False
+        shell = InteractiveShell(config=quiet)
+        assert shell.run_cell(cell).success
+        payload = serialize_function(shell.user_ns["total"], (4,), {})
+        manager = _manager()  # HuggingFace, and nobody said to mirror
+        packages = manager._extra_packages(
+            {}, job_requirements(manager.config, payload)
+        )
+        print(packages)
+        assert f"numpy=={importlib.metadata.version('numpy')}" in packages
+        assert {p.split("==")[0] for p in packages} == {"numpy", "dill", "cloudpickle"}
+        assert _decoded_result(_run_real_bootstrap(payload)) == 6
+        leaner = _manager(excluded_packages=["NumPy", "dill"])
+        packages = leaner._extra_packages({}, job_requirements(leaner.config, payload))
+        assert {p.split("==")[0] for p in packages} == {"dill", "cloudpickle"}
+
 
 class TestTheJobsFolder:
     """Results and large arguments go through the job's own bucket folder."""

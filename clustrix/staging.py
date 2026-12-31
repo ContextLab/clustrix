@@ -448,16 +448,14 @@ def _format_bytes(count: int) -> str:
 
 
 def _hf_token(config) -> str:
-    """Resolve a HuggingFace token, or say exactly how to supply one.
+    """The HuggingFace token, or exactly how to supply one.
 
-    Same order, and the same CLI-cache reader, as ``hf_jobs.py``: there is one
+    Found and checked by ``hf_jobs.huggingface_token``: there is one
     credential path for HuggingFace in this project, not two.
     """
-    from clustrix.hf_jobs import _token_from_hf_cli_cache
+    from clustrix.hf_jobs import huggingface_token
 
-    token = getattr(config, "hf_token", None) or os.environ.get("HF_TOKEN")
-    if not token:
-        token = _token_from_hf_cli_cache()
+    token = huggingface_token(config)
     if not token:
         raise StagingError(
             "No HuggingFace token configured, so a data package cannot be "
@@ -466,7 +464,7 @@ def _hf_token(config) -> str:
             "must be present in the job environment -- clustrix deliberately "
             "does not pickle your token into the job payload."
         )
-    return str(token)
+    return token
 
 
 def _hf_api(config):
@@ -509,7 +507,9 @@ def _hf_repo(config) -> str:
             "Set hf_namespace or hf_data_repo in your config."
         )
     # A repo belongs to one resource group, and only its members can use it.
-    group = getattr(config, "hf_resource_group_id", None)
+    from clustrix.hf_jobs import resource_group_id
+
+    group = resource_group_id(config)
     return f"{namespace}/{DATA_REPO_NAME}" + (f"-{group}" if group else "")
 
 
@@ -1304,11 +1304,13 @@ def _upload(
     """
     from huggingface_hub import CommitOperationAdd
 
+    from clustrix.hf_jobs import resource_group_id
+
     repo_id = _hf_repo(config)
     prefix = f"{PACKAGE_PREFIX}/{package.package_id}"
     api = _hf_api(config)
 
-    _require_private_repo(api, repo_id, getattr(config, "hf_resource_group_id", None))
+    _require_private_repo(api, repo_id, resource_group_id(config))
 
     operations = [
         CommitOperationAdd(

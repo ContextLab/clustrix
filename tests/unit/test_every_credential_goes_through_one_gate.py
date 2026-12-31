@@ -186,13 +186,13 @@ LITERAL_ENVIRONMENT_LOOKUP_ALLOWLIST = {
     # is the compiled-in HuggingFace host rather than anything configurable.
     ("credential_manager.py", "GitHubActionsCredentialSource.is_available"),
     ("credential_manager.py", "GitHubActionsCredentialSource.get_credentials"),
-    # ``$HF_TOKEN`` and the CLI's cache location. Same recipient argument:
+    # ``$HF_TOKEN`` and the CLI's cache location, read in one place for every
+    # client (``staging._hf_token`` asks it too). Same recipient argument:
     # every client built from these is pinned to ``huggingface.co`` by
     # ``huggingface_client_kwargs()`` (rule 7), so no configuration chooses
     # where the token goes.
-    ("hf_jobs.py", "HFJobsManager.api"),
-    ("hf_jobs.py", "_token_from_hf_cli_cache"),
-    ("staging.py", "_hf_token"),
+    ("hf_jobs.py", "huggingface_token"),
+    ("hf_jobs.py", "_hf_token_file"),
     # ``$USER``: a default for a username field. Not a secret, and the
     # username is not a credential -- it is half of who the credential is
     # *for*, which the gate compares rather than consumes.
