@@ -1,6 +1,7 @@
 """This month's HuggingFace spending and limits for a resource group."""
 
 import datetime
+import logging
 from typing import Any, Dict, Optional
 
 from huggingface_hub.errors import HfHubHTTPError
@@ -9,6 +10,8 @@ from huggingface_hub.utils import build_hf_headers, get_session, hf_raise_for_st
 from .config import ClusterConfig, get_config
 from .credential_release import HUGGINGFACE_ENDPOINT
 from .hf_jobs import RESOURCE_GROUP_LABEL, HFJobsManager
+
+logger = logging.getLogger(__name__)
 
 
 def huggingface_spending(config: Optional[ClusterConfig] = None) -> Dict[str, Any]:
@@ -119,8 +122,17 @@ def _estimate(manager: HFJobsManager, group_id: str, now: datetime.datetime) -> 
         namespace=manager.config.hf_namespace,
         labels={RESOURCE_GROUP_LABEL: group_id},
     ):
-        if job.started_at is None or (job.finished_at or now) < month:
+        running = str(job.status.stage).upper() == "RUNNING"
+        ended = now if running else job.finished_at
+        price = prices.get(str(job.flavor))
+        if job.started_at is None or ended is None or ended < month:
             continue
-        ran = (job.finished_at or now) - max(job.started_at, month)
-        dollars += ran.total_seconds() * prices[str(job.flavor)]
+        if price is None:
+            logger.warning(
+                "The estimate leaves out job %s: HuggingFace lists no price for %s.",
+                job.id,
+                job.flavor,
+            )
+            continue
+        dollars += (ended - max(job.started_at, month)).total_seconds() * price
     return round(dollars, 4)

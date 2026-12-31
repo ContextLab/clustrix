@@ -615,6 +615,19 @@ class TestTheRemoteCellMagic:
         assert result.success, captured.stdout + captured.stderr
         assert len(_widgets_displayed(captured)) == 1
 
+    def test_in_a_terminal_enter_still_asks_for_the_body(self):
+        """There, a cell that is complete runs as soon as Enter is pressed."""
+        code = (
+            "from IPython.terminal.interactiveshell import TerminalInteractiveShell\n"
+            "shell = TerminalInteractiveShell.instance()\n"
+            "shell.run_line_magic('load_ext', 'clustrix')\n"
+            "print(shell.check_complete('%%remote')[0])\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True
+        )
+        assert done.stdout.split()[-1:] == ["incomplete"], done.stderr
+
     def test_another_cell_magic_typed_alone_is_still_refused(self, loaded):
         with capture_output():
             result = loaded.run_cell("%%time")

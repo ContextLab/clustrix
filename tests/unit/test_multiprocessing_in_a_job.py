@@ -328,3 +328,46 @@ def test_a_worker_of_another_librarys_does_not_stop_a_forked_pool(
 
     data = serialize_function(job, ([1, 2, 3],), {})
     assert run(data, tmp_path) == ([101, 102, 103], True)
+
+
+@both_workers
+def test_a_spawned_process_that_has_ended_does_not_stop_a_forked_pool(
+    run, poolmod, tmp_path
+):
+    """Nobody joined it, so ``multiprocessing`` still lists it."""
+
+    def job(values):
+        import multiprocessing.connection
+        import time
+
+        ended = multiprocessing.get_context("spawn").Process(target=time.time)
+        ended.start()
+        multiprocessing.connection.wait([ended.sentinel], timeout=60)
+        with multiprocessing.get_context("fork").Pool(1) as pool:
+            return pool.map(poolmod.paired_value, values)
+
+    assert run(serialize_function(job, ([4],), {}), tmp_path) == [8]
+
+
+def test_a_class_that_will_not_be_looked_at_does_not_stop_the_job():
+    """Of a library's; one of the caller's own cannot be sent at all."""
+    from clustrix.utils import shipped_code_in_pools_lines
+
+    program = "\n".join(
+        [
+            "class Meta(type):",
+            "    __hash__ = None",
+            "    def __getattribute__(cls, name): raise RuntimeError('not ready')",
+            "class Lazy(metaclass=Meta): pass",
+            "def helper(): pass",
+            "_shipped_modules = set()",
+            "if True:",
+            *shipped_code_in_pools_lines(),
+            "import pickle, multiprocessing.reduction as r",
+            "print(b'_clustrix_shipped' in bytes(r.ForkingPickler.dumps(helper)))",
+        ]
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True
+    )
+    assert done.stdout.strip() == "True", done.stderr

@@ -129,9 +129,22 @@ def test_a_killed_clients_hf_job_is_resumed_and_then_reused(tmp_path):
     assert _record(key)["state"] == "delivered"
     assert clustrix.status(key)["live"] == "completed"
 
-    # The result is in the job's logs, which outlast the job: the identical
-    # call -- the same function, in a new process -- asking for reuse takes
-    # it, and submits nothing.
+    # Its folder went with that delivery, as a job directory does on ssh, so
+    # the identical call -- the same function, in a new process -- asking for
+    # reuse runs it once more and keeps what it returned. (The result used to
+    # be in the job's log, which outlasts the job.)
+    kept = subprocess.run(
+        [sys.executable, str(script), "reuse"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=600,
+    )
+    assert "RESULT 49" in kept.stdout, kept.stderr[-3000:]
+    assert _record(key)["job_id"] != record["job_id"]
+    record = _record(key)
+
+    # The next one takes it, and submits nothing.
     again = subprocess.run(
         [sys.executable, str(script), "reuse"],
         capture_output=True,

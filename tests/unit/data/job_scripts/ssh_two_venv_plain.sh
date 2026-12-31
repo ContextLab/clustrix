@@ -141,19 +141,24 @@ try:
                 if type(found) is staticmethod:
                     found = found.__func__
             return found is o
-        for o in gc.get_objects():
+        def look_at(o):
             if type(o) is types.FunctionType:
                 name = o.__module__
             elif issubclass(type(o), type) and type(o) not in copyreg.dispatch_table:
                 # Only a class made by a class statement says its module here.
                 name = vars(o).get('__module__')
                 if name is None:
-                    continue
+                    return
             else:
-                continue
+                return
             if not importable(name, o.__qualname__, o):
                 numbers[id(o)] = len(code)
                 code.append(o)
+        for o in gc.get_objects():
+            try:
+                look_at(o)
+            except Exception:
+                pass  # a library's class that will not be looked at
         def shipped_code(number):
             return code[number]
         shipped_code.__module__ = '_clustrix_shipped'
@@ -166,13 +171,13 @@ try:
             if number is None:
                 return NotImplemented
             import multiprocessing.context, multiprocessing.process
-            started = [multiprocessing.context.get_spawning_popen()]
-            started += [c._popen for c in list(multiprocessing.process._children)]
-            for popen in started:
+            spawning = multiprocessing.context.get_spawning_popen()
+            started = [c._popen for c in list(multiprocessing.process._children)]
+            for popen in [spawning] + started:
                 if (
                     type(popen).__module__.startswith('multiprocessing.')
                     and popen.method != 'fork'
-                    and popen.returncode is None
+                    and (popen is spawning or popen.poll() is None)
                 ):
                     raise pickle.PicklingError(
                         repr(o) + ' was sent with the job, and a process started by '

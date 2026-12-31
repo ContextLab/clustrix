@@ -175,6 +175,14 @@ class TestAJobIsBilledToTheGroupOrNotAtAll:
             _submit(server.manager(hf_namespace=None))
         assert server.asked == []
 
+    def test_a_checked_group_is_checked_again_for_another_organization(self, hub):
+        server = hub()
+        manager = server.manager()
+        _submit(manager)
+        manager.config.hf_namespace = "another-org"
+        with pytest.raises(ValueError, match="not a resource group of another-org"):
+            _submit(manager)
+
     def test_and_one_that_could_not_be_checked(self, hub):
         server = hub({"GET /api/whoami-v2": (403, {"error": "Forbidden"})})
         with pytest.raises(HfHubHTTPError):
@@ -306,7 +314,7 @@ class TestSpending:
         assert spending["limits"] == {"jobs": None, "total": None}
 
     def test_a_member_who_may_not_see_it_gets_a_labelled_estimate(
-        self, hub, monkeypatch
+        self, hub, monkeypatch, caplog
     ):
         now = datetime.datetime.now(datetime.timezone.utc)
         month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -315,11 +323,18 @@ class TestSpending:
             return f"{moment:%Y-%m-%dT%H:%M:%S.000Z}"
 
         hour = datetime.timedelta(hours=1)
+        done = {"stage": "COMPLETED", "message": None}
         jobs = [
             # Two hours, of which only the one in this month counts.
-            _job(startedAt=at(month - hour), finishedAt=at(month + hour)),
-            _job(startedAt=at(month - 3 * hour), finishedAt=at(month - hour)),
+            _job(startedAt=at(month - hour), finishedAt=at(month + hour), status=done),
+            _job(
+                startedAt=at(month - 3 * hour), finishedAt=at(month - hour), status=done
+            ),
             _job(startedAt=None),
+            # Ended, and HuggingFace does not say when: not still running.
+            _job(startedAt=at(month), status={"stage": "CANCELED", "message": None}),
+            # Hardware with no price is left out, with a warning.
+            _job(startedAt=at(month), flavor="retired"),
         ]
         price = {
             "name": "cpu-upgrade",
@@ -342,6 +357,7 @@ class TestSpending:
         )
         spending = self._spending(server, monkeypatch)
         assert spending["estimated"] is True
+        assert "no price for retired" in caplog.text
         assert spending["limits"] is None
         assert spending["spent"] == {"jobs": 0.03, "total": None}
         (listing,) = [

@@ -17,7 +17,7 @@ import cloudpickle
 from .config import validate_cluster_type
 from .executor_connections import ConnectionManager
 from .executor_schedulers import SchedulerManager
-from .hf_jobs import HFJobsManager
+from .hf_jobs import HFJobsManager, UnreadableResultError
 from .job_records import (
     CANCELLED,
     DELIVERED,
@@ -70,6 +70,10 @@ class JobWaitTimeout(TimeoutError):
     build's ``venv_setup_timeout``, a socket, one the function raised -- is
     a failure, and a divided loop cancels its other pieces for it.
     """
+
+
+#: Where a HuggingFace Job's result is held, in place of a remote directory.
+IN_ITS_HF_FOLDER = "huggingface:"
 
 
 class ClusterExecutor:
@@ -275,21 +279,26 @@ class ClusterExecutor:
             logger.warning("Ignoring a job record: %s.", refused)
             return None
         status = self.hf_jobs_manager.get_job_status(job_id)
-        if status == "failed":
+        delivered = record.state == DELIVERED
+        self._track_hf(record, record.data.get("hf_folder"))
+        if status == "failed" and not self.hf_jobs_manager.has_result(
+            job_id, returned=True
+        ):
             logger.info(
                 "The HuggingFace Job recorded for this call (%s) failed or was "
                 "cancelled; submitting it again.",
                 job_id,
             )
+            self.hf_jobs_manager.discard(job_id)
+            del self.active_jobs[job_id], self.records[job_id]
             record.save(state=FAILED)
             return None
-        delivered = record.state == DELIVERED
-        self._track_hf(record, record.data.get("hf_folder"))
         if status == "completed" and not self.hf_jobs_manager.has_result(job_id):
             logger.info(
-                "The result of the HuggingFace Job recorded for this call (%s) "
-                "was deleted when it was delivered; submitting it again.",
+                "The HuggingFace Job recorded for this call (%s) has no result "
+                "to read%s; submitting it again.",
                 job_id,
+                ": it was deleted when it was delivered" if delivered else "",
             )
             del self.active_jobs[job_id], self.records[job_id]
             return None
@@ -412,27 +421,22 @@ class ClusterExecutor:
                 try:
                     result = self.hf_jobs_manager.wait_for_result(job_id)
                 except ResultTooLargeError as too_large:
-                    # Its signed result stays in the job's logs, and its
-                    # record submitted: resume collects it under a larger
-                    # limit.
-                    record = self.records.get(job_id)
-                    if record is not None:
-                        record.release()  # for resume, in this process too
+                    # Its result stays where the job put it, and its record
+                    # submitted: resume collects it under a larger limit.
+                    record = self._leave_for_resume(job_id)
                     raise too_large.for_job(
                         f"HuggingFace Job {job_id}'s result",
                         None,
                         record.key if record else None,
                     ) from None
-                except Exception:
-                    self._record_hf_failure(job_id)
+                except Exception as error:
+                    self._record_hf_failure(job_id, error)
                     raise
                 del self.active_jobs[job_id]
-                record = self.records.pop(job_id, None)
-                if record is not None:
-                    record.save(state=DELIVERED)
-                # After the record says so, as in _deliver.
-                if self.config.cleanup_on_success and job_id not in self.kept:
-                    self.hf_jobs_manager.discard(job_id)
+                if job_id in self.held:
+                    self.held[job_id] = IN_ITS_HF_FOLDER
+                else:
+                    self._deliver(job_id, IN_ITS_HF_FOLDER)
                 return result
             elif manager_type == "scheduler":
                 # For scheduler jobs, delegate to wait_for_scheduler_result
@@ -444,21 +448,38 @@ class ClusterExecutor:
         # This handles backward compatibility
         return self._wait_for_scheduler_result(job_id)
 
-    def _record_hf_failure(self, job_id: str) -> None:
-        """Record a HuggingFace Job as failed -- only if HuggingFace says so,
-        or the job reported the exception its function raised.
+    def _leave_for_resume(self, job_id: str) -> Optional[JobRecord]:
+        """Let go of a job whose result is still to be had, so that ``resume``
+        or the identical call can take it back, in this process too."""
+        record = self.records.get(job_id)
+        if record is not None:
+            record.release()
+        return record
+
+    def _record_hf_failure(self, job_id: str, error: Exception) -> None:
+        """Record a HuggingFace Job as failed -- only if HuggingFace says so
+        and it left no result, the job reported the exception its function
+        raised, or what it reported can never be read.
 
         Anything else that stopped the wait (the network, a result over
         ``max_result_bytes``) leaves the record submitted, so the result can
         still be collected. Never over a cancellation.
         """
-        if not self.hf_jobs_manager.raised(job_id):
+        final = isinstance(error, UnreadableResultError)
+        if not final and not self.hf_jobs_manager.raised(job_id):
             try:
                 status = self.hf_jobs_manager.get_job_status(job_id)
-            except Exception as error:  # noqa: BLE001 - the wait's error matters more
-                logger.info("Could not ask for %s's status: %s", job_id, error)
+                if status == "failed" and self.hf_jobs_manager.has_result(
+                    job_id, returned=True
+                ):
+                    self._leave_for_resume(job_id)
+                    return
+            except Exception as why:  # noqa: BLE001 - the wait's error matters more
+                logger.info("Could not ask for %s's status: %s", job_id, why)
+                self._leave_for_resume(job_id)
                 return
             if status != "failed":
+                self._leave_for_resume(job_id)
                 return
         self.hf_jobs_manager.discard(job_id)
         record = self.records.pop(job_id, None)
@@ -499,6 +520,9 @@ class ClusterExecutor:
         if record is not None:
             record.save(state=DELIVERED)
         if self.config.cleanup_on_success and job_id not in self.kept:
+            if remote_dir == IN_ITS_HF_FOLDER:
+                self.hf_jobs_manager.discard(job_id)
+                return
             self._warn_of_files_written(job_id, remote_dir)
             self.connection_manager.execute_remote_command(
                 f"rm -rf {shlex.quote(remote_dir)}"

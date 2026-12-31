@@ -264,9 +264,10 @@ folder, and ``clustrix.resume(KEY)`` collects it once the limit is raised.
 * The files are encrypted with a key made for the job, and the job sees no
   folder but its own. No HuggingFace token is put in the container.
 * The folder is deleted when the result, or the function's exception, has
-  reached you, and when the job is cancelled. It is kept with
-  ``reuse_results=True``, with ``cleanup_on_success=False``, and when nobody
-  collects the result; delete it from the bucket's page.
+  reached you, and when the job is cancelled. A result is kept with
+  ``reuse_results=True`` and with ``cleanup_on_success=False``. When nobody
+  collects it, it and any large arguments stay too; delete them from the
+  bucket's page.
 * **The token has to be allowed to write to buckets in the namespace.** If it
   is not, clustrix says so and the result comes back through the job's log
   instead, up to 8 MB. HuggingFace keeps nothing of a log that is too long: a

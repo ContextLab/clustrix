@@ -130,8 +130,8 @@ A delivered result is not reused by default: the identical call runs the
 function again. ``@cluster(reuse_results=True)`` opts in. The job's
 directory is kept after delivery (``cleanup_on_success`` does not remove
 it), and a later identical call takes the result from it without running
-the function. On Hugging Face Jobs the result is read from the job's logs
-for as long as Hugging Face keeps them.
+the function. On Hugging Face Jobs the result stays in the job's folder of the
+private bucket.
 
 .. code-block:: python
 

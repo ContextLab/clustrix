@@ -45,7 +45,6 @@ import collections
 import contextlib
 import hashlib
 import hmac
-import inspect
 import logging
 import os
 import re
@@ -548,6 +547,10 @@ class RemoteExecutionError(RuntimeError):
     """The remote function raised. Distinct from a transport problem."""
 
 
+class UnreadableResultError(RuntimeError):
+    """What a job reported is there, and no later try will read it."""
+
+
 class HFJobsManager:
     """Submit clustrix functions to HuggingFace Jobs and collect their results."""
 
@@ -692,18 +695,17 @@ class HFJobsManager:
         wanted = getattr(self.config, "hf_resource_group_id", None)
         if not wanted:
             return None
-        if self._group is not None and self._group["id"] == wanted:
-            return self._group
         organization = getattr(self.config, "hf_namespace", None)
+        if self._group is not None and self._group == {
+            "id": wanted,
+            "name": self._group["name"],
+            "organization": organization,
+        }:
+            return self._group
         if not organization:
             raise ValueError(
                 "hf_resource_group_id needs hf_namespace, the organization the "
                 "group belongs to: without it HuggingFace ignores the group."
-            )
-        if "resource_group_id" not in inspect.signature(HfApi.run_job).parameters:
-            raise RuntimeError(
-                "Billing a job to a resource group needs huggingface_hub 1.26 "
-                "or later: pip install -U 'huggingface_hub>=1.26'"
             )
         groups = [
             group
@@ -713,7 +715,11 @@ class HFJobsManager:
         ]
         for group in groups:
             if group["id"] == wanted:
-                self._group = {"id": group["id"], "name": group["name"]}
+                self._group = {
+                    "id": group["id"],
+                    "name": group["name"],
+                    "organization": organization,
+                }
                 return self._group
         yours = ", ".join(f"{g['name']} ({g['id']})" for g in groups) or "none"
         raise ValueError(
@@ -864,6 +870,17 @@ class HFJobsManager:
         hmac_key = secrets.token_hex(32)
         folder = self._new_folder()
         in_folder = False
+        # Everything that can refuse the job, before anything is uploaded.
+        flavor = self._flavor(job_config)
+        timeout = (
+            job_config.get("hf_timeout")
+            or getattr(self.config, "hf_job_timeout", None)
+            or DEFAULT_TIMEOUT
+        )
+        image = self._image()
+        packages = "\n".join(
+            self._extra_packages(job_config, func_data.get("requirements"))
+        )
         if len(encoded) > MAX_PAYLOAD_BYTES:
             # Say which part is big. The old message blamed "closing over" the
             # data, which is wrong as often as not: a module-level table in the
@@ -889,19 +906,7 @@ class HFJobsManager:
                     "HuggingFace token may not make or write to. Give it that "
                     "permission, or pass less and load the data in the function."
                 )
-            self._put_payload(folder, hmac_key, payload)
             in_folder = True
-
-        flavor = self._flavor(job_config)
-        timeout = (
-            job_config.get("hf_timeout")
-            or getattr(self.config, "hf_job_timeout", None)
-            or DEFAULT_TIMEOUT
-        )
-        image = self._image()
-        packages = "\n".join(
-            self._extra_packages(job_config, func_data.get("requirements"))
-        )
 
         logger.info(
             "Submitting HuggingFace Job (image=%s flavor=%s namespace=%s payload=%dB)",
@@ -919,7 +924,6 @@ class HFJobsManager:
             # can read back from the job, during and after it.
             job_secrets["CLUSTRIX_PAYLOAD"] = encoded
 
-        # Only when there is a group: older huggingface_hub takes neither.
         billing: Dict[str, Any] = {}
         if group:
             billing["resource_group_id"] = group["id"]
@@ -930,6 +934,8 @@ class HFJobsManager:
             # between here and the id leaves a record that says so.
             record.staged(None, hmac_key, hf_folder=folder)
         try:
+            if folder and in_folder:
+                self._put_payload(folder, hmac_key, payload)
             job = self.api.run_job(
                 image=image,
                 command=["python", "-c", _bootstrap_source()],
@@ -952,11 +958,14 @@ class HFJobsManager:
                 ),
                 **billing,
             )
-        except Exception as refusal:
-            # Nothing is going to collect this payload now.
+        except BaseException as refusal:
+            # Nothing is going to collect this payload now. That includes a
+            # Ctrl-C: if the job was made all the same, nobody has its id, and
+            # without its arguments it ends at once instead of running.
             if in_folder:
                 self._delete_folder(folder)
-            self._explain_refusal(refusal)
+            if isinstance(refusal, Exception):
+                self._explain_refusal(refusal)
             raise
 
         self._jobs[job.id] = {
@@ -1127,8 +1136,15 @@ class HFJobsManager:
                 verified = raw
 
         if verified is not None:
-            # bandit B301: bytes whose HMAC verified just above.
-            return dill.loads(_opened(hmac_key, verified))  # nosec B301
+            try:
+                data = _opened(hmac_key, verified)
+            except (InvalidTag, ValueError):
+                raise UnreadableResultError(
+                    "HuggingFace Job result is signed but not encrypted: the job "
+                    "was submitted by an earlier version of clustrix. Run it again."
+                ) from None
+            # bandit B301: bytes the cipher authenticated just above.
+            return dill.loads(data)  # nosec B301
         if too_large is not None:
             raise too_large
 
@@ -1224,6 +1240,10 @@ class HFJobsManager:
         folder = tracked.get("folder")
         info = self.api.wait_for_job(job_id, namespace=self._namespace())
         kind, value = self._read_folder(folder, tracked["hmac_key"])
+        if kind is None and folder:
+            # Written from inside the container; it may not be listed yet.
+            time.sleep(LOG_FETCH_DELAY_SECONDS)
+            kind, value = self._read_folder(folder, tracked["hmac_key"])
         if kind is None:
             # No folder, or nothing could be written to it.
             value = self._result_in_log(job_id, tracked["hmac_key"], info)
@@ -1261,7 +1281,7 @@ class HFJobsManager:
             try:
                 data = _open_file(key, name, local)
             except InvalidTag:
-                raise RuntimeError(
+                raise UnreadableResultError(
                     "HuggingFace Job result failed its integrity check: the file "
                     "in the job's folder was not written, whole, with the "
                     "per-job key. Refusing to deserialize it."
@@ -1269,13 +1289,38 @@ class HFJobsManager:
         # bandit B301: bytes the cipher authenticated just above.
         return name, dill.loads(data)  # nosec B301
 
-    def has_result(self, job_id: str) -> bool:
-        """Whether what a finished job reported can still be read."""
-        folder = self._jobs[job_id].get("folder")
-        if not folder:
-            return True  # in the log, which HuggingFace keeps
-        files = self._folder_files(folder)
-        return RESULT_FILE in files or ERROR_FILE in files
+    def has_result(self, job_id: str, returned: bool = False) -> bool:
+        """Whether what a finished job reported can still be read.
+
+        ``returned`` asks for a returned value only, not for an exception: a
+        process can crash as it exits, after its function returned and the
+        result was saved, and HuggingFace then calls the job failed.
+        """
+        tracked = self._jobs[job_id]
+        folder = tracked.get("folder")
+        files = self._folder_files(folder) if folder else {}
+        if RESULT_FILE in files:
+            return True
+        if ERROR_FILE in files:
+            return not returned
+        # A job that could not write to its folder printed what it had.
+        try:
+            lines, _ = self._bounded_logs(
+                self.api.fetch_job_logs(job_id=job_id, namespace=self._namespace()),
+                job_id,
+            )
+        except ResultTooLargeError:
+            return True
+        blocks = [(RESULT_BEGIN, RESULT_END)]
+        if not returned:
+            blocks.append((ERROR_BEGIN, ERROR_END))
+        for begin, end in blocks:
+            found, failure = self._decode_or_failure(
+                lines, begin, end, tracked["hmac_key"]
+            )
+            if found is not _MISSING or isinstance(failure, ResultTooLargeError):
+                return True
+        return False
 
     def _reported(self, job_id: str, error: Any) -> BaseException:
         """The exception to raise for what a job's function raised.

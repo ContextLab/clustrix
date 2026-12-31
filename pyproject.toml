@@ -52,7 +52,7 @@ dependencies = [
     "click>=8.0.0",
     # run_job / inspect_job / fetch_job_logs -- the whole Jobs API the
     # huggingface backend is built on -- arrived well after 0.16.
-    "huggingface_hub>=1.10.0",  # a job mounts a bucket (Volume)
+    "huggingface_hub>=1.26.0",  # run_job(resource_group_id=...)
     "python-dotenv>=1.0.0",
 ]
 
