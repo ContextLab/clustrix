@@ -27,6 +27,7 @@ import yaml
 
 pytest.importorskip("ipywidgets")
 
+from clustrix.config import without_what_nobody_gave  # noqa: E402
 from clustrix.modern_notebook_widget import ModernClustrixWidget  # noqa: E402
 from tests.widget_console import pill, press  # noqa: E402
 
@@ -127,8 +128,11 @@ class TestTheSentinelsWerePlanted:
         }
         assert huggingface.hf_token == SENTINELS["hf_token"]
         assert draft["password"] == SENTINELS["draft_password"]
+        # Less the settings nobody set, which are markers YAML has no form for.
+        sources = [ssh.__dict__, huggingface.__dict__, draft]
         held = yaml.safe_dump(
-            [ssh.__dict__, huggingface.__dict__, draft], default_style='"'
+            [without_what_nobody_gave(source) for source in sources],
+            default_style='"',
         )
         assert _sentinels_in(held) == sorted(SENTINELS)
 
