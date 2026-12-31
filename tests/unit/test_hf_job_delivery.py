@@ -75,7 +75,7 @@ class LocalJobs(HfApi):
             folder = self.root / volume.source / volume.path
             folder.mkdir(parents=True, exist_ok=True)
             assert program.count(JOB_MOUNT) == 1
-            program = program.replace(JOB_MOUNT, str(folder))
+            program = program.replace(JOB_MOUNT, folder.as_posix())
             if self.problems.get("folder"):
                 folder.rmdir()
         done = subprocess.run(

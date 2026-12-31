@@ -31,7 +31,7 @@ the page that documents it. The list on this page was compared with
        ``add_host_key``, ``find_ssh_keys``, ``list_ssh_keys``
      - :doc:`../ssh_setup` and below
    * - ``huggingface_spending``
-     - Below, and :ref:`hf-resource-groups`
+     - Below, and :ref:`Spending limits <hf-resource-groups>`
    * - ``jobs``, ``status``, ``resume``, ``cancel``
      - Below (`Job records`_), and ``clustrix jobs`` / ``clustrix status KEY``
        / ``clustrix cancel KEY`` in :doc:`../cli`. The handle an
