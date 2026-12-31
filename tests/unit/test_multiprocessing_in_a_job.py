@@ -233,8 +233,8 @@ def test_the_name_of_the_notebooks_function_does_not_matter(run, name, tmp_path)
 @both_workers
 @pytest.mark.parametrize("holder", ["key", "ordered", "namespace"])
 def test_a_helper_is_found_wherever_it_is_held(run, holder, tmp_path):
+    import argparse
     import collections
-    import types
 
     notebook = _notebook(
         "def square(x):\n"
@@ -249,7 +249,7 @@ def test_a_helper_is_found_wherever_it_is_held(run, holder, tmp_path):
     held = {
         "key": {square: 0},
         "ordered": collections.OrderedDict(f=square),
-        "namespace": types.SimpleNamespace(f=square),
+        "namespace": argparse.Namespace(f=square),
     }[holder]
     assert run(serialize_function(notebook["job"], (held,), {}), tmp_path) == [4]
 

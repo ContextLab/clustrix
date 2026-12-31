@@ -16,7 +16,7 @@ from huggingface_hub.errors import HfHubHTTPError
 import clustrix
 from clustrix.config import ClusterConfig
 from clustrix.hf_jobs import RESOURCE_GROUP_LABEL, HFJobsManager
-from clustrix.hf_spending import huggingface_spending
+from clustrix.hf_spending import spending_of
 from clustrix.utils import serialize_function
 
 GROUP = "0123456789abcdef01234567"
@@ -282,19 +282,14 @@ class TestSpending:
     GROUPS = f"GET /api/organizations/an-org/resource-groups/{GROUP}"
     USAGE = "GET /api/organizations/an-org/billing/usage-by-resource-group"
 
-    def _spending(self, server, monkeypatch):
-        manager = server.manager()
-        monkeypatch.setattr("clustrix.hf_spending.HFJobsManager", lambda _: manager)
-        return huggingface_spending(manager.config)
-
-    def test_huggingfaces_own_count(self, hub, monkeypatch):
+    def test_huggingfaces_own_count(self, hub):
         server = hub(
             {
                 self.GROUPS: (200, {"id": GROUP, "spendLimits": {"jobs": 2500}}),
                 self.USAGE: (200, _usage((None, 9999), (OTHER, 700), (GROUP, 125))),
             }
         )
-        assert self._spending(server, monkeypatch) == {
+        assert spending_of(server.manager()) == {
             "resource_group": "course",
             "month": f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m}",
             "limits": {"jobs": 25.0, "total": None},
@@ -305,17 +300,13 @@ class TestSpending:
     @pytest.mark.parametrize(
         "usage", [_usage((OTHER, 5)), _usage((GROUP, 5), month="2020-01")]
     )
-    def test_a_group_with_no_row_this_month_spent_nothing(
-        self, hub, monkeypatch, usage
-    ):
+    def test_a_group_with_no_row_this_month_spent_nothing(self, hub, usage):
         server = hub({self.GROUPS: (200, {"id": GROUP}), self.USAGE: (200, usage)})
-        spending = self._spending(server, monkeypatch)
+        spending = spending_of(server.manager())
         assert spending["spent"] == {"jobs": 0.0, "total": 0.0}
         assert spending["limits"] == {"jobs": None, "total": None}
 
-    def test_a_member_who_may_not_see_it_gets_a_labelled_estimate(
-        self, hub, monkeypatch, caplog
-    ):
+    def test_a_member_who_may_not_see_it_gets_a_labelled_estimate(self, hub, caplog):
         now = datetime.datetime.now(datetime.timezone.utc)
         month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
@@ -355,7 +346,7 @@ class TestSpending:
                 "GET /api/jobs/an-org": (200, jobs),
             }
         )
-        spending = self._spending(server, monkeypatch)
+        spending = spending_of(server.manager())
         assert spending["estimated"] is True
         assert "no price for retired" in caplog.text
         assert spending["limits"] is None

@@ -7,16 +7,13 @@ on HuggingFace itself by ``tests/real_world/test_hf_jobs_submission_real.py``
 and ``test_hf_job_records_real.py``.
 """
 
-import datetime
 import os
-import re
 import shutil
 import subprocess
 import sys
-import types
 
 import pytest
-from huggingface_hub import HfApi
+from huggingface_hub import BucketFile, HfApi, JobInfo
 
 import clustrix
 from clustrix.config import ClusterConfig
@@ -46,8 +43,12 @@ class LocalJobs(HfApi):
     def list_bucket_tree(self, bucket_id, prefix=None, **kwargs):
         top = self.root / bucket_id
         return [
-            types.SimpleNamespace(
-                path=path.relative_to(top).as_posix(), size=path.stat().st_size
+            BucketFile(
+                type="file",
+                path=path.relative_to(top).as_posix(),
+                size=path.stat().st_size,
+                xetHash="",
+                mtime=None,
             )
             for path in sorted(top.rglob("*"))
             if path.is_file() and path.relative_to(top).as_posix().startswith(prefix)
@@ -85,12 +86,17 @@ class LocalJobs(HfApi):
         )
         job_id = f"{len(self.jobs):024x}"
         self.jobs[job_id] = done
-        return types.SimpleNamespace(id=job_id)
+        return self.inspect_job(job_id=job_id)
 
     def inspect_job(self, *, job_id, **kwargs):
         stage = "ERROR" if self.jobs[job_id].returncode else "COMPLETED"
-        status = types.SimpleNamespace(stage=stage, message=None)
-        return types.SimpleNamespace(id=job_id, status=status)
+        return JobInfo(
+            id=job_id,
+            createdAt="2026-12-31T00:00:00.000Z",
+            owner={"id": "1", "name": ACCOUNT, "type": "user"},
+            status={"stage": stage, "message": None},
+            endpoint=self.endpoint,
+        )
 
     def wait_for_job(self, job_id, **kwargs):
         return self.inspect_job(job_id=job_id)

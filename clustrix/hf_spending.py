@@ -31,7 +31,11 @@ def huggingface_spending(config: Optional[ClusterConfig] = None) -> Dict[str, An
       clustrix submitted to the group and the token can see, so it leaves out
       everything else the group paid for, and its ``total`` is ``None``.
     """
-    manager = HFJobsManager(config or get_config())
+    return spending_of(HFJobsManager(config or get_config()))
+
+
+def spending_of(manager: HFJobsManager) -> Dict[str, Any]:
+    """:func:`huggingface_spending`, asked through ``manager``."""
     group = manager.resource_group()
     if group is None:
         raise ValueError(

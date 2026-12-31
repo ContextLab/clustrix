@@ -121,6 +121,14 @@ ALLOWED_SETATTR = {
         "records job_config and calls the real submit_job, which really "
         "fails on an unresolvable host."
     ),
+    (
+        "tests/real_world/test_hf_jobs_submission_real.py",
+        "_new_folder",
+    ): (
+        "None is what the real one returns for a token that may not make a "
+        "bucket, and only the account's owner can make such a token. The job "
+        "is a real one on HuggingFace, and its result comes through its log."
+    ),
 }
 
 
