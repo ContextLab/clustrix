@@ -131,8 +131,10 @@ class TestAJobIsBilledToTheGroupOrNotAtAll:
         assert job["labels"][RESOURCE_GROUP_LABEL] == GROUP
         (bucket,) = server.sent_to("POST /api/buckets")
         assert bucket["resourceGroupId"] == GROUP
-        # A bucket belongs to one group, so each group has its own.
-        assert job["volumes"][0]["source"] == f"an-org/clustrix-jobs-{GROUP}"
+        # A bucket belongs to one group, and a contributor can write only to
+        # a bucket of their own.
+        name = f"an-org/clustrix-jobs-student-{GROUP}"
+        assert job["volumes"][0]["source"] == name
 
     def test_without_the_setting_nothing_is_said_of_groups(self, hub):
         server = hub()
@@ -140,8 +142,21 @@ class TestAJobIsBilledToTheGroupOrNotAtAll:
         (job,) = server.sent_to("POST /api/jobs/an-org")
         assert "resourceGroupId" not in job
         assert RESOURCE_GROUP_LABEL not in (job.get("labels") or {})
-        assert job["volumes"][0]["source"] == "an-org/clustrix-jobs"
-        assert not server.sent_to("GET /api/whoami-v2")
+        assert job["volumes"][0]["source"] == "an-org/clustrix-jobs-student"
+
+    def test_who_is_asking_is_asked_once(self, hub):
+        server = hub()
+        manager = server.manager()
+        for _ in range(3):
+            _submit(manager)
+        assert len(server.sent_to("GET /api/whoami-v2")) == 1
+
+    def test_an_account_of_ones_own_has_one_bucket(self, hub):
+        server = hub()
+        manager = server.manager(hf_namespace=None, hf_resource_group_id=None)
+        assert manager._job_bucket() == "student/clustrix-jobs"
+        folder = {"bucket_id": "student/clustrix-jobs", "folder": "0" * 32}
+        assert manager.recorded_job_problem(JOB, folder) is None
 
     @pytest.mark.parametrize("wrong", [OTHER, "a" * 24, "course", GROUP + "0"])
     def test_a_group_huggingface_would_ignore_is_refused(self, hub, wrong):

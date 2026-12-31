@@ -607,6 +607,35 @@ class TestTheLogDoesNotShowTheResult:
         assert _opened("a" * 64, _sealed("a" * 64, b"same")) == b"same"
 
 
+class TestPackages:
+    def test_one_written_with_spaces_is_installed_not_dropped(self, tmp_path):
+        """``numpy >= 2`` was left out without a word. Run through the shipped
+        program, with pip replaced on the path of the interpreter it starts."""
+        import json
+
+        from clustrix.utils import serialize_function
+
+        manager = _manager(replicate_local_environment=False)
+        packages = manager._extra_packages(
+            {"cluster_packages": ["numpy >= 2", {"package": "a ; python_version>'3'"}]}
+        )
+        assert packages[-2:] == ["numpy >= 2", "a ; python_version>'3'"]
+        (tmp_path / "pip.py").write_text(
+            "import json, sys\n"
+            f"json.dump(sys.argv[1:], open({str(tmp_path / 'asked')!r}, 'w'))\n"
+        )
+        _run_real_bootstrap(
+            serialize_function(len, ("abc",), {}),
+            extra_env={
+                "CLUSTRIX_PACKAGES": "\n".join(packages),
+                "PYTHONPATH": str(tmp_path),
+            },
+        )
+        asked = json.loads((tmp_path / "asked").read_text())
+        assert asked[-2:] == ["numpy >= 2", "a ; python_version>'3'"]
+        assert "" not in asked
+
+
 class TestTheJobsFolder:
     """Results and large arguments go through the job's own bucket folder."""
 
@@ -863,8 +892,11 @@ def _serve(status, body):
         def _answer(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             is_log = "/logs" in self.path
-            sent = b"" if is_log else json.dumps(body).encode()
-            self.send_response(200 if is_log else status)
+            # A token that is no good is refused here too.
+            is_known = self.path == "/api/whoami-v2" and status != 401
+            answer = {"name": "me", "type": "user"} if is_known else body
+            sent = b"" if is_log else json.dumps(answer).encode()
+            self.send_response(200 if is_log or is_known else status)
             kind = "text/event-stream" if is_log else "application/json"
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(sent)))
@@ -887,7 +919,9 @@ class TestAFailureSaysWhatToDo:
     @pytest.mark.parametrize(
         "status, said, advice",
         [
-            (401, "Invalid credentials", "expired or revoked"),
+            # huggingface_hub's words: the token is refused when it is asked
+            # whose it is, before anything is submitted.
+            (401, "Invalid user token", "expired or revoked"),
             (402, "the balance is too low", "an-org, which has no credit"),
             (403, "Forbidden", "may not start jobs in an-org"),
         ],

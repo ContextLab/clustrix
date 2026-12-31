@@ -177,7 +177,8 @@ Controls
 
 **Advanced settings** adds: "Install my local packages on the
 worker" (``replicate_local_environment``), "Delete job files on the host
-after success" (``cleanup_on_success``), Modules to load, the two
+after success" (``cleanup_on_success``), Packages to install for the job
+(``cluster_packages``, one per line), Modules to load, the two
 environment-variable fields described below, Shell commands to run before
 the job, and the profiles file with **Export** and **Import**.
 

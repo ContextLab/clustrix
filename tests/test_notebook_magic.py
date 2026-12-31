@@ -686,8 +686,9 @@ class TestTheDeprecatedAlias:
             with capture_output() as captured:
                 loaded.run_cell_magic("clusterfy", "", "legacy_value = 'ran'\n")
 
-        deprecations = [w for w in caught if w.category is DeprecationWarning]
-        assert len(deprecations) == 1
+        # clustrix's own: an older ipywidgets has deprecations of its own.
+        deprecations = [w for w in caught if "clusterfy" in str(w.message)]
+        assert [w.category for w in deprecations] == [DeprecationWarning]
         assert "%%clusterfy is deprecated; use %%remote instead" in str(
             deprecations[0].message
         )
@@ -700,7 +701,7 @@ class TestTheDeprecatedAlias:
             with capture_output():
                 loaded.run_cell_magic("remote", "", "pass\n")
 
-        assert [w for w in caught if w.category is DeprecationWarning] == []
+        assert [w for w in caught if "clusterfy" in str(w.message)] == []
 
 
 # --------------------------------------------------------------------------

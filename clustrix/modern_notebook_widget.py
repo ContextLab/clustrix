@@ -113,6 +113,7 @@ WIDGET_MANAGED_FIELDS = frozenset(
         "environment_variables",
         "module_loads",
         "pre_execution_commands",
+        "cluster_packages",
     }
 )
 
@@ -211,6 +212,7 @@ FORM_CONTROLS = (
     "plain_env_vars",
     "env_vars",
     "modules",
+    "packages",
     "pre_exec_commands",
 )
 
@@ -510,6 +512,7 @@ class ModernClustrixWidget:
         # Whether the profile on screen set no flavor at all (neither
         # hf_flavor nor its older spelling hf_hardware) and nobody has chosen
         # one in the menu since; see _config_data_from_widgets.
+        self._packages_with_options: List[Any] = []
         self._flavor_unset = True
         self.widgets: Dict[str, Any] = {}
 
@@ -689,6 +692,12 @@ class ModernClustrixWidget:
         w["modules"] = self._text(
             "Modules to load", "space-separated, e.g. python/3.11 cuda", mono=True
         )
+        w["packages"] = widgets.Textarea(
+            description="Packages to install for the job",
+            placeholder="one per line, e.g. torch==2.15.0",
+            rows=3,
+            continuous_update=False,
+        )
         w["pre_exec_commands"] = widgets.Textarea(
             description="Shell commands to run before the job",
             placeholder="one per line, e.g. source ~/setup.sh",
@@ -732,6 +741,7 @@ class ModernClustrixWidget:
             "hf_token",
             "plain_env_vars",
             "env_vars",
+            "packages",
             "pre_exec_commands",
         ):
             w[key].add_class("cx-field")
@@ -855,6 +865,7 @@ class ModernClustrixWidget:
         w["advanced_section"] = self._section(
             "Advanced",
             self._row((w["clone_env"], "1 1 240px"), (w["cleanup"], "1 1 240px")),
+            self._row((w["packages"], "1 1 240px")),
             self._row((w["modules"], "1 1 240px")),
             w["environment_row"],
             self._row((w["pre_exec_commands"], "1 1 240px")),
@@ -2354,6 +2365,14 @@ class ModernClustrixWidget:
             # Malformed lines are reported by validation; the valid ones are
             # still recorded so a typo does not cost the rest.
             "environment_variables": self._environment_variables(),
+            # A package with pip options of its own is a mapping, which one
+            # line cannot say; the profile's are kept as they are.
+            "cluster_packages": [
+                line.strip()
+                for line in w["packages"].value.splitlines()
+                if line.strip()
+            ]
+            + self._packages_with_options,
             "module_loads": w["modules"].value.replace(",", " ").split(),
             "pre_execution_commands": [
                 line.strip()
@@ -2434,6 +2453,9 @@ class ModernClustrixWidget:
         self._environment = dict(data.get("environment_variables") or {})
         self._environment_notes = []
         self._show_environment()
+        packages = data.get("cluster_packages") or []
+        self._packages_with_options = [p for p in packages if not isinstance(p, str)]
+        w["packages"].value = "\n".join(p for p in packages if isinstance(p, str))
         w["modules"].value = " ".join(data.get("module_loads") or [])
         w["pre_exec_commands"].value = "\n".join(
             data.get("pre_execution_commands") or []

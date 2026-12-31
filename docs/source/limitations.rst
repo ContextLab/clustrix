@@ -253,7 +253,8 @@ Large arguments and results on HuggingFace
 ------------------------------------------
 
 Each HuggingFace job has a folder of its own in a private bucket,
-``<namespace>/clustrix-jobs``, which clustrix makes the first time. The job
+``<you>/clustrix-jobs``, or ``<organization>/clustrix-jobs-<you>``, which
+clustrix makes the first time. The job
 writes its result there, and arguments too large for a job secret (over
 120 KB) travel there too, so neither has a size limit of HuggingFace's: a
 300 MB file took about 20 seconds to come back. ``max_result_bytes`` (1 GB by
@@ -289,8 +290,8 @@ In plain sight are:
 * the image, the hardware and the time limit;
 * anything the function itself writes to a place the organization can read.
 
-A member who may write to the bucket can delete a job's folder. A file they
-changed is refused.
+A member who may write to all of the organization's buckets can delete a job's
+folder. A file they changed is refused.
 
 
 .. _limitation-pools:

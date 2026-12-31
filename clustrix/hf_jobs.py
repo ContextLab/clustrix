@@ -377,7 +377,7 @@ def _bootstrap_source(mount: str = JOB_MOUNT) -> str:
         # imports has to be installed here, so CLUSTRIX_PACKAGES names what
         # config.cluster_packages asked for -- the same field the SSH and SLURM
         # backends honour, so a function is not tied to one backend.
-        "_pkgs=['dill','cloudpickle','cryptography']+os.environ.pop('CLUSTRIX_PACKAGES','').split()\n"
+        "_pkgs=['dill','cloudpickle','cryptography']+os.environ.pop('CLUSTRIX_PACKAGES','').splitlines()\n"
         "subprocess.run([sys.executable,'-m','pip','install','-q']+_pkgs,check=True)\n"
         "import dill\n"
         "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n"
@@ -556,6 +556,7 @@ class HFJobsManager:
         self._api: Optional[Any] = None
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._group: Optional[Dict[str, str]] = None
+        self._whoami: Optional[Dict[str, Any]] = None
 
     # -- setup ---------------------------------------------------------
 
@@ -659,8 +660,7 @@ class HFJobsManager:
             elif isinstance(spec, dict) and spec.get("package"):
                 packages.append(str(spec["package"]))
 
-        # pip takes these as argv, so a name with a space would split into two.
-        return [p for p in packages if " " not in p]
+        return packages
 
     def _flavor(self, job_config: Dict[str, Any]) -> str:
         flavor = (
@@ -702,12 +702,12 @@ class HFJobsManager:
             )
         if "resource_group_id" not in inspect.signature(HfApi.run_job).parameters:
             raise RuntimeError(
-                "Billing a job to a resource group needs huggingface_hub 2.0 or "
-                "later: pip install -U 'huggingface_hub>=2'"
+                "Billing a job to a resource group needs huggingface_hub 1.26 "
+                "or later: pip install -U 'huggingface_hub>=1.26'"
             )
         groups = [
             group
-            for org in self.api.whoami().get("orgs", [])
+            for org in self._account().get("orgs", [])
             if org.get("name") == organization
             for group in org.get("resourceGroups") or []
         ]
@@ -728,15 +728,34 @@ class HFJobsManager:
     def _job_bucket(self) -> str:
         """The private bucket that holds a folder for each job.
 
-        One for each resource group: a bucket belongs to one, and only its
-        members can use it.
+        In an organization, one for each person and resource group. A member
+        whose role is ``contributor`` can write only to what they made, so a
+        shared one would serve whoever came first; and a bucket belongs to one
+        group, whose members alone can use it.
         """
         # Without a namespace the job runs under the token's own account
         # (HfApi.run_job resolves namespace=None the same way), so the
         # bucket is there too rather than at "None/...".
-        namespace = self._namespace() or self.api.whoami()["name"]
+        person = self._account()["name"]
+        namespace = self._namespace() or person
+        if namespace == person:
+            return f"{person}/{JOB_BUCKET_NAME}"
+        return f"{namespace}/{JOB_BUCKET_NAME}-{person}{self._group_suffix()}"
+
+    def _account(self) -> Dict[str, Any]:
+        """Whose token this is, asked once: HuggingFace limits how often."""
+        if self._whoami is None:
+            try:
+                self._whoami = self.api.whoami()
+            except HfHubHTTPError as refusal:
+                if refusal.response.status_code == 401:
+                    self._explain_refusal(refusal)
+                raise
+        return self._whoami
+
+    def _group_suffix(self) -> str:
         group = getattr(self.config, "hf_resource_group_id", None)
-        return f"{namespace}/{JOB_BUCKET_NAME}" + (f"-{group}" if group else "")
+        return f"-{group}" if group else ""
 
     def _new_folder(self) -> Optional[Dict[str, str]]:
         """A new job's folder, or ``None`` if the token may have no bucket.
@@ -880,7 +899,7 @@ class HFJobsManager:
             or DEFAULT_TIMEOUT
         )
         image = self._image()
-        packages = " ".join(
+        packages = "\n".join(
             self._extra_packages(job_config, func_data.get("requirements"))
         )
 
@@ -987,7 +1006,7 @@ class HFJobsManager:
         id is asked about and cancelled, and the folder is deleted from a
         bucket the token can write. So the id must be one HuggingFace gives
         (:data:`HF_JOB_ID`), and the folder one :meth:`_new_folder` makes: in
-        this configuration's bucket, and named as :data:`JOB_FOLDER`.
+        a job bucket of this configuration, and named as :data:`JOB_FOLDER`.
         """
         if not isinstance(job_id, str) or not HF_JOB_ID.fullmatch(job_id):
             return f"{job_id!r} is not a HuggingFace job id"
@@ -998,9 +1017,16 @@ class HFJobsManager:
         name = folder["folder"]
         if not isinstance(name, str) or not JOB_FOLDER.fullmatch(name):
             return f"{name!r} is not a job folder clustrix makes"
-        bucket = self._job_bucket()
-        if folder["bucket_id"] != bucket:
-            return f"{folder['bucket_id']!r} is not the job bucket ({bucket!r})"
+        # By its form, so that reading a record asks HuggingFace nothing.
+        bucket = folder["bucket_id"]
+        namespace = self._namespace()
+        shape = (
+            (re.escape(namespace) if namespace else r"[\w.-]+")
+            + f"/{JOB_BUCKET_NAME}"
+            + (rf"(-[\w.-]+{self._group_suffix()})?" if namespace else "")
+        )
+        if not isinstance(bucket, str) or not re.fullmatch(shape, bucket):
+            return f"{bucket!r} is not a job bucket of this configuration"
         return None
 
     def track(

@@ -665,6 +665,8 @@ Remote jobs:
   job HuggingFace stopped carries the reason HuggingFace gives, with the
   settings for time and memory; a function killed with status -9 names memory
   as the likely cause.
+- **The widget has a field for packages to install** (`cluster_packages`), and on
+  HuggingFace a package written with spaces, `numpy >= 2`, is no longer left out.
 - **`%%remote` alone in a cell shows the widget**, as the documentation says.
   IPython refused it: "the cell body is empty".
 - **`hf_resource_group_id` bills HuggingFace jobs to a resource group**, so that

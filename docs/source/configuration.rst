@@ -1157,7 +1157,7 @@ Then ``clustrix.huggingface_spending()`` shows the month's limits and spending.
 * HuggingFace accepts a job whose group does not exist and bills the
   organization. So clustrix asks which groups the token belongs to before each
   session's first job, and refuses a group that is not one of them.
-* It needs ``huggingface_hub`` 2.0 or later, and says so with an older one.
+* It needs ``huggingface_hub`` 1.26 or later, and says so with an older one.
 * When the limit is reached, HuggingFace refuses new jobs and stops running
   ones. The error says that this is the reason.
 * ``huggingface_spending()`` returns this month's limits and spending. A token

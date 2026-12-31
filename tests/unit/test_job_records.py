@@ -767,7 +767,7 @@ def _hf_record(key, config, job_id, folder):
 
 GOOD_HF_ID = "6b0ba8256c5d61fff18ea793"  # a real cpu-basic job's id
 GOOD_FOLDER = {
-    "bucket_id": "lab-a/clustrix-jobs",
+    "bucket_id": "lab-a/clustrix-jobs-someone",
     "folder": "0123456789abcdef" * 2,
 }
 
@@ -778,6 +778,17 @@ GOOD_FOLDER = {
         ("job id", "../../api/repos/delete", GOOD_FOLDER),
         ("job id", GOOD_HF_ID.upper(), None),
         ("bucket_id", GOOD_HF_ID, {**GOOD_FOLDER, "bucket_id": "lab-a/precious"}),
+        (
+            "bucket_id",
+            GOOD_HF_ID,
+            {**GOOD_FOLDER, "bucket_id": "lab-b/clustrix-jobs-someone"},
+        ),
+        (
+            "bucket_id",
+            GOOD_HF_ID,
+            {**GOOD_FOLDER, "bucket_id": "lab-a/clustrix-jobs-x/../y"},
+        ),
+        ("bucket_id", GOOD_HF_ID, {**GOOD_FOLDER, "bucket_id": 7}),
         ("folder", GOOD_HF_ID, {**GOOD_FOLDER, "folder": ""}),
         ("folder", GOOD_HF_ID, {**GOOD_FOLDER, "folder": "models"}),
         (
@@ -800,7 +811,7 @@ def test_a_tampered_huggingface_record_is_refused(field, job_id, folder, caplog)
     from clustrix.executor_core import ClusterExecutor
     from clustrix.hf_jobs import JOB_BUCKET_NAME
 
-    assert GOOD_FOLDER["bucket_id"] == f"lab-a/{JOB_BUCKET_NAME}"
+    assert GOOD_FOLDER["bucket_id"] == f"lab-a/{JOB_BUCKET_NAME}-someone"
     configure(**HF)
     config = ClusterConfig(**HF)
     key = _key(_plain, config=config, job_config={"hf_flavor": "cpu-basic"})
