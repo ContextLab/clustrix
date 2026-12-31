@@ -177,10 +177,9 @@ def _token_from_hf_cli_cache() -> Optional[str]:
     and clusters with small home quotas -- was being told to log in again
     despite already having done so.
     """
-    environ = os.environ
-    cache = environ.get("XDG_CACHE_HOME") or os.path.join("~", ".cache")
-    home = environ.get("HF_HOME") or os.path.join(cache, "huggingface")
-    path = environ.get("HF_TOKEN_PATH") or os.path.join(home, "token")
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join("~", ".cache")
+    home = os.environ.get("HF_HOME") or os.path.join(cache, "huggingface")
+    path = os.environ.get("HF_TOKEN_PATH") or os.path.join(home, "token")
     try:
         with open(os.path.expandvars(os.path.expanduser(path))) as handle:
             return handle.read().strip() or None
