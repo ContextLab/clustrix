@@ -728,6 +728,20 @@ JUSTIFIED_SWALLOWS = {
         "direct call raises; a note that cannot be attached is left off. "
         "The user's exception is raised either way."
     ),
+    ("parallelize.py", "_restore_arguments"): (
+        "Only the user's exception class can raise here: an ``args`` of its "
+        "own that cannot be read or set. Its error, holding equal copies, is "
+        "then the one raised; raising the refusal instead would replace the "
+        "error the user's loop raised with one it did not. (A record of the "
+        "arguments that cannot be read is not discarded: _kept_arguments "
+        "makes it a reason to run the loop in order.)"
+    ),
+    ("parallelize.py", "_same_setting"): (
+        "A value whose == raises has not been shown to equal the default, "
+        "and identity decides, as for an array. The setting then counts as "
+        "changed, so it is sent to the piece or the loop is refused by name "
+        "(_unsendable_settings): never silently left out."
+    ),
     ("loop_workers.py", "add_remote_traceback"): (
         "Adding a note to an exception that has no __dict__ and refuses "
         "__notes__: the note is the remote traceback, an aid to reading the "

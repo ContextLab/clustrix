@@ -19,6 +19,7 @@ import math
 import multiprocessing
 import sys
 import types
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 
 import cloudpickle
@@ -4948,8 +4949,6 @@ class _OtherCategory(DeprecationWarning):
 def _watch(filters):
     """``__cx_watch_warnings`` of the generated helpers, putting ``filters``
     (as a job is sent them) in place; returns (the filters in place, done)."""
-    import warnings
-
     namespace = {}
     module = ast.Module(body=list(parallelize._helper_statements()), type_ignores=[])
     exec(compile(module, "<clustrix helpers>", "exec"), namespace)
@@ -4964,8 +4963,6 @@ def test_a_filter_s_pattern_is_sent_as_its_text_and_flags_and_compiled_there():
     subclass carrying attributes. A pattern is sent as an exact-str copy of
     its text and its flags, and compiled again where the piece runs."""
     import re
-    import warnings
-
     import cloudpickle
 
     secret = "hunter" + "2"
@@ -4998,8 +4995,6 @@ def test_a_tuple_of_categories_is_sent_member_by_member_and_rebuilt_as_a_tuple()
     classes; ``_named_categories`` sent it as it was, a class by value
     inside it. Each member is converted, recursively, and the piece
     rebuilds a tuple of stand-ins matched by name."""
-    import warnings
-
     entry = ("error", None, (_ProbeCategory, (_OtherCategory,)), None, 0)
     sent = parallelize._named_categories([entry])
     assert sent is not None
@@ -5034,7 +5029,6 @@ def test_a_filter_s_fields_must_be_of_exact_plain_types_and_builtin_means_builti
     an exact plain type (a subclass of str or int can carry anything) is
     not sent at all (None: the loop is not divided over a remote backend)."""
     import re
-    import warnings
 
     class Spoofed(UserWarning):
         TOKEN = "hunter" + "2"
@@ -5187,8 +5181,6 @@ def test_the_piece_rebuilds_only_what_carries_clustrix_s_tag():
     """B2: a builtin category tuple is converted like any other tuple and
     comes back a tuple of the same builtins: only the tag decides what is
     rebuilt."""
-    import warnings
-
     entry = ("error", None, (UserWarning, DeprecationWarning), None, 0)
     sent = parallelize._named_categories([entry])
     assert sent is not None
@@ -5443,3 +5435,73 @@ def test_a_job_s_piece_has_the_same_key_in_every_session(tmp_path):
             [line for line in done.stdout.splitlines() if line.startswith("piece")]
         )
     assert runs[0] and runs[0] == runs[1], runs
+
+
+@pytest.mark.parametrize(
+    "record", ["not json", "{}x", "[[1]]", "7", '[["0", "item", 0]]']
+)
+def test_an_unreadable_record_of_an_error_s_arguments_is_a_reason(record):
+    """The record says which of the error's arguments were the caller's own
+    objects. One that cannot be read was dropped in silence, and the error
+    raised held copies, which a direct call's does not; as a reason, it makes
+    the loop run in order, as the mark's other unreadable reports do."""
+    mark = (0, 3, "digest", (parallelize._KEPT_ARGS + record, "another reason"))
+    settled, kept = parallelize._kept_arguments(mark)
+    assert kept == []
+    assert settled[:3] == mark[:3]
+    assert sorted(settled[3]) == [
+        "another reason",
+        "the record of its error's arguments, unreadable",
+    ]
+
+
+def test_a_readable_record_of_an_error_s_arguments_is_not_a_reason():
+    record = '[[0, "item", 1], [1, "env", "a"]]'
+    settled, kept = parallelize._kept_arguments(
+        (0, 3, "digest", (parallelize._KEPT_ARGS + record,))
+    )
+    assert settled == (0, 3, "digest", ())
+    assert [tuple(entry) for entry in kept] == [(0, "item", 1), (1, "env", "a")]
+
+
+def test_an_error_that_refuses_its_args_is_raised_as_it_is():
+    """Its class's own ``args`` cannot be set: the user's error stands."""
+
+    class Fixed(Exception):
+        @property
+        def args(self):
+            return ([1],)
+
+    error = Fixed()
+    parallelize._restore_arguments(error, [(0, "item", 0)], [[1]], {})
+    assert error.args == ([1],)
+
+
+def test_reading_pandas_options_silences_no_thread_s_warnings():
+    """``get_option`` warns for a deprecated option. The read ran under a
+    process-wide "ignore" filter, which hid every other thread's warnings
+    while it lasted; it now warns of nothing and touches no filter."""
+    pandas = pytest.importorskip("pandas")
+    deprecated = [
+        key
+        for key in pandas._config.config._deprecated_options
+        if key in pandas._config.config._registered_options
+    ]
+    assert deprecated, "pandas has no deprecated option left to read"
+    called = set()
+
+    def watch(frame, event, argument):
+        if event == "call":
+            called.add(frame.f_code.co_name)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sys.setprofile(watch)
+        try:
+            settings = parallelize._library_settings()
+        finally:
+            sys.setprofile(None)
+    assert not called & {"simplefilter", "filterwarnings"}
+    assert "pandas" not in settings.get("unreadable", {})
+    with pandas.option_context("display.precision", 3):
+        assert parallelize._library_settings()["pandas"]["display.precision"] == 3

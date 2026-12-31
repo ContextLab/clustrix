@@ -135,6 +135,7 @@ import functools
 import inspect
 import json
 import logging
+import operator
 import os
 import re
 import sys
@@ -7555,15 +7556,20 @@ def _settle_states(
 def _kept_arguments(mark: Tuple[Any, ...]) -> Tuple[Tuple[Any, ...], List[Any]]:
     """``mark`` without what ``__cx_mark`` recorded of which of the error's
     arguments were the piece's items or values (``_KEPT_ARGS``), and that
-    record: ``[[index, "item"|"env", key], ...]`` (empty when unreadable)."""
+    record: ``[[index, "item"|"env", key], ...]``. A record that is not one
+    is a reason of its own: which of the caller's objects the error held is
+    then unknown, so the loop runs in order and raises the error itself."""
     kept: List[Any] = []
     reasons = []
     for reason in mark[3]:
         if reason.startswith(_KEPT_ARGS):
             try:
-                kept = json.loads(reason[len(_KEPT_ARGS) :])
-            except Exception:  # noqa: BLE001 - malformed: nothing restored
-                kept = []
+                kept = [
+                    (operator.index(index), kind, key)
+                    for index, kind, key in json.loads(reason[len(_KEPT_ARGS) :])
+                ]
+            except (ValueError, TypeError):
+                reasons.append("the record of its error's arguments, unreadable")
         else:
             reasons.append(reason)
     return mark[:3] + (tuple(reasons),), kept
@@ -7586,7 +7592,7 @@ def _restore_arguments(
         args = list(error.args)
         for entry in kept:
             index, kind, key = entry
-            if type(index) is not int or not 0 <= index < len(args):
+            if not 0 <= index < len(args):
                 continue
             if kind == "item" and type(key) is int and 0 <= key < len(first):
                 own = first[key]
@@ -7597,7 +7603,7 @@ def _restore_arguments(
             if type(own) is type(args[index]):
                 args[index] = own
         error.args = tuple(args)
-    except Exception:  # noqa: BLE001 - nothing restored; the error stands
+    except Exception:  # noqa: BLE001 - its class's own ``args`` refused
         return
 
 
@@ -8110,9 +8116,12 @@ def _library_settings() -> Dict[str, Any]:
     if pandas is not None:
         try:
             registered = pandas._config.config._registered_options
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                options = {key: pandas.get_option(key) for key in registered}
+            # Read where get_option reads them: it warns for a deprecated
+            # option, and silencing that would silence every thread's.
+            options = {}
+            for key in registered:
+                holder, last = pandas._config.config._get_root(key)
+                options[key] = holder[last]
             changed = {
                 key: value
                 for key, value in options.items()
