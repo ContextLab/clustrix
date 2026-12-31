@@ -807,3 +807,94 @@ def test_planning_does_not_copy_a_tree_another_tool_linked_to():
     finally:
         for node in nodes:
             del node.parent
+
+
+def a_name_set_and_read_in_one_case(xs):
+    out = []
+    for x in xs:
+        match x % 2:
+            case 0:
+                half = x // 2
+                out.append(half)
+            case _:
+                out.append(-x)
+    return out
+
+
+def unreachable_code_after_continue(xs):
+    out = []
+    for x in xs:
+        if x:
+            out.append(x)
+            continue
+            print(x)
+        out.append(-1)
+    return out
+
+
+def a_helper_with_a_total_of_its_own(xs):
+    total = 0
+    for x in xs:
+
+        def triangle(n):
+            total = 0
+            for i in range(n):
+                total += i
+            return total
+
+        total += triangle(x)
+    return total
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        a_name_set_and_read_in_one_case,
+        unreachable_code_after_continue,
+        a_helper_with_a_total_of_its_own,
+    ],
+)
+def test_names_are_followed_through_these_statements(function):
+    assert on(2, function)([0, 1, 2, 3, 4]) == function([0, 1, 2, 3, 4])
+
+
+def a_name_that_may_have_no_value(xs, scaled):
+    if scaled:
+        scale = 2
+    out = []
+    for x in xs:
+        out.append(x * scale)
+    return out
+
+
+def test_a_name_with_no_value_before_the_loop_has_none_in_a_pass():
+    assert on(2, a_name_that_may_have_no_value)([1, 2, 3], True) == [2, 4, 6]
+    with pytest.raises(NameError, match="scale"):
+        on(2, a_name_that_may_have_no_value)([1, 2, 3], False)
+
+
+def only_warns(xs):
+    for x in xs:
+        warnings.warn("careful", UserWarning)
+
+
+def catches_its_warning(xs):
+    out = []
+    for x in xs:
+        try:
+            warnings.warn("careful", UserWarning)
+            out.append("warned")
+        except UserWarning:
+            out.append("raised")
+    return out
+
+
+def test_the_caller_s_default_action_holds_in_a_pass(monkeypatch):
+    with warnings.catch_warnings():
+        warnings.resetwarnings()
+        monkeypatch.setattr(warnings, "defaultaction", "error")
+        assert on(2, catches_its_warning)([1, 2]) == ["raised"] * 2
+
+
+def test_explain_says_when_a_loop_collects_nothing():
+    assert "nothing but what is printed" in parallelize.explain(only_warns)
