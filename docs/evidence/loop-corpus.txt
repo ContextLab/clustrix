@@ -13,12 +13,12 @@ Loops labelled divisible: 306
 
 Loops labelled dependent: 126
     38  refused, check 3 (a collection is read in the pass)
-    32  different
+    31  different
     26  refused, check 1 (a value carried between passes)
     16  refused, check 5 and 6 (something made before the loop is changed)
      8  refused, check 4 (the global random generator)
-     4  equal
-     1  refused, check 2 (the loop ends early, or has an else)
+     5  equal
+     1  refused, check 2 (the loop ends early)
      1  refused, check 7 (a value that cannot be sent)
 
 Each loop labelled divisible
@@ -348,7 +348,7 @@ Each loop labelled dependent
   numpy_power_iteration: refused, check 1 (a value carried between passes)
   numpy_matrix_power_cache: refused, check 3 (a collection is read in the pass)
   numpy_append_log_and_count: different: rule 1 or 2 broken, not detectable
-  numpy_savetxt_append_one_file: different: rule 1 or 2 broken, not detectable
+  numpy_savetxt_append_one_file: equal
   numpy_kalman_filter_1d: refused, check 1 (a value carried between passes)
   numpy_global_id_counter: refused, check 3 (a collection is read in the pass)
   numpy_previous_frame_difference: refused, check 1 (a value carried between passes)
@@ -437,7 +437,7 @@ Each loop labelled dependent
   torch_running_metric_tracker: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
   torch_random_crop_global_rng: refused, check 4 (the global random generator)
   torch_best_epoch_global: refused, check 3 (a collection is read in the pass)
-  torch_early_stopping_patience: refused, check 2 (the loop ends early, or has an else)
+  torch_early_stopping_patience: refused, check 2 (the loop ends early)
   torch_batchnorm_running_stats: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
   mpl_plot_all_on_current_figure: different: rule 1 or 2 broken, not detectable
   mpl_subplots_grid_oo: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
