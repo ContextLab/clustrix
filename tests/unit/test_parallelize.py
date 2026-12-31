@@ -5532,3 +5532,37 @@ def test_the_split_s_code_is_named_once_and_apart_for_each_function():
     assert first[0] is again[0] and first[1] is again[1]
     assert first[0].co_filename == __file__
     assert other[0].co_filename == "/elsewhere/other.py"
+
+
+def test_a_library_class_an_item_names_does_not_import_a_module_that_holds_it(
+    tmp_path, monkeypatch
+):
+    """An enum's ``_member_type_`` is ``object``. An ``object()`` item names
+    that class, and it was sent as a reference to the enum's attribute: the
+    piece imported the enum's module, which the loop has nothing to do with,
+    ran its import's side effects, and was refused for any global of it that
+    differed. (In the suite: test_loop_calls, seen by a worker before.)"""
+    imported = tmp_path / "imported"
+    (tmp_path / "holds_object.py").write_text(
+        "import enum, multiprocessing\n"
+        "class Shade(enum.Enum):\n"
+        "    RED = 1\n"
+        "if multiprocessing.parent_process() is not None:\n"
+        f"    open({str(imported)!r}, 'a').write('x')\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import holds_object
+
+    monkeypatch.setitem(sys.modules, "holds_object", holds_object)
+    monkeypatch.setattr(
+        parallelize, "_SEEN_MODULES", parallelize._SEEN_MODULES | {"holds_object"}
+    )
+    assert holds_object.Shade.__dict__["_member_type_"] is object
+    values = [Opaque()] + [object() for _ in range(7)]
+
+    with pytest.raises(ValueError, match="diverged"):
+        split_run(
+            fails_for_the_first_value, values, jobs=3, backend=in_worker_processes
+        )
+
+    assert not imported.exists()

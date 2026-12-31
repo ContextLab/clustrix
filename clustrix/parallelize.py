@@ -2668,6 +2668,26 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
     class TooBig(Exception):
         pass
 
+    def builtins_changed(space):
+        # What a namespace's ``__builtins__`` (``exec`` puts it there) holds
+        # other than this process's builtins, and the names it lacks. The
+        # builtins themselves are the process's own, as a module's are
+        # (``module_globals``): IPython adds ``get_ipython`` to them.
+        import builtins
+        own = vars(builtins)
+        if space is own:
+            return ("builtins", {{}}, [])
+        missing = object()
+        return (
+            "builtins",
+            {{
+                k: e for k, e in space.items()
+                if own.get(k, missing) is not e
+                and (k not in own or {_P}state(own[k]) != {_P}state(e))
+            }},
+            sorted(k for k in own if k not in space),
+        )
+
     def one(v):
         kind = type(v)
         if any(kind is t for t in atoms):
@@ -2692,6 +2712,8 @@ def {_P}state({_P}value, {_P}limit={_STATE_LIMIT}, {_P}grads=True, {_P}why=None)
         elif {_P}isa(v, dict):
             for k, e in v.items():
                 h.update(one(k).encode())
+                if type(e) is dict and type(k) is str and k == "__builtins__":
+                    e = builtins_changed(e)
                 h.update(one(e).encode())
             h.update(one(getattr(v, "default_factory", None)).encode())
         elif ndarray and {_P}isa(v, ndarray):
@@ -4198,7 +4220,33 @@ def {_P}packing(
     if why is not None:
         return {_P}env, {_P}chunks, why
     objects = [entry[1] for entry in found]
-    numbered = {{id(obj): n for n, obj in enumerate(objects) if not any(type(obj) is t for t in atomic)}}
+    library_class = {_P}libraries()[1]
+
+    def library_s_own(obj):
+        # A library's class or builtin function, found under its own name:
+        # what is sent names it so. As a reference to a project module's
+        # global that happens to hold it (an enum's ``_member_type_`` is
+        # ``object``), it had a piece import that module.
+        if {_P}isa(obj, type):
+            if not library_class(obj):
+                return False
+            module = {_P}cls(obj, "__module__")
+            qualname = {_P}cls(obj, "__qualname__")
+        elif type(obj) is types.BuiltinFunctionType and obj.__self__ is not None:
+            module = getattr(obj.__self__, "__name__", None)
+            qualname = obj.__qualname__
+        else:
+            return False
+        place = sys.modules.get(module) if type(module) is str else None
+        for part in str(qualname).split("."):
+            place = getattr(place, part, None)
+        return place is obj
+
+    # The objects a reference stands for, by id.
+    numbered = {{
+        id(obj): n for n, obj in enumerate(objects)
+        if not any(type(obj) is t for t in atomic) and not library_s_own(obj)
+    }}
     made = []  # the table, made once, at the first pickling
 
     class Send(base):

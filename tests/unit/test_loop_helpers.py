@@ -1419,3 +1419,26 @@ def test_a_set_that_reaches_itself_still_digests():
     print(state(looped), state(other))
     assert state(looped) is not None
     assert state(looped) != state(other)
+
+
+def test_a_namespace_s_builtins_are_the_process_s_own(monkeypatch):
+    """``exec(code, namespace)`` leaves the interpreter's builtins in the
+    namespace. IPython adds ``get_ipython`` and ``display`` to them, so a
+    module global that is such a namespace differed from every worker's and
+    the loop ran in order. Which builtins a process has is its own, as for a
+    module's globals; what a namespace holds in their place is not."""
+    import builtins
+
+    namespace = {}
+    exec("x = 1", namespace)  # nosec B102
+    before = state(namespace)
+    copied = state({**namespace, "__builtins__": dict(vars(builtins))})
+    monkeypatch.setattr(builtins, "get_ipython", len, raising=False)
+
+    assert before is not None
+    assert state(namespace) == before == copied
+    changed = {**vars(builtins), "len": sum}
+    assert state({**namespace, "__builtins__": changed}) != before
+    assert state({**namespace, "__builtins__": {}}) != before
+    missing = {k: v for k, v in vars(builtins).items() if k != "open"}
+    assert state({**namespace, "__builtins__": missing}) != before
