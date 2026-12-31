@@ -2,7 +2,6 @@ from .decorator import cluster, resume
 from .job_status import cancel, jobs, status
 from .config import ClusterConfig, configure, get_config
 from .executor import ClusterExecutor
-from .parallelize import explain
 from .ssh_utils import (
     setup_ssh_keys,
     setup_ssh_keys_with_fallback,
@@ -50,6 +49,18 @@ from .notebook_magic import auto_display_on_import, load_ipython_extension
 from .hf_spending import huggingface_spending
 
 __version__ = "0.2.0"
+
+
+def __getattr__(name):
+    # Loaded when first asked for: a program that marks no function with
+    # ``parallel=True`` never loads the code that divides loops.
+    if name in ("LoopError", "explain"):
+        from . import parallelize
+
+        return getattr(parallelize, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "cluster",
     "cancel",
@@ -60,6 +71,7 @@ __all__ = [
     "get_config",
     "ClusterConfig",
     "ClusterExecutor",
+    "LoopError",
     "explain",
     "huggingface_spending",
     "setup_ssh_keys",

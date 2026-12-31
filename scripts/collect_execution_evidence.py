@@ -167,7 +167,6 @@ def configure_slurm() -> str:
         remote_work_dir=remote_work_dir,
         job_poll_interval=10,
         venv_setup_timeout=1800,
-        auto_parallel=False,
         default_cores=1,
         default_memory="4GB",
         default_time="00:10:00",
@@ -203,7 +202,6 @@ def configure_gpu() -> str:
         remote_work_dir="~/.clustrix/evidence",
         job_poll_interval=5,
         venv_setup_timeout=1800,
-        auto_parallel=False,
     )
     return host
 
@@ -221,7 +219,6 @@ def configure_hf() -> str:
         hf_namespace=namespace,
         hf_flavor="cpu-basic",
         hf_job_timeout="15m",
-        auto_parallel=False,
     )
     return "HF Jobs"
 

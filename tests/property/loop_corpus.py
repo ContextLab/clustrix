@@ -59,13 +59,7 @@ def as_case(loop: Loop, cores: int = 4) -> Case:
     """The loop in the form the differential runner takes."""
     return Case(
         name=f"cx_corpus_{loop.name}",
-        route=loop.name,
-        carrier="-",
-        collector="-",
-        iterable="-",
         source=loop.source,
-        sibling=None,
         needs=loop.needs,
-        caller_setup="",
         cores=cores,
     )

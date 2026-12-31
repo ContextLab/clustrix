@@ -248,7 +248,6 @@ class ClusterConfig:
     local_cache_dir: str = "~/.clustrix/cache"
 
     # Execution preferences
-    auto_parallel: bool = True
     # NO EFFECT. Both were read only by the client-side GPU parallelization
     # path, which was deleted because it never called the decorated function:
     # it ran a hardcoded torch program per GPU and returned the traces of
@@ -391,6 +390,11 @@ class ClusterConfig:
                 value = {k: "***" for k in value}
             parts.append(f"{field_def.name}={value!r}")
         return f"{type(self).__name__}({', '.join(parts)})"
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> "ClusterConfig":
+        if "auto_parallel" in kwargs:
+            raise ValueError(AUTO_PARALLEL_REMOVED)
+        return super().__new__(cls)
 
     def __post_init__(self, ssh_port: Optional[int] = None):
         self.cluster_port = _resolve_deprecated_ssh_port(ssh_port, self.cluster_port)
@@ -584,6 +588,8 @@ def shown_key(key: Any) -> str:
 
 def _removed_setting_reason(name: str) -> Optional[str]:
     """Explain a setting that a removed backend used to own, or return None."""
+    if name == "auto_parallel":
+        return AUTO_PARALLEL_REMOVED
     for key, what, issue in _REMOVED_SETTINGS:
         matches = name.startswith(key) if key.endswith("_") else name == key
         if matches:
@@ -638,11 +644,23 @@ REMOVED_SAVED_SETTINGS: Dict[str, Tuple[str, Any, str]] = {
     "local_parallel_threshold": (
         "was an iteration count that nothing read",
         1000,
-        "On this machine a loop is divided among worker processes when "
-        "timing it shows that is worth doing: one per CPU this process may "
-        "use, unless cores or default_cores says how many.",
+        "The loop of a function decorated with @cluster(parallel=True) is "
+        "divided among worker processes, one per CPU this process may use "
+        "unless cores or default_cores says how many.",
     ),
 }
+
+
+#: Why ``auto_parallel`` is refused where somebody writes it. A saved file may
+#: hold it at either value and loads all the same: every file saved while it
+#: was a setting does, ``true`` was the default, and ``false`` asked for what
+#: now always happens. It is not in ``REMOVED_SAVED_SETTINGS``, whose names
+#: also mark a file as written by 0.1 (:func:`_written_by_0_1`).
+AUTO_PARALLEL_REMOVED = (
+    "auto_parallel was removed in 0.2.0: clustrix no longer divides a loop "
+    "unless the function is decorated with @cluster(parallel=True). Remove the "
+    "setting."
+)
 
 
 #: Removed settings that 0.1.1's ``save_config`` (``asdict`` of the whole
@@ -723,6 +741,8 @@ def without_removed_saved_settings(
     for name in _SAVED_AT_NONE_BY_0_1:
         if name in kept and kept[name] is None:
             del kept[name]
+    if isinstance(kept.get("auto_parallel"), bool):
+        del kept["auto_parallel"]
     for name, (what, old_default, instead) in REMOVED_SAVED_SETTINGS.items():
         if name not in kept:
             continue
@@ -1920,6 +1940,8 @@ def configure(**kwargs) -> None:
         # DECLARED_FIELD_NAMES is the existing derivation of "what a field is" --
         # a fourth spelling of ``{f.name for f in fields(ClusterConfig)}`` is how
         # these drift apart.
+        if "auto_parallel" in kwargs:
+            raise ValueError(AUTO_PARALLEL_REMOVED)
         kwargs = without_removed_saved_settings(kwargs, "configure()")
         for key in kwargs:
             if key in ACCEPTED_SETTING_NAMES:
@@ -3498,7 +3520,7 @@ def _settings_mapping(
     for key, item in kept.items():
         if key in ACCEPTED_SETTING_NAMES:
             canonical[key] = item
-        elif key in REMOVED_SAVED_SETTINGS:
+        elif key in REMOVED_SAVED_SETTINGS or key == "auto_parallel":
             # Kept as written when plain, so the removed-setting check still
             # tells the old default (accepted) from a real choice (refused);
             # ``None`` here could pass for the old default.

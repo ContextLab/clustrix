@@ -4,12 +4,13 @@ import logging
 import os
 import signal
 import threading
-import time
-import weakref
+import time as clock
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
+    Generator,
     Iterator,
     List,
     NamedTuple,
@@ -22,11 +23,10 @@ from .config import default_cores_were_given, get_config
 from .executor import ClusterExecutor
 from .executor_core import JobWaitTimeout
 from .async_executor_simple import AsyncClusterExecutor
-from . import auto_stage, job_records, parallelize
+from . import auto_stage, job_records
 from .loop_workers import (
     NotLoadable,
     NotPicklable,
-    TaskOutput,
     available_cpus,
     gpu_pool,
     in_worker,
@@ -40,6 +40,9 @@ from .utils import (
     remote_gpu_devices,
     serialize_function,
 )
+
+if TYPE_CHECKING:
+    from .parallelize import LoopPlan
 
 logger = logging.getLogger(__name__)
 
@@ -96,11 +99,11 @@ def cluster(
     Decorator to execute functions on a cluster.
 
     Args:
-        cores: Number of CPU cores to request. Locally, the number of worker
-            processes a loop is divided among; ``-1`` means every CPU this
-            process may use, and has no meaning for a SLURM job. Locally,
-            when neither this nor ``default_cores`` was given, a loop is
-            divided among every CPU this process may use.
+        cores: Number of CPU cores to request. With ``parallel=True`` on this
+            machine, the number of worker processes the loop is divided
+            among: ``-1``, or neither this nor ``default_cores`` given,
+            means every CPU this process may use. ``-1`` has no meaning for
+            a SLURM job.
         memory: Memory to request (e.g., "8GB")
         time: Time limit (e.g., "01:00:00")
         partition: Cluster partition to use
@@ -112,7 +115,7 @@ def cluster(
             ``ValueError`` if not, whether or not a loop is divided. When
             one is, each piece is given its own of those devices through
             ``CUDA_VISIBLE_DEVICES`` and no more pieces run at once than
-            there are devices for. On ``ssh`` a function that is not
+            there are devices for. On ``ssh`` a function whose loop is not
             divided is given the first ``N``; locally it runs in this
             process and uses whatever it finds. For HuggingFace Jobs choose
             a GPU ``hf_flavor`` instead. What has been run on real GPUs is
@@ -121,7 +124,17 @@ def cluster(
             each given one of the GPUs ``nvidia-smi`` lists (and
             ``CUDA_VISIBLE_DEVICES`` allows), in turn, sharing them when
             there are more workers than GPUs; with none, nothing is set.
-        parallel: Whether to parallelize loops automatically
+        parallel: ``True`` says that the passes of the function's loop are
+            independent of each other, and divides the loop: among worker
+            processes on this machine, or among jobs on a cluster. The loop
+            is the first ``for`` statement at the top level of the function,
+            or, without one, the first list, dict or set comprehension that
+            is the value of a statement. A loop that cannot be divided
+            raises ``clustrix.LoopError``, which says what to change; it is
+            never run in order instead. The rules you accept, and what
+            differs from an ordinary call, are in
+            ``docs/source/parallel_loops.rst``. Without it the function runs
+            as it is written, and clustrix does not look at its loops.
         auto_gpu_parallel: NO EFFECT. The client-side GPU path it selected
             never called the decorated function -- it ran a fixed torch
             program per GPU and returned the traces of random matrices as
@@ -141,12 +154,6 @@ def cluster(
             ``reuse_results=True`` also takes back an identical
             call's already *delivered* result -- its job directory is kept
             for that -- instead of running it again.
-            ``trust=["mylib"]`` lets a loop that calls a library clustrix
-            does not list be divided: you assert that its calls change
-            nothing but their arguments and reach nothing outside the
-            process (no file, network, process, global setting). A package
-            name covers its submodules. Without it, such a loop runs in
-            order and the log names the call.
             Any other keyword has no effect and is reported, except
             ``environment``, which is refused: it named an existing conda
             environment to run in, and that has been removed.
@@ -158,6 +165,8 @@ def cluster(
     Raises:
         ValueError: for ``environment=...``, and for a ``cores`` that is not
             a usable count.
+        clustrix.LoopError: a ``ValueError``; with ``parallel=True``, for a
+            loop that cannot be divided.
     """
 
     # Refused rather than reported as having no effect. The caller asked for
@@ -199,9 +208,14 @@ def cluster(
             f"@cluster(cores={cores!r}) is not a usable worker count: {detail}"
         )
 
-    trusted = _validated_trust(kwargs.get("trust", ()))
-
     def decorator(func: Callable) -> Callable:
+        # Only here, so that a program that marks no function never loads
+        # the code that divides loops.
+        loop_plan: Optional["LoopPlan"] = None
+        if parallel:
+            from .parallelize import plan
+
+            loop_plan = plan(func)
 
         # One record per decorated function of the (request, reason) pairs
         # already reported and how often, so a call in a loop does not repeat
@@ -245,16 +259,13 @@ def cluster(
             # that no argument and no ``inputs`` entry names.
             if kwargs.get("reuse_results"):
                 job_config["reuse_results"] = True
-            if trusted:
-                job_config["trust"] = trusted
-
             # A silently ignored option is worse than a rejected one: the job
             # runs with settings the caller believes they changed.
             unknown_kwargs = sorted(
                 set(kwargs)
                 - set(passthrough_params)
                 - set(INPUT_DATA_OPTIONS)
-                - {"inputs", "reuse_results", "trust"}
+                - {"inputs", "reuse_results"}
             )
             if unknown_kwargs:
                 logger.warning(
@@ -268,7 +279,6 @@ def cluster(
                                 *INPUT_DATA_OPTIONS,
                                 "inputs",
                                 "reuse_results",
-                                "trust",
                             ]
                         )
                     ),
@@ -329,23 +339,18 @@ def cluster(
                     "each job needs."
                 )
 
-            # Check if function contains loops that can be parallelized
-            should_parallelize = (
-                parallel if parallel is not None else config.auto_parallel
-            )
-
             use_async = (
                 async_submit
                 if async_submit is not None
                 else getattr(config, "async_submit", False)
             )
 
-            # #152: ``cores`` asks for N workers. With ``parallel=False`` a
-            # local call runs the function exactly once, in this process,
-            # where there is no second unit of work to give a second worker,
-            # and the number used to be dropped in silence.
+            # #152: ``cores`` asks for N workers. A local call whose loop is
+            # not divided runs the function once, in this process, where
+            # there is nothing for a second worker to do, and the number used
+            # to be dropped in silence.
             requested = _requested_cores(cores, config, cores_reported)
-            if execution_mode == "local" and not should_parallelize:
+            if execution_mode == "local" and loop_plan is None:
                 _warn_cores_unused(
                     requested,
                     "the local backend runs the decorated function once, in "
@@ -388,19 +393,15 @@ def cluster(
                 )[0]
 
             if execution_mode == "local":
-                if not should_parallelize:
+                if loop_plan is None:
                     call, call_args, call_kwargs = func, args, func_kwargs
                 else:
                     # The same divided run whether the caller waits for it
                     # or not: async only moves it onto a thread.
                     call, call_args, call_kwargs = (
-                        _run_split_locally,
-                        (func, args, func_kwargs, job_config),
-                        dict(
-                            requested=requested,
-                            gpu_devices=gpu_devices,
-                            assign_gpus=gpus is None,
-                        ),
+                        _divide_locally,
+                        (loop_plan, args, func_kwargs, job_config),
+                        dict(gpu_devices=gpu_devices, assign_gpus=gpus is None),
                     )
                 if use_async:
                     return _shared_async_executor(config).submit_job_async(
@@ -409,6 +410,14 @@ def cluster(
                 return call(*call_args, **call_kwargs)
             else:
                 # Remote execution
+                if use_async and loop_plan is not None:
+                    raise ValueError(
+                        f"{func.__name__}: parallel=True and async_submit=True "
+                        "cannot be used together on a cluster: an asynchronous "
+                        "call submits one job, and a divided loop is several. "
+                        "Leave out async_submit to divide the loop, or "
+                        "parallel=True to submit the function as one job."
+                    )
                 if use_async:
                     # Async execution
                     async_executor = _shared_async_executor(config)
@@ -450,30 +459,45 @@ def cluster(
                             ClusterExecutor(config) as executor,
                             _sigterm_stops_the_call(),
                         ):
-                            if config.auto_stage and config.cluster_type in (
+                            stages = config.auto_stage and config.cluster_type in (
                                 "ssh",
                                 "slurm",
-                            ):
+                            )
+
+                            def stage(function, given, named):
+                                nonlocal data_plan
+                                if not stages:
+                                    return given, named
                                 executor.connect()
-                                args, func_kwargs, data_plan = auto_stage.prepare(
+                                given, named, data_plan = auto_stage.prepare(
                                     executor.connection_manager,
                                     config,
-                                    func,
-                                    args,
-                                    func_kwargs,
+                                    function,
+                                    given,
+                                    named,
                                     extra=kwargs.get("data", ()),
                                     exclude=kwargs.get("no_data", ()),
                                 )
                                 job_config["data_links"] = data_plan.links
-                            return _run_remotely(
-                                executor,
-                                func,
-                                args,
-                                func_kwargs,
-                                job_config,
-                                should_parallelize,
-                                gpu_devices,
-                            )
+                                return given, named
+
+                            if loop_plan is not None:
+                                result = _divide_remotely(
+                                    loop_plan,
+                                    executor,
+                                    args,
+                                    func_kwargs,
+                                    job_config,
+                                    stage,
+                                    gpu_devices,
+                                )
+                            else:
+                                args, func_kwargs = stage(func, args, func_kwargs)
+                                result = _execute_single(
+                                    executor, func, args, func_kwargs, job_config
+                                )
+                            _warn_of_deleted_paths(func, result, config)
+                            return result
                     except PermissionError as error:
                         note = auto_stage.staged_read_only(error, data_plan)
                         if note is None:
@@ -598,63 +622,6 @@ def _sigterm_stops_the_call() -> Iterator[None]:
                 "cancelled."
             )
             os.kill(os.getpid(), signal.SIGTERM)
-
-
-def _run_remotely(
-    executor: ClusterExecutor,
-    func: Callable,
-    args: tuple,
-    kwargs: dict,
-    job_config: dict,
-    should_parallelize: bool,
-    gpu_devices: Optional[List[str]] = None,
-) -> Any:
-    """Run ``func`` on the cluster: its loop divided among jobs, or as one."""
-    if should_parallelize:
-        loop_plan = _plan_for(func)
-        changes_files = (
-            loop_plan.pre_changes_files if not loop_plan.pre_is_cheap else None
-        )
-        if loop_plan.parallelizable and changes_files is not None:
-            # The code before the loop would be a job of its own, in its own
-            # directory, and each piece another: a directory it makes there
-            # is not where the pieces look (they raised FileNotFoundError).
-            # Running them in one shared directory instead would lose the
-            # inputs auto_stage links into each job's own directory.
-            logger.warning(
-                "%s runs as one job, its loop undivided: line %d, %s, changes "
-                "files by a path relative to the working directory, and the "
-                "code before a divided loop runs in a job directory of its "
-                "own that the pieces do not share. Make the directory inside "
-                "the loop (os.makedirs(..., exist_ok=True)) or use an "
-                "absolute path to divide it.",
-                getattr(func, "__name__", repr(func)),
-                *changes_files,
-            )
-        elif loop_plan.parallelizable and not _runs_undivided(
-            func, job_config.get("trust", ())
-        ):
-            result = _run_split_remotely(
-                loop_plan,
-                executor,
-                func,
-                args,
-                kwargs,
-                job_config,
-                executor.config.max_parallel_jobs,
-                gpu_devices,
-            )
-            _warn_of_deleted_paths(func, result, executor.config)
-            return result
-        if not loop_plan.parallelizable:
-            logger.info(
-                "%s runs as one job.\n%s",
-                getattr(func, "__name__", repr(func)),
-                loop_plan.explain(),
-            )
-    result = _execute_single(executor, func, args, kwargs, job_config)
-    _warn_of_deleted_paths(func, result, executor.config)
-    return result
 
 
 _LONGEST_PATH = 4096  # PATH_MAX on Linux
@@ -980,47 +947,10 @@ def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> List
     return cancelled
 
 
-#: What is known about a function's loop is kept against its *code object*,
-#: not the function. A function defined inside another is a new object on
-#: every call of the outer one, so records kept against the function were
-#: never found again: such a loop was "never measured" for ever.
-
-#: One plan per function. Planning reads and parses the function's source,
-#: which does not change between calls; what the function *reads* is looked
-#: up afresh by ``parallelize.bind`` each time.
-_PLANS: "weakref.WeakKeyDictionary[Any, parallelize.ParallelPlan]" = (
-    weakref.WeakKeyDictionary()
-)
-
-#: Seconds one iteration of each function's loop took the last time it was
-#: measured: in the workers when the loop was divided, here when it was not.
-_SECONDS_PER_ITERATION: "weakref.WeakKeyDictionary[Any, float]" = (
-    weakref.WeakKeyDictionary()
-)
-
-#: For a loop divided into jobs on a cluster: (seconds one iteration's work
-#: took where it ran, seconds the last divided run spent on everything
-#: else -- submitting, queueing, building or finding the environment,
-#: starting interpreters, collecting results). A divided run is worth it
-#: only when the work is larger than that.
-_REMOTE_COST: "weakref.WeakKeyDictionary[Any, Tuple[float, float]]" = (
-    weakref.WeakKeyDictionary()
-)
-
-#: A divided run on a cluster whose overhead was this many times its work,
-#: and at least ``_OVERHEAD_WORTH_A_WARNING`` seconds, is reported.
+#: A divided loop whose jobs took this many times longer than the passes'
+#: own work, and at least ``_OVERHEAD_WORTH_A_WARNING`` seconds, is reported.
 _OVERHEAD_RATIO_WORTH_A_WARNING = 10
 _OVERHEAD_WORTH_A_WARNING = 10.0
-
-#: Functions whose loop passed the static analysis and then failed a check
-#: that needs real values, with the reason. Dividing such a loop again would
-#: run its chunks, discard them and run the loop a second time on every
-#: call -- twice the work, and twice any side effect the loop has outside
-#: its return value. Kept per ``trust``: a loop refused for an unlisted
-#: call may be divided under a decorator that trusts its package.
-_ABANDONED: "weakref.WeakKeyDictionary[Any, Dict[Tuple[str, ...], str]]" = (
-    weakref.WeakKeyDictionary()
-)
 
 
 #: The GPUs an ssh account may use, by ``(host, port, username)``: asked
@@ -1090,221 +1020,95 @@ def _validated_gpus(gpus: Optional[int]) -> int:
     return gpus
 
 
-def _plan_for(func: Callable) -> parallelize.ParallelPlan:
-    """The split of ``func``'s loop into jobs, or the reasons there is none."""
-    code = getattr(func, "__code__", None)
-    if code is None:
-        # A functools.partial, an instance with __call__: nothing to read.
-        return parallelize.plan(func)
-    plan = _PLANS.get(code)
-    if plan is None:
-        plan = _PLANS[code] = parallelize.plan(func)
-    return plan
-
-
-def _abandon(func: Callable, trust: Tuple[str, ...]) -> Callable[[str], None]:
-    """What to do when a split of ``func`` is abandoned at run time."""
-
-    def on_fallback(reason: str) -> None:
-        if reason.startswith(parallelize._PER_CALL):
-            # Of this call's values only (a generator it was handed): a
-            # later call over other values may still be divided.
-            logger.warning(
-                "%s. The loop ran in order instead, so the result is the one "
-                "a direct call gives; a call over other values may still be "
-                "divided.",
-                reason[len(parallelize._PER_CALL) :],
-            )
-            return
-        _ABANDONED.setdefault(func.__code__, {})[trust] = reason
-        logger.warning(
-            "%s. The loop ran in order instead, so the result is the one a "
-            "direct call gives. It will not be divided again in this "
-            "session; pass parallel=False to say so in the code.",
-            reason,
-        )
-
-    return on_fallback
-
-
-def _runs_undivided(func: Callable, trust: Tuple[str, ...]) -> bool:
-    """True, and says why once per call, for a loop abandoned earlier."""
-    reason = _ABANDONED.get(func.__code__, {}).get(trust)
-    if reason is None:
-        return False
-    logger.info("%s (found on an earlier call)", reason)
-    return True
-
-
-def _run_split_remotely(
-    plan: parallelize.ParallelPlan,
+def _divide_remotely(
+    plan: "LoopPlan",
     executor: ClusterExecutor,
-    func: Callable,
     args: tuple,
     kwargs: dict,
     job_config: dict,
-    max_jobs: int,
+    stage: Callable,
     gpu_devices: Optional[List[str]] = None,
 ) -> Any:
-    """Run ``func`` on the cluster with its loop divided among jobs.
+    """Call the function here, with the pieces of its loop run as jobs.
 
-    Each chunk of the loop is one job with the resources the caller asked
-    for, so ``@cluster(cores=4, memory="8GB")`` describes *a* job, not the
-    total. The code around the loop runs as a job of its own unless it only
-    unpacks arguments or returns what was collected.
+    Each piece is one job with the resources the caller asked for, so
+    ``@cluster(cores=4, memory="8GB")`` describes *a* job, not the total. The
+    code before and after the loop runs in this process.
     """
-    name = getattr(func, "__name__", repr(func))
+    from .parallelize import what_cannot_be_sent
 
+    name = plan.name
+    pieces = max(1, executor.config.max_parallel_jobs)
     # A scheduler assigns GPUs to jobs. A plain host has nobody to do that,
     # so each piece is told which devices are its own, and there are no more
     # pieces than there are devices for.
     device_groups: Optional[List[str]] = None
     if gpu_devices is not None and executor.config.cluster_type == "ssh":
-        groups = gpu_device_groups(gpu_devices, job_config["gpus"], max(1, max_jobs))
-        device_groups = groups
-        max_jobs = len(groups)
+        device_groups = gpu_device_groups(gpu_devices, job_config["gpus"], pieces)
+        pieces = len(device_groups)
 
-    def shipped(function: Callable, arguments: tuple) -> dict:
-        # A value that cannot be pickled -- or one that came back from the
-        # job before the loop and cannot be pickled again -- must not fail
-        # the call: the loop, or the whole function, runs another way.
-        try:
-            return serialize_function(function, arguments, {})
-        except Exception as error:
-            # The type only: a pickling error's text can name the value
-            # it failed on. The error itself stays on as the cause.
-            raise parallelize.CannotShip(
-                f"what the loop needs cannot be sent to a job "
-                f"({type(error).__name__})"
-            ) from error
+    def staged(items: Sequence[Any], given: Dict[str, Any]) -> tuple:
+        # The items under the loop variable's name: ``for path in names``
+        # says that the names are paths.
+        target = plan.target or "items"
+        _, named = stage(plan.body, (), {**given, target: items})
+        items = named.pop(target)
+        return items, named
 
-    def invoke(function: Callable, *arguments: Any) -> Any:
-        return _execute_single(
-            executor,
-            function,
-            arguments,
-            {},
-            job_config,
-            func_data=shipped(function, arguments),
-        )
-
-    code = getattr(func, "__code__", None)
-    started: List[float] = []
-    #: Seconds each submission took. The first finds or builds the job's
-    #: environment, once per session and set of requirements; what it took
-    #: beyond the others is not a cost of dividing, and is left out.
-    submitting: List[float] = []
-
-    def should_split(total: int) -> bool:
-        known = _REMOTE_COST.get(code) if code is not None else None
-        # The same rule as the warning below: a run whose jobs cost little
-        # in absolute terms stays divided whatever its ratio.
-        if (
-            known is None
-            or known[1] < _OVERHEAD_WORTH_A_WARNING
-            or _OVERHEAD_RATIO_WORTH_A_WARNING * known[0] * total >= known[1]
-        ):
-            return True
-        logger.warning(
-            "%s: its loop is too short to be worth dividing into jobs (about "
-            "%.3fs of work in all, against about %.0fs a divided run of it "
-            "spent submitting and starting jobs); it runs as one job. It is "
-            "divided again once its work outgrows a tenth of that.",
-            name,
-            known[0] * total,
-            known[1],
-        )
-        return False
-
-    def on_unsplit(total: int, seconds: float) -> None:
-        # The job's wall time, its own start-up included: at most the work.
-        if code is not None and code in _REMOTE_COST:
-            _REMOTE_COST[code] = (seconds / total, _REMOTE_COST[code][1])
-
-    def on_divided(total: int, seconds: List[float]) -> None:
-        if code is None or not started:
-            return
-        wall = time.perf_counter() - started[0]
-        work = sum(seconds)
-        overhead = max(0.0, wall - max(seconds, default=0.0))
-        if len(submitting) > 1:
-            others = sorted(submitting[1:])
-            overhead = max(0.0, overhead - (submitting[0] - others[len(others) // 2]))
-        _REMOTE_COST[code] = (work / total, overhead)
-        if (
-            overhead >= _OVERHEAD_WORTH_A_WARNING
-            and overhead > _OVERHEAD_RATIO_WORTH_A_WARNING * work
-        ):
-            logger.warning(
-                "%s: its loop ran as %d job(s) and took %.1fs, of which the "
-                "iterations' own work was %.3fs; the rest was submitting, "
-                "queueing and starting the jobs. The next call runs it as one "
-                "job unless its work has grown to a tenth of that; "
-                "parallel=False says so in the code, and a lower "
-                "max_parallel_jobs makes fewer, larger jobs.",
-                name,
-                len(seconds),
-                wall,
-                work,
-            )
-
-    def map_chunks(body: Callable, env: dict, chunks: List[Sequence[Any]]) -> list:
-        started[:] = [time.perf_counter()]
-        submitting.clear()
-        logger.info(
-            "%s: running its loop as %d job(s) of up to %d iteration(s).",
-            name,
-            len(chunks),
-            max(len(chunk) for chunk in chunks),
-        )
-        # Every piece is known to pickle before any is submitted: a piece
-        # that cannot be sent makes the loop run another way, and jobs
-        # already started for the others would have run their iterations as
-        # well. What the loop reads (``env``) is in every payload, so the
-        # payloads are not all held at once -- a large array would be in
-        # memory once per piece. The first payload checks ``env`` and its
-        # piece; each other piece is checked alone, and its payload is
-        # built when it is submitted.
-        payload = shipped(body, (env, chunks[0]))
-        for later in chunks[1:]:
-            shipped(body, (None, later))
-        job_ids: List[str] = []
-        results: list = []
+    def dispatch(
+        function: Callable, argument_lists: List[tuple]
+    ) -> Generator[Any, None, None]:
+        started = clock.perf_counter()
+        logger.info("%s: running its loop as %d job(s).", name, len(argument_lists))
+        # Every piece is known to pickle before any is submitted. A payload
+        # is made again when its job is submitted: all at once, a large
+        # array would be in memory once per piece.
+        calls = [(*arguments, False) for arguments in argument_lists]
+        for call in calls:
+            try:
+                serialize_function(function, call, {})
+            except Exception as error:  # noqa: BLE001 - whatever pickling raises
+                raise what_cannot_be_sent(call, error) from error
         # Keyed with the records secret, so only where records are kept.
         group = (
-            job_records.group_key(executor.config, body, env, chunks)
+            job_records.group_key(executor.config, function, None, calls)
             if _keeps_records(executor)
             else None
         )
+        job_ids: List[str] = []
+        collected = 0
         try:
-            for position in range(len(chunks)):
-                if position:
-                    payload = shipped(body, (env, chunks[position]))
-                chunk_config = job_config
+            for position, call in enumerate(calls):
+                piece_config = job_config
                 if device_groups is not None:
-                    chunk_config = {
+                    piece_config = {
                         **job_config,
                         "cuda_visible_devices": device_groups[position],
                     }
                 # Each piece has its own key (#183): after an interruption
                 # the next call takes back the pieces that finished or are
                 # still running and submits only the rest.
-                submitted = time.perf_counter()
                 job_id, _ = _submit_or_adopt(
                     executor,
-                    body,
-                    (env, chunks[position]),
+                    function,
+                    call,
                     {},
-                    chunk_config,
-                    piece=(position, len(chunks)),
+                    piece_config,
+                    piece=(position, len(calls)),
                     group=group,
-                    func_data=payload,
                 )
-                submitting.append(time.perf_counter() - submitted)
                 executor.hold_delivery(job_id)
                 job_ids.append(job_id)
+            worked = 0.0
             for job_id in job_ids:
-                results.append(executor.wait_for_result(job_id))
+                events, failure, seconds = executor.wait_for_result(job_id)
+                collected += 1
+                worked += seconds
+                if failure is not None:
+                    # Delivered, so that an identical call runs this piece
+                    # again rather than taking its failure back.
+                    executor.deliver([job_id])
+                yield events, failure
             executor.deliver(job_ids)
         except JobWaitTimeout:
             # A job outlasted job_wait_timeout. As for a single job, nothing
@@ -1313,61 +1117,38 @@ def _run_split_remotely(
             # finish; an identical call takes the results back (#183).
             raise
         except BaseException as error:
-            # One chunk failed, a submission failed (the environment build's
-            # venv_setup_timeout among them), the connection timed out, or
-            # the caller interrupted. Every job whose result was not
-            # collected is doing work nobody will use -- the one being
-            # waited for included: after an interrupt it is still running,
-            # and it used to be the one job left behind. Any TimeoutError
-            # used to leave them all running.
-            cancelled = _cancel_abandoned(executor, job_ids[len(results) :])
-            if cancelled and isinstance(error, Exception):
+            # A pass failed, a submission failed, the connection was lost, or
+            # the caller interrupted. Every job whose result was not collected
+            # is doing work nobody will use, the one being waited for too.
+            cancelled = _cancel_abandoned(executor, job_ids[collected:])
+            if cancelled:
                 note = (
                     f"{name}: the loop's job(s) {', '.join(cancelled)}, still "
-                    "queued or running, were cancelled for this. Pieces that "
-                    "had finished keep their results for an identical call."
+                    "queued or running, were cancelled, because the loop has "
+                    "ended early. Pieces that had finished keep their results "
+                    "for an identical call."
                 )
                 logger.warning("%s", note)
                 if hasattr(error, "add_note"):
                     error.add_note(note)
             raise
-        return results
-
-    return parallelize.run(
-        plan,
-        func,
-        args,
-        kwargs,
-        map_chunks,
-        jobs=max(1, max_jobs),
-        invoke=invoke,
-        on_fallback=_abandon(func, job_config.get("trust", ())),
-        should_split=should_split,
-        on_unsplit=on_unsplit,
-        on_divided=on_divided,
-        trust=job_config.get("trust", ()),
-    )
-
-
-def _validated_trust(trust: Any) -> Tuple[str, ...]:
-    """``@cluster(trust=...)`` as a tuple of package names, or ValueError.
-
-    A string is refused rather than read as one name: ``trust="numpy"``
-    would otherwise be taken letter by letter."""
-    if isinstance(trust, str) or not isinstance(trust, (list, tuple, set, frozenset)):
-        raise ValueError(
-            f"@cluster(trust={trust!r}) must be a list of package names, "
-            "such as trust=['mylib']"
-        )
-    for name in trust:
-        if not isinstance(name, str) or not all(
-            part.isidentifier() for part in name.split(".")
+        wall = clock.perf_counter() - started
+        if wall - worked >= max(
+            _OVERHEAD_WORTH_A_WARNING, _OVERHEAD_RATIO_WORTH_A_WARNING * worked
         ):
-            raise ValueError(
-                f"@cluster(trust=...) holds {name!r}, which is not a package "
-                "name such as 'mylib' or 'mylib.sub'"
+            logger.warning(
+                "%s: its loop ran as %d job(s) and took %.1fs, of which the "
+                "passes' own work was %.3fs; the rest was submitting, queueing "
+                "and starting the jobs. Without parallel=True the function "
+                "runs as one job, and a lower max_parallel_jobs makes fewer, "
+                "larger jobs.",
+                name,
+                len(calls),
+                wall,
+                worked,
             )
-    return tuple(sorted(trust))
+
+    return plan.run(args, kwargs, pieces, dispatch, staged)
 
 
 def _refuse_a_backend_with_no_host(config) -> None:
@@ -1615,191 +1396,82 @@ def _warn_cores_unused(request: Optional[_CoreRequest], because: str) -> None:
         request.reported[key] = spoken + 1
     logger.warning(
         "%s has no effect here: %s. Locally, cores is the number of worker "
-        "processes a loop in the function is divided among; with no loop that "
-        "can be divided, the function runs once, in this process. "
-        "clustrix.explain(function) says why a loop was not divided.",
+        "processes the loop of a function marked parallel=True is divided "
+        "among; any other function runs once, in this process.",
         request.where,
         because,
     )
 
 
-#: Below this much measured work, a loop is not divided among workers:
-#: handing chunks out and collecting them back would cost more than it saves.
-#: The first call of a function divides its loop and measures it; later calls
-#: divide only when the measurement says the loop is long enough, and an
-#: undivided run is timed too.
-MIN_SECONDS_WORTH_DIVIDING = 0.2
-
-
-def _run_split_locally(
-    func: Callable,
+def _divide_locally(
+    plan: "LoopPlan",
     args: tuple,
     kwargs: dict,
     job_config: dict,
-    requested: Optional[_CoreRequest] = None,
     gpu_devices: Optional[List[str]] = None,
     assign_gpus: bool = False,
 ) -> Any:
-    """Run ``func`` here with its loop divided among worker processes.
+    """Call the function here, with the pieces of its loop in worker processes.
 
     ``cores`` is the number of workers (``-1``: every CPU this process may
-    use). The code around the loop runs in this process, as it would have.
+    use). One worker is still a worker: a loop does not mean one thing with
+    ``cores=1`` and another with ``cores=8``.
 
     ``gpu_devices`` are the devices a ``gpus=N`` request may use, ``N`` to
     a worker. ``assign_gpus`` -- no ``gpus`` was given -- gives each worker
     one of the GPUs this process may use, in turn, when there are any
     (:func:`clustrix.utils.one_gpu_per_worker`); the number of workers is
     still the number of CPUs.
-
-    The first call of a function divides its loop and measures, in the
-    workers, what an iteration costs. A later call whose loop that
-    measurement says is too short to be worth dividing runs it in this
-    process instead -- a small decorated function called thousands of times
-    must not pay for a pool each time -- and is timed too, so a loop that
-    has become expensive is divided again on the call after. Either way the
-    result is what a direct call returns.
-
-    What the iterations print is shown once the loop is done, in iteration
-    order -- unless the split is then abandoned, in which case the loop is
-    about to run again here and print it all itself.
     """
-    name = getattr(func, "__name__", repr(func))
-    plan = _plan_for(func)
-    if not plan.parallelizable:
-        _warn_cores_unused(requested, f"{name} has no loop that can be split")
-        logger.info("%s runs unsplit.\n%s", name, plan.explain())
-        return func(*args, **kwargs)
-
-    if _runs_undivided(func, job_config.get("trust", ())):
-        return func(*args, **kwargs)
+    from .parallelize import LoopError, run_here, what_cannot_be_sent
 
     if in_worker():
-        # This call is itself an iteration of a loop that is already divided
-        # among workers. Dividing again would start ``cores`` processes in
-        # each of them for the same CPUs.
+        # This call is itself in a pass of a loop that is divided among
+        # workers. Dividing again would start ``cores`` processes in each of
+        # them for the same CPUs.
         logger.info(
-            "%s runs unsplit: it was called from a loop that is already "
-            "divided among worker processes.",
-            name,
+            "%s: its loop runs as one piece, in this process, because the call "
+            "is inside a loop that is already divided.",
+            plan.name,
         )
-        return func(*args, **kwargs)
+        return plan.run(args, kwargs, 1, run_here)
 
-    cores = job_config.get("cores") or 1
+    cores = job_config["cores"]
     workers = available_cpus() if cores == -1 else min(cores, available_cpus())
-    if workers < 2:
-        _warn_cores_unused(requested, "only one CPU is available to this process")
-        return func(*args, **kwargs)
-
-    shared_devices = one_gpu_per_worker(
-        local_gpu_devices() if assign_gpus else [], workers
-    )
     if gpu_devices is not None:
         # One worker per group of devices, each started seeing only its own.
         groups = gpu_device_groups(gpu_devices, job_config["gpus"], workers)
-        if len(groups) < 2:
-            logger.info(
-                "%s runs unsplit: there are GPUs for one piece at a time.", name
-            )
-            return func(*args, **kwargs)
         workers = len(groups)
         pool = gpu_pool(groups)
-    elif shared_devices:
-        logger.info(
-            "%s: its loop is divided among %d worker processes, given "
-            "CUDA_VISIBLE_DEVICES %s in turn; pass gpus=N to give each "
-            "worker N devices of its own.",
-            name,
-            workers,
-            ", ".join(shared_devices),
-        )
-        pool = gpu_pool(shared_devices)
     else:
-        pool = shared_pool(workers)
-
-    def should_split(total: int) -> bool:
-        known = _SECONDS_PER_ITERATION.get(func.__code__)
-        if known is None or known * total >= MIN_SECONDS_WORTH_DIVIDING:
-            return True
-        logger.info(
-            "%s: its loop is too short to be worth dividing "
-            "(about %.3fs in all); it runs in this process.",
-            name,
-            known * total,
-        )
-        return False
-
-    def on_unsplit(total: int, seconds: float) -> None:
-        _SECONDS_PER_ITERATION[func.__code__] = seconds / total
-        if seconds >= MIN_SECONDS_WORTH_DIVIDING:
-            # Decided from an earlier, shorter call (a smoke test with small
-            # inputs, say): this one was worth dividing after all.
-            logger.warning(
-                "%s: its loop ran in this process, undivided, because an "
-                "earlier call measured it as too short to be worth dividing; "
-                "this call took %.1fs. The next call is divided.",
-                name,
-                seconds,
+        shared = one_gpu_per_worker(local_gpu_devices() if assign_gpus else [], workers)
+        if shared:
+            logger.info(
+                "%s: its loop is divided among %d worker processes, given "
+                "CUDA_VISIBLE_DEVICES %s in turn; pass gpus=N to give each "
+                "worker N devices of its own.",
+                plan.name,
+                workers,
+                ", ".join(shared),
             )
+        pool = gpu_pool(shared) if shared else shared_pool(workers)
 
-    def map_chunks(body: Callable, env: dict, chunks: List[Sequence[Any]]) -> list:
-        printed: List[TaskOutput] = []
+    def dispatch(
+        function: Callable, argument_lists: List[tuple]
+    ) -> Generator[Any, None, None]:
+        calls = [(*arguments, True) for arguments in argument_lists]
+        with contextlib.closing(pool.imap(function, calls, workers)) as outcomes:
+            try:
+                for events, failure, _ in outcomes:
+                    yield events, failure
+            except NotPicklable as error:
+                raise what_cannot_be_sent(calls[0], error.__cause__ or error) from error
+            except NotLoadable as error:
+                raise LoopError(
+                    f"{plan.name}: {error}. Something the loop uses is known "
+                    "only to this process, such as a function wrapped by "
+                    "functools.lru_cache in a script. Define it in a module, or "
+                    "inside the loop."
+                ) from error
 
-        def show() -> None:
-            for output in printed:
-                output.replay(func.__code__.co_filename, func.__module__)
-
-        try:
-            results = pool.map(
-                body,
-                [(env, chunk) for chunk in chunks],
-                emit=printed.append,
-                limit=workers,
-            )
-        except NotPicklable as error:
-            # Something the loop reads cannot leave this process (a lock, an
-            # open file). A direct call works, so this one must too.
-            raise parallelize.CannotShip(str(error)) from error
-        except NotLoadable as error:
-            # Something left this process as a name only it can resolve. It
-            # runs here, where the name means what the caller meant.
-            raise parallelize.CannotShip(
-                f"{error}. Pieces that were loaded ran, so anything they do "
-                "besides computing (writing a file, calling a service) "
-                "happened in that attempt as well"
-            ) from error
-        except BaseException as error:
-            # What the iterations up to the failing one printed is part of
-            # what a direct call would have shown before raising -- if this
-            # error is what the call raises. ``parallelize.run`` may instead
-            # run the loop again in order here, which prints it all itself.
-            failed.append((error, show))
-            raise
-        # The loop's own time, as each piece measured it around its ``for``:
-        # not starting workers, shipping the arguments, or the checks each
-        # piece makes before and after its iterations (a fingerprint of a
-        # large value can take longer than the iterations themselves).
-        _SECONDS_PER_ITERATION[func.__code__] = sum(
-            result[3] for result in results
-        ) / sum(len(chunk) for chunk in chunks)
-        if not parallelize.will_be_abandoned(results):
-            show()
-        return results
-
-    failed: List[Tuple[BaseException, Callable[[], None]]] = []
-    try:
-        return parallelize.run(
-            plan,
-            func,
-            args,
-            kwargs,
-            map_chunks,
-            jobs=workers,
-            on_fallback=_abandon(func, job_config.get("trust", ())),
-            should_split=should_split,
-            on_unsplit=on_unsplit,
-            trust=job_config.get("trust", ()),
-        )
-    except BaseException as error:
-        if failed and failed[0][0] is error:
-            failed[0][1]()
-        raise
+    return plan.run(args, kwargs, workers, dispatch)

@@ -28,7 +28,6 @@ from clustrix.loop_workers import (
     available_cpus,
     in_worker,
     shared_pool,
-    timed_call,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -75,7 +74,7 @@ def pool():
 
 
 def test_tasks_run_in_other_processes_and_come_back_in_order(pool):
-    results = pool.map(where_am_i, [(i,) for i in range(9)])
+    results = list(pool.imap(where_am_i, [(i,) for i in range(9)]))
 
     assert [value for _, value in results] == [i * 2 for i in range(9)]
     pids = {pid for pid, _ in results}
@@ -90,9 +89,9 @@ def test_work_really_overlaps(pool):
     sleep never returns early. The bound is 2.5s, which no serial run can
     meet and which leaves a loaded runner 1.5s for dispatch.
     """
-    pool.map(napping, [(0.0,)] * 3)  # workers started and warm
+    list(pool.imap(napping, [(0.0,)] * 3))  # workers started and warm
     started = time.perf_counter()
-    pids = pool.map(napping, [(1.0,)] * 3)
+    pids = list(pool.imap(napping, [(1.0,)] * 3))
     elapsed = time.perf_counter() - started
 
     assert len(set(pids)) == 3
@@ -100,34 +99,16 @@ def test_work_really_overlaps(pool):
 
 
 def test_limit_caps_how_many_run_at_once(pool):
-    pool.map(napping, [(0.0,)] * 3)
+    list(pool.imap(napping, [(0.0,)] * 3))
     started = time.perf_counter()
-    pool.map(napping, [(0.3,)] * 3, limit=1)
+    list(pool.imap(napping, [(0.3,)] * 3, limit=1))
 
     assert time.perf_counter() - started >= 0.85
 
 
-def test_what_a_task_prints_is_replayed_in_task_order(pool):
-    heard = []
-
-    pool.map(chatty, [(i,) for i in range(6)], emit=heard.append)
-
-    # ``emit`` is handed a TaskOutput per task now, not a string: standard
-    # error and warnings travel with it (W4, W5).
-    assert "".join(output.stdout for output in heard).splitlines() == [
-        f"working on {i}" for i in range(6)
-    ]
-
-
-def test_printing_reaches_the_caller_s_stdout_by_default(pool, capsys):
-    pool.map(chatty, [(1,), (2,)])
-
-    assert capsys.readouterr().out == "working on 1\nworking on 2\n"
-
-
 def test_an_exception_arrives_as_itself_with_the_worker_s_traceback(pool):
     with pytest.raises(KeyError) as raised:
-        pool.map(failing, [(1,), (2,), (3,)])
+        list(pool.imap(failing, [(1,), (2,), (3,)]))
 
     assert "no such thing: 2" in str(raised.value)
     # The worker's traceback is a note; the chain is the exception's own
@@ -143,26 +124,26 @@ def test_the_earliest_failure_is_the_one_reported(pool):
         raise ValueError(index)
 
     with pytest.raises(ValueError) as raised:
-        pool.map(fails_with_its_index, [(i,) for i in range(5)])
+        list(pool.imap(fails_with_its_index, [(i,) for i in range(5)]))
 
     assert raised.value.args == (0,)
 
 
 def test_a_killed_worker_is_reported_and_replaced(pool):
     with pytest.raises(WorkerDied) as died:
-        pool.map(dying, [(1,)])
+        list(pool.imap(dying, [(1,)]))
     assert "exit status -9" in str(died.value)
 
     # The pool is still usable: the dead worker is not handed out again.
-    assert [value for _, value in pool.map(where_am_i, [(4,), (5,)])] == [8, 10]
+    assert [value for _, value in list(pool.imap(where_am_i, [(4,), (5,)]))] == [8, 10]
 
 
 def test_sys_exit_in_a_task_is_raised_here_not_obeyed_by_the_worker(pool):
     with pytest.raises(SystemExit) as raised:
-        pool.map(exiting, [(3,)])
+        list(pool.imap(exiting, [(3,)]))
 
     assert raised.value.code == 3
-    assert [value for _, value in pool.map(where_am_i, [(1,)])] == [2]
+    assert [value for _, value in list(pool.imap(where_am_i, [(1,)]))] == [2]
 
 
 def test_workers_get_their_own_environment_by_position():
@@ -170,8 +151,10 @@ def test_workers_get_their_own_environment_by_position():
     environments = [{"CLUSTRIX_TEST_DEVICE": "0"}, {"CLUSTRIX_TEST_DEVICE": "1"}]
     with WorkerPool(2, environments) as pinned:
         pinned.prestart()
-        seen = pinned.map(
-            lambda: (os.getpid(), os.environ["CLUSTRIX_TEST_DEVICE"]), [()] * 8
+        seen = list(
+            pinned.imap(
+                lambda: (os.getpid(), os.environ["CLUSTRIX_TEST_DEVICE"]), [()] * 8
+            )
         )
 
     by_pid = {}
@@ -198,29 +181,13 @@ def nap_with_baggage(seconds, baggage):
     return os.getpid(), baggage
 
 
-def test_timed_call_measures_the_work_not_the_trip(pool):
-    """The task naps 0.2s and its argument takes 1s to unpickle on arrival.
-
-    Counting the trip would report at least 1.2s, since neither sleep can
-    return early; counting the work alone reports about 0.2s. The bound is
-    the one that separates the two, not a guess at scheduler overshoot.
-    """
-    ((seconds, (pid, baggage)),) = pool.map(
-        timed_call, [(nap_with_baggage, 0.2, SlowToArrive())]
-    )
-
-    assert baggage == "arrived"
-    assert 0.2 <= seconds < 1.2, f"{seconds:.2f}s"
-    assert pid != os.getpid()
-
-
 def test_a_closed_pool_refuses_work():
     pool = WorkerPool(1)
-    pool.map(where_am_i, [(1,)])
+    list(pool.imap(where_am_i, [(1,)]))
     pool.close()
 
     with pytest.raises(RuntimeError, match="closed"):
-        pool.map(where_am_i, [(1,)])
+        list(pool.imap(where_am_i, [(1,)]))
 
 
 def test_a_pool_needs_at_least_one_worker():
@@ -249,7 +216,7 @@ def test_growing_the_shared_pool_does_not_kill_a_loop_already_running_on_it():
 
     def long_loop():
         try:
-            outcome["pids"] = running.map(napping, [(0.6,), (0.6,)], limit=2)
+            outcome["pids"] = list(running.imap(napping, [(0.6,), (0.6,)], limit=2))
         except BaseException as error:  # noqa: BLE001 - reported by the assert
             outcome["error"] = error
 
@@ -262,7 +229,7 @@ def test_growing_the_shared_pool_does_not_kill_a_loop_already_running_on_it():
     assert "error" not in outcome, f"the running loop was broken: {outcome}"
     assert len(outcome["pids"]) == 2 and os.getpid() not in outcome["pids"]
     assert wider is running
-    assert wider.map(where_am_i, [(3,)])[0][1] == 6
+    assert list(wider.imap(where_am_i, [(3,)]))[0][1] == 6
 
 
 def test_threads_sharing_a_pool_never_start_more_workers_than_its_size():
@@ -274,7 +241,7 @@ def test_threads_sharing_a_pool_never_start_more_workers_than_its_size():
     with WorkerPool(2) as pool:
 
         def use_the_pool(index):
-            results[index] = pool.map(napping, [(0.15,)] * 4)
+            results[index] = list(pool.imap(napping, [(0.15,)] * 4))
 
         threads = [
             threading.Thread(target=use_the_pool, args=(index,)) for index in range(4)
@@ -295,7 +262,7 @@ def test_a_worker_knows_it_is_one_and_this_process_knows_it_is_not(pool):
     """What stops a decorated function called inside a divided loop from
     starting a pool of its own in every worker."""
     assert not in_worker()
-    assert pool.map(in_worker, [(), ()]) == [True, True]
+    assert list(pool.imap(in_worker, [(), ()])) == [True, True]
 
 
 def thread_settings():
@@ -319,7 +286,7 @@ def test_shared_workers_are_each_given_their_share_of_the_cpus(no_shared_pool):
     threads. The variables have to be in place when the worker starts."""
     share = str(max(1, available_cpus() // 2))
 
-    seen = shared_pool(2).map(thread_settings, [(), (), (), ()])
+    seen = list(shared_pool(2).imap(thread_settings, [(), (), (), ()]))
 
     assert seen == [dict.fromkeys(THREAD_COUNT_VARIABLES, share)] * 4
     assert set(THREAD_COUNT_VARIABLES) >= {"OMP_NUM_THREADS", "MKL_NUM_THREADS"}
@@ -329,7 +296,7 @@ def test_a_thread_count_the_user_set_is_left_alone(no_shared_pool, monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "3")
     share = str(max(1, available_cpus() // 2))
 
-    seen = shared_pool(2).map(thread_settings, [(), ()])
+    seen = list(shared_pool(2).imap(thread_settings, [(), ()]))
 
     for settings in seen:
         assert settings["OMP_NUM_THREADS"] == "3"
@@ -338,7 +305,7 @@ def test_a_thread_count_the_user_set_is_left_alone(no_shared_pool, monkeypatch):
 
 def test_a_pool_built_directly_sets_no_thread_counts(no_shared_pool):
     with WorkerPool(2) as neutral:
-        seen = neutral.map(thread_settings, [(), ()])
+        seen = list(neutral.imap(thread_settings, [(), ()]))
 
     assert seen == [dict.fromkeys(THREAD_COUNT_VARIABLES)] * 2
 
@@ -348,11 +315,13 @@ def test_growing_the_shared_pool_shrinks_every_worker_s_share(no_shared_pool):
     narrower pool is retired rather than left with a share that is too big."""
     cpus = available_cpus()
     narrow = shared_pool(1)
-    (before,) = narrow.map(lambda: (os.getpid(), thread_settings()), [()])
+    (before,) = list(narrow.imap(lambda: (os.getpid(), thread_settings()), [()]))
     assert before[1]["OMP_NUM_THREADS"] == str(cpus)
 
     wide = shared_pool(2)
-    after = wide.map(lambda: (napping(0.2), thread_settings()), [(), ()], limit=2)
+    after = list(
+        wide.imap(lambda: (napping(0.2), thread_settings()), [(), ()], limit=2)
+    )
 
     assert wide is narrow
     assert [settings["OMP_NUM_THREADS"] for _, settings in after] == [
@@ -398,7 +367,7 @@ def test_a_script_with_no_main_guard_is_not_re_run_inside_the_workers(tmp_path):
                 return os.getpid(), beside_the_script.triple(x)
 
             with WorkerPool(2) as pool:
-                results = pool.map(work, [(i,) for i in range(4)])
+                results = list(pool.imap(work, [(i,) for i in range(4)]))
             print("VALUES", [v for _, v in results])
             print("IN PARENT", os.getpid() in {p for p, _ in results})
             """))
@@ -462,9 +431,9 @@ def test_a_task_runs_in_the_directory_the_caller_is_in_now(pool, tmp_path, monke
         (tmp_path / name / "input.txt").write_text(f"from {name}")
 
     monkeypatch.chdir(tmp_path / "first")
-    before = pool.map(reads_relative, [("input.txt",)] * 4)
+    before = list(pool.imap(reads_relative, [("input.txt",)] * 4))
     monkeypatch.chdir(tmp_path / "second")
-    after = pool.map(reads_relative, [("input.txt",)] * 4)
+    after = list(pool.imap(reads_relative, [("input.txt",)] * 4))
 
     assert set(before) == {(str(tmp_path / "first"), "from first")}
     assert set(after) == {(str(tmp_path / "second"), "from second")}
@@ -474,21 +443,21 @@ def test_a_task_sees_the_environment_the_caller_has_now(pool, monkeypatch):
     """W1. Set, changed and removed after the workers started."""
     name = "CLUSTRIX_TEST_MODE"
     monkeypatch.delenv(name, raising=False)
-    pool.map(reads_environment, [(name,)] * 6)  # every worker started
+    list(pool.imap(reads_environment, [(name,)] * 6))  # every worker started
 
     monkeypatch.setenv(name, "fast")
-    assert set(pool.map(reads_environment, [(name,)] * 6)) == {"fast"}
+    assert set(list(pool.imap(reads_environment, [(name,)] * 6))) == {"fast"}
     monkeypatch.setenv(name, "slow")
-    assert set(pool.map(reads_environment, [(name,)] * 6)) == {"slow"}
+    assert set(list(pool.imap(reads_environment, [(name,)] * 6))) == {"slow"}
     monkeypatch.delenv(name)
-    assert set(pool.map(reads_environment, [(name,)] * 6)) == {None}
+    assert set(list(pool.imap(reads_environment, [(name,)] * 6))) == {None}
 
 
 def test_a_variable_one_task_set_is_not_there_for_the_next(monkeypatch):
     name = "CLUSTRIX_TEST_LEFTOVER"
     monkeypatch.delenv(name, raising=False)
     with WorkerPool(1) as single:
-        assert single.map(sets_a_variable, [(name,)] * 3) == [None, None, None]
+        assert list(single.imap(sets_a_variable, [(name,)] * 3)) == [None, None, None]
 
 
 def test_what_the_pool_pinned_is_not_overridden_by_the_caller(monkeypatch):
@@ -497,10 +466,12 @@ def test_what_the_pool_pinned_is_not_overridden_by_the_caller(monkeypatch):
     monkeypatch.setenv("CLUSTRIX_TEST_DEVICE", "caller")
     monkeypatch.delenv(loop_workers.IN_WORKER_VARIABLE, raising=False)
     with WorkerPool(1, [{"CLUSTRIX_TEST_DEVICE": "3"}]) as pinned:
-        first = pinned.map(reads_environment, [("CLUSTRIX_TEST_DEVICE",)])
+        first = list(pinned.imap(reads_environment, [("CLUSTRIX_TEST_DEVICE",)]))
         monkeypatch.setenv("CLUSTRIX_TEST_DEVICE", "changed")
-        second = pinned.map(reads_environment, [("CLUSTRIX_TEST_DEVICE",)])
-        marker = pinned.map(reads_environment, [(loop_workers.IN_WORKER_VARIABLE,)])
+        second = list(pinned.imap(reads_environment, [("CLUSTRIX_TEST_DEVICE",)]))
+        marker = list(
+            pinned.imap(reads_environment, [(loop_workers.IN_WORKER_VARIABLE,)])
+        )
 
     assert (first, second, marker) == (["3"], ["3"], ["1"])
 
@@ -509,25 +480,25 @@ def test_a_thread_count_is_the_pool_s_until_the_caller_sets_one(monkeypatch):
     name = THREAD_COUNT_VARIABLES[0]
     monkeypatch.delenv(name, raising=False)
     with WorkerPool(1, [{name: "3"}]) as limited:
-        assert limited.map(reads_environment, [(name,)]) == ["3"]
+        assert list(limited.imap(reads_environment, [(name,)])) == ["3"]
         monkeypatch.setenv(name, "7")
-        assert limited.map(reads_environment, [(name,)]) == ["7"]
+        assert list(limited.imap(reads_environment, [(name,)])) == ["7"]
         monkeypatch.delenv(name)
-        assert limited.map(reads_environment, [(name,)]) == ["3"]
+        assert list(limited.imap(reads_environment, [(name,)])) == ["3"]
 
 
 def test_an_exception_pickle_cannot_rebuild_still_arrives_as_itself(pool):
     """W2. It used to arrive as ``TypeError: Odd.__init__() missing 1
     required positional argument``, raised by unpickling in this process."""
     with pytest.raises(Odd) as raised:
-        pool.map(raises_odd, [(1,)])
+        list(pool.imap(raises_odd, [(1,)]))
 
     print(repr(raised.value), raised.value.__cause__)
     assert raised.value.args == ("odd failure 1",)
     assert raised.value.b == "second argument"
     assert raised.value.__notes__[-1].startswith(REMOTE_TRACEBACK_NOTE)
     assert "in raises_odd" in raised.value.__notes__[-1]
-    assert [value for _, value in pool.map(where_am_i, [(1,)])] == [2]
+    assert [value for _, value in list(pool.imap(where_am_i, [(1,)]))] == [2]
 
 
 def test_an_exception_that_cannot_travel_at_all_arrives_described(pool):
@@ -542,85 +513,34 @@ def test_an_exception_that_cannot_travel_at_all_arrives_described(pool):
         raise Held("holding a lock", threading.Lock())
 
     with pytest.raises(RuntimeError) as raised:
-        pool.map(raises_held, [()])
+        list(pool.imap(raises_held, [()]))
 
     assert str(raised.value) == "Held: holding a lock"
     # The worker's traceback is a note (review C5: it was ``__cause__``).
     assert "in raises_held" in raised.value.__notes__[-1]
 
 
-def test_warnings_from_a_task_reach_the_caller_s_filters(pool):
-    """W4. They were printed as text by the worker, so ``catch_warnings``
-    here recorded nothing and ``-W error`` did not raise."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        pool.map(warns, [(1,), (2,)], emit=lambda output: output.replay())
+def test_a_task_that_cannot_be_pickled_is_refused_before_any_runs(pool, tmp_path):
+    """``NotPicklable`` is what ``@cluster`` turns into the error that names
+    the variable (``parallelize.what_cannot_be_sent``)."""
+    marker = tmp_path / "ran"
 
-    messages = [(str(w.message), w.category) for w in caught]
-    print(messages)
-    # Under "always" a direct call shows each of the three; so does the
-    # pool, since a task runs under the caller's filters (review C4: it was
-    # once per task and line, whatever the filters said).
-    assert (
-        messages
-        == [("careful with 1", DeprecationWarning)] * 3
-        + [("careful with 2", DeprecationWarning)] * 3
-    ), "in task order, as many as a direct call shows"
-    assert all(w.filename == __file__ for w in caught)
-    assert caught[0].lineno == warns.__code__.co_firstlineno + 2
+    with pytest.raises(NotPicklable, match="task 1 cannot be pickled") as refused:
+        list(pool.imap(open, [(str(marker), "w"), (threading.Lock(),)]))
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        with pytest.raises(DeprecationWarning, match="careful with 5"):
-            pool.map(warns, [(5,)])
+    assert "TypeError" in str(refused.value)
+    assert isinstance(refused.value.__cause__, TypeError)
+    assert not marker.exists()
 
 
-def test_a_warning_category_that_cannot_travel_becomes_a_user_warning(pool):
-    def warns_oddly():
-        import threading
-
-        class Held(UserWarning):
-            lock = threading.Lock()
-
-        warnings.warn("held", Held)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        pool.map(warns_oddly, [()])
-
-    assert [(str(w.message), w.category) for w in caught] == [("held", UserWarning)]
-
-
-def test_standard_error_is_replayed_on_standard_error(pool, capsys):
-    """W5. It used to come out on the caller's standard output."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        pool.map(warns, [(1,), (2,)])
-
-    shown = capsys.readouterr()
-    assert shown.out == "out 1\nout 2\n"
-    assert shown.err == "err 1\nerr 2\n"
-
-
-def test_a_task_that_cannot_be_pickled_says_which_part(pool):
-    """D2. ``NotPicklable`` is what lets ``@cluster`` run the loop here."""
-    lock = threading.Lock()
-
-    with pytest.raises(NotPicklable) as refused:
-        pool.map(timed_call, [(len, {"total": 0, "self": lock}, [1, 2])])
-    with pytest.raises(NotPicklable) as positional:
-        pool.map(len, [(lock,)])
-
-    print(refused.value, "|", positional.value)
-    assert isinstance(refused.value, TypeError)
-    assert "'self' (a lock)" in str(refused.value)
-    assert "argument 0 (a lock)" in str(positional.value)
-    # Named by its part and type; what pickling said (which can name the
-    # value) is the cause, not the message, which is logged.
-    assert str(refused.value).endswith("(TypeError)")
-    assert "cannot pickle" not in str(refused.value)
-    assert "cannot pickle" in str(refused.value.__cause__)
-    assert [value for _, value in pool.map(where_am_i, [(1,)])] == [2]
+def test_results_are_given_as_they_come_and_closing_stops_the_rest(pool):
+    results = pool.imap(napping, [(0.0,), (30.0,), (30.0,)])
+    assert next(results) != os.getpid()
+    started = time.perf_counter()
+    results.close()
+    assert time.perf_counter() - started < 10
+    # The pool is usable afterwards, with new workers.
+    assert len(list(pool.imap(napping, [(0.0,)] * 3))) == 3
 
 
 def test_an_interrupt_does_not_wait_for_the_tasks_or_leave_workers(tmp_path):
@@ -638,9 +558,9 @@ def test_an_interrupt_does_not_wait_for_the_tasks_or_leave_workers(tmp_path):
                 time.sleep(seconds)
 
             pool = WorkerPool(3)
-            pool.map(nap, [(0,)] * 3)
+            list(pool.imap(nap, [(0,)] * 3))
             print("READY", flush=True)
-            pool.map(nap, [(6,)] * 5)
+            list(pool.imap(nap, [(6,)] * 5))
             print("FINISHED", flush=True)
             """))
     driver = subprocess.Popen(
@@ -699,7 +619,7 @@ def test_workers_do_not_outlive_a_parent_that_was_killed(tmp_path, signal_name):
             configure(cluster_type="local", cluster_host=None)
             MARKERS = sys.argv[1]
 
-            @cluster(cores=3)
+            @cluster(parallel=True, cores=3)
             def work(n):
                 out = []
                 for i in range(n):
@@ -769,9 +689,9 @@ def test_a_worker_whose_parent_is_alive_is_left_alone_between_calls():
         starter = threading.Thread(target=pool.prestart)
         starter.start()
         starter.join()
-        first = set(pool.map(pid_after_a_pause, [(0.5,), (0.5,)]))
+        first = set(list(pool.imap(pid_after_a_pause, [(0.5,), (0.5,)])))
         time.sleep(2.5)  # more than two of the watch's checks
-        second = set(pool.map(pid_after_a_pause, [(0.5,), (0.5,)]))
+        second = set(list(pool.imap(pid_after_a_pause, [(0.5,), (0.5,)])))
 
     assert first == second and len(first) == 2
 
@@ -781,13 +701,13 @@ def test_an_interrupt_stops_the_task_that_is_running_and_no_idle_worker():
     included. Idle ones used to die in the middle of a read, each printing
     a traceback."""
     with WorkerPool(2) as pair:
-        pids = set(pair.map(napping, [(0.3,), (0.3,)]))
+        pids = set(list(pair.imap(napping, [(0.3,), (0.3,)])))
         assert len(pids) == 2
         for pid in pids:
             os.kill(pid, signal.SIGINT)
         time.sleep(0.5)
 
-        assert set(pair.map(napping, [(0.3,), (0.3,)])) == pids
+        assert set(list(pair.imap(napping, [(0.3,), (0.3,)]))) == pids
 
         busy = threading.Thread(
             target=lambda: outcome.append(_raised_by(pair, napping, 30))
@@ -800,12 +720,12 @@ def test_an_interrupt_stops_the_task_that_is_running_and_no_idle_worker():
         busy.join(timeout=20)
 
         assert outcome and isinstance(outcome[0], KeyboardInterrupt)
-        assert set(pair.map(napping, [(0.3,), (0.3,)])) == pids
+        assert set(list(pair.imap(napping, [(0.3,), (0.3,)]))) == pids
 
 
 def _raised_by(pool, function, *arguments):
     try:
-        pool.map(function, [arguments])
+        list(pool.imap(function, [arguments]))
     except BaseException as error:  # noqa: BLE001 - the outcome under test
         return error
     return None
@@ -840,10 +760,10 @@ def test_a_module_reloaded_by_the_caller_is_reloaded_for_the_workers(
 
     try:
         with WorkerPool(2) as pool:
-            first = pool.map(calls_helper, [(1,), (2,)])
+            first = list(pool.imap(calls_helper, [(1,), (2,)]))
             _write_helper(tmp_path, 100, 1_000_000_001_000_000_000)
             importlib.reload(reviewed_helper)
-            second = pool.map(calls_helper, [(1,), (2,)])
+            second = list(pool.imap(calls_helper, [(1,), (2,)]))
     finally:
         sys.modules.pop("reviewed_helper", None)
 
@@ -863,11 +783,11 @@ def test_a_directory_added_to_sys_path_later_is_searched_by_kept_workers(
 ):
     """The search path a worker was started with used to be the one it kept."""
     with WorkerPool(2) as pool:
-        assert pool.map(where_am_i, [(1,), (2,)])  # both started now
+        assert list(pool.imap(where_am_i, [(1,), (2,)]))  # both started now
         (tmp_path / "late_reviewed_module.py").write_text("VALUE = 40\n")
         monkeypatch.syspath_prepend(str(tmp_path))
         try:
-            assert pool.map(imports_late_module, [(1,), (2,)]) == [41, 42]
+            assert list(pool.imap(imports_late_module, [(1,), (2,)])) == [41, 42]
         finally:
             sys.modules.pop("late_reviewed_module", None)
 
@@ -879,9 +799,9 @@ def test_the_thread_share_follows_the_worker_count_of_each_call(no_shared_pool):
     if cpus < 4:
         pytest.skip(f"needs 4 CPUs to tell the shares apart; this has {cpus}")
 
-    narrow = shared_pool(2).map(thread_settings, [(), ()], limit=2)
-    wide = shared_pool(cpus).map(thread_settings, [()] * cpus, limit=cpus)
-    narrow_again = shared_pool(2).map(thread_settings, [(), ()], limit=2)
+    narrow = list(shared_pool(2).imap(thread_settings, [(), ()], limit=2))
+    wide = list(shared_pool(cpus).imap(thread_settings, [()] * cpus, limit=cpus))
+    narrow_again = list(shared_pool(2).imap(thread_settings, [(), ()], limit=2))
 
     shares = [
         sorted({settings["OMP_NUM_THREADS"] for settings in run})
@@ -896,7 +816,7 @@ def test_a_gpu_pool_for_other_devices_retires_the_last_one(no_shared_pool):
     worker holding its devices for the rest of the session. No GPU is needed
     to see it: a pool only sets CUDA_VISIBLE_DEVICES."""
     first = loop_workers.gpu_pool(["0", "1"])
-    pids = {pid for pid, _ in first.map(where_am_i, [(1,), (2,)], limit=2)}
+    pids = {pid for pid, _ in list(first.imap(where_am_i, [(1,), (2,)], limit=2))}
     assert len(pids) == 2
 
     second = loop_workers.gpu_pool(["2"])
@@ -958,7 +878,7 @@ def test_a_task_a_worker_cannot_load_names_what_it_could_not_find(pool, monkeypa
     )
 
     with pytest.raises(NotLoadable) as raised:
-        pool.map(_returns, [(held,)])
+        list(pool.imap(_returns, [(held,)]))
 
     print(raised.value)
     assert str(raised.value) == (
@@ -966,26 +886,3 @@ def test_a_task_a_worker_cannot_load_names_what_it_could_not_find(pool, monkeypa
         "(AttributeError was raised while unpickling it: nothing named "
         "clx_only_in_the_script could be found there)"
     )
-
-
-def test_a_new_warning_registry_is_never_taken_for_a_freed_one():
-    """Fable audit of review E (8): ``keep_registry`` remembered each
-    registry by ``id`` alone. Once one was freed, a new dict at the same
-    address was taken for it, and emptied because the filters had changed
-    since the old one was kept. A registry seen for the first time is left
-    as it is."""
-    import gc
-    import warnings
-
-    from clustrix import loop_workers
-
-    with warnings.catch_warnings():
-        for turn in range(200):
-            old = {}
-            loop_workers.keep_registry(old)
-            del old
-            gc.collect()
-            warnings.filterwarnings("ignore", message="turn %d" % turn)
-            new = {("text", UserWarning, 1): True}
-            loop_workers.keep_registry(new)
-            assert new, turn

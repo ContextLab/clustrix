@@ -47,20 +47,19 @@ import paramiko
 import cloudpickle  # type: ignore
 
 from .config import ClusterConfig
-from .parallelize import SPLIT_FUNCTIONS, NotFromAnIteration
 
 logger = logging.getLogger(__name__)
 
 
-class EnvironmentBuildError(NotFromAnIteration, RuntimeError):
+class EnvironmentBuildError(RuntimeError):
     """The job's Python environment could not be built on the cluster."""
 
 
-class EnvironmentBuildTimeout(NotFromAnIteration, TimeoutError):
+class EnvironmentBuildTimeout(TimeoutError):
     """The environment build outlasted ``venv_setup_timeout`` and was stopped."""
 
 
-class EnvironmentBuildConnectionLost(NotFromAnIteration, ConnectionError):
+class EnvironmentBuildConnectionLost(ConnectionError):
     """The connection ended while the environment was being built."""
 
 
@@ -1062,9 +1061,7 @@ def _payload_import_names(payload: bytes) -> Set[str]:
     object stored by reference names its module in a ``GLOBAL`` or
     ``STACK_GLOBAL`` opcode, and a module stored as a value is the argument
     of one of ``_MODULE_IMPORT_REDUCERS``. Nothing is executed. A bytes
-    value that is itself a whole pickle is read the same way: a divided
-    loop's pieces carry their values as one (``parallelize``'s
-    ``__cx_packing``), loaded where the piece runs.
+    value that is itself a whole pickle is read the same way.
     """
     names: Set[str] = set()
     memo: Dict[int, Any] = {}
@@ -1318,22 +1315,13 @@ def is_reserved_job_directory_name(name: str) -> bool:
 #: nobody is reading it.
 MAX_JOB_NAME_LENGTH = 48
 
-#: The file name ``clustrix.parallelize`` compiles a split loop under. It is
-#: the only place a piece of a split function still says which function it
-#: came from; ``tests/unit/test_job_names.py`` builds a real split and fails
-#: if the two ever stop agreeing.
-_SPLIT_ORIGIN = re.compile(r"<clustrix split of (?P<name>.+)>")
-
 
 def scheduler_job_name(func: Callable) -> str:
     """What ``squeue`` should call a job running ``func``.
 
     Every SLURM job used to be named ``clustrix``, so a queue of forty jobs
     from three analyses was forty identical rows. The name is the
-    function's, and for a piece of a divided loop it is the name of the
-    function the loop is in, then which piece: ``simulate.body`` is a chunk
-    of iterations, ``simulate.pre`` and ``simulate.post`` the code around
-    the loop, ``simulate.rest`` the loop run whole.
+    function's; a piece of the loop of ``simulate`` is ``simulate.loop``.
 
     Only letters, digits and ``_ . -`` survive, because the name is written
     into an ``#SBATCH`` line, and it is cut to
@@ -1341,10 +1329,6 @@ def scheduler_job_name(func: Callable) -> str:
     :data:`DEFAULT_JOB_NAME`.
     """
     name = str(getattr(func, "__name__", "") or "")
-    code = getattr(func, "__code__", None)
-    split = _SPLIT_ORIGIN.fullmatch(str(getattr(code, "co_filename", "")))
-    if split:
-        name = f"{split.group('name')}.{name.rsplit('_', 1)[-1]}"
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_.-")
     return cleaned[:MAX_JOB_NAME_LENGTH].rstrip("_.-") or DEFAULT_JOB_NAME
 
@@ -1374,7 +1358,7 @@ def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, A
         # call below. A function built by exec(), typed at a REPL or defined
         # in a C extension genuinely has no retrievable source, and that is
         # not an error: dill and cloudpickle work from the code object, so the
-        # payload is complete without it. Only AST loop parallelization needs
+        # payload is complete without it. Only dividing a marked loop needs
         # the text, and it already handles the absence.
         logger.debug(
             "No source available for %s (%s); serializing from the code "
@@ -1427,7 +1411,7 @@ def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, A
         # Narrowed from `except Exception`. These are what getsource() raises
         # for a function defined in a REPL, an exec() string or a C extension.
         # Leaving `source` as None is a correct answer for the caller: the
-        # payload travels as bytecode and only AST loop parallelization needs
+        # payload travels as bytecode and only dividing a marked loop needs
         # the text, and that step already handles its absence by shipping the
         # function as-is.
         logger.debug(
@@ -3245,7 +3229,7 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         ]
 
     def _exception_links_lines() -> list:
-        """``loop_workers.exception_links`` as lines for a ``python -c "..."``.
+        """``loop_piece.exception_links`` as lines for a ``python -c "..."``.
 
         Its docstring is dropped and the rest unparsed, so the code holds
         nothing the shell would read inside double quotes.
@@ -3253,7 +3237,7 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         import ast
         import inspect
 
-        from .loop_workers import exception_links
+        from .loop_piece import exception_links
 
         tree = ast.parse(inspect.getsource(exception_links))
         function = tree.body[0]
@@ -3288,10 +3272,7 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         exception it raises is reported -- a ``class Stop(BaseException)``,
         KeyboardInterrupt -- as a direct call would raise it; such a stage
         then ends with status 1. ``sys.exit()`` is not reported: it ends the
-        job with the function's status, as it ends a direct call's process --
-        unless the function is a divided loop's generated code (a piece, or
-        the loop run in order; ``parallelize.SPLIT_FUNCTIONS``), whose exit is
-        reported for the caller to raise, as a direct call exits.
+        job with the function's status, as it ends a direct call's process.
         SIGTERM, which cancels a job, raises nothing and reports nothing.
         """
         caught = "BaseException" if user_code else "Exception"
@@ -3299,9 +3280,7 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             [f"except {caught} as e:"]
             + (
                 [
-                    "    if isinstance(e, SystemExit) and getattr(",
-                    "        globals().get('func'), '__name__', None",
-                    f"    ) not in {SPLIT_FUNCTIONS!r}:",
+                    "    if isinstance(e, SystemExit):",
                     "        raise",
                 ]
                 if user_code
@@ -3317,21 +3296,6 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
                 f"'stage': '{stage}'"
                 "}",
             ]
-            + (
-                [
-                    # The iteration mark a divided loop's body recorded for
-                    # this exception (``loop_workers.MARKS``): reported
-                    # beside it, as its own pickle may not keep it.
-                    "    _entry = (getattr(sys, '_clustrix_marks', None) or {}).get(id(e))",
-                    "    _payload['iteration_mark'] = (",
-                    "        _entry[1]",
-                    "        if _entry is not None and _entry[0] is e and not _interrupted",
-                    "        else None",
-                    "    )",
-                ]
-                if user_code
-                else []
-            )
             + [
                 # Ship the exception OBJECT too, so the caller can catch the type
                 # the function actually raised instead of a generic RuntimeError.
@@ -3446,8 +3410,7 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "print('Python version:', sys.version)",
             "",
             "# A SIGINT the job receives (scancel --signal=INT, an administrator)",
-            "# is not the user's error: recorded, so the report carries no",
-            "# iteration mark and a function that swallowed it still fails.",
+            "# is not the user's error: a function that swallowed it still fails.",
             "_interrupted = []",
             "",
             "try:",

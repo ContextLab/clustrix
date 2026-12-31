@@ -345,8 +345,7 @@ class SimpleAsyncClusterExecutor:
         progress: Dict[str, Any] = {"lock": threading.Lock()}
         # Run in a copy of the caller's context: the ``decimal`` context
         # and NumPy's error state are per thread (context variables), and a
-        # direct call computes under the caller's, as each piece of a
-        # divided loop must (``parallelize._library_settings``).
+        # direct call computes under the caller's.
         future = self._thread_pool.submit(
             contextvars.copy_context().run,
             self._execute_job_sync,

@@ -12,7 +12,7 @@ import time
 import logging
 from typing import Dict, Any, List, Optional
 
-from .loop_workers import add_remote_traceback, remember_mark, restore_chain
+from .loop_workers import add_remote_traceback, restore_chain
 from .utils import _import_providers, loads_remote_payload, verify_signed_payload
 
 logger = logging.getLogger(__name__)
@@ -969,11 +969,6 @@ class SchedulerStatusManager:
                     # 'exception'. Prefer it: rebuilding from the message alone
                     # loses the type, so `except ValueError` would not fire.
                     original = error_data.get("exception")
-                    # The iteration mark of a divided loop's piece, reported
-                    # beside the exception (``loop_workers.MARKS``) and
-                    # authenticated with it: recorded for the exception
-                    # raised here, for ``parallelize.run`` to read.
-                    mark = error_data.get("iteration_mark")
                     if isinstance(original, BaseException):
                         chain = error_data.get("exception_chain")
                         if (
@@ -989,26 +984,9 @@ class SchedulerStatusManager:
                             # A note, not ``__cause__``: the chain is the
                             # function's own.
                             add_remote_traceback(original, str(error_data["traceback"]))
-                        if mark is not None:
-                            remember_mark(original, mark)
                         return original
                     if "error" in error_data:
-                        described = RuntimeError(error_data["error"])
-                        if (
-                            type(mark) is tuple
-                            and len(mark) == 4
-                            and type(mark[3]) is tuple
-                        ):
-                            # The loop's own error, which did not travel as
-                            # itself: not to be raised as this stand-in.
-                            remember_mark(
-                                described,
-                                mark[:3]
-                                + (
-                                    mark[3] + ("an error that could not be sent back",),
-                                ),
-                            )
-                        return described
+                        return RuntimeError(error_data["error"])
 
             except Exception:
                 # Authenticated but unreadable; the caller falls back to the

@@ -15,7 +15,6 @@ from typing import Any, Dict, Optional, Sequence, Set
 import cloudpickle
 
 from .config import validate_cluster_type
-from .parallelize import NotFromAnIteration
 from .executor_connections import ConnectionManager
 from .executor_schedulers import SchedulerManager
 from .hf_jobs import HFJobsManager, UnreadableResultError
@@ -63,12 +62,8 @@ FIRST_POLL_SECONDS = 1.0
 POLL_BACKOFF = 1.5
 
 
-class JobWaitTimeout(NotFromAnIteration, TimeoutError):
+class JobWaitTimeout(TimeoutError):
     """A job outlasted ``job_wait_timeout``: this client stopped waiting.
-
-    Not an error any iteration raised, so a divided loop passes it on
-    untouched: no note naming an iteration, and no second run in order,
-    which would wait again.
 
     The job is not cancelled for it, alone or as a piece of a divided loop:
     it may only be queued. Every other ``TimeoutError`` -- the environment

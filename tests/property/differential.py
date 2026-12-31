@@ -1,13 +1,18 @@
-"""Run generated loops directly and divided, many cases per interpreter.
+"""Run loops directly and divided, many cases per interpreter, and compare.
 
 The oracle is the direct call. :func:`run_cases` writes each case module to
 a directory, then starts pairs of interpreters with nothing but that
 directory and the code under test on ``sys.path``: one of each pair calls
-its cases' ``f`` directly, the other through ``@cluster(cores=...)``, the
-case's own number of cores. ``shards`` pairs run at once, each over its
-share of the cases. A case differs when the two interpreters print
-different ``repr((result, observe()))`` -- a returned value, a raised
-exception (type and message), or what was left outside.
+its cases' ``f`` directly, the other through ``@cluster(parallel=True,
+cores=...)``, the case's own number of cores. ``shards`` pairs run at once,
+each over its share of the cases.
+
+What is compared is what ``docs/source/parallel_loops.rst`` promises: the
+returned value and what ``observe()`` finds outside it (types, and values with
+floating-point numbers equal to one part in 10**9), the text printed to
+standard output, and the type and message of a raised exception. Not compared
+are the differences the documentation lists: which objects are one, views,
+flags, an autograd graph.
 
 Cases share an interpreter, so each is kept from the others: it is a module
 of its own, imported once, so what one call leaves in its module cannot
@@ -30,7 +35,9 @@ harness finds what the reviews found there.
 
 import atexit
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,14 +45,15 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional
 
 from tests.property.loop_cases import Case
 
 #: The program each interpreter runs. It reads the cases from stdin, one
 #: JSON object per line, and prints one JSON line per case.
 RUNNER = r"""
-import builtins, decimal, importlib, json, logging, os, random, sys, warnings
+import builtins, contextlib, decimal, importlib, io, json, logging, os, random, re
+import sys, warnings
 
 # Nothing is imported from the working directory: PYTHONSAFEPATH keeps ''
 # off the path on 3.11 and later, and this on 3.10.
@@ -53,18 +61,10 @@ sys.path[:] = [p for p in sys.path if p not in ("", os.getcwd())]
 
 mode = sys.argv[1]
 resetting = sys.argv[2] == "reset"
-records = []
-
-class Keep(logging.Handler):
-    def emit(self, record):
-        records.append(record.getMessage())
-
-logging.getLogger("clustrix").addHandler(Keep())
-logging.getLogger("clustrix").setLevel(logging.INFO)
 import clustrix
 print(json.dumps({"clustrix": clustrix.__file__}), flush=True)
 if mode == "divided":
-    from clustrix import cluster
+    from clustrix import LoopError, cluster
 
 try:
     import numpy  # before saving: importing it adds warning filters
@@ -109,78 +109,45 @@ def reset():
         sys.modules["matplotlib.pyplot"].close("all")
 
 
-def sharing(*roots):
-    # Which objects are one, and what a repr does not say of them: every
-    # object that can be changed, or is a NaN, found from ``roots`` (the
-    # result, then the case's module), numbered in the order it is met.
-    # A pickle's copy has equal values and other sharing (review F).
-    import types
-    numbers, memory, found, pending = {}, {}, [], []
-    atoms = (int, str, bytes, bool, type(None), range, type(Ellipsis))
-
-    def atom(o):
-        if type(o) in (float, complex):
-            return o == o
-        if type(o) in (tuple, frozenset):
-            return all(map(atom, o))
-        return isinstance(o, atoms) or isinstance(o, types.ModuleType)
-
-    def place(owner):
-        return memory.setdefault(owner, len(memory))
-
-    def visit(o, path):
-        if atom(o) or len(found) > 3000:
-            return
-        if id(o) in numbers:
-            found.append((path, "is", numbers[id(o)]))
-            return
-        numbers[id(o)] = len(numbers)
-        keep.append(o)
-        said = [type(o).__name__]
-        inside = []
-        if isinstance(o, dict):
-            inside = [("[%r]" % (k,) if atom(k) else "[key]", v)
-                      for k, v in list(o.items())]
-        elif isinstance(o, (list, tuple)):
-            inside = [("[%d]" % i, v) for i, v in enumerate(o)]
-        elif isinstance(o, type):
-            if o.__module__ == case["name"]:
-                inside = [("." + k, v) for k, v in sorted(vars(o).items())
-                          if not k.startswith("__")]
-        elif isinstance(o, types.FunctionType):
-            if o.__module__ == case["name"]:
-                inside = [("cell", c.cell_contents) for c in o.__closure__ or ()]
-                inside += [("default", v) for v in o.__defaults__ or ()]
-        elif isinstance(o, BaseException):
-            said += [o.__traceback__ is not None, type(o.__cause__).__name__,
-                     type(o.__context__).__name__, o.__suppress_context__]
-        elif type(o).__module__ == "torch" and hasattr(o, "untyped_storage"):
-            said += [o.requires_grad, type(o.grad_fn).__name__, o.grad is not None,
-                     o._is_view(), place(o.untyped_storage()._cdata)]
-        elif type(o).__module__.split(".")[0] == "numpy" and hasattr(o, "flags"):
-            base = o
-            while getattr(base, "base", None) is not None:
-                base = base.base
-            keep.append(base)
-            if hasattr(o, "__array_interface__") and hasattr(o, "base"):
-                said += [o.flags.writeable, place(id(base))]
-            if hasattr(o, "hardmask"):
-                import numpy
-                said += [o.hardmask, o._mask is numpy.ma.nomask, repr(o.fill_value)]
-        else:
-            attributes = getattr(o, "__dict__", None)
-            if type(attributes) is dict and type(o).__module__ == case["name"]:
-                inside = [("." + str(k), v) for k, v in attributes.items()]
-        found.append((path, numbers[id(o)]) + tuple(said))
-        for step, part in inside:
-            pending.append((part, path + step))
-
-    keep = []
-    for name, root in roots:
-        pending.append((root, name))
-        while pending:
-            visit(*pending.pop(0))
-    return found
+def describe(o, depth=0):
+    # The value as text: types, structure and every number, whole.
+    kind = type(o)
+    root = kind.__module__.split(".")[0]
+    name = kind.__qualname__
+    if depth > 8:
+        return "<deep>"
+    def inside(items):
+        return ", ".join(describe(i, depth + 1) for i in items)
+    if o is None or isinstance(o, (str, bytes, bool, int, float, complex)):
+        return "%s(%r)" % (name, o.item() if root == "numpy" else o)
+    if isinstance(o, dict):
+        return "%s{%s}" % (name, inside(o.items()))
+    if isinstance(o, (set, frozenset)):
+        return "%s{%s}" % (name, ", ".join(sorted(describe(i, depth + 1) for i in o)))
+    if isinstance(o, (list, tuple)):
+        return "%s[%s]" % (name, inside(o))
+    if isinstance(o, BaseException):
+        return "%s(%s)" % (name, o)
+    if root == "numpy" and hasattr(o, "tolist"):
+        extra = ", mask %s" % (o.mask.tolist(),) if hasattr(o, "mask") else ""
+        if getattr(o.dtype, "hasobject", False):
+            return "%s(%s, [%s])" % (name, o.dtype, inside(o.ravel().tolist()))
+        return "%s(%s, %s, %r%s)" % (name, o.dtype, o.shape, o.tolist(), extra)
+    if root == "torch" and hasattr(o, "detach"):
+        o = o.detach().cpu()
+        return "%s(%s, %s, %r)" % (name, o.dtype, tuple(o.shape), o.tolist())
+    if root == "pandas" and hasattr(o, "columns") and hasattr(o, "iloc"):
+        return "%s(%s, %s, [%s])" % (
+            name, describe(o.index), describe(o.columns),
+            inside(o.iloc[:, i] for i in range(o.shape[1])))
+    if root == "pandas" and hasattr(o, "dtype") and hasattr(o, "tolist"):
+        index = describe(o.index) if hasattr(o, "index") and hasattr(o, "iloc") else ""
+        return "%s(%s, %s, %r, %s)" % (
+            name, o.dtype, index, getattr(o, "name", None), inside(o.tolist()))
+    if hasattr(o, "__dataclass_fields__") or type(o).__repr__ is object.__repr__:
+        if isinstance(getattr(o, "__dict__", None), dict):
+            return "%s<%s>" % (name, describe(vars(o), depth + 1))
+    return "%s:%s" % (name, re.sub(r" at 0x[0-9a-f]+", "", repr(o)))
 
 
 def world():
@@ -208,13 +175,12 @@ before = world()
 
 for line in sys.stdin:
     case = json.loads(line)
-    del records[:]
     if resetting:
         reset()
     if case["name"].startswith("cx_canary"):
         now = world()
         changed = sorted(key for key in before if now.get(key) != before[key])
-        print(json.dumps({"name": case["name"], "shown": repr(changed), "said": []}),
+        print(json.dumps({"name": case["name"], "shown": repr(changed)}),
               flush=True)
         continue
     seed()
@@ -222,38 +188,56 @@ for line in sys.stdin:
         import torch
         torch.manual_seed(0)
     try:
-        exec(case["caller_setup"], {})
         module = importlib.import_module(case["name"])
         function = module.f
-        if mode == "divided":
-            function = cluster(cores=case["cores"])(function)
-        try:
-            result = function(*module.ARGS())
-        except BaseException as error:
-            # A route's own BaseException (``class Stop(BaseException)``) is
-            # an outcome; an interrupt or an exit of this runner is not.
-            if isinstance(error, (KeyboardInterrupt, SystemExit)):
-                raise
-            # The whole chain, as Python would print it (review C5).
-            chain, seen = [], error
-            while seen is not None and len(chain) < 6:
-                chain.append((type(seen).__name__, str(seen)[:200]))
-                seen = seen.__cause__ or (
-                    None if seen.__suppress_context__ else seen.__context__
-                )
-            result = ("raised",) + chain[0] + (tuple(chain[1:]),)
-        shares = sharing(("result", result), *(
-            (name, value) for name, value in sorted(vars(module).items())
-            if not name.startswith("__") and name != "f"
-        ))
-        shown = repr((result, module.observe()))
+        printed = io.StringIO()
+        refused = lost = ""
+        with (
+            contextlib.redirect_stdout(printed),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            try:
+                if mode == "divided":
+                    function = cluster(cores=case["cores"], parallel=True)(function)
+                result = describe(function(*module.ARGS()))
+            except BaseException as error:
+                # A route's own BaseException (``class Stop(BaseException)``)
+                # is an outcome; an interrupt or an exit of this runner is not.
+                if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                    raise
+                if mode == "divided" and isinstance(error, LoopError):
+                    refused = str(error)
+                result = "raised %s: %s" % (type(error).__name__, error)
+        for warning in caught:
+            if "the loop changed" in str(warning.message):
+                lost = str(warning.message)
+        shown = "%s\noutside: %s\nprinted: %s" % (
+            result, describe(module.observe()), printed.getvalue())
     except Exception as error:
         shown = "harness error: %s: %s" % (type(error).__name__, error)
-        shares = []
-    said = [m[:300] for m in records if "not split" in m or "in order" in m]
-    print(json.dumps({"name": case["name"], "shown": shown, "said": said,
-                      "shares": repr(shares)}), flush=True)
+        refused = lost = ""
+    print(json.dumps({"name": case["name"], "shown": shown, "refused": refused,
+                      "lost": lost}), flush=True)
 """
+
+
+#: A number as ``repr`` writes it.
+_NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d*)?(?:e[+-]?\d+)?")
+
+
+def same(direct: str, divided: str) -> bool:
+    """Whether two descriptions are equal, numbers to one part in 10**9."""
+    if direct == divided:
+        return True
+    if _NUMBER.sub("#", direct) != _NUMBER.sub("#", divided):
+        return False
+    return all(
+        a == b
+        or ("." in a or "e" in a)
+        and math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-12)
+        for a, b in zip(_NUMBER.findall(direct), _NUMBER.findall(divided))
+    )
 
 
 @dataclass
@@ -263,22 +247,17 @@ class Outcome:
     case: Case
     direct: str
     divided: str
-    said: List[str]
-    #: What ``sharing`` found, directly and divided: which objects are one.
-    shares: Tuple[str, str] = ("", "")
+    #: The message of the ``LoopError`` the divided run raised, or "".
+    refused: str
+    #: The warning that the loop changed an object and the change is lost.
+    lost: str
 
     @property
-    def differs(self) -> bool:
-        # A case neither side could run says nothing: not a match.
-        return (
-            self.direct != self.divided
-            or self.shares[0] != self.shares[1]
-            or self.direct.startswith("harness error")
+    def equal(self) -> bool:
+        """Both ran, and gave what the documentation promises to be equal."""
+        return not self.direct.startswith("harness error") and same(
+            self.direct, self.divided
         )
-
-    @property
-    def fell_back(self) -> bool:
-        return bool(self.said)
 
 
 class StateLeaked(RuntimeError):
@@ -324,7 +303,7 @@ def _with_canaries(cases: List[Case], shard: int) -> List[Case]:
 
     def special(kind: str, number: int, source: str) -> Case:
         name = f"cx_{kind}_{shard}_{number}"
-        return Case(name, kind, "-", "-", "-", source, None, None, "")
+        return Case(name, source)
 
     out = [special("leak", 0, LEAK_CASE), special("canary", 0, CANARY_CASE)]
     for position, case in enumerate(cases, 1):
@@ -402,7 +381,6 @@ def _run(
             {
                 "name": c.name,
                 "needs": c.needs,
-                "caller_setup": c.caller_setup,
                 "cores": c.cores,
             }
         )
@@ -512,8 +490,8 @@ def run_cases(
             c,
             direct[c.name]["shown"],
             divided[c.name]["shown"],
-            divided[c.name]["said"],
-            (direct[c.name]["shares"], divided[c.name]["shares"]),
+            divided[c.name]["refused"],
+            divided[c.name]["lost"],
         )
         for c in runnable
     ]

@@ -1,15 +1,30 @@
-"""The corpus of tutorial loops is well formed (scripts/loop_corpus.py runs it)."""
+"""The corpus of tutorial loops: well formed, and as the evidence file says.
+
+``scripts/loop_corpus.py`` runs every loop and writes
+``docs/evidence/loop-corpus.txt``; here every seventh one is run.
+"""
 
 import ast
+import re
+from pathlib import Path
 
+import pytest
+
+from scripts.loop_corpus import DOCUMENTED, classify
+from tests.property.differential import run_cases
 from tests.property.loop_corpus import as_case, corpus
+
+EVIDENCE = Path(__file__).parents[2] / "docs" / "evidence" / "loop-corpus.txt"
+
+
+def recorded():
+    found = re.findall(r"^  (\w+): (.+)$", EVIDENCE.read_text(), re.M)
+    return dict(found)
 
 
 def test_every_corpus_loop_defines_what_the_runner_calls():
     loops = corpus()
-    print(len(loops), "loops")
-
-    assert len(loops) >= 300
+    assert len(loops) >= 400
     for loop in loops:
         tree = ast.parse(loop.source)
         defined = {
@@ -25,44 +40,29 @@ def test_every_corpus_loop_defines_what_the_runner_calls():
         assert loop.why, loop.name
 
 
-def test_a_corpus_loop_becomes_a_case_of_its_own_name():
-    loop = corpus()[0]
-    case = as_case(loop, cores=3)
+def test_the_evidence_accounts_for_every_loop():
+    outcomes = recorded()
+    loops = corpus()
+    assert set(outcomes) == {loop.name for loop in loops}
+    divisible = [loop.name for loop in loops if loop.divisible]
+    equal = [name for name in divisible if outcomes[name].startswith("equal")]
+    print(f"{len(equal)} of {len(divisible)} divisible loops are divided and equal")
+    assert len(equal) >= 280
+    different = {n for n in divisible if outcomes[n].startswith("different")}
+    assert different == set(DOCUMENTED)
+    assert not [n for n, what in outcomes.items() if what.endswith("None")]
 
-    assert case.name == f"cx_corpus_{loop.name}"
-    assert (case.source, case.needs, case.cores) == (loop.source, loop.needs, 3)
 
-
-def test_a_corpus_loop_decides_the_same_alone_and_after_others():
-    """Review E follow-up: sklearn_regression_alpha_sweep was divided or
-    refused depending on what ran before it. The cause was not history but
-    the hash seed: a library function's digest included the pickle of the
-    sets it encloses (sklearn's ``StrOptions``), whose order each process's
-    seed decides, so a worker never matched the caller -- and through the
-    modules a kept worker had seen (``_SEEN_MODULES``), every later loop in
-    the process was refused for an earlier loop's module. Each loop here
-    must be divided, run alone and run after the others in one process,
-    under the random hash seed a user's processes have."""
-    import os
-
-    import pytest
-
+def test_a_sample_does_what_the_evidence_says():
     pytest.importorskip("sklearn")
-    from tests.property.differential import run_cases
-
-    assert (
-        "PYTHONHASHSEED" not in os.environ or os.environ["PYTHONHASHSEED"] == "random"
-    )
-    names = [
-        "sklearn_pipeline_select_k",
-        "sklearn_per_class_precision_recall",
-        "sklearn_feature_pair_combinations",
-        "sklearn_regression_alpha_sweep",
-    ]
-    by_name = {loop.name: loop for loop in corpus()}
-    together = run_cases([as_case(by_name[name]) for name in names], shards=1)
-    alone = [run_cases([as_case(by_name[name])], shards=1)[0] for name in names[-2:]]
-    for outcome in together + alone:
-        print(outcome.case.route, outcome.said)
-    assert not [o.case.route for o in together + alone if o.differs]
-    assert not [(o.case.route, o.said) for o in together + alone if o.fell_back]
+    pytest.importorskip("torch")
+    loops = corpus()[::7]
+    by_case = {as_case(loop).name: loop for loop in loops}
+    outcomes = recorded()
+    for outcome in run_cases([as_case(loop, 3) for loop in loops], shards=2):
+        loop = by_case[outcome.case.name]
+        what, known = classify(loop, outcome)
+        print(loop.name, what)
+        assert known, outcome.refused
+        if loop.divisible or outcome.refused:
+            assert what == outcomes[loop.name]

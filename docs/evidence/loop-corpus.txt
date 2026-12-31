@@ -1,42 +1,460 @@
-Loop corpus: what the producer fix costs
-========================================
+The loop corpus under @cluster(parallel=True)
+=============================================
 
-Date: 2026-11-30. Branch fix/loop-correctness, Python 3.12.14, macOS.
-Command: python scripts/loop_corpus.py --shards 3 (tests/property/corpus/,
-355 loops, each labelled divisible or not by its author). "Before" is the
-tree at 0e8bdbe (--code), "after" adds the producer fix:
-an in-order run iterates the object the loop runs over when it is a C type
-and not an iterator (__cx_again), and __cx_lazy does not list an iterator
-whose source the body can reach (the array behind a.flat, the list behind
-a list iterator, the dict behind a view, arrays that np.may_share_memory
-says may overlap).
+Date: 2026-12-31. Python 3.12.11, Darwin. Command: python scripts/loop_corpus.py --out FILE
+(cores=3). The outcomes are explained at the top of the script.
 
-Before
-  355 loops run (0 skipped: an import missing): 149 divided, 206 refused, 0 wrong
-  divisible 229: 146 divided, 83 refused -- false-refusal rate 36.2%
-  dependent 126: 3 divided (and equal), 123 refused
+Loops labelled divisible: 306
+   286  equal
+     7  refused, check 4 (the global random generator)
+     6  refused, check 3 (a collection is read in the pass)
+     6  different
+     1  refused, check 5 and 6 (something made before the loop is changed)
 
-After
-  355 loops run (0 skipped: an import missing): 147 divided, 208 refused, 0 wrong
-  divisible 229: 144 divided, 85 refused -- false-refusal rate 37.1%
-  dependent 126: 3 divided (and equal), 123 refused
+Loops labelled dependent: 126
+    38  refused, check 3 (a collection is read in the pass)
+    30  different
+    26  refused, check 1 (a value carried between passes)
+    16  refused, check 5 and 6 (something made before the loop is changed)
+     8  refused, check 4 (the global random generator)
+     6  equal
+     1  refused, check 2 (the loop ends early, or has an else)
+     1  refused, check 7 (a value that cannot be sent)
 
-The two divisible loops now refused (loop_corpus.py --verbose --only NAME):
-  stdlib_print_progress   for i, x in enumerate(items), len(items) read in
-                          the body: "the loop body can reach what an
-                          enumerate produces its items from (items), so a
-                          change it made could reach a later item"
-  nx_set_node_attributes  for n in G.nodes, writing G.nodes[n]["score"]:
-                          "the loop body can reach what a NodeView produces
-                          its items from (G), ..."
+Each loop labelled divisible
 
-Why it is kept: a helper with no source could append to the list (or add a
-node) as the loop goes, and a direct call would then iterate the longer
-source; nothing today proves the body cannot. What would lift it (not
-done): skip the refusal when every call in the body has analysable source
-that the static check cleared.
+  collect_sklearn_ridge_models: equal
+  collect_sklearn_lasso_models: refused, check 4 (the global random generator)
+  collect_sklearn_logistic_models: equal
+  collect_sklearn_tree_models: equal
+  collect_sklearn_forest_models: equal
+  collect_sklearn_boosting_models: equal
+  collect_sklearn_hist_boosting_models: equal
+  collect_sklearn_svc_models: refused, check 4 (the global random generator)
+  collect_sklearn_knn_models: equal
+  collect_sklearn_naive_bayes_models: equal
+  collect_sklearn_mlp_models: equal
+  collect_sklearn_kmeans_models: equal
+  collect_sklearn_gmm_models: equal
+  collect_sklearn_pca_models: equal
+  collect_sklearn_scaled_pipelines: equal
+  collect_sklearn_gaussian_processes: equal
+  collect_sklearn_grid_searches: equal
+  collect_sklearn_models_by_name: equal
+  collect_sklearn_folds: equal
+  collect_scipy_curve_fits: equal
+  collect_scipy_minimize_results: equal
+  collect_scipy_root_results: equal
+  collect_scipy_ode_solutions: equal
+  collect_scipy_ttests: equal
+  collect_scipy_linear_regressions: equal
+  collect_scipy_kdes: equal
+  collect_scipy_frozen_distributions: equal
+  collect_scipy_splines: equal
+  collect_scipy_interpolators: equal
+  collect_scipy_sparse_matrices: equal
+  collect_scipy_linkages: equal
+  collect_scipy_kd_trees: equal
+  collect_scipy_hulls: equal
+  collect_scipy_filters: equal
+  collect_numpy_svds: equal
+  collect_numpy_histograms: equal
+  collect_numpy_masked: equal
+  collect_numpy_polynomials: equal
+  collect_numpy_poly1d: equal
+  collect_numpy_transposed: equal
+  collect_numpy_reshaped: equal
+  collect_numpy_broadcast_grids: equal
+  collect_numpy_split_parts: equal
+  collect_numpy_generators_per_item: equal
+  collect_numpy_dates: equal
+  collect_pandas_group_frames: equal
+  collect_pandas_group_frames_as_they_are: equal
+  collect_pandas_group_arrays: equal
+  collect_pandas_group_values: equal
+  collect_pandas_series_rows: equal
+  collect_pandas_describes: equal
+  collect_pandas_csv_parts: equal
+  collect_pandas_rolling: equal
+  collect_pandas_pivots: equal
+  collect_torch_outputs_no_grad: equal
+  collect_torch_detached_numpy: equal
+  collect_torch_losses_items: equal
+  collect_torch_models_per_seed: refused, check 4 (the global random generator)
+  collect_torch_state_dicts_per_seed: equal
+  collect_torch_image_tensors: equal
+  collect_std_paths: equal
+  collect_std_fractions: equal
+  collect_std_dates: equal
+  collect_std_matches: equal
+  collect_std_urls: equal
+  collect_std_uuids: equal
+  collect_std_addresses: equal
+  collect_std_xml: equal
+  collect_std_dataclasses: equal
+  collect_std_namespaces: equal
+  collect_std_bytes: equal
+  collect_std_errors: equal
+  collect_std_partials: equal
+  collect_networkx_graphs: equal
+  collect_sympy_expressions: equal
+  collect_pillow_images: equal
+  collect_matplotlib_figures: equal
+  example_squares: equal
+  listing_groupby_frame_only_read: equal
+  listing_columns_of_a_frame_the_body_reads: equal
+  listing_series_items: equal
+  listing_stratified_folds_seeded: equal
+  numpy_bootstrap_means_seed_per_resample: equal
+  numpy_row_norms_preallocated: equal
+  numpy_column_zscore: equal
+  numpy_save_one_file_per_item: equal
+  numpy_print_progress: equal
+  numpy_random_walk_per_trial_seeded: equal
+  numpy_legacy_seed_each_iteration: equal
+  numpy_dict_items_mean_std: equal
+  numpy_fft_peak_comprehension: equal
+  numpy_errstate_log_ratio: equal
+  numpy_seterr_before_loop: equal
+  numpy_dot_total_plus_equals: equal
+  numpy_nested_pairwise_distances: equal
+  numpy_skip_nan_rows_continue: equal
+  numpy_helper_moving_average: equal
+  numpy_class_simulator_per_seed: equal
+  numpy_module_config_frequency_sweep: equal
+  numpy_window_views_of_module_buffer: equal
+  numpy_fill_module_results_array: equal
+  numpy_monte_carlo_pi_batches: equal
+  numpy_polyfit_per_dataset: equal
+  numpy_linalg_solve_per_system: equal
+  numpy_histogram_dict_comprehension: equal
+  numpy_savetxt_per_subject: equal
+  numpy_cumsum_into_columns: equal
+  numpy_eigvalsh_per_matrix: equal
+  numpy_seedsequence_spawn_children: equal
+  numpy_one_generator_per_item: refused, check 3 (a collection is read in the pass)
+  numpy_logistic_map_bifurcation: equal
+  numpy_weighted_average_enumerate_zip: equal
+  numpy_rank_rows_argsort: equal
+  scipy_ttest_per_column: equal
+  scipy_curve_fit_per_dataset: equal
+  scipy_bootstrap_ci_random_state_per_item: equal
+  scipy_minimize_parameter_sweep: equal
+  scipy_butter_filtfilt_each_signal: equal
+  scipy_quad_per_parameter: equal
+  scipy_solve_ivp_per_initial_condition: equal
+  scipy_interp1d_per_curve: equal
+  scipy_kdtree_query_batches: equal
+  scipy_pearsonr_dict_items: equal
+  scipy_lu_determinant_per_matrix: equal
+  scipy_find_peaks_comprehension: equal
+  scipy_norm_ppf_dict_comprehension: equal
+  scipy_rvs_random_state_per_item: equal
+  scipy_brentq_root_per_parameter: equal
+  scipy_welch_psd_save_per_channel: equal
+  scipy_expm_into_columns: equal
+  scipy_spline_smoothing_sweep: equal
+  scipy_mannwhitney_print_results: equal
+  scipy_least_squares_per_subject: equal
+  scipy_trapezoid_per_row: equal
+  scipy_convex_hull_area_per_cloud: equal
+  scipy_lfilter_zi_reset_per_signal: equal
+  scipy_class_experiment_per_condition: equal
+  scipy_entropy_with_errstate: equal
+  pandas_groupby_mean_dict: equal
+  pandas_iterrows_total: equal
+  pandas_itertuples_records: equal
+  pandas_list_of_dicts_dataframe: equal
+  pandas_concat_per_item_frames: equal
+  pandas_groupby_write_csv: equal
+  pandas_loc_assign_module_frame: refused, check 3 (a collection is read in the pass)
+  pandas_set_option_per_iteration: different: settings: an option set in a pass stays in the worker
+  pandas_set_option_before_loop: different: settings: an option set before the loop is not set in the worker
+  pandas_read_csv_per_item: equal
+  pandas_per_column_fillna_median: refused, check 3 (a collection is read in the pass)
+  pandas_strip_lower_text_columns: refused, check 3 (a collection is read in the pass)
+  pandas_groupby_sum_comprehension: equal
+  pandas_iterrows_skip_missing: equal
+  pandas_zip_two_columns: equal
+  pandas_helper_summarize_group: equal
+  pandas_class_collector: different: a method of a user's class is no collection pattern: the change is lost, with the warning
+  pandas_nested_multi_key_groupby: equal
+  pandas_pivot_per_region: equal
+  pandas_describe_each_frame: equal
+  pandas_merge_per_month: equal
+  pandas_resample_per_sensor: equal
+  pandas_sample_fixed_seed_per_group: equal
+  pandas_print_group_means: equal
+  pandas_row_to_json_files: equal
+  pandas_value_counts_per_category: equal
+  pandas_module_log_append_only: equal
+  pandas_groups_assign_team_mean: refused, check 3 (a collection is read in the pass)
+  pandas_read_csv_chunks: equal
+  pandas_rename_columns_dict: equal
+  sklearn_kfold_manual_scores: equal
+  sklearn_kfold_scaler_per_fold: refused, check 4 (the global random generator)
+  sklearn_grid_over_C: refused, check 4 (the global random generator)
+  sklearn_grid_product_tree: equal
+  sklearn_model_outside_refit_subsets: equal, with the warning that a change is lost
+  sklearn_per_class_precision_recall: equal
+  sklearn_pipeline_select_k: equal
+  sklearn_fixed_seed_per_fit: equal
+  sklearn_split_seeds_knn: equal
+  sklearn_one_model_per_dataset: equal
+  sklearn_feature_pair_combinations: equal
+  sklearn_kmeans_elbow: equal
+  sklearn_compare_models_cross_val: refused, check 4 (the global random generator)
+  sklearn_stratified_confusion_sum: equal
+  sklearn_one_vs_rest_digits_auc: equal
+  sklearn_manual_learning_curve: equal
+  sklearn_pca_variance_sweep: equal
+  sklearn_label_encoder_per_column: equal
+  sklearn_encoder_outside_refit: equal, with the warning that a change is lost
+  sklearn_manual_bagging_seed_per_bag: equal
+  sklearn_gridsearch_per_dataset: equal
+  sklearn_print_model_report: equal
+  sklearn_dump_model_per_fold: equal
+  sklearn_threshold_sweep: equal
+  sklearn_nested_cv_inner_grid: refused, check 4 (the global random generator)
+  sklearn_module_config_models: equal
+  sklearn_regression_alpha_sweep: equal
+  sklearn_feature_importance_rank_dict: equal
+  stdlib_clean_titles: equal
+  stdlib_word_counts_per_doc: equal
+  stdlib_regex_extract_emails: equal
+  stdlib_json_parse_records: equal
+  stdlib_csv_row_totals: equal
+  stdlib_total_utf8_bytes: equal
+  stdlib_sha256_per_item: equal
+  stdlib_struct_pack_records: equal
+  stdlib_hex_checksum_struct: equal
+  stdlib_textwrap_paragraphs: equal
+  stdlib_slug_comprehension: equal
+  stdlib_word_lengths_dictcomp: equal
+  stdlib_parse_key_value_class: equal
+  stdlib_namedtuple_records: equal
+  stdlib_defaultdict_group_by_letter: equal
+  stdlib_itertools_pair_distances: equal
+  stdlib_itertools_product_grid: equal
+  stdlib_lru_cache_fib_per_item: equal
+  stdlib_functools_reduce_per_row: equal
+  stdlib_math_primes_continue: equal
+  stdlib_nested_multiplication_table: equal
+  stdlib_zip_dot_product: equal
+  stdlib_statistics_per_group: equal
+  stdlib_fraction_terms: equal
+  stdlib_decimal_prices_with_tax: equal
+  stdlib_math_angles: equal
+  stdlib_random_per_seed_simulation: equal
+  stdlib_random_bootstrap_per_rep: equal
+  stdlib_global_tally_not_read: equal
+  stdlib_dates_weekday_names: equal
+  stdlib_days_until_deadlines: equal
+  stdlib_parse_timestamps: equal
+  stdlib_pathlib_write_per_item: equal
+  stdlib_json_dump_per_record: equal
+  stdlib_csv_writer_per_group: equal
+  stdlib_read_input_files: equal
+  stdlib_hash_files_write_manifest_per_file: equal
+  stdlib_print_progress: equal
+  stdlib_print_table_rows: equal
+  stdlib_log_basicconfig_info: equal
+  stdlib_log_debug_level: equal
+  stdlib_log_streamhandler_stdout: equal
+  stdlib_log_warning_skip_bad: equal
+  stdlib_log_getlogger_name_per_record: equal
+  stdlib_log_json_records: equal
+  stdlib_log_csv_rows: equal
+  stdlib_log_stats_per_group: equal
+  stdlib_log_parse_errors: equal
+  stdlib_log_child_logger: equal
+  stdlib_log_per_seed_simulation: equal
+  stdlib_log_dates: equal
+  stdlib_log_progress_every_n: equal
+  stdlib_log_dict_items_config: equal
+  stdlib_log_class_with_logger: equal
+  stdlib_log_hash_and_write_files: equal
+  stdlib_log_set_level_per_item: equal
+  stdlib_log_textwrap_summary: equal
+  stdlib_log_regex_extract: equal
+  stdlib_log_fraction_series: equal
+  stdlib_root_logging_info_after_basicconfig: equal
+  stdlib_root_logging_debug_without_config: equal
+  stdlib_root_logging_warning_on_bad_value: equal
+  torch_eval_batches_no_grad: equal
+  torch_per_seed_tiny_training: equal
+  torch_feature_extraction_per_sample: equal
+  torch_generator_per_item: equal
+  torch_inplace_normalize_each_row: refused, check 3 (a collection is read in the pass)
+  torch_accuracy_totals: equal
+  torch_per_sample_gradients: different: copies: the .grad left on a model made before the loop is lost
+  torch_softmax_comprehension: equal
+  torch_conv_filter_bank: equal
+  torch_save_checkpoint_per_seed: equal
+  torch_print_batch_loss: equal
+  torch_collect_then_cat: equal
+  torch_seeded_augment_per_index: equal
+  torch_kfold_fresh_model: equal
+  torch_hparam_grid_nested: equal
+  torch_skip_empty_batches: equal
+  mpl_one_figure_per_item_savefig: equal
+  mpl_histogram_data: equal
+  mpl_figure_api_counts: equal
+  mpl_pyplot_new_figure_each: equal
+  mpl_colormap_colors: equal, with the warning that a change is lost
+  mpl_savefig_svg_per_item: equal
+  mpl_measure_text_widths: equal, with the warning that a change is lost
+  mpl_rcparams_set_each_item: different: settings: rcParams set in a pass stay in the worker
+  mpl_imshow_per_array: equal
+  mpl_tick_locations: equal
+  mpl_bar_chart_helper_per_group: equal
+  mpl_global_figure_registry: equal
+  pil_resize_and_save_each: equal
+  pil_thumbnail_from_numpy: equal
+  pil_blur_stats: equal
+  pil_grayscale_histograms_dict: equal
+  pil_rotate_save_jpeg: equal
+  pil_crop_grid_extrema: equal
+  pil_nested_color_grid: equal
+  pil_pipeline_class_per_image: equal
+  nx_degree_clustering_per_node: equal, with the warning that a change is lost
+  nx_shortest_paths_per_source: equal
+  nx_erdos_renyi_per_param: equal
+  nx_add_weighted_edges_only: different: a change to a graph made before the loop is lost, with the warning
+  nx_pagerank_per_seed_graph: equal
+  nx_bfs_layers_comprehension: equal, with the warning that a change is lost
+  nx_set_node_attributes: refused, check 5 and 6 (something made before the loop is changed)
+  nx_print_neighbors: equal, with the warning that a change is lost
+  sympy_diff_each_expression: equal
+  sympy_simplify_dict: equal
+  sympy_substitute_values: equal
+  sympy_solve_per_coefficient: equal
 
-Rerun with the class-read hardening in the same commit (the checks read a
-class's attributes through type's slots and decide on type(x), not
-isinstance): 355 run, 147 divided, 208 refused, 0 wrong; divisible 229:
-144 divided, 85 refused (37.1%). The same as "After" above.
+Each loop labelled dependent
+
+  example_running_mean: refused, check 3 (a collection is read in the pass)
+  listing_groupby_frame_scaled_by_a_helper: refused, check 5 and 6 (something made before the loop is changed)
+  listing_series_changed_in_place_by_a_helper: refused, check 5 and 6 (something made before the loop is changed)
+  listing_kfold_shares_its_random_state: refused, check 5 and 6 (something made before the loop is changed)
+  listing_kfold_global_rng_and_helper_draws: refused, check 4 (the global random generator)
+  listing_own_generator_logs_as_it_goes: different: rule 1 or 2 broken, not detectable
+  listing_groupby_frame_scaled_through_an_object: equal, with the warning that a change is lost
+  listing_series_doubled_through_an_object: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  numpy_shared_rng_seeded_once: refused, check 5 and 6 (something made before the loop is changed)
+  numpy_legacy_seed_once_before_loop: refused, check 4 (the global random generator)
+  numpy_random_walk_running_position: refused, check 3 (a collection is read in the pass)
+  numpy_ewma_inplace: refused, check 3 (a collection is read in the pass)
+  numpy_gradient_descent_epochs: refused, check 3 (a collection is read in the pass)
+  numpy_power_iteration: refused, check 1 (a value carried between passes)
+  numpy_matrix_power_cache: refused, check 3 (a collection is read in the pass)
+  numpy_append_log_and_count: different: rule 1 or 2 broken, not detectable
+  numpy_savetxt_append_one_file: different: rule 1 or 2 broken, not detectable
+  numpy_kalman_filter_1d: refused, check 1 (a value carried between passes)
+  numpy_global_id_counter: refused, check 3 (a collection is read in the pass)
+  numpy_previous_frame_difference: refused, check 1 (a value carried between passes)
+  numpy_rng_passed_as_argument: refused, check 5 and 6 (something made before the loop is changed)
+  numpy_prefix_sum_rows_inplace: refused, check 3 (a collection is read in the pass)
+  numpy_shuffle_deck_shared_rng: refused, check 5 and 6 (something made before the loop is changed)
+  numpy_simulated_annealing: refused, check 3 (a collection is read in the pass)
+  numpy_newton_warm_start: refused, check 1 (a value carried between passes)
+  scipy_shared_randomstate_rvs: refused, check 5 and 6 (something made before the loop is changed)
+  scipy_lfilter_streaming_state: refused, check 1 (a value carried between passes)
+  scipy_minimize_warm_start: refused, check 1 (a value carried between passes)
+  scipy_piecewise_ode_segments: refused, check 1 (a value carried between passes)
+  scipy_sequential_beta_update: refused, check 3 (a collection is read in the pass)
+  scipy_kdtree_growing_point_set: refused, check 3 (a collection is read in the pass)
+  scipy_global_seed_then_rvs: refused, check 4 (the global random generator)
+  scipy_curve_fit_p0_from_previous: refused, check 1 (a value carried between passes)
+  scipy_append_results_file: different: rule 1 or 2 broken, not detectable
+  scipy_interpolator_cache: refused, check 3 (a collection is read in the pass)
+  scipy_metropolis_chain: refused, check 1 (a value carried between passes)
+  pandas_loc_cumulative_column: refused, check 3 (a collection is read in the pass)
+  pandas_history_concat_zscore: refused, check 1 (a value carried between passes)
+  pandas_append_shared_csv_log: equal
+  pandas_groupby_day_over_day_change: refused, check 1 (a value carried between passes)
+  pandas_global_counts_dict: refused, check 3 (a collection is read in the pass)
+  pandas_iterrows_carry_last_valid: refused, check 1 (a value carried between passes)
+  pandas_itertuples_running_balance: refused, check 3 (a collection is read in the pass)
+  pandas_dedupe_with_seen_set: refused, check 3 (a collection is read in the pass)
+  pandas_sample_shared_randomstate: refused, check 5 and 6 (something made before the loop is changed)
+  pandas_bootstrap_shared_default_rng: refused, check 5 and 6 (something made before the loop is changed)
+  pandas_leaderboard_loc_append_rank: refused, check 3 (a collection is read in the pass)
+  pandas_manual_ewma: refused, check 1 (a value carried between passes)
+  pandas_grow_category_mapping: refused, check 3 (a collection is read in the pass)
+  sklearn_warm_start_logreg_path: different: rule 1 or 2 broken, not detectable
+  sklearn_sgd_partial_fit_batches: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  sklearn_mlp_partial_fit_epochs: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  sklearn_rf_random_state_none_global_seed: refused, check 4 (the global random generator)
+  sklearn_shared_randomstate_forests: refused, check 5 and 6 (something made before the loop is changed)
+  sklearn_kmeans_init_previous_window: refused, check 1 (a value carried between passes)
+  sklearn_scaler_partial_fit_stream: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  sklearn_incremental_pca_batches: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  sklearn_gbm_warm_start_estimators: refused, check 5 and 6 (something made before the loop is changed)
+  sklearn_rf_warm_start_grow_forest: equal, with the warning that a change is lost
+  sklearn_manual_bagging_shared_rng: refused, check 5 and 6 (something made before the loop is changed)
+  sklearn_append_scores_one_csv: different: rule 1 or 2 broken, not detectable
+  sklearn_sgd_early_stopping_patience: refused, check 1 (a value carried between passes)
+  sklearn_global_best_model: refused, check 3 (a collection is read in the pass)
+  stdlib_running_balance: refused, check 3 (a collection is read in the pass)
+  stdlib_shared_random_seeded_once: refused, check 5 and 6 (something made before the loop is changed)
+  stdlib_module_random_seed_once: refused, check 4 (the global random generator)
+  stdlib_shuffle_shared_rng: refused, check 5 and 6 (something made before the loop is changed)
+  stdlib_dedupe_seen_set: refused, check 3 (a collection is read in the pass)
+  stdlib_append_file_read_back: different: rule 1 or 2 broken, not detectable
+  stdlib_append_shared_csv: equal
+  stdlib_log_filehandler: equal
+  stdlib_log_filehandler_module_level: equal
+  stdlib_log_level_switch_after_error: different: rule 1 or 2 broken, not detectable
+  stdlib_previous_item_diff: refused, check 1 (a value carried between passes)
+  stdlib_fibonacci_iterative: refused, check 1 (a value carried between passes)
+  stdlib_ewma_smoothing: refused, check 1 (a value carried between passes)
+  stdlib_assign_ids_first_seen: refused, check 3 (a collection is read in the pass)
+  stdlib_hash_chain: refused, check 1 (a value carried between passes)
+  stdlib_lcg_generator: refused, check 1 (a value carried between passes)
+  stdlib_inventory_orders: refused, check 3 (a collection is read in the pass)
+  stdlib_counter_threshold_alerts: refused, check 3 (a collection is read in the pass)
+  stdlib_line_numbers_across_files: refused, check 3 (a collection is read in the pass)
+  stdlib_decimal_compound_interest: refused, check 1 (a value carried between passes)
+  stdlib_fraction_continued_fraction: refused, check 1 (a value carried between passes)
+  stdlib_paginate_lines: refused, check 3 (a collection is read in the pass)
+  stdlib_deque_moving_average: refused, check 3 (a collection is read in the pass)
+  stdlib_state_machine_parser: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  stdlib_first_fit_bin_packing: refused, check 3 (a collection is read in the pass)
+  stdlib_sessionize_events: refused, check 3 (a collection is read in the pass)
+  stdlib_itertools_count_ticket: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  stdlib_gradient_descent_steps: refused, check 3 (a collection is read in the pass)
+  stdlib_markov_chain_walk: refused, check 1 (a value carried between passes)
+  stdlib_memo_dict_filled_and_read: refused, check 3 (a collection is read in the pass)
+  stdlib_log_running_total: refused, check 3 (a collection is read in the pass)
+  stdlib_global_history_list: refused, check 3 (a collection is read in the pass)
+  torch_epoch_training_loop: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  torch_rand_unseeded_noise: refused, check 4 (the global random generator)
+  torch_inplace_running_buffer: refused, check 5 and 6 (something made before the loop is changed)
+  torch_loss_ema_smoothing: refused, check 1 (a value carried between passes)
+  torch_dropout_train_mode: refused, check 4 (the global random generator)
+  torch_manual_gradient_descent: refused, check 3 (a collection is read in the pass)
+  torch_lr_scheduler_steps: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  torch_running_metric_tracker: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  torch_random_crop_global_rng: refused, check 4 (the global random generator)
+  torch_best_epoch_global: refused, check 3 (a collection is read in the pass)
+  torch_early_stopping_patience: refused, check 2 (the loop ends early, or has an else)
+  torch_batchnorm_running_stats: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  mpl_plot_all_on_current_figure: different: rule 1 or 2 broken, not detectable
+  mpl_subplots_grid_oo: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  mpl_forgot_to_close_figures: different: rule 1 or 2 broken, not detectable
+  mpl_legend_one_axes: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  mpl_pyplot_subplot_state: different: rule 1 or 2 broken, not detectable
+  mpl_rcparams_set_sometimes: different: rule 1 or 2 broken, not detectable
+  mpl_color_cycle_one_axes: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  mpl_cumulative_curve_data: refused, check 3 (a collection is read in the pass)
+  pil_draw_shared_canvas: refused, check 7 (a value that cannot be sent)
+  pil_contact_sheet_paste: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  pil_floodfill_regions: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  pil_resize_cache_global: refused, check 3 (a collection is read in the pass)
+  pil_running_blend: refused, check 1 (a value carried between passes)
+  nx_add_edges_then_count_components: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  nx_remove_hubs_iteratively: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  nx_greedy_coloring_manual: refused, check 3 (a collection is read in the pass)
+  nx_random_walks_shared_rng: refused, check 5 and 6 (something made before the loop is changed)
+  sympy_taylor_partial_sums: refused, check 3 (a collection is read in the pass)
+  sympy_newton_iterations: refused, check 1 (a value carried between passes)

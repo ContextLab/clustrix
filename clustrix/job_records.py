@@ -197,8 +197,7 @@ KEY_SETTINGS = (
 #: limits, cleanup and the widget's GPU preferences do not change what a
 #: job computes; resources reach the key through ``job_config``
 #: (:data:`RESOURCE_FIELDS`), which the ``default_*`` settings fill;
-#: ``auto_stage`` and ``auto_parallel`` through what they produce
-#: (``data_links``, the piece).
+#: ``auto_stage`` through what it produces (``data_links``).
 NOT_KEY_SETTINGS = (
     "username",
     "password",
@@ -226,7 +225,6 @@ NOT_KEY_SETTINGS = (
     "remote_work_dir",
     "local_work_dir",
     "local_cache_dir",
-    "auto_parallel",
     "auto_gpu_parallel",
     "max_parallel_jobs",
     "max_gpu_parallel_jobs",
