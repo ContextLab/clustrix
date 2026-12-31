@@ -170,18 +170,19 @@ PAYLOAD_FILE, RESULT_FILE, ERROR_FILE = "payload", "result", "error"
 def _token_from_hf_cli_cache() -> Optional[str]:
     """The token `hf auth login` writes, if there is one.
 
-    HF_HOME relocates that whole directory, so a user who sets it -- common on
-    shared machines and clusters with small home quotas -- was being told to log
-    in again despite already having done so.
+    Looked for where ``huggingface_hub`` looks: ``HF_TOKEN_PATH`` names the
+    file, ``HF_HOME`` its directory, ``XDG_CACHE_HOME`` the directory above.
+    Its own constant is not used, because it is fixed when that library is
+    first imported. A user who sets one of these -- common on shared machines
+    and clusters with small home quotas -- was being told to log in again
+    despite already having done so.
     """
-    hf_home = os.environ.get("HF_HOME")
-    home = (
-        hf_home
-        if hf_home
-        else os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
-    )
+    environ = os.environ
+    cache = environ.get("XDG_CACHE_HOME") or os.path.join("~", ".cache")
+    home = environ.get("HF_HOME") or os.path.join(cache, "huggingface")
+    path = environ.get("HF_TOKEN_PATH") or os.path.join(home, "token")
     try:
-        with open(os.path.join(home, "token")) as handle:
+        with open(os.path.expandvars(os.path.expanduser(path))) as handle:
             return handle.read().strip() or None
     except OSError:
         return None
@@ -1392,16 +1393,34 @@ class HFJobsManager:
 
         tail = "\n".join(tail_lines) if tail_lines else "<no logs returned>"
         stage = str(getattr(info.status, "stage", "") or "unknown")
-        reason = getattr(info.status, "message", None) or "no reason given"
-        if _SPEND_LIMIT.search(reason):
-            raise RuntimeError(
-                f"HuggingFace stopped Job {job_id} ({reason}). {SPEND_LIMIT_ADVICE}"
-            )
-        raise RuntimeError(
+        reason = getattr(info.status, "message", None)
+        raise RuntimeError(self._why_no_result(job_id, stage, reason, tail))
+
+    def _why_no_result(
+        self, job_id: str, stage: str, reason: Optional[str], tail: str
+    ) -> str:
+        """What to say about a job that ended and left no result."""
+        if reason and _SPEND_LIMIT.search(reason):
+            return f"HuggingFace stopped Job {job_id} ({reason}). {SPEND_LIMIT_ADVICE}"
+        advice = (
+            "If it ran out of time, raise hf_job_timeout, or "
+            "@cluster(hf_timeout=...); if out of memory, use a larger hf_flavor."
+        )
+        if stage in ("CANCELED", "CANCELLED"):
+            # A job stopped at its group's limit ends like this, with no
+            # message: nothing HuggingFace returns says which it was.
+            advice = "It was canceled, and clustrix did not cancel it."
+            group = getattr(self.config, "hf_resource_group_id", None)
+            if group:
+                advice += (
+                    f" Resource group {group} may have reached its spending limit "
+                    "for the month. An administrator of the group can see that; "
+                    "a new job is refused if it has."
+                )
+        return (
             f"HuggingFace Job {job_id} produced no clustrix result marker. "
-            f"HuggingFace says it ended as {stage}: {reason}. If it ran out of "
-            "time, raise hf_job_timeout, or @cluster(hf_timeout=...); if out of "
-            f"memory, use a larger hf_flavor. Last log lines:\n{tail}"
+            f"HuggingFace says it ended as {stage}: {reason or 'no reason given'}. "
+            f"{advice} Last log lines:\n{tail}"
         )
 
     def cancel_job(self, job_id: str) -> bool:

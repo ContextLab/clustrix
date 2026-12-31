@@ -611,8 +611,9 @@ you chose (see the warning above). ``SSH_HOST`` counts only when it is in the
 ``.env`` file, beside the secret it vouches for: an ``SSH_HOST`` exported in
 the shell names no host, so a password from the environment goes only to a
 ``cluster_host`` you chose. The HuggingFace backend reads
-``HF_TOKEN`` directly as well, and honours ``HF_HOME`` when locating the token
-that ``hf auth login`` cached. The key-setup helper in ``auth_fallbacks`` has
+``HF_TOKEN`` directly as well, and looks for the token
+that ``hf auth login`` cached where ``huggingface_hub`` does (``HF_TOKEN_PATH``,
+``HF_HOME``, ``XDG_CACHE_HOME``). The key-setup helper in ``auth_fallbacks`` has
 its own list (``credential_release.HOST_NAMED_PASSWORD_VARIABLES`` and
 ``HOSTLESS_PASSWORD_VARIABLES``): ``CLUSTRIX_PASSWORD_<HOST>`` and
 ``CLUSTER_PASSWORD_<HOST>``, with the host name upper-cased and its dots
@@ -1120,7 +1121,8 @@ HuggingFace Jobs (``cluster_type="huggingface"``)
        chose**.
    * - ``hf_token``
      - ``None``
-     - Falls back to the token ``hf auth login`` wrote (honouring ``HF_HOME``).
+     - Falls back to the token ``hf auth login`` wrote (honouring
+       ``HF_TOKEN_PATH``, ``HF_HOME`` and ``XDG_CACHE_HOME``).
    * - ``hf_flavor``
      - ``None`` -> ``"cpu-basic"``
      - Hardware tier. Falls back to ``hf_hardware``.
@@ -1157,8 +1159,14 @@ Then ``clustrix.huggingface_spending()`` shows the month's limits and spending.
 * HuggingFace accepts a job whose group does not exist and bills the
   organization. So before a job is submitted clustrix asks which groups the
   token belongs to, and refuses a group that is not one of them.
-* When the limit is reached, HuggingFace refuses new jobs and stops running
-  ones. The error says that this is the reason.
+* When the limit is reached, HuggingFace refuses new jobs, and the error says
+  why. It also cancels running ones, without giving a reason. The error for a
+  canceled job of a group says that the limit may be the reason.
+* A running job is not stopped at the exact amount. In one test a job on
+  ``a10g-small`` with a limit of 5 cents was canceled after 344 seconds and
+  cost 12 cents.
+* A member needs the role ``write`` in the group to run jobs there. In the same
+  test, ``contributor`` was refused.
 * ``huggingface_spending()`` returns this month's limits and spending. A token
   that may not read HuggingFace's own figures gets an estimate, marked
   ``estimated``, of the jobs that clustrix submitted. The widget's **Test

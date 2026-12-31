@@ -394,3 +394,26 @@ class TestSpending:
     def test_it_needs_a_group(self):
         with pytest.raises(ValueError, match="hf_resource_group_id"):
             clustrix.huggingface_spending(ClusterConfig(hf_namespace="an-org"))
+
+
+def test_a_job_canceled_without_a_reason_may_have_met_the_spending_limit():
+    """HuggingFace stopped a job whose group had passed its limit as CANCELED
+    with no message, so "no reason given" was all the user was told."""
+    of_a_group = HFJobsManager(
+        ClusterConfig(
+            cluster_type="huggingface",
+            hf_namespace="my-org",
+            hf_resource_group_id="0123456789abcdef01234567",
+        )
+    )
+    said = of_a_group._why_no_result("job1", "CANCELED", None, "last line")
+    print(said)
+    assert "clustrix did not cancel it" in said
+    assert "0123456789abcdef01234567 may have reached its spending limit" in said
+    assert "last line" in said
+
+    of_none = HFJobsManager(ClusterConfig(cluster_type="huggingface"))
+    said = of_none._why_no_result("job1", "CANCELED", None, "last line")
+    assert "clustrix did not cancel it" in said
+    assert "spending limit" not in said
+    assert "canceled" not in of_a_group._why_no_result("j", "ERROR", None, "x")
