@@ -86,7 +86,7 @@ def test_text_that_is_no_token_is_refused_by_its_source(
     }
     for name, place in where.items():
         # Only the message's own subject: how to replace it may name others.
-        assert (place in said.split(":")[0]) is (name == source)
+        assert (place in said.split(" does not look like")[0]) is (name == source)
     assert "does not look like a HuggingFace token" in said
     assert "https://huggingface.co/settings/tokens" in said
     shown = _everything_shown(refused.value) + caplog.text

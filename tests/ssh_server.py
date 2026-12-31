@@ -550,6 +550,11 @@ class LocalSSHServer:
         self._thread.join(timeout=5)
         for worker in list(self._workers):
             worker.join(timeout=5)
+        # A transport is a thread too, and paramiko's close() returns while it
+        # is still on its way out.
+        for transport in list(self._transports):
+            if transport.ident is not None:
+                transport.join(timeout=5)
         # Anything that ignored SIGTERM, or that was started while we were
         # tearing down, does not get to survive us.
         self._signal_processes(signal.SIGKILL)

@@ -673,10 +673,14 @@ class TestPackages:
         import importlib.metadata
 
         from IPython.core.interactiveshell import InteractiveShell
+        from traitlets.config import Config
 
         from clustrix.utils import job_requirements, serialize_function
 
-        shell = InteractiveShell()
+        # No history: its open SQLite file cannot be deleted on Windows.
+        quiet = Config()
+        quiet.HistoryManager.enabled = False
+        shell = InteractiveShell(config=quiet)
         assert shell.run_cell(cell).success
         payload = serialize_function(shell.user_ns["total"], (4,), {})
         manager = _manager()  # HuggingFace, and nobody said to mirror

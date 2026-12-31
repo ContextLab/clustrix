@@ -95,7 +95,7 @@ def _broken_package(folder, build):
         'backend-path = ["."]\n'
     )
     (folder / "backend.py").write_text(
-        "import subprocess\ndef build_wheel(*args, **kwargs):\n    " + build + "\n"
+        "def build_wheel(*args, **kwargs):\n    " + build + "\n"
     )
     return str(folder)
 
@@ -110,8 +110,11 @@ def _failure():
 def test_the_error_leads_with_the_package_and_then_says_what_to_change(
     no_index, tmp_path
 ):
+    # What starting a missing compiler raises in the job's Linux container,
+    # spelled out because Windows words it differently and names no file.
     package = _broken_package(
-        tmp_path / "zq9", "subprocess.run(['/no/such/gcc', '-c', 'a.c'])"
+        tmp_path / "zq9",
+        "raise FileNotFoundError(2, 'No such file or directory', '/no/such/gcc')",
     )
     clustrix.configure(
         cluster_packages=[package],
