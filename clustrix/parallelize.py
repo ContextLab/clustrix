@@ -19,6 +19,7 @@ comes here.
 """
 
 import ast
+import builtins
 import contextvars
 import copy
 import dis
@@ -1185,8 +1186,6 @@ class _Run:
             if name not in self.plan.mentioned or _can_be_sent(value)
         }
         inputs = tuple(given.get(name, NotImplemented) for name in self.plan.inputs)
-        count = min(self.pieces, len(items))
-        edges = [len(items) * i // count for i in range(count + 1)]
         filters = _caller_filters()
         return [
             (
@@ -1198,7 +1197,7 @@ class _Run:
                 self.plan.assigned,
                 filters,
             )
-            for low, high in zip(edges, edges[1:])
+            for low, high in self._edges()
         ]
 
     def events(self) -> Iterator[Tuple[int, Any]]:
@@ -1210,7 +1209,7 @@ class _Run:
         modules: Dict[str, Any] = {}
         outcomes = self.dispatch(_piece_runner(self.plan.name), self._argument_lists())
         self.outcomes = outcomes
-        for events, failure in outcomes:
+        for (events, failure), (first, _) in zip(outcomes, self._edges()):
             if failure is not None and failure[0] == "refused":
                 raise LoopError(
                     f"{self.plan.name} ({self.plan.body.__code__.co_filename}), "
@@ -1237,8 +1236,32 @@ class _Run:
                 else:
                     yield kind, value
             if failure is not None:
-                yield -1, rebuilt_error(failure)
+                yield -1, self._error(first, *failure)
                 return
+
+    def _edges(self) -> List[Tuple[int, int]]:
+        """Where each piece's items start and end."""
+        total = len(self.items)
+        count = min(self.pieces, total)
+        edges = [total * i // count for i in range(count + 1)]
+        return list(zip(edges, edges[1:]))
+
+    def _error(
+        self, first: int, kind: str, sent: Any, trace: str, position: int
+    ) -> BaseException:
+        """A pass's exception, with a note of which pass and where."""
+        name, file = self.plan.name, self.plan.body.__code__.co_filename
+        # cloudpickle leaves out the file name of a function sent by value.
+        trace = re.sub(
+            r'File "[^"\n]*", line (\d+), in __cx_body__',
+            lambda found: f'File "{file}", line {found[1]}, in {name}',
+            trace,
+        )
+        where = (
+            f"In pass {first + position + 1} of {len(self.items)} of the loop at "
+            f"line {self.plan.line} of {name}."
+        )
+        return rebuilt_error((kind, sent, trace), where)
 
     def _loaded(self, events: bytes) -> List[Tuple[Any, Any]]:
         try:
@@ -1300,18 +1323,36 @@ class _Run:
 
 
 def _caller_filters() -> Tuple[tuple, str]:
-    """The warning filters in force, as values that can be sent."""
+    """The warning filters in force, as plain text and numbers.
+
+    A category that is not Python's own is given by its name: the class
+    itself would take its attributes along, and need its module where the
+    piece runs.
+    """
+
+    def text(value: str) -> str:
+        return str.__str__(value)  # not a subclass, with what it carries
 
     def pattern(found: Any) -> Any:
         if not found:
             return None
-        return (found, 0) if isinstance(found, str) else (found.pattern, found.flags)
+        if isinstance(found, str):
+            return text(found), 0
+        return text(found.pattern), found.flags
+
+    def named(category: Any) -> Any:
+        name = category.__name__
+        if getattr(builtins, name, None) is category:
+            return category
+        return text(category.__module__), text(category.__qualname__)
 
     filters = tuple(
-        (action, pattern(message), category, pattern(module), line)
+        (text(action), pattern(message), named(category), pattern(module), int(line))
         for action, message, category, module, line in warnings.filters
+        if isinstance(action, str)
     )
-    return filters, warnings.defaultaction  # type: ignore[attr-defined]
+    default = warnings.defaultaction  # type: ignore[attr-defined]
+    return filters, text(default) if isinstance(default, str) else "default"
 
 
 def _load_piece_module() -> types.ModuleType:

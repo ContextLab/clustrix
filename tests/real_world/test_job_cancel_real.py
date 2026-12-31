@@ -342,7 +342,7 @@ def test_a_failing_piece_cancels_the_loop_s_other_jobs(error_name, host_facts):
         pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
     work = f"clustrix-loopfail-{uuid.uuid4().hex[:10]}"
     configure(**_target("slurm", work), max_parallel_jobs=4)
-    run = cluster(cores=1, memory="200MB", time="00:10:00")(_all_pieces)
+    run = cluster(parallel=True, cores=1, memory="200MB", time="00:10:00")(_all_pieces)
     try:
         with pytest.raises(ERRORS[error_name]) as raised:
             run([0, 1, 2, 3], error_name)

@@ -109,8 +109,7 @@ print('VENV2 - Executing function')
 print('Python version:', sys.version)
 
 # A SIGINT the job receives (scancel --signal=INT, an administrator)
-# is not the user's error: recorded, so the report carries no
-# iteration mark and a function that swallowed it still fails.
+# is not the user's error: a function that swallowed it still fails.
 _interrupted = []
 
 try:
@@ -222,20 +221,12 @@ try:
         _ser.dump(result, f, protocol=4)
     
 except BaseException as e:
-    if isinstance(e, SystemExit) and getattr(
-        globals().get('func'), '__name__', None
-    ) not in ('__cx_pre', '__cx_body', '__cx_post', '__cx_rest'):
+    if isinstance(e, SystemExit):
         raise
     print('VENV2 - Error during execution:', str(e))
     traceback.print_exc()
     import os as _os
     _payload = {'error': str(e), 'traceback': traceback.format_exc(), 'stage': 'venv2_execute'}
-    _entry = (getattr(sys, '_clustrix_marks', None) or {}).get(id(e))
-    _payload['iteration_mark'] = (
-        _entry[1]
-        if _entry is not None and _entry[0] is e and not _interrupted
-        else None
-    )
     def _exception_links(error):
         import builtins
         groups = getattr(builtins, 'BaseExceptionGroup', None)

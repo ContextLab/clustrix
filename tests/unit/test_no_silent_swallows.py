@@ -701,13 +701,6 @@ GLOBAL_SILENCERS = frozenset(
 #: that happened to be called ``__del__`` was auto-allowed by the entry below,
 #: and renaming a function to ``__del__`` was a one-line way past the guard.
 JUSTIFIED_SWALLOWS = {
-    ("parallelize.py", "_helper"): (
-        "A helper whose source cannot be read is a helper the static reading "
-        "cannot see into, and None says exactly that; the caller then treats "
-        "it like any call of unknown effect, and the run-time checks (values "
-        "fingerprinted, generators compared) stand behind the loop as for "
-        "any other such call. Nothing is answered wrongly by not saying why."
-    ),
     ("utils.py", "_module_namespace"): (
         "Only for an object that stands in a module's place and is not a "
         "ModuleType, whose vars() lookup raised: it holds no namespace the "
@@ -715,32 +708,34 @@ JUSTIFIED_SWALLOWS = {
         "one, and the walk goes on. A real module's namespace is read from "
         "its __dict__ slot and never reaches the handler."
     ),
-    ("parallelize.py", "_shown_item"): (
-        "It only describes an item in a note on an error already being "
-        "raised: an item whose len() raises is named by its type alone, "
-        "without a length. The user's exception is re-raised unchanged "
-        "either way."
+    ("loop_piece.py", "_state_of"): (
+        "An input that arrived in the piece and cannot be pickled again there "
+        "has no digest to compare, so the check for changed inputs leaves it "
+        "out. It did not change by being unpicklable, and a loop that uses it "
+        "is right; the documentation says that no check is a proof."
     ),
-    ("parallelize.py", "_first_piece_iteration"): (
-        "It only places an error already raised: an item whose digest "
-        "raises is not counted as a match, so the error is not placed in "
-        "the first piece and the loop runs in order, which raises what a "
-        "direct call raises; a note that cannot be attached is left off. "
-        "The user's exception is raised either way."
+    ("loop_piece.py", "_survives"): (
+        "The answer is the result: whether an exception or a warning category "
+        "can be rebuilt on the other side. What cannot is sent as its type's "
+        "name, message and traceback."
     ),
-    ("parallelize.py", "_restore_arguments"): (
-        "Only the user's exception class can raise here: an ``args`` of its "
-        "own that cannot be read or set. Its error, holding equal copies, is "
-        "then the one raised; raising the refusal instead would replace the "
-        "error the user's loop raised with one it did not. (A record of the "
-        "arguments that cannot be read is not discarded: _kept_arguments "
-        "makes it a reason to run the loop in order.)"
+    ("loop_workers.py", "worker_main"): (
+        "Warnings are off only while the task is unpickled, which imports the "
+        "caller's modules: the caller was shown what they warn about when it "
+        "imported them itself."
     ),
-    ("parallelize.py", "_same_setting"): (
-        "A value whose == raises has not been shown to equal the default, "
-        "and identity decides, as for an array. The setting then counts as "
-        "changed, so it is sent to the piece or the loop is refused by name "
-        "(_unsendable_settings): never silently left out."
+    ("parallelize.py", "_can_be_sent"): (
+        "The answer is the result: a variable that only a word in a string "
+        "names, and that cannot be pickled, is not sent. A pass that does use "
+        "it raises NameError with its name."
+    ),
+    ("parallelize.py", "_compiled"): (
+        "Warnings are off only while the user's own source is compiled again; "
+        "Python showed them when it compiled it first."
+    ),
+    ("parallelize.py", "_replay"): (
+        "Warnings are off only while clustrix's own few generated lines are "
+        "parsed; they hold a call Python warns about, and nothing of the user's."
     ),
     ("loop_workers.py", "add_remote_traceback"): (
         "Adding a note to an exception that has no __dict__ and refuses "
@@ -754,13 +749,6 @@ JUSTIFIED_SWALLOWS = {
         "begin like one (any user bytes value may) hold no imports, and the "
         "outer pickle's own names are still all read. Nothing is missed "
         "that a real nested pickle would have named."
-    ),
-    ("loop_workers.py", "_survives_pickling"): (
-        "A predicate: its whole answer is whether pickling and unpickling "
-        "the value raises, and False is that answer. Both callers act on it "
-        "-- a warning category that cannot travel is reported as "
-        "UserWarning, an exception that cannot travel is sent as its class, "
-        "arguments and attributes -- so nothing is lost by not saying why."
     ),
     ("executor_core.py", "ClusterExecutor.__del__"): (
         "A finaliser runs at an interpreter-defined time or never, possibly "

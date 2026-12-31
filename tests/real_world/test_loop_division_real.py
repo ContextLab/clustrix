@@ -1,5 +1,8 @@
 """Loops a simulated user found divided wrongly, or not divided, run on SLURM.
 
+Each is marked ``parallel=True``. One that is not independent must be an
+error, and one that is must be divided.
+
 Each case below was reported against ``dev@7d3ff16`` by a simulated sweep
 scientist: a generator the loop body never names gave every piece the same
 draws ("distinct replicates: 1 of 12"; on SLURM, 16 iterations in 4 jobs
@@ -22,7 +25,7 @@ import sys
 
 import pytest
 
-from clustrix import cluster, configure, explain
+from clustrix import LoopError, cluster, configure
 
 HOST = os.environ.get("CLUSTRIX_TEST_SSH_HOST")
 PORT = int(os.environ.get("CLUSTRIX_TEST_SSH_PORT", "22"))
@@ -140,8 +143,7 @@ def signalled_once(values, marker, at):
     out = []
     for value in values:
         if value == at and os.environ.get("SLURM_JOB_ID"):
-            # Once: a run of the loop again in order, as one more job, would
-            # go past it and return.
+            # Once: a second run of the piece would go past it and return.
             try:
                 os.close(os.open(os.path.expanduser(marker), os.O_CREAT | os.O_EXCL))
             except FileExistsError:
@@ -233,50 +235,31 @@ def slurm():
         "through_a_module_attribute",
     ],
 )
-def test_a_generator_the_body_does_not_name_gives_the_sequential_draws(
-    slurm, project, name, caplog
-):
-    func = getattr(project, name)
-    expected = func(16)
-    importlib.reload(project)  # every generator back at its seed
-    func = getattr(project, name)
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
-        result = cluster(cores=1)(func)(16)
-
-    print(caplog.text)
-    assert result == expected
-    assert len(set(result)) == 16
-    # Found by the generator search, or -- where the module travelled by
-    # value and the object's pickle holds the generator -- as a change to
-    # the name itself; either way the pieces' draws were thrown away.
-    assert f"{name}: not split -- the loop changed" in caplog.text
+def test_a_generator_made_before_the_loop_is_an_error(slurm, project, name):
+    """Every piece would start from the same state and repeat its draws."""
+    with pytest.raises(LoopError) as raised:
+        cluster(parallel=True, cores=1)(getattr(project, name))(16)
+    print(raised.value)
 
 
-def test_a_directory_made_before_the_loop_runs_the_function_as_one_job(
-    slurm, project, caplog
-):
-    assert "on ssh and slurm the whole function runs as one job" in explain(
-        project.outputs_per_iteration
-    )
-    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
-        result = cluster(cores=1)(project.outputs_per_iteration)(8)
-
-    assert result == [float(i) for i in range(8)]
-    assert "runs as one job, its loop undivided" in caplog.text
+def test_a_directory_made_before_the_loop_is_made_here_only(slurm, project):
+    """The code before the loop runs on this machine; a pass that writes into
+    the directory on the cluster fails, and the caller is told how."""
+    with pytest.raises(FileNotFoundError):
+        cluster(parallel=True, cores=1)(project.outputs_per_iteration)(8)
+    assert os.path.isdir("results")
 
 
 def test_itertools_product_is_divided_into_jobs(slurm, project):
     a, b = [1, 2, 3, 4], ["x", "y"]
-    result = cluster(cores=1)(project.over_a_product)(a, b)
+    result = cluster(parallel=True, cores=1)(project.over_a_product)(a, b)
 
     assert [(x, y) for x, y, _ in result] == [(x, y) for x in a for y in b]
     assert len({job for _, _, job in result}) == 4, result
 
 
 def test_a_file_written_with_with_in_the_body_is_divided_into_jobs(slurm, project):
-    assert "SPLIT" in explain(project.writes_each_file)
-    result = cluster(cores=1)(project.writes_each_file)(8)
+    result = cluster(parallel=True, cores=1)(project.writes_each_file)(8)
 
     assert [size for size, _ in result] == list(range(8))
     assert len({job for _, job in result}) == 4, result
@@ -284,66 +267,45 @@ def test_a_file_written_with_with_in_the_body_is_divided_into_jobs(slurm, projec
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are 3.11+")
 def test_a_failing_iteration_is_named_in_the_error(slurm, project):
-    # The failing setting is second, in the first job: only the first
-    # piece's error is the direct call's and named. (It was eighth, in a
-    # later job, whose error now runs the loop in order, without the note.)
     settings = [{"alpha": a / 10} for a in range(12)]
-    settings[1], settings[7] = settings[7], settings[1]
 
     with pytest.raises(ValueError, match="diverged") as raised:
-        cluster(cores=1)(project.fails_for_one)(settings)
+        cluster(parallel=True, cores=1)(project.fails_for_one)(settings)
 
     notes = "\n".join(raised.value.__notes__)
     print(notes)
-    assert "Raised in iteration 2 of 12 (a dict of 1 item)" in notes
+    assert "In pass 8 of 12 of the loop" in notes
     assert "alpha" not in notes
 
 
 @pytest.mark.parametrize("at", [0, 2])
 def test_a_sigint_a_job_receives_is_not_taken_for_the_loop_s_error(slurm, project, at):
     """A SIGINT delivered to a job (``scancel --signal=INT``, an
-    administrator) is not an error the loop raised. It was reported with the
-    iteration's mark, so the caller raised it as the direct call's error, or
-    ran the loop again in order; and the overlap witness, which also runs
-    the next piece's first item, swallowed it there. The job signals itself
+    administrator) is not an error the loop raised. The job signals itself
     once, at the first piece's first item (0) or the second piece's (2), and
-    the call must fail with no iteration named and no second run."""
+    the call must fail, without a second run."""
     import uuid
 
     marker = f"~/clustrix-realworld-tests/sigint-{uuid.uuid4().hex}"
     values = list(range(8))
 
     with pytest.raises(BaseException) as raised:
-        result = cluster(cores=1)(project.signalled_once)(values, marker, at)
+        result = cluster(parallel=True, cores=1)(project.signalled_once)(
+            values, marker, at
+        )
         print("returned", result)
 
     notes = "\n".join(getattr(raised.value, "__notes__", []))
     print(type(raised.value), raised.value, notes)
     assert isinstance(raised.value, KeyboardInterrupt), raised.value
-    assert "Raised in iteration" not in notes, notes
-    assert not hasattr(raised.value, "_clustrix_failed_item")
 
 
-def test_a_loop_too_short_for_its_jobs_is_reported_and_runs_as_one_job_next(
-    slurm, project, caplog
-):
+def test_a_loop_too_short_for_its_jobs_is_reported(slurm, project, caplog):
     """A simulated user's 1000 tiny iterations became 100 sbatch jobs and
-    took 207 s for 0.0005 s of work, with no word about it. The divided run
-    measures its work and what the jobs cost, says so, and the next call
-    runs as one job."""
+    took 207 s for 0.0005 s of work, with no word about it."""
     configure(max_parallel_jobs=20)
-    decorated = cluster(cores=1)(project.tiny)
-
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
-        first = decorated(1000)
+        result = cluster(parallel=True, cores=1)(project.tiny)(1000)
     print(caplog.text)
-    assert "tiny: its loop ran as 20 job(s)" in caplog.text
-    caplog.clear()
-
-    with caplog.at_level(logging.INFO, logger="clustrix.decorator"):
-        second = decorated(1000)
-
-    print(caplog.text)
-    assert first == second == [i * i % 7 for i in range(1000)]
-    assert "tiny: its loop is too short to be worth dividing into jobs" in (caplog.text)
-    assert "running its loop as" not in caplog.text
+    assert result == [i * i % 7 for i in range(1000)]
+    assert "20 job(s)" in caplog.text

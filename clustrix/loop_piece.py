@@ -17,6 +17,7 @@ import functools
 import hashlib
 import importlib
 import io
+import os
 import pickle
 import random
 import re
@@ -121,6 +122,22 @@ def _joined(events):
     return joined
 
 
+class _Named(type):
+    """Stands for a warning category of the caller's in a filter: a category
+    of that name, or one derived from it, is its subclass."""
+
+    def __new__(cls, module, name):
+        made = super().__new__(cls, name, (Warning,), {})
+        made.wanted = (module, name)
+        return made
+
+    def __init__(cls, module, name):
+        super().__init__(name, (Warning,), {})
+
+    def __subclasscheck__(cls, other):
+        return any((c.__module__, c.__qualname__) == cls.wanted for c in other.__mro__)
+
+
 @contextlib.contextmanager
 def _captured(events, filters):
     """Text and warnings become events; the caller's warning filters hold."""
@@ -144,7 +161,7 @@ def _captured(events, filters):
             (
                 action,
                 None if message is None else re.compile(*message),
-                category,
+                category if isinstance(category, type) else _Named(*category),
                 None if module is None else re.compile(*module),
                 lineno,
             )
@@ -391,6 +408,80 @@ def _values_to_watch(body, inputs):
     return watched
 
 
+def _is_generator(value):
+    kind = type(value)
+    package = str(kind.__module__).partition(".")[0]
+    return isinstance(value, random.Random) or (
+        package in ("numpy", "torch") and kind.__name__ in ("Generator", "RandomState")
+    )
+
+
+def _installed(name):
+    """Whether a module is Python's or an installed package's, not the user's."""
+    file = getattr(sys.modules.get(name), "__file__", None) or ""
+    return (
+        name in sys.builtin_module_names
+        or "site-packages" in file
+        or file.startswith(os.path.dirname(os.__file__))
+    )
+
+
+def _generators_reached(body, inputs):
+    """``[(what to call it, generator)]`` for the random generators that the
+    loop, and the user's own functions and objects it uses, can draw from.
+
+    A piece starts from a copy of each, in the same state, so the pieces would
+    repeat each other's numbers. Libraries are not searched: one may keep a
+    generator of its own whose draws do not matter (``tempfile``).
+    """
+    shared = [random.random.__self__]  # the global ones: _GlobalGenerators
+    if "numpy" in sys.modules:
+        shared.append(importlib.import_module("numpy.random").mtrand._rand)
+    if "torch" in sys.modules:
+        shared.append(importlib.import_module("torch").default_generator)
+    seen = {id(value) for value in shared}
+    found = []
+    todo = [(body, "the loop", "")] + [(v, f"`{n}`", "") for n, v in inputs]
+    while todo:
+        value, name, user = todo.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        kind = type(value)
+        parts = []
+        if _is_generator(value):
+            found.append((name + (f", which {user} uses," if user else ""), value))
+        elif kind is types.MethodType:
+            parts = [(name, value.__func__), (name, value.__self__)]
+        elif kind is types.FunctionType and not _installed(value.__module__):
+            names = {n for code in _codes(value.__code__) for n in code.co_names}
+            space = value.__globals__
+            used = [(n, space[n]) for n in names if n in space]
+            for _, module in list(used):
+                if isinstance(module, types.ModuleType) and not _installed(
+                    module.__name__
+                ):
+                    used += [(n, vars(module)[n]) for n in names if n in vars(module)]
+            used += (value.__kwdefaults__ or {}).items()
+            used += [("a default argument", v) for v in value.__defaults__ or ()]
+            for variable, cell in zip(
+                value.__code__.co_freevars, value.__closure__ or ()
+            ):
+                with contextlib.suppress(ValueError):
+                    used.append((variable, cell.cell_contents))
+            parts = [(n if " " in n else f"`{n}`", v) for n, v in used]
+        elif isinstance(value, type) and not _installed(value.__module__):
+            parts = [(f"`{n}`", v) for n, v in list(vars(value).items())]
+        elif isinstance(value, (list, tuple, dict)) and len(value) <= 100:
+            held = value.values() if isinstance(value, dict) else value
+            parts = [(f"a generator in {name}", v) for v in held]
+        elif hasattr(value, "__dict__") and not _installed(kind.__module__):
+            parts = [(f"`{n}`", v) for n, v in list(vars(value).items())]
+            parts.append((name, kind))
+        todo += [(part, called, name) for called, part in parts]
+    return found
+
+
 def _check_unchanged(watched, before, events):
     for (name, value), old in zip(watched, before):
         new = _state_of(value) if old is not None else None
@@ -403,6 +494,12 @@ def _check_unchanged(watched, before, events):
                 f"copy, so the change would be lost. Make the object inside "
                 f"the loop, or collect the new values: append them to a list, "
                 f"or write them to a new array."
+                + (
+                    " A random generator can be made in every pass, from the "
+                    "loop variable: rng = numpy.random.default_rng(i)."
+                    if _is_generator(value)
+                    else ""
+                )
             )
         if new[1] != old[1]:
             events.append(
@@ -538,7 +635,7 @@ def run_piece(body, names, inputs, items, held, assigned, filters, pack):
         ``("stdout" | "stderr", text)``, ``("warning", (message, category,
         file, line))`` and ``("lost", message)``, in the order they happened.
         ``failure`` is None, ``("refused", why)`` or the exception of the
-        pass that raised. ``seconds`` is what the passes took.
+        pass that raised (``failure_of``) and that pass's place in ``items``. ``seconds`` is what the passes took.
     """
     events = []
     failure = None
@@ -555,12 +652,13 @@ def run_piece(body, names, inputs, items, held, assigned, filters, pack):
                 if value is not NotImplemented
             ]
             watched = _values_to_watch(body, given)
+            watched += _generators_reached(body, given)
             watched += [("an item the loop goes over", items[i]) for i in held]
             before = [_state_of(value) for _, value in watched]
             generators = _GlobalGenerators(body)
             arguments = [log if v is NotImplemented else v for v in inputs]
             started = time.perf_counter()
-            for item in items:
+            for position, item in enumerate(items):
                 try:
                     body(item, log, *arguments)
                 except BaseException as error:  # noqa: BLE001 - raised in the caller
@@ -573,7 +671,7 @@ def run_piece(body, names, inputs, items, held, assigned, filters, pack):
                             f"assigns it, is not carried into the next one. "
                             f"Give it a value in every pass before it is read."
                         ) from None
-                    failure = failure_of(error)
+                    failure = (*failure_of(error), position)
                     break
                 generators.check()
             seconds = time.perf_counter() - started

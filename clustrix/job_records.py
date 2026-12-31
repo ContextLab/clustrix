@@ -369,6 +369,10 @@ class _Digester:
                 yield f"{obj.__module__}.{obj.__qualname__}".encode()
             else:
                 yield from self._function_parts(obj)
+        elif isinstance(obj, (staticmethod, classmethod)):
+            yield self.digest(obj.__func__)
+        elif isinstance(obj, property):
+            yield from (self.digest(f) for f in (obj.fget, obj.fset, obj.fdel))
         elif isinstance(obj, types.MethodType):
             yield self.digest(obj.__func__)
             yield self.digest(obj.__self__)

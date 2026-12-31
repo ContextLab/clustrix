@@ -18,11 +18,12 @@ import textwrap
 import time
 import warnings
 
+import cloudpickle
 import numpy as np
 import pandas as pd
 import pytest
 
-from clustrix import LoopError, cluster, loop_workers
+from clustrix import LoopError, cluster, loop_workers, parallelize
 from clustrix.config import configure
 
 pytestmark = pytest.mark.timeout(300)
@@ -687,3 +688,66 @@ def test_ctrl_c_ends_the_call_and_its_workers(tmp_path):
     finally:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(driver.pid, signal.SIGKILL)
+
+
+class Token(str):
+    """Text that carries more than itself."""
+
+
+class Quiet(UserWarning):
+    TOKEN = "carried by the class"
+
+
+class Quieter(Quiet):
+    pass
+
+
+def warns_of_a_class_of_its_own(xs):
+    for x in xs:
+        warnings.warn("own", Quieter)
+        warnings.warn("other", UserWarning)
+
+
+def test_the_caller_s_filters_hold_in_a_pass_and_only_names_are_sent():
+    action = Token("ignore")
+    action.secret = "carried by the text"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        warnings.filters.insert(0, (action, None, Quiet, None, 0))
+        sent = cloudpickle.dumps(parallelize._caller_filters())
+        on(2, warns_of_a_class_of_its_own)([1, 2, 3])
+    assert [str(w.message) for w in caught] == ["other"] * 3
+    assert b"carried by" not in sent and b"Quiet" in sent
+
+
+def diverges(xs):
+    out = []
+    for x in xs:
+        if x == 70:
+            raise ValueError("diverged")
+        out.append(x)
+    return out
+
+
+def test_the_error_names_the_pass_and_the_file_but_not_the_item():
+    """Someone running a sweep has to know which setting failed."""
+    with pytest.raises(ValueError, match="diverged") as raised:
+        on(3, diverges)([10 * i for i in range(12)])
+    note = "\n".join(raised.value.__notes__)
+    line = diverges.__code__.co_firstlineno + 2
+    assert f"pass 8 of 12 of the loop at line {line}" in note
+    assert f'File "{__file__}", line {line + 2}, in diverges' in note
+    assert "70" not in note.split("traceback:")[0]
+
+
+def test_what_carries_the_pieces_is_run_to_its_end():
+    """It reports what the jobs cost, and removes their files, after the last."""
+    finished = []
+
+    def carry(function, argument_lists):
+        for arguments in argument_lists:
+            yield function(*arguments, True)[:2]
+        finished.append(True)
+
+    assert parallelize.plan(diverges).run(([1, 2, 3],), {}, 2, carry) == [1, 2, 3]
+    assert finished == [True]

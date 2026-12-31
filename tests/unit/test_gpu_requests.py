@@ -192,7 +192,7 @@ def test_each_worker_of_a_gpu_pool_sees_only_its_own_devices():
     """Real worker processes; the variable is what a framework reads."""
     pool = gpu_pool(["0", "1,2"])
 
-    seen = pool.map(reads_its_devices, [(), (), (), ()])
+    seen = list(pool.imap(reads_its_devices, [(), (), (), ()]))
 
     by_process = {}
     for devices, pid in seen:
@@ -227,7 +227,7 @@ def test_each_worker_of_a_gpu_pool_gets_its_device_and_its_share_of_threads(
     pool = gpu_pool(groups)
     share = str(max(1, available_cpus() // len(groups)))
 
-    seen = pool.map(reads_its_devices_and_threads, [()] * (2 * len(groups)))
+    seen = list(pool.imap(reads_its_devices_and_threads, [()] * (2 * len(groups))))
     print(seen)
 
     by_process = {pid: (devices, threads) for devices, threads, pid in seen}
@@ -242,7 +242,7 @@ def test_a_gpu_pool_leaves_a_thread_count_the_user_set(monkeypatch):
     monkeypatch.setenv(name, "3")
     pool = gpu_pool(["5", "6"])
 
-    seen = pool.map(reads_its_devices_and_threads, [(), ()])
+    seen = list(pool.imap(reads_its_devices_and_threads, [(), ()]))
 
     assert all(threads[name] == "3" for _, threads, _ in seen)
 
@@ -255,12 +255,10 @@ no_gpu_here = pytest.mark.skipif(
 
 @no_gpu_here
 def test_dividing_a_loop_across_gpus_on_a_machine_without_any_says_so():
-    if available_cpus() < 2:
-        pytest.skip("With one CPU the loop is not divided, so no GPU is looked for.")
     assert local_gpu_devices() == []
     configure(cluster_type="local", cluster_host=None)
 
-    @cluster(cores=2, gpus=1)
+    @cluster(parallel=True, cores=2, gpus=1)
     def train_each(settings):
         out = []
         for setting in settings:
@@ -343,11 +341,9 @@ def test_the_refusal_says_when_the_environment_restricts_the_devices(monkeypatch
 @no_gpu_here
 def test_without_gpus_a_divided_loop_sets_no_device():
     """No ``nvidia-smi``: exactly what happened before GPUs were assigned."""
-    if available_cpus() < 2:
-        pytest.skip("With one CPU the loop is not divided.")
     configure(cluster_type="local", cluster_host=None)
 
-    @cluster(cores=2)
+    @cluster(parallel=True, cores=2)
     def devices_each_piece_sees(n):
         seen = []
         for _ in range(n):

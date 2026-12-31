@@ -250,7 +250,7 @@ def step(i, work):
             time.sleep(1)
     return i * i
 
-@cluster(cores=1, memory="200MB", time="00:10:00")
+@cluster(parallel=True, cores=1, memory="200MB", time="00:10:00")
 def squares(n, work):
     out = []
     for i in range(n):

@@ -59,8 +59,8 @@ class TestClusterDecorator:
             parallel=True,
             auto_gpu_parallel=True,
         )
-        def test_func():
-            return "test"
+        def test_func(xs):
+            return [x + 1 for x in xs]
 
         config = test_func._cluster_config
         assert config["cores"] == 16
@@ -184,7 +184,6 @@ class TestClusterDecorator:
             cluster_type="ssh",
             cluster_host="no-such-host.invalid",
             username="nobody",
-            auto_parallel=False,
             auto_stage=False,
         )
 
@@ -346,7 +345,7 @@ class TestExecutionModeSelection:
             return x * y + 5
 
         # Configure for local execution
-        configure(cluster_host=None, auto_parallel=False)
+        configure(cluster_host=None)
 
         result = local_fallback_func(3, 4)
         assert result == 17  # 3 * 4 + 5 = 17

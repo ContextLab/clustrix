@@ -775,17 +775,16 @@ def _body_imports(obj: Any) -> Set[str]:
         elif issubclass(kind, (tuple, list, set, frozenset)):
             # One level: the args tuple and what it holds. Arguments are
             # data, and walking a million-element list to look for import
-            # statements would cost more than every other step combined.
-            if current is obj:
+            # statements would cost more than every other step combined. A
+            # tuple among them is looked into as well: a piece of a divided
+            # loop is handed the variables of its passes as one.
+            if current is obj or kind is tuple and id(current) in arguments:
                 for base in (tuple, list, set, frozenset):
                     if issubclass(kind, base):
                         stack.extend(vars(base)["__iter__"](current))
                         break
         elif issubclass(kind, dict):
-            # An argument that is a mapping of names (a divided loop's
-            # ``env``, which a piece or the loop run in order as one job is
-            # handed) is walked one level, as the arguments are.
-            if current is obj or id(current) in arguments:
+            if current is obj:  # the keyword arguments
                 stack.extend(dict.values(current))
         else:
             stack.append(kind)

@@ -28,17 +28,12 @@ from clustrix.config import ClusterConfig
 from clustrix.executor_core import ClusterExecutor
 from clustrix.executor_schedulers import SchedulerManager
 from clustrix.loop_workers import available_cpus
+from clustrix.parallelize import plan
 from tests.ssh_server import LocalSSHServer
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="the worker pool's tests are POSIX-only"
 )
-
-
-@pytest.fixture(autouse=True)
-def nothing_measured_yet():
-    decorator_module._SECONDS_PER_ITERATION.clear()
-    decorator_module._ABANDONED.clear()
 
 
 # -- L8 -----------------------------------------------------------------------
@@ -54,14 +49,14 @@ def prints_then_fails(values, out):
 
 
 @pytest.mark.skipif(available_cpus() < 2, reason="needs two CPUs for workers")
-def test_a_loop_rerun_after_an_error_prints_each_line_once(capsys):
+def test_a_loop_that_fails_prints_each_line_once(capsys):
     with pytest.raises(ValueError, match="six"):
         prints_then_fails(list(range(8)), [])
     expected = capsys.readouterr().out
 
     out = []
     with pytest.raises(ValueError, match="six"):
-        cluster(cores=2)(prints_then_fails)(list(range(8)), out)
+        cluster(parallel=True, cores=2)(prints_then_fails)(list(range(8)), out)
     printed = capsys.readouterr().out
 
     print(printed)
@@ -81,10 +76,8 @@ def divides_then_fails(values):
 
 @pytest.mark.skipif(available_cpus() < 2, reason="needs two CPUs for workers")
 def test_an_error_raised_from_the_workers_still_shows_what_they_printed(capsys):
-    """Not rerun (nothing of the caller's is collected into): the workers'
-    output is the only output there is."""
     with pytest.raises(ValueError, match="six"):
-        cluster(cores=2)(divides_then_fails)(list(range(8)))
+        cluster(parallel=True, cores=2)(divides_then_fails)(list(range(8)))
 
     printed = capsys.readouterr().out
     assert "iteration 0\n" in printed and "iteration 6\n" in printed
@@ -195,8 +188,6 @@ def squares(values):
 
 
 def test_a_job_that_outlasts_the_wait_leaves_the_loop_s_jobs_alone(tmp_path):
-    plan = decorator_module._plan_for(squares)
-    assert plan.parallelizable and plan.pre_is_cheap and plan.post_is_cheap
     with LocalSSHServer(root=str(tmp_path), password=PASSWORD) as server:
         config = ClusterConfig(
             cluster_type="slurm",
@@ -207,14 +198,20 @@ def test_a_job_that_outlasts_the_wait_leaves_the_loop_s_jobs_alone(tmp_path):
             ssh_host_key_policy="auto_add",
             job_poll_interval=1,
             job_wait_timeout=2,
+            max_parallel_jobs=3,
         )
         with ClusterExecutor(config) as executor:
             executor.scheduler_manager = QueuedForever(
                 config, executor.connection_manager
             )
             with pytest.raises(TimeoutError, match="job_wait_timeout"):
-                decorator_module._run_split_remotely(
-                    plan, executor, squares, (list(range(6)),), {}, {"cores": 1}, 3
+                decorator_module._divide_remotely(
+                    plan(squares),
+                    executor,
+                    (list(range(6)),),
+                    {},
+                    {"cores": 1},
+                    lambda body, given, named: (given, named),
                 )
 
     assert sorted(executor.active_jobs) == ["job_1", "job_2", "job_3"]

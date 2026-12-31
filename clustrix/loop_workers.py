@@ -130,13 +130,15 @@ class NotLoadable(RuntimeError):
 REMOTE_TRACEBACK_NOTE = "Raised in another process; its traceback:"
 
 
-def add_remote_traceback(error: BaseException, trace: str) -> None:
+def add_remote_traceback(error: BaseException, trace: str, where: str = "") -> None:
     """Add ``trace`` to ``error`` as a note, leaving its chain as it is.
 
     On Python 3.11 and later the note is shown with the error; on 3.10,
     which has no notes, it is kept in ``error.__notes__`` all the same.
     """
     text = f"{REMOTE_TRACEBACK_NOTE}\n{trace.rstrip()}"
+    if where:
+        text = f"{where}\n{text}"
     try:
         notes = getattr(error, "__notes__", None)
         if not isinstance(notes, list):
@@ -166,8 +168,9 @@ def restore_chain(found: List[BaseException], links: List[Any]) -> BaseException
     return found[0]
 
 
-def rebuilt_error(failure: Tuple[str, Any, str]) -> BaseException:
-    """The exception ``loop_piece.failure_of`` described."""
+def rebuilt_error(failure: Tuple[str, Any, str], where: str = "") -> BaseException:
+    """The exception ``loop_piece.failure_of`` described, with a note that
+    says ``where`` it was raised and carries its traceback."""
     kind, sent, trace = failure
     if kind == "raised":
         error = restore_chain(*sent)
@@ -177,7 +180,7 @@ def rebuilt_error(failure: Tuple[str, Any, str]) -> BaseException:
         error = BaseException.__new__(category)
         error.args = arguments
         vars(error).update(attributes)
-    add_remote_traceback(error, trace)
+    add_remote_traceback(error, trace, where)
     return error
 
 
@@ -475,6 +478,7 @@ class _Worker:
         }
         #: The environment last sent with a task; resent only when it changes.
         self._sent_environment: Optional[Dict[str, str]] = None
+        self._killed = False
         # bandit B603: argv list, no shell; this interpreter, running clustrix's worker.
         self.process = subprocess.Popen(  # nosec B603
             [
@@ -540,9 +544,11 @@ class _Worker:
         return outcome
 
     def alive(self) -> bool:
-        return self.process.poll() is None
+        # For a moment after it is killed, ``poll`` says it is still running.
+        return not self._killed and self.process.poll() is None
 
     def kill(self) -> None:
+        self._killed = True
         with contextlib.suppress(OSError):
             self.process.kill()
 
@@ -739,9 +745,10 @@ class WorkerPool:
             future.cancel()
         with self._lock:
             batch.abandoned = True
-            busy = list(batch.busy)
-        for worker in busy:
-            worker.kill()
+            # Under the lock: a worker whose task has just ended is either
+            # still in ``busy``, and is not kept, or already another call's.
+            for worker in batch.busy:
+                worker.kill()
 
     def imap(
         self,

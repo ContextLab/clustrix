@@ -79,7 +79,7 @@ class _CoreRequest(NamedTuple):
 
     value: int
     where: str
-    reported: Dict[tuple, int]
+    reported: Dict[str, int]
 
 
 def cluster(
@@ -220,7 +220,7 @@ def cluster(
         # One record per decorated function of the (request, reason) pairs
         # already reported and how often, so a call in a loop does not repeat
         # itself. See ``_warn_cores_unused``.
-        cores_reported: Dict[tuple, int] = {}
+        cores_reported: Dict[str, int] = {}
 
         @functools.wraps(func)
         def wrapper(*args, **func_kwargs):
@@ -351,11 +351,7 @@ def cluster(
             # to be dropped in silence.
             requested = _requested_cores(cores, config, cores_reported)
             if execution_mode == "local" and loop_plan is None:
-                _warn_cores_unused(
-                    requested,
-                    "the local backend runs the decorated function once, in "
-                    "this process",
-                )
+                _warn_cores_unused(requested)
 
             # ``auto_gpu_parallel`` no longer does anything. The path it
             # switched on returned the traces of random matrices instead of
@@ -387,7 +383,7 @@ def cluster(
                 # Nothing on a plain host limits a job to what it asked for:
                 # without this a gpus=2 job saw all eight devices. A job is
                 # given the first N; each piece of a divided loop is given
-                # its own group instead (_run_split_remotely).
+                # its own group instead (``_divide_remotely``).
                 job_config["cuda_visible_devices"] = gpu_device_groups(
                     gpu_devices, job_config["gpus"], 1
                 )[0]
@@ -1121,6 +1117,7 @@ def _divide_remotely(
             # the caller interrupted. Every job whose result was not collected
             # is doing work nobody will use, the one being waited for too.
             cancelled = _cancel_abandoned(executor, job_ids[collected:])
+            executor.let_go(job_ids[:collected])
             if cancelled:
                 note = (
                     f"{name}: the loop's job(s) {', '.join(cancelled)}, still "
@@ -1241,7 +1238,7 @@ def _choose_execution_mode(config, func: Callable, args: tuple, kwargs: dict) ->
 
 
 def _requested_cores(
-    cores: Optional[int], config, reported: Dict[tuple, int]
+    cores: Optional[int], config, reported: Dict[str, int]
 ) -> Optional[_CoreRequest]:
     """The worker count the caller asked for, and where they asked for it.
 
@@ -1329,7 +1326,7 @@ def _warning_reaches_someone() -> bool:
     )
 
 
-def _warn_cores_unused(request: Optional[_CoreRequest], because: str) -> None:
+def _warn_cores_unused(request: Optional[_CoreRequest]) -> None:
     """Say out loud that a requested worker count is being discarded.
 
     ``@cluster(cores=8)`` reads as "use eight workers". On every local route
@@ -1341,15 +1338,14 @@ def _warn_cores_unused(request: Optional[_CoreRequest], because: str) -> None:
     A request of 1 is not a request for a second worker, so nothing is said
     about it: one worker is what every one of these routes already provides.
 
-    Each ``(where, because)`` pair is reported **once per decorated function**
-    once a listener has been confirmed for it (and at most
+    Each request is reported **once per decorated function** once a listener has been confirmed for it (and at most
     ``UNCONFIRMED_REPEAT_LIMIT`` times before that; see below).
     The point of the message is to tell the caller something they did not know;
     repeating it on every iteration of their loop is how a warning gets
     filtered out mentally, and the local path is exactly where a decorated
     function gets called in a tight loop. A different request -- a
     ``configure(default_cores=...)`` changed between calls, say -- is a
-    different pair and speaks again, and every separately decorated function
+    different one and speaks again, and every separately decorated function
     starts with its own empty record.
 
     The budget is spent at **delivery**, not at the attempt. Recording the key
@@ -1373,33 +1369,32 @@ def _warn_cores_unused(request: Optional[_CoreRequest], because: str) -> None:
     which the cap does not guard. The failure this fix exists to prevent is
     silence, and the cap cannot cause it.
 
-    The number of keys is not bounded, and deliberately. A key is a pair of
-    short strings, and a new one only appears when the caller changes what they
+    The number of keys is not bounded, and deliberately. A key is a
+    short string, and a new one only appears when the caller changes what they
     asked for between calls; the pathological case is a loop that calls
     ``configure(default_cores=k)`` with a fresh ``k`` every iteration, which
-    retains one small tuple per distinct ``k``. Capping that would mean either
+    retains one short string per distinct ``k``. Capping that would mean either
     dropping keys -- and a dropped key speaks again, which is the repetition
     the throttle exists to stop -- or refusing to report a genuinely new
     request. Neither trade is worth a few hundred bytes.
     """
     if request is None or request.value <= 1:
         return
-    key = (request.where, because)
-    spoken = request.reported.get(key, 0)
+    spoken = request.reported.get(request.where, 0)
     if spoken == _HEARD:
         return
     if _warning_reaches_someone():
-        request.reported[key] = _HEARD
+        request.reported[request.where] = _HEARD
     elif spoken >= UNCONFIRMED_REPEAT_LIMIT:
         return
     else:
-        request.reported[key] = spoken + 1
+        request.reported[request.where] = spoken + 1
     logger.warning(
-        "%s has no effect here: %s. Locally, cores is the number of worker "
+        "%s has no effect here: the local backend runs the decorated function "
+        "once, in this process. Locally, cores is the number of worker "
         "processes the loop of a function marked parallel=True is divided "
-        "among; any other function runs once, in this process.",
+        "among.",
         request.where,
-        because,
     )
 
 

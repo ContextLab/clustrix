@@ -886,3 +886,20 @@ def test_a_task_a_worker_cannot_load_names_what_it_could_not_find(pool, monkeypa
         "(AttributeError was raised while unpickling it: nothing named "
         "clx_only_in_the_script could be found there)"
     )
+
+
+def fails_or_returns(value):
+    if value == 0:
+        raise ValueError("the first task")
+    return value
+
+
+def test_a_call_after_a_failed_one_is_never_given_a_worker_being_killed():
+    """The other tasks of a failed call are ending as it kills their workers.
+    One that had just ended looked alive for a moment, was kept, and took the
+    next call down with it: "a worker process ended ... exit status -9"."""
+    with WorkerPool(3) as pool:
+        for _ in range(60):
+            with pytest.raises(ValueError, match="the first task"):
+                list(pool.imap(fails_or_returns, [(0,), (1,), (2,)]))
+            assert list(pool.imap(fails_or_returns, [(1,), (2,), (3,)])) == [1, 2, 3]

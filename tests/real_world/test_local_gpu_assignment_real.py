@@ -59,7 +59,7 @@ def test_pieces_are_given_different_gpus_one_each():
     workers = available_cpus()
     print(f"\nGPUs usable here: {DEVICES}; CPUs: {workers}")
 
-    seen = cluster()(what_each_piece_sees)(2 * workers)
+    seen = cluster(parallel=True)(what_each_piece_sees)(2 * workers)
 
     pieces = {pid: (devices, count) for devices, count, pid in seen}
     print("CUDA_VISIBLE_DEVICES by piece:", sorted(pieces.values()))

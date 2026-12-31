@@ -1243,3 +1243,29 @@ def test_a_job_is_taken_over_only_from_a_client_that_is_gone():
     assert job_records.owner_state(record.data) == "this process"
     record.save(state=job_records.DELIVERED)
     assert job_records.owner_state(record.data) == "gone"
+
+
+def _class_whose_methods_return(value):
+    class Model:
+        @staticmethod
+        def fixed():
+            return value
+
+        @classmethod
+        def made(cls):
+            return value
+
+        @property
+        def size(self):
+            return value
+
+    return Model
+
+
+def test_a_class_with_a_property_or_a_static_method_can_be_described():
+    """Neither can be pickled as it is, so a call given an object of such a
+    class kept no record and could not be resumed."""
+    canonical_digest = job_records.canonical_digest
+    first = canonical_digest(_class_whose_methods_return(1))
+    assert first == canonical_digest(_class_whose_methods_return(1))
+    assert first != canonical_digest(_class_whose_methods_return(2))

@@ -117,22 +117,11 @@ INVENTORY = {
     ("hf_jobs.py", "HFJobsManager._read_folder"): "a result the job's key decrypted",
     ("hf_jobs.py", "_open_file"): "an encrypted result, downloaded a moment ago",
     ("hf_jobs.py", "_seal_file"): "nothing: it writes the encrypted payload",
-    ("loop_calls.py", "_table"): "clustrix's own library_calls.json, beside it",
-    ("loop_workers.py", "_survives_pickling"): "a pickle round trip in memory",
+    ("loop_piece.py", "_survives"): "a pickle round trip in memory",
     ("loop_workers.py", "_Worker.run"): "a chunk result from a worker",
     ("loop_workers.py", "worker_main"): "the parent's pickled task on a pipe",
-    ("parallelize.py", "_kept_arguments"): (
-        "the JSON a divided loop's errored piece put in its own iteration "
-        "mark: positions of the error's arguments, no configuration"
-    ),
-    ("parallelize.py", "_settle_states"): (
-        "the JSON a divided loop's job put in its signed result or error "
-        "mark: labels and digests of its own state, no configuration"
-    ),
-    ("parallelize.py", "_settle_uncovered"): (
-        "the JSON a divided loop's errored piece put in its own iteration "
-        "mark: module names and digests, no configuration"
-    ),
+    ("parallelize.py", "_Run._loaded"): "what a piece of this call collected",
+    ("parallelize.py", "run_here"): "a pickle round trip in memory",
     ("ssh_utils.py", "deploy_public_key"): "a public key file",
     ("ssh_utils.py", "find_ssh_keys"): "SSH key files",
     ("ssh_utils.py", "update_ssh_config"): "~/.ssh/config, rewritten",

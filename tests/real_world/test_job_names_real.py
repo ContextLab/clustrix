@@ -78,7 +78,7 @@ def test_a_job_is_listed_under_its_functions_name(slurm):
 def test_each_chunk_of_a_divided_loop_is_listed_under_the_functions_name(slurm):
     configure(max_parallel_jobs=3)
 
-    @cluster(**RESOURCES)
+    @cluster(parallel=True, **RESOURCES)
     def sweep_thresholds(values):
         out = []
         for value in values:
@@ -93,5 +93,5 @@ def test_each_chunk_of_a_divided_loop_is_listed_under_the_functions_name(slurm):
 
     job_ids = sorted({job_id for _, job_id, _ in result})
     assert len(job_ids) == 3, "the loop was not divided into three jobs"
-    assert {name for _, _, name in result} == {"sweep_thresholds.body"}
-    assert _accounted_names(job_ids) == dict.fromkeys(job_ids, "sweep_thresholds.body")
+    assert {name for _, _, name in result} == {"sweep_thresholds.loop"}
+    assert _accounted_names(job_ids) == dict.fromkeys(job_ids, "sweep_thresholds.loop")

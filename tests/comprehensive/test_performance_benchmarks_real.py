@@ -125,9 +125,9 @@ def _warm_pool() -> None:
     function from the one timed is used, because the first call of a
     function also records what its iterations cost.
     """
-    assert cluster(cores=WORKERS)(_touch)(list(range(WORKERS * 2))) == list(
-        range(1, WORKERS * 2 + 1)
-    )
+    assert cluster(parallel=True, cores=WORKERS)(_touch)(
+        list(range(WORKERS * 2))
+    ) == list(range(1, WORKERS * 2 + 1))
 
 
 class TestLocalCallOverhead:
@@ -301,7 +301,7 @@ class TestDividedLoopScaling:
         _warm_pool()
         block = _block_size_for(0.25)
         blocks = [block] * (WORKERS * 2)
-        divided = cluster(cores=WORKERS)(_sum_blocks)
+        divided = cluster(parallel=True, cores=WORKERS)(_sum_blocks)
 
         expected = _sum_blocks(blocks)
         start = time.perf_counter()
@@ -338,7 +338,7 @@ class TestDividedLoopScaling:
         configure(cluster_type="local")
         _warm_pool()
         block = _block_size_for(0.5)
-        divided = cluster(cores=WORKERS)(_sum_blocks)
+        divided = cluster(parallel=True, cores=WORKERS)(_sum_blocks)
 
         one_share = _median_seconds(_sum_blocks, [block], repeats=3)
         side_by_side = _plain_processes_seconds(block, WORKERS)

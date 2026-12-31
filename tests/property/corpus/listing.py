@@ -1,5 +1,5 @@
 """Loops over library iterables that clustrix may list before dividing
-(``listable`` in clustrix/library_calls.json), written by the corpus's
+written by the corpus's
 maintainer to differ if listing them early were wrong: in each loop marked
 not divisible, a later item depends on what an earlier iteration did to
 the object it is produced from, or on a generator the body also draws
