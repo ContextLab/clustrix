@@ -67,7 +67,15 @@ from .profile_manager import (
     _mkdir_private,
 )
 from .hf_jobs import DEFAULT_FLAVOR as HF_DEFAULT_FLAVOR
-from .hf_jobs import CLONE_ENVIRONMENT_LABEL, PACKAGES_LABEL, job_namespace
+from .hf_jobs import (
+    AUTO_RESOURCE_GROUP,
+    CLONE_ENVIRONMENT_LABEL,
+    PACKAGES_LABEL,
+    RESOURCE_GROUP_FIELD_LABEL,
+    HFJobsManager,
+    SeveralResourceGroupsError,
+    job_namespace,
+)
 from .ssh_security import HostKeyVerificationError, trust_offered_host_key
 from .widget_controls import set_choice
 from .widget_style import STYLESHEET
@@ -640,8 +648,14 @@ class ModernClustrixWidget:
         # HuggingFace Jobs
         w["hf_namespace"] = self._text("Namespace", "your username, or an organisation")
         w["hf_resource_group"] = self._text(
-            "Resource group ID", "optional: whose monthly limit applies"
+            RESOURCE_GROUP_FIELD_LABEL,
+            f"optional: whose monthly limit applies, or {AUTO_RESOURCE_GROUP}",
         )
+        w["hf_group_find"] = self._button(
+            "Find my groups", "Look up this account's groups in the namespace above"
+        )
+        w["hf_group_choice"] = widgets.Dropdown(description="Your resource groups")
+        w["hf_group_choice"].layout.display = "none"
         w["hf_flavor"] = widgets.Dropdown(
             description="Hardware", options=list(HF_FLAVORS), value=HF_FLAVORS[0]
         )
@@ -738,6 +752,7 @@ class ModernClustrixWidget:
             "port",
             "password",
             "hf_flavor",
+            "hf_group_choice",
             "hf_token",
             "plain_env_vars",
             "env_vars",
@@ -852,7 +867,11 @@ class ModernClustrixWidget:
                 (w["hf_flavor"], "1 1 140px"),
                 (w["hf_timeout"], "1 1 140px"),
             ),
-            self._row((w["hf_resource_group"], "1 1 240px")),
+            self._row(
+                (w["hf_resource_group"], "1 1 240px"),
+                (w["hf_group_find"], fixed),
+                (w["hf_group_choice"], "1 1 240px"),
+            ),
             self._row((self._with_forget("hf_token"), "1 1 240px")),
             self._row((w["hf_allow_gpu"], "1 1 240px")),
         )
@@ -934,6 +953,8 @@ class ModernClustrixWidget:
         w["test_submit_btn"].on_click(self._on_test_submit)
         w["apply_btn"].on_click(self._on_apply_config)
         w["trust_host_btn"].on_click(self._on_trust_host)
+        w["hf_group_find"].on_click(self._on_find_groups)
+        w["hf_group_choice"].observe(self._on_group_chosen, names="value")
         for key in FORM_CONTROLS:
             w[key].observe(self._on_field_edit, names="value")
 
@@ -976,6 +997,7 @@ class ModernClustrixWidget:
         for other in STATUS_STATES:
             output.remove_class(f"cx-state-{other}")
         self._forget_untrusted_host()
+        self.widgets["hf_group_choice"].layout.display = "none"
 
     def _forget_untrusted_host(self) -> None:
         self._untrusted_host = None
@@ -1117,6 +1139,7 @@ class ModernClustrixWidget:
         "remove_profile_btn",
         "revert_btn",
         "trust_host_btn",
+        "hf_group_find",
     )
 
     @contextmanager
@@ -1718,16 +1741,59 @@ class ModernClustrixWidget:
         button, does that. Raises what the fetch or the configuration
         raises.
         """
-        loaded = self.profile_manager.import_profile(
-            url, name, sha256=sha256, ssl_context=ssl_context
-        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = self.profile_manager.import_profile(
+                url, name, sha256=sha256, ssl_context=ssl_context
+            )
+        ignored: List[str] = []
+        for warning in caught:
+            warnings.warn_explicit(
+                warning.message, warning.category, warning.filename, warning.lineno
+            )
+            named = re.match(r"Ignoring (.+?) from the ", str(warning.message))
+            if named:
+                ignored += named[1].split(", ")
         # A draft of an earlier load under this name is not what was fetched.
         self._drafts.pop(loaded, None)
         self._show_profile(loaded)
-        self._report(
-            "ok", "loaded", f"Loaded profile '{loaded}' from {display_url(url)}"
-        )
+        lines = [f"Loaded profile '{loaded}' from {display_url(url)}"]
+        if ignored:
+            lines.append(
+                "Left out, because only you may choose them: "
+                + ", ".join(ignored)
+                + ". Fill in the ones you need."
+            )
+        lines.append("Nothing is in use until you press Apply.")
+        self._report("ok", "loaded", *lines)
         return loaded
+
+    def show_url(
+        self,
+        url: str,
+        *,
+        sha256: Optional[str] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> bool:
+        """:meth:`load_url` for a widget that has to open all the same: what
+        goes wrong is said in the Result box, and ``False`` returned."""
+        try:
+            self.load_url(url, sha256=sha256, ssl_context=ssl_context)
+        except Exception as e:  # noqa: BLE001 - reported to the user below
+            # Broad as in _on_test_connect: the network, TLS, the document and
+            # the settings in it each fail with a type of their own.
+            self._report(
+                "error",
+                "not loaded",
+                f"The settings at {display_url(str(url))} were not loaded: {e}",
+                "The form shows the settings it would show without them. Check "
+                "that the address starts with https:// and is that of the file "
+                "itself, not of a web page about it (on GitHub, the 'Raw' "
+                "address). Then run clustrix.configurator(...) again, or fill in "
+                "the form.",
+            )
+            return False
+        return True
 
     def apply(self) -> ClusterConfig:
         """Press **Apply** from code: validate the form, save it to its
@@ -1759,7 +1825,6 @@ class ModernClustrixWidget:
             return ["Nothing to connect to: local jobs run on this machine."]
 
         if config.cluster_type == "huggingface":
-            from .hf_jobs import HFJobsManager
             from .hf_spending import huggingface_spending, spending_line
 
             manager = HFJobsManager(config)
@@ -1811,6 +1876,9 @@ class ModernClustrixWidget:
         fingerprint is shown and a button offers to trust exactly that key,
         then presses ``retry`` -- the button that was being pressed -- again.
         """
+        if isinstance(error, SeveralResourceGroupsError):
+            self._offer_groups(error.organization, error.groups)
+            return
         if not isinstance(error, HostKeyVerificationError):
             print(f"{what}: {type(error).__name__}: {error}")
             self.set_status("error", status)
@@ -1826,6 +1894,72 @@ class ModernClustrixWidget:
             "impersonating the host."
         )
         self.set_status("error", "unknown host")
+
+    def _offer_groups(self, organization: str, groups: List[Dict[str, str]]) -> None:
+        """Have the user pick one of the account's groups from a list."""
+        choice = self.widgets["hf_group_choice"]
+        choice.unobserve(self._on_group_chosen, names="value")
+        choice.options = [("Choose one…", "")] + [
+            (f"{group['name']} ({group['id']})", group["id"]) for group in groups
+        ]
+        choice.value = ""
+        choice.observe(self._on_group_chosen, names="value")
+        choice.layout.display = None
+        print(
+            f"This account has {len(groups)} resource groups in {organization}: "
+            + ", ".join(group["name"] for group in groups)
+            + f".\nChoose the one that pays in '{choice.description}' above."
+        )
+        self.set_status("error", "choose a group")
+
+    def _on_group_chosen(self, change) -> None:
+        if not change["new"]:
+            return
+        label = self.widgets["hf_group_choice"].label
+        self.widgets["hf_resource_group"].value = change["new"]
+        self._report(
+            "idle", "not applied", f"Resource group {label} chosen. Apply uses it."
+        )
+
+    def _on_find_groups(self, button) -> None:
+        """Look up the account's resource groups in the namespace on screen."""
+        with self._action("hf_group_find", "Looking…", "looking…"):
+            config = self._config_for_backend()
+            organization = job_namespace(config)
+            if not organization:
+                print(
+                    "Enter the organization in 'Namespace' first: a resource group "
+                    "belongs to one."
+                )
+                self.set_status("error", "no namespace")
+                return
+            try:
+                groups = HFJobsManager(config).groups_in(organization)
+            except Exception as e:  # noqa: BLE001 - as in _on_test_connect
+                self._explain_failure(
+                    e, "Could not look up groups", "not found", "hf_group_find"
+                )
+                return
+            if len(groups) > 1:
+                self._offer_groups(organization, groups)
+            elif groups:
+                self._suspend_profile_capture = True
+                try:
+                    self.widgets["hf_resource_group"].value = groups[0]["id"]
+                finally:
+                    self._suspend_profile_capture = False
+                print(
+                    f"This account has one resource group in {organization}: "
+                    f"{groups[0]['name']}. Its ID is filled in; Apply uses it."
+                )
+                self.set_status("ok", "found")
+            else:
+                print(
+                    f"This account has no resource group in {organization}. Leave "
+                    f"'{RESOURCE_GROUP_FIELD_LABEL}' empty, or ask an administrator "
+                    "of the organization to add it to one."
+                )
+                self.set_status("idle", "no group")
 
     def _on_trust_host(self, button) -> None:
         """Record the host key the user was just shown, then try again."""
@@ -1877,6 +2011,9 @@ class ModernClustrixWidget:
             if self._refuse_if_invalid("run a job with"):
                 return
             config = self._config_for_backend()
+            # The test function imports nothing but the standard library. This
+            # configuration is this call's own, neither saved nor live.
+            config.replicate_local_environment = False
 
             from .executor import ClusterExecutor
             from .utils import make_portable_function, serialize_function
@@ -1901,6 +2038,10 @@ class ModernClustrixWidget:
                             },
                         )
                         print(f"Submitted job {job_id}; waiting for the result…")
+                        if config.cluster_type == "huggingface":
+                            group = executor.hf_jobs_manager.resource_group()
+                            if group:
+                                print(f"Billed to resource group {group['name']}.")
                         result = executor.wait_for_result(job_id)
             except Exception as e:  # noqa: BLE001 - reported to the user below
                 # Broad for the same reason as _on_test_connect.
@@ -2469,8 +2610,15 @@ def create_modern_cluster_widget(
     return ModernClustrixWidget(profile_manager).get_widget()
 
 
-def configurator() -> None:
+def configurator(url: Optional[str] = None, sha256: Optional[str] = None) -> None:
     """Display the configuration widget.
+
+    With ``url``, the ``https://`` address of a configuration file, the form
+    opens showing that configuration, read by
+    :meth:`ModernClustrixWidget.load_url` under all its rules: without
+    ``sha256``, what only a trusted source may set is left out. Nothing is
+    applied until **Apply** is pressed. A file that cannot be fetched or read
+    is reported in the Result box, and the widget opens without it.
 
     Returns nothing, deliberately: it used to return the ipywidgets
     container, so a cell ending in this call showed the widget twice -- once
@@ -2482,7 +2630,10 @@ def configurator() -> None:
         print("  pip install 'clustrix[widget]'")
         return
 
-    ModernClustrixWidget().display()
+    form = ModernClustrixWidget()
+    if url is not None:
+        form.show_url(url, sha256=sha256)
+    form.display()
 
 
 #: Another name for :func:`configurator`.

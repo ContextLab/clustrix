@@ -136,6 +136,48 @@ def job_namespace(config: Any) -> Optional[str]:
     return getattr(config, "hf_namespace", None) or getattr(config, "hf_username", None)
 
 
+#: ``hf_resource_group_id="auto"``: the one group the account has in
+#: ``hf_namespace``.
+AUTO_RESOURCE_GROUP = "auto"
+
+#: What "auto" was found to stand for, and when, by endpoint, digest of the
+#: token and organization. Every job record and data package asks, and
+#: HuggingFace limits how often an account may be looked up.
+_only_groups: Dict[Tuple[str, str, str], Tuple[float, Dict[str, str]]] = {}
+_ONLY_GROUP_SECONDS = 600
+
+
+def _named(groups: List[Dict[str, str]]) -> str:
+    return ", ".join(f"{group['name']} ({group['id']})" for group in groups)
+
+
+class SeveralResourceGroupsError(ValueError):
+    """``"auto"`` could stand for any of ``groups``, so none was used."""
+
+    def __init__(self, organization: str, groups: List[Dict[str, str]]):
+        super().__init__(organization, groups)
+        self.organization, self.groups = organization, groups
+
+    def __str__(self) -> str:
+        return (
+            f"This HuggingFace account has {len(self.groups)} resource groups in "
+            f"{self.organization}, so hf_resource_group_id={AUTO_RESOURCE_GROUP!r} "
+            f"does not say which one pays: {_named(self.groups)}. Set it to the id "
+            "of one of them, for example clustrix.configure("
+            f"hf_resource_group_id={self.groups[0]['id']!r}). Nothing was "
+            "submitted."
+        )
+
+
+def resource_group_id(config: Any) -> Optional[str]:
+    """The id of the group ``config`` names, with "auto" looked up."""
+    wanted = getattr(config, "hf_resource_group_id", None)
+    if wanted == AUTO_RESOURCE_GROUP:
+        group = HFJobsManager(config).resource_group()
+        return group["id"] if group else None
+    return wanted or None
+
+
 DEFAULT_TIMEOUT = "30m"
 
 #: A job that has only just finished may still be flushing its log stream.
@@ -411,7 +453,8 @@ def _function_runner_source() -> str:
     )
 
 
-#: The widget's names for the two settings the message below points at.
+#: The widget's names for the settings that messages here point at.
+RESOURCE_GROUP_FIELD_LABEL = "Resource group ID"
 CLONE_ENVIRONMENT_LABEL = "Install my local packages on the worker"
 PACKAGES_LABEL = "Packages to install for the job"
 
@@ -791,6 +834,19 @@ class HFJobsManager:
             )
         return flavor
 
+    def groups_in(self, organization: Optional[str]) -> List[Dict[str, str]]:
+        """The ``id`` and ``name`` of each group the token has there.
+
+        ``whoami`` lists them for a member whose role in the organization is
+        ``no_access`` too, and whose rights all come from a group.
+        """
+        return [
+            {"id": group["id"], "name": group["name"]}
+            for org in self._account().get("orgs") or []
+            if org.get("name") == organization
+            for group in org.get("resourceGroups") or []
+        ]
+
     def resource_group(self) -> Optional[Dict[str, str]]:
         """The ``id`` and ``name`` of the group jobs are billed to, or ``None``.
 
@@ -799,43 +855,82 @@ class HFJobsManager:
         accepted and billed to the organization, outside the group's spending
         limit (tried 2026-12-31). So a group that cannot be confirmed to be
         one of the token's own stops the submission.
+
+        :data:`AUTO_RESOURCE_GROUP` is the token's only group there. With
+        none, or several, it stops the submission: which one pays is not
+        guessed.
         """
         wanted = getattr(self.config, "hf_resource_group_id", None)
         if not wanted:
             return None
         organization = getattr(self.config, "hf_namespace", None)
+        if not organization:
+            raise ValueError(
+                "hf_resource_group_id needs hf_namespace, the organization the "
+                "group belongs to: without it HuggingFace ignores the group."
+            )
+        if wanted == AUTO_RESOURCE_GROUP:
+            self._group = self._only_group(organization)
+            return self._group
         if self._group is not None and self._group == {
             "id": wanted,
             "name": self._group["name"],
             "organization": organization,
         }:
             return self._group
-        if not organization:
-            raise ValueError(
-                "hf_resource_group_id needs hf_namespace, the organization the "
-                "group belongs to: without it HuggingFace ignores the group."
-            )
-        groups = [
-            group
-            for org in self._account().get("orgs", [])
-            if org.get("name") == organization
-            for group in org.get("resourceGroups") or []
-        ]
+        groups = self.groups_in(organization)
         for group in groups:
             if group["id"] == wanted:
-                self._group = {
-                    "id": group["id"],
-                    "name": group["name"],
-                    "organization": organization,
-                }
+                self._group = {**group, "organization": organization}
                 return self._group
-        yours = ", ".join(f"{g['name']} ({g['id']})" for g in groups) or "none"
         raise ValueError(
             f"{wanted!r} is not a resource group of {organization} that this "
             "HuggingFace token belongs to, so the job was not submitted: "
             "HuggingFace would have billed it to the organization, outside the "
-            f"group's spending limit. The token's groups there: {yours}."
+            "group's spending limit. The token's groups there: "
+            f"{_named(groups) or 'none'}."
         )
+
+    def _only_group(self, organization: str) -> Dict[str, str]:
+        """What :data:`AUTO_RESOURCE_GROUP` stands for in ``organization``."""
+        key = (
+            str(self.api.endpoint),
+            hashlib.sha256(str(self.api.token).encode()).hexdigest(),
+            organization,
+        )
+        when, group = _only_groups.get(key, (0.0, None))
+        if group is not None and time.monotonic() - when < _ONLY_GROUP_SECONDS:
+            return group
+        if group is not None:
+            self._whoami = None
+        groups = self.groups_in(organization)
+        if not groups:
+            raise ValueError(
+                f"hf_resource_group_id is {AUTO_RESOURCE_GROUP!r}, but this "
+                f"HuggingFace account has no resource group in {organization}. "
+                "Ask an administrator of the organization to add it to one, or "
+                "clear hf_resource_group_id to have jobs billed to "
+                f"{organization} itself. Nothing was submitted."
+            )
+        if len(groups) > 1:
+            raise SeveralResourceGroupsError(organization, groups)
+        group = {**groups[0], "organization": organization}
+        _only_groups[key] = (time.monotonic(), group)
+        logger.info(
+            "HuggingFace jobs are billed to resource group %s (%s), the only one "
+            "this account has in %s",
+            group["name"],
+            group["id"],
+            organization,
+        )
+        return group
+
+    def _group_shown(self) -> Optional[str]:
+        """The configured group for a message, without asking HuggingFace."""
+        wanted = getattr(self.config, "hf_resource_group_id", None)
+        if wanted == AUTO_RESOURCE_GROUP and self._group is not None:
+            return f"{self._group['name']} ({self._group['id']})"
+        return wanted
 
     # -- the job's folder -----------------------------------------------
 
@@ -869,6 +964,8 @@ class HFJobsManager:
 
     def _group_suffix(self) -> str:
         group = getattr(self.config, "hf_resource_group_id", None)
+        if group == AUTO_RESOURCE_GROUP:
+            group = self._only_group(self.config.hf_namespace)["id"]
         return f"-{group}" if group else ""
 
     def _new_folder(self) -> Optional[Dict[str, str]]:
@@ -1091,7 +1188,7 @@ class HFJobsManager:
             return
         status = refusal.response.status_code
         where = self._namespace() or "your own account"
-        group = getattr(self.config, "hf_resource_group_id", None)
+        group = self._group_shown()
         if status in (402, 403) and _SPEND_LIMIT.search(str(refusal)):
             refusal.append_to_message(f"\n\n{SPEND_LIMIT_ADVICE}")
             return
@@ -1107,11 +1204,35 @@ class HFJobsManager:
                 f" Or resource group {group} has reached its spending limit for "
                 "the month: clustrix.huggingface_spending() shows it."
                 if group
-                else ""
+                else self._group_may_be_needed(refusal)
             ),
         }.get(status)
         if advice:
             refusal.append_to_message(f"\n\n{advice}")
+
+    def _group_may_be_needed(self, refusal: Any) -> str:
+        """More for a refusal to start a job, when no group is set and the
+        account has some: a member may be allowed jobs in a group alone."""
+        if "job.write" not in f"{refusal} {refusal.response.text}":
+            return ""
+        organization = self._namespace()
+        try:
+            groups = self.groups_in(organization)
+        except Exception as e:  # noqa: BLE001 - the refusal matters more
+            logger.info("Could not look up resource groups: %s", e)
+            return ""
+        if not groups:
+            return ""
+        value = repr(groups[0]["id"])
+        if len(groups) == 1:
+            value += f" or {AUTO_RESOURCE_GROUP!r}"
+        return (
+            " Another possible cause: this account may only be allowed to run "
+            "jobs inside a resource group, and hf_resource_group_id is not set. "
+            f"Its groups in {organization}: {_named(groups)}. To use one, set "
+            f"clustrix.configure(hf_resource_group_id=...) to {value}, or fill in "
+            f"'{RESOURCE_GROUP_FIELD_LABEL}' in the widget."
+        )
 
     def recorded_job_problem(
         self, job_id: Any, folder: Optional[Dict[str, Any]]
@@ -1495,7 +1616,7 @@ class HFJobsManager:
 
         if last_error is not None:
             raise last_error
-        if tail_lines and tail_lines[-1].strip() == PIP_FAILED:
+        if PIP_FAILED in map(str.strip, tail_lines[-3:]):
             raise self._install_failure(job_id)
 
         tail = "\n".join(tail_lines) if tail_lines else "<no logs returned>"
@@ -1552,7 +1673,7 @@ class HFJobsManager:
             # A job stopped at its group's limit ends like this, with no
             # message: nothing HuggingFace returns says which it was.
             advice = "It was canceled, and clustrix did not cancel it."
-            group = getattr(self.config, "hf_resource_group_id", None)
+            group = self._group_shown()
             if group:
                 advice += (
                     f" Resource group {group} may have reached its spending limit "

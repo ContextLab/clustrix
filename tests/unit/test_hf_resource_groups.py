@@ -14,8 +14,14 @@ from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError
 
 import clustrix
+from clustrix import staging
 from clustrix.config import ClusterConfig
-from clustrix.hf_jobs import RESOURCE_GROUP_LABEL, HFJobsManager
+from clustrix.hf_jobs import (
+    RESOURCE_GROUP_FIELD_LABEL,
+    RESOURCE_GROUP_LABEL,
+    HFJobsManager,
+    SeveralResourceGroupsError,
+)
 from clustrix.hf_spending import spending_of
 from clustrix.utils import serialize_function
 
@@ -417,3 +423,233 @@ def test_a_job_canceled_without_a_reason_may_have_met_the_spending_limit():
     assert "clustrix did not cancel it" in said
     assert "spending limit" not in said
     assert "canceled" not in of_a_group._why_no_result("j", "ERROR", None, "x")
+
+
+SECOND = "aaaaaaaaaaaaaaaaaaaaaaaa"
+
+
+def _whoami(*groups, role="no_access"):
+    """A member with no role in the organization but what a group gives."""
+    return {
+        "name": "student",
+        "type": "user",
+        "orgs": [
+            {
+                "name": "an-org",
+                "roleInOrg": role,
+                "resourceGroups": [
+                    {"id": id_, "name": name, "role": "write"} for name, id_ in groups
+                ],
+            }
+        ],
+    }
+
+
+ONE = _whoami(("course", GROUP))
+TWO = _whoami(("course", GROUP), ("lab", SECOND))
+NONE = _whoami()
+
+
+@pytest.fixture
+def everywhere(hub, monkeypatch):
+    """Every client clustrix makes talks to the hub on this machine."""
+
+    def start(whoami, **answers):
+        server = hub({"GET /api/whoami-v2": (200, whoami), **answers})
+        monkeypatch.setattr(
+            "clustrix.credential_release.HUGGINGFACE_ENDPOINT",
+            f"http://127.0.0.1:{server.server.server_address[1]}",
+        )
+        return server
+
+    return start
+
+
+def _auto(**settings):
+    return ClusterConfig(
+        cluster_type="huggingface",
+        hf_token="example-token",
+        hf_namespace="an-org",
+        hf_resource_group_id="auto",
+        **settings,
+    )
+
+
+class TestAutoIsTheOnlyGroupOrARefusal:
+    def test_the_only_group_is_used_and_named(self, everywhere, caplog):
+        caplog.set_level("INFO")
+        server = everywhere(ONE)
+        assert _submit(HFJobsManager(_auto())) == JOB
+        (job,) = server.sent_to("POST /api/jobs/an-org")
+        assert job["resourceGroupId"] == GROUP
+        assert job["labels"][RESOURCE_GROUP_LABEL] == GROUP
+        (bucket,) = server.sent_to("POST /api/buckets")
+        assert bucket["resourceGroupId"] == GROUP
+        assert f"resource group course ({GROUP})" in caplog.text
+        assert not any("auto" in what for what, _ in server.asked)
+
+    def test_none_is_said_and_nothing_submitted(self, everywhere):
+        server = everywhere(NONE)
+        with pytest.raises(ValueError, match="no resource group in an-org") as said:
+            _submit(HFJobsManager(_auto()))
+        print(said.value)
+        assert not server.sent_to("POST")
+
+    def test_several_are_listed_and_none_is_picked(self, everywhere):
+        server = everywhere(TWO)
+        with pytest.raises(SeveralResourceGroupsError) as said:
+            _submit(HFJobsManager(_auto()))
+        print(said.value)
+        for part in (f"course ({GROUP})", f"lab ({SECOND})", "hf_resource_group_id="):
+            assert part in str(said.value)
+        assert not server.sent_to("POST")
+
+    def test_it_needs_a_namespace(self, everywhere):
+        everywhere(ONE)
+        config = _auto()
+        config.hf_namespace = None
+        with pytest.raises(ValueError, match="needs hf_namespace"):
+            HFJobsManager(config).resource_group()
+
+    def test_records_and_data_repositories_name_the_group_itself(self, everywhere):
+        from clustrix.job_records import target_of
+
+        server = everywhere(ONE)
+        config = _auto()
+        named = _auto()
+        named.hf_resource_group_id = GROUP
+        assert target_of(config) == target_of(named)
+        assert target_of(config)["hf_resource_group_id"] == GROUP
+        assert staging._hf_repo(config) == staging._hf_repo(named)
+        assert config.hf_resource_group_id == "auto", "the setting is left as it is"
+        assert len(server.sent_to("GET /api/whoami-v2")) == 1, "looked up once"
+
+    def test_a_refused_lookup_is_not_remembered(self, everywhere):
+        everywhere(TWO)
+        with pytest.raises(SeveralResourceGroupsError):
+            HFJobsManager(_auto()).resource_group()
+        everywhere(ONE)
+        assert HFJobsManager(_auto()).resource_group()["id"] == GROUP
+
+    def test_an_id_that_is_set_is_not_looked_up_for_a_record(self, everywhere):
+        from clustrix.job_records import target_of
+
+        server = everywhere(ONE)
+        config = _auto()
+        config.hf_resource_group_id = GROUP
+        assert target_of(config)["hf_resource_group_id"] == GROUP
+        assert server.asked == []
+
+
+REFUSED = {
+    "POST /api/jobs/an-org": (
+        403,
+        {"error": "Forbidden: you need the job.write permission in an-org"},
+    )
+}
+
+
+class TestARefusalMayBeForWantOfAGroup:
+    def _refusal(self, everywhere, whoami, answers=REFUSED, group=None):
+        everywhere(whoami, **answers)
+        config = _auto()
+        config.hf_resource_group_id = group
+        with pytest.raises(HfHubHTTPError) as refused:
+            _submit(HFJobsManager(config))
+        print(refused.value)
+        return str(refused.value)
+
+    def test_the_groups_are_listed_as_a_possible_cause(self, everywhere):
+        said = self._refusal(everywhere, ONE)
+        assert "job.write" in said and "fine-grained token" in said
+        assert "possible cause" in said and "may only be allowed" in said
+        assert f"course ({GROUP})" in said
+        assert "hf_resource_group_id=" in said and "'auto'" in said
+        assert f"'{RESOURCE_GROUP_FIELD_LABEL}'" in said
+
+    def test_auto_is_not_advised_where_it_would_be_refused(self, everywhere):
+        said = self._refusal(everywhere, TWO)
+        assert f"lab ({SECOND})" in said and "'auto'" not in said
+
+    def test_not_without_groups_nor_with_one_set(self, everywhere):
+        assert "possible cause" not in self._refusal(everywhere, NONE)
+        assert "possible cause" not in self._refusal(everywhere, ONE, group=GROUP)
+
+    def test_not_for_another_refusal(self, everywhere):
+        other = {"POST /api/jobs/an-org": (403, {"error": "Forbidden"})}
+        assert "possible cause" not in self._refusal(everywhere, ONE, other)
+
+
+class TestTheWidgetFindsTheGroup:
+    @pytest.fixture
+    def form(self):
+        from clustrix.modern_notebook_widget import ModernClustrixWidget
+
+        form = ModernClustrixWidget()
+        form.widgets["cluster_type"].value = "huggingface"
+        form.widgets["hf_namespace"].value = "an-org"
+        form.widgets["hf_token"].value = "example-token"
+        return form
+
+    @staticmethod
+    def _said(form, capsys):
+        said = capsys.readouterr().out + "".join(
+            o.get("text", "") for o in form.widgets["output"].outputs
+        )
+        print(said)
+        return said
+
+    def test_the_only_one_is_filled_in(self, everywhere, form, capsys):
+        everywhere(ONE)
+        form.widgets["hf_group_find"].click()
+        assert form.widgets["hf_resource_group"].value == GROUP
+        assert "course" in self._said(form, capsys)
+        assert form.widgets["hf_group_choice"].layout.display == "none"
+        assert clustrix.get_config().hf_resource_group_id is None, "not applied"
+
+    def test_none_is_said(self, everywhere, form, capsys):
+        everywhere(NONE)
+        form.widgets["hf_group_find"].click()
+        assert "no resource group in an-org" in self._said(form, capsys)
+        assert form.widgets["hf_resource_group"].value == ""
+
+    @pytest.mark.parametrize(
+        "button", ["hf_group_find", "test_connect_btn", "test_submit_btn"]
+    )
+    def test_several_are_offered_to_choose_from(self, everywhere, form, capsys, button):
+        server = everywhere(TWO)
+        form.widgets["hf_resource_group"].value = "auto"
+        form.widgets[button].click()
+        choice = form.widgets["hf_group_choice"]
+        said = self._said(form, capsys)
+        assert "course, lab" in said and "Traceback" not in said
+        assert choice.layout.display is None and choice.value == ""
+        assert form.widgets["hf_resource_group"].value == "auto", "none is picked"
+        choice.value = SECOND
+        assert form.widgets["hf_resource_group"].value == SECOND
+        assert "lab" in self._said(form, capsys)
+        assert choice.layout.display == "none"
+        assert not server.sent_to("POST")
+        assert form.apply().hf_resource_group_id == SECOND
+
+    def test_the_connection_test_names_the_group_auto_found(
+        self, everywhere, form, capsys
+    ):
+        everywhere(
+            ONE,
+            **{
+                "GET /api/organizations": (403, {"error": "no"}),
+                "GET /api/jobs": (200, []),
+                "GET /api/jobs-hardware": (200, []),
+            },
+        )
+        form.widgets["hf_resource_group"].value = "auto"
+        form.widgets["test_connect_btn"].click()
+        assert "Jobs are billed to resource group course." in self._said(form, capsys)
+
+    def test_a_namespace_is_asked_for_first(self, everywhere, form, capsys):
+        server = everywhere(ONE)
+        form.widgets["hf_namespace"].value = ""
+        form.widgets["hf_group_find"].click()
+        assert "Namespace" in self._said(form, capsys)
+        assert server.asked == []

@@ -507,7 +507,9 @@ def _hf_repo(config) -> str:
             "Set hf_namespace or hf_data_repo in your config."
         )
     # A repo belongs to one resource group, and only its members can use it.
-    group = getattr(config, "hf_resource_group_id", None)
+    from clustrix.hf_jobs import resource_group_id
+
+    group = resource_group_id(config)
     return f"{namespace}/{DATA_REPO_NAME}" + (f"-{group}" if group else "")
 
 
@@ -1302,11 +1304,13 @@ def _upload(
     """
     from huggingface_hub import CommitOperationAdd
 
+    from clustrix.hf_jobs import resource_group_id
+
     repo_id = _hf_repo(config)
     prefix = f"{PACKAGE_PREFIX}/{package.package_id}"
     api = _hf_api(config)
 
-    _require_private_repo(api, repo_id, getattr(config, "hf_resource_group_id", None))
+    _require_private_repo(api, repo_id, resource_group_id(config))
 
     operations = [
         CommitOperationAdd(

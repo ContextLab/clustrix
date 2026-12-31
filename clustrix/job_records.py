@@ -682,7 +682,10 @@ def target_of(config) -> Dict[str, Any]:
     if config.cluster_type == "huggingface":
         target["hf_namespace"] = getattr(config, "hf_namespace", None)
         target["hf_username"] = getattr(config, "hf_username", None)
-        group = getattr(config, "hf_resource_group_id", None)
+        from .hf_jobs import resource_group_id  # it imports huggingface_hub
+
+        # The group itself, never "auto": what that stands for can change.
+        group = resource_group_id(config)
         if group:  # only then, so that earlier records keep their target
             target["hf_resource_group_id"] = group
     return target
