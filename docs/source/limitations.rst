@@ -198,7 +198,7 @@ defaults to ``python:<your minor version>-slim``. If you override
 Things that genuinely cannot be sent
 ------------------------------------
 
-Sockets, live database connections, open file handles and locks cannot cross
+Sockets, live database connections, files open for writing and locks cannot cross
 to a worker in any useful sense. What actually happens depends on which
 serialization branch you land in, and the difference matters.
 

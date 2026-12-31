@@ -55,17 +55,19 @@ With ``parallel=True`` you say that these four things are true:
 3. **Random numbers come from a generator made or seeded inside the pass**,
    from the loop variable. See `Random numbers`_.
 4. **Everything the loop reads and everything it collects can be pickled.**
-   Open files, locks and database connections cannot.
+   Locks, database connections and files open for writing cannot. A file open
+   for reading is sent as its text; it is clearer to open it in the pass.
 
 Which loop is divided
 ---------------------
 
 The first ``for`` statement at the top level of the function. If there is
 none, the first statement whose value is a list, dictionary or set
-comprehension, either directly or as the first argument of a call, such as
-``np.array([f(x) for x in xs])``.
+comprehension, either directly or as the first argument of a call to a named
+function, such as ``np.array([f(x) for x in xs])``.
 
-A loop inside ``if``, ``with`` or ``try``, or inside a helper function, is not
+The ``else`` of a loop runs after it, as usual. A loop inside ``if``, ``with``
+or ``try``, or inside a helper function, is not
 considered. A function has one divided loop; put a second one in a function of
 its own. ``while`` loops are not divided. ``continue`` is allowed anywhere.
 ``break`` is allowed only in a loop inside the loop, and ``return`` and
@@ -107,6 +109,32 @@ The loop must not read what it collects into. ``if len(out) < 10:`` and
 ``table[i] = 2 * table[i]`` are errors, because a pass cannot see what other
 passes collected. For the second, write to a new array.
 
+*What is written.* A pass may change a value after it has written it. The
+result is the one an ordinary loop gives: an array keeps the numbers it was
+given, and a list keeps the object. For ``out[k][j] = v`` clustrix often cannot
+know which of the two applies. If ``v`` is then changed in the same pass, that
+is an error: write a copy, such as ``v.copy()``.
+
+*When it is written.* The statements are carried out after the passes of a
+piece have run, outside any ``try`` in the loop. This does not work:
+
+.. code-block:: python
+
+   for i, text in enumerate(texts):
+       try:
+           table[i] = text              # fails later, outside the try
+       except ValueError:
+           table[i] = -1
+
+Compute the value in the ``try``, with ``float(text)`` here, and write it
+after. In the same way, counting with ``try: counts[w] += 1`` and
+``except KeyError: counts[w] = 1`` raises a ``KeyError``. Use a ``Counter`` or
+a ``defaultdict(int)`` made before the loop.
+
+The value is computed before the place to write it is looked up. If both
+fail, you see the error of the value. ``out[k] = v = ...``, which collects and
+sets a variable in one statement, is an error: use two statements.
+
 Random numbers
 --------------
 
@@ -136,6 +164,11 @@ so every piece would draw the same numbers. Make or seed it in the pass:
 With PyTorch, call ``torch.manual_seed(i)`` at the top of the pass. With
 scikit-learn, pass ``random_state=i``.
 
+Some library code draws from the global generator even when the result does
+not depend on it: scikit-learn's ``SVC`` and ``Lasso``, and going over a
+PyTorch ``DataLoader``, shuffled or not. Pass ``random_state``, or seed the
+generator at the top of the pass.
+
 Two studies that both use the seeds 0, 1, 2, ... share their random numbers.
 ``np.random.default_rng([2024, i])`` gives each study its own.
 
@@ -154,17 +187,29 @@ What is checked
 ---------------
 
 If a check fails, the call stops with ``clustrix.LoopError`` (a
-``ValueError``). The message gives the line, the name and what to change.
+``ValueError``). The message says what was found and what to change, and gives
+the line where that is known.
 Clustrix does not fall back to running the loop in order.
 
 *When the function is decorated*, before anything runs:
 
 * the function has a loop that can be divided (`Which loop is divided`_);
 * no name is read in a pass before the pass gives it a value, which would
-  mean that it is carried from one pass to the next;
+  mean that it is carried from one pass to the next. A name that is set only
+  under an ``if`` is checked while the loop runs;
 * the loop does not read what it collects into;
 * the loop variable, and names given a value in the loop, are not used after
-  the loop.
+  the loop;
+* the loop does not change the list of folders that ``os.walk`` gives it. The
+  walk is finished before the first pass, so that would have no effect.
+
+*When the loop begins*:
+
+* what the loop collects into is not reached in another way: through a second
+  name, a function that uses it, an attribute of an object, or a view of the
+  same array;
+* the thing looped over does not yield one object again and again with other
+  content, as a reader that fills one buffer does. Yield a copy each time.
 
 *While the loop runs*, in each piece:
 
@@ -223,6 +268,9 @@ If your loop does one of these, the result can be wrong and nothing says so:
 * an object that leaves out part of itself when it is pickled;
 * a ``try`` in the loop that catches the error clustrix would have reported,
   such as ``except Exception: pass`` around a name that has no value yet;
+* a random generator or a counter in a module that is first imported in the
+  pass. Import it at the top of your file;
+* a collector that is reached through a class or an imported module;
 * the order of a set of strings, and ``hash()`` of a string, which differ
   between Python processes.
 
@@ -260,9 +308,11 @@ matplotlib's current figure: make a figure in the pass and save it.
 
 *Settings.* The pieces run in other processes. Settings made before the loop
 are not in force there: ``np.seterr``, ``decimal`` precision, pandas options,
-matplotlib ``rcParams``, ``torch.no_grad()``, environment variables set while
-the program runs. Make them inside the loop. Warning filters are the
-exception: yours are used. ``sys.argv`` is also different. A module that a
+matplotlib ``rcParams``, ``torch.no_grad()``. Make them inside the loop. Two
+things are passed on: your warning filters, and on your own machine the
+environment variables as they are when the function is called. A library that
+read a variable when it was imported does not read it again. ``sys.argv`` is
+also different. A module that a
 piece imports is in the state its import leaves it in, whatever your program
 changed in it later.
 
@@ -270,6 +320,17 @@ changed in it later.
 before the first pass. Printed output appears when a piece has finished. The
 passes of different pieces run at the same time, so files are written in no
 fixed order.
+
+*Other programs.* What a program started by the loop prints, for example with
+``subprocess.run``, goes to standard error in no fixed order. Capture it with
+``capture_output=True`` and print it.
+
+*Functions made in a pass.* A ``lambda: i`` that is collected keeps the ``i``
+of its own pass. After an ordinary loop every one of them sees the last ``i``.
+
+*Names in text.* A query in a variable, such as ``df.query(text)``, can use the
+function's own variables (``@limit``). It cannot use names at the top level of
+the module unless they are also written in the loop.
 
 *Names.* The loop variable and names given a value in the loop do not exist
 after it.
@@ -292,6 +353,10 @@ ordinary loop. A note names the pass (Python 3.11 and later show it):
    In pass 8 of 12 of the loop at line 4 of sweep.
    Raised in another process; its traceback:
    ...
+
+If what failed was writing a collected value, the note says that instead. The
+exception then comes from the statement that writes, with the traceback of
+your own program.
 
 Later passes may already have run. What they collected is discarded, but files
 they wrote exist. To keep the other passes' results, catch the error in the

@@ -477,10 +477,6 @@ REFUSED = {
         "def f(xs):\n    for x in xs:\n        return x",
         "line 3: `return` inside the loop",
     ),
-    "else": (
-        "def f(xs):\n    for x in xs:\n        print(x)\n    else:\n        print()",
-        "line 2: the loop has an `else`",
-    ),
     "yield": ("def f(xs):\n    for x in xs:\n        yield x", "is a generator"),
     "async": (
         "async def f(xs):\n    for x in xs:\n        print(x)",
@@ -540,10 +536,10 @@ REFUSED = {
         "def f(xs):\n    for x in xs:\n        xs.append(x)",
         "the loop goes over `xs` and adds to it",
     ),
-    "super() in the body": (
+    "super() in a function made in the body": (
         "class A:\n    def f(self, xs):\n        for x in xs:\n"
-        "            print(super().__repr__())\nf = A.f",
-        "`super` cannot be used inside the loop",
+        "            print((lambda: super().__repr__())())\nf = A.f",
+        "`super` is used in a function defined inside the loop",
     ),
     "a target that is not a name": (
         "def f(xs, d):\n    for d['k'] in xs:\n        print(d)",

@@ -11,6 +11,7 @@ its functions are pickled by value. It imports the standard library and
 cloudpickle only, and must not import clustrix.
 """
 
+import array
 import collections
 import contextlib
 import functools
@@ -34,6 +35,12 @@ import cloudpickle
 #: so a change to one is a warning and not an error.
 _CONTAINERS = (list, dict, set, frozenset, tuple, collections.deque, bytearray)
 _ATOMS = frozenset({int, float, complex, bool, str, bytes, type(None), range, slice})
+_DICTS = (
+    dict,
+    collections.Counter,
+    collections.OrderedDict,
+    collections.defaultdict,
+)
 _CODE = (type, types.ModuleType, types.FunctionType, types.BuiltinFunctionType)
 _CHECKED_PACKAGES = frozenset({"builtins", "numpy", "torch", "random", "collections"})
 _FRAMES = frozenset({"DataFrame", "Series", "Index"})
@@ -105,34 +112,50 @@ class _Stream(io.StringIO):
         return len(text)
 
 
-def _joined(events):
-    """``events`` with neighbouring text for one stream made one event."""
+def _joined(events, ends):
+    """``events`` with neighbouring text for one stream made one event, and
+    how many writes each pass made. ``ends``: ``len(events)`` after a pass."""
     joined = []
     text = []
-    for event in events:
-        if text and event[0] != text[0][0]:
-            joined.append((text[0][0], "".join(part for _, part in text)))
-            text = []
-        if event[0] in ("stdout", "stderr"):
-            text.append(event)
-        else:
-            joined.append(event)
+    writes = array.array("Q")
+    made = position = 0
+    for end in ends:
+        for event in events[position:end]:
+            kind = event[0]
+            if text and kind != text[0][0]:
+                joined.append((text[0][0], "".join(part for _, part in text)))
+                text = []
+            if kind == "stdout" or kind == "stderr":
+                text.append(event)
+            else:
+                joined.append(event)
+                made += type(kind) is int
+        writes.append(made)
+        made, position = 0, end
     if text:
         joined.append((text[0][0], "".join(part for _, part in text)))
-    return joined
+    return joined, writes
+
+
+class _Standard:
+    """The caller's ``sys.stdout``, ``sys.stderr`` or ``sys.stdin`` where the
+    piece runs: whatever has that name there when it is used."""
+
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, attribute):
+        if attribute.startswith("__"):  # asked by pickle, before __init__
+            raise AttributeError(attribute)
+        return getattr(getattr(sys, self._name), attribute)
+
+    def __iter__(self):
+        return iter(getattr(sys, self._name))
 
 
 class _Named(type):
     """Stands for a warning category of the caller's in a filter: a category
-    of that name, or one derived from it, is its subclass."""
-
-    def __new__(cls, module, name):
-        made = super().__new__(cls, name, (Warning,), {})
-        made.wanted = (module, name)
-        return made
-
-    def __init__(cls, module, name):
-        super().__init__(name, (Warning,), {})
+    of the name ``wanted``, or one derived from it, is its subclass."""
 
     def __subclasscheck__(cls, other):
         return any((c.__module__, c.__qualname__) == cls.wanted for c in other.__mro__)
@@ -161,7 +184,11 @@ def _captured(events, filters):
             (
                 action,
                 None if message is None else re.compile(*message),
-                category if isinstance(category, type) else _Named(*category),
+                (
+                    category
+                    if isinstance(category, type)
+                    else _Named(category[1], (Warning,), {"wanted": category})
+                ),
                 None if module is None else re.compile(*module),
                 lineno,
             )
@@ -214,10 +241,50 @@ _GENERATORS = {
 }
 
 
+def _global_generators():
+    """The generators there is one of in a process, by the package's name."""
+    found = {"random": random.random.__self__}
+    if "numpy" in sys.modules:
+        found["numpy"] = importlib.import_module("numpy.random").mtrand._rand
+        found["numpy bits"] = getattr(found["numpy"], "_bit_generator", None)
+    if "torch" in sys.modules:
+        found["torch"] = importlib.import_module("torch").default_generator
+    return found
+
+
+def _seeder(package, name):
+    """``random.seed`` or the like, which says when it was called."""
+    place = importlib.import_module(_GENERATORS[package][0])
+    function = getattr(place, name)
+    if hasattr(function, "called"):
+        return function  # made for an earlier piece in this process
+
+    @functools.wraps(function)
+    def seed(*args, **kwargs):
+        if seed.called is not None:
+            seed.called(package)
+        return function(*args, **kwargs)
+
+    seed.called = None
+    setattr(place, name, seed)
+    return seed
+
+
+def by_name(kind, *names):
+    """What ``parallelize`` sent by name because a process has one of it, and
+    a copy of it would be another one."""
+    if kind == "stream":
+        return _Standard(*names)
+    if kind == "seeder":
+        return _seeder(*names)
+    importlib.import_module(names[0].split()[0])
+    return _global_generators()[names[0]]
+
+
 class _GlobalGenerators:
     """Whether a pass drew from a global generator it had not seeded."""
 
-    def __init__(self, body):
+    def __init__(self, body, spaces):
         used = {
             name.split(".")[0]
             for code in _codes(body.__code__)
@@ -227,42 +294,33 @@ class _GlobalGenerators:
         self._before = {}
         self._seeded = {}
         self._modules = {}
-        replaced = {}
-        for name, (holder, state, seeders, _) in _GENERATORS.items():
+        seeders = {}
+        for name, (holder, state, functions, _) in _GENERATORS.items():
             if name not in used and not loaded.get(name, True):
                 continue
             try:
-                place = importlib.import_module(holder)
+                importlib.import_module(holder)
             except ImportError:
                 continue
             self._modules[name] = module = importlib.import_module(name)
-            for seeder in seeders:
-                original = getattr(place, seeder)
-                # A kept worker already has the wrapper of an earlier piece.
-                original = getattr(original, "__wrapped__", original)
-                wrapper = self._watched(name, original)
-                setattr(place, seeder, wrapper)
-                replaced[id(original)] = wrapper
+            for function in functions:
+                seeder = _seeder(name, function)
+                seeder.called = self._note
+                seeders[id(seeder.__wrapped__)] = seeder
             self._before[name] = state(module)
         # ``from random import seed``: the function itself, not its module.
-        space = body.__globals__
-        for name, value in list(space.items()):
-            if id(value) in replaced:
-                space[name] = replaced[id(value)]
+        for space in spaces:
+            for name, value in list(space.items()):
+                if id(value) in seeders:
+                    space[name] = seeders[id(value)]
 
     def _state(self, name):
         return _GENERATORS[name][1](self._modules[name])
 
-    def _watched(self, name, original):
-        @functools.wraps(original)
-        def seed(*args, **kwargs):
-            # Seeding after drawing does not make the draw repeatable.
-            if name not in self._seeded:
-                self._seeded[name] = self._state(name) == self._before[name]
-            return original(*args, **kwargs)
-
-        seed.__wrapped__ = original
-        return seed
+    def _note(self, name):
+        # Seeding after drawing does not make the draw repeatable.
+        if name not in self._seeded:
+            self._seeded[name] = self._state(name) == self._before[name]
 
     def check(self):
         """Called after each pass."""
@@ -274,8 +332,9 @@ class _GlobalGenerators:
                     f"of `{_GENERATORS[name][0]}`, which every pass shares, so "
                     f"its numbers depend on the passes before it. Seed inside "
                     f"the loop, from the loop variable: "
-                    f"{_GENERATORS[name][3]}. A scikit-learn estimator takes "
-                    f"random_state=seed."
+                    f"{_GENERATORS[name][3]}. A library may have drawn them: "
+                    f"scikit-learn's SVC and Lasso do in fit, unless they are "
+                    f"given random_state=seed, and so does a torch DataLoader."
                 )
             self._before[name] = now
         self._seeded.clear()
@@ -322,12 +381,15 @@ class _Digest(cloudpickle.Pickler):
         super().__init__(self._sink, protocol=5)
         self._whole = whole
         self._seen = set()
+        self._global = {id(value) for value in _global_generators().values()}
         self.others = []
 
     def persistent_id(self, value):
         kind = type(value)
         if kind in _ATOMS or isinstance(value, _CODE):
             return None
+        if id(value) in self._global or kind is _Standard:
+            return "global"  # watched by _GlobalGenerators, or has no state
         package = str(kind.__module__).partition(".")[0]
         if package == "pandas" and not _FRAMES.isdisjoint(
             base.__name__ for base in kind.__mro__
@@ -364,6 +426,7 @@ def _frame_digest(value):
         parts = [value.array, value.name, value.index.array, value.index.names]
     else:
         parts = [value.array, value.names]
+    parts.append(getattr(value, "attrs", None))
     plain = [
         part.to_numpy().copy() if type(part).__name__ == "NumpyExtensionArray" else part
         for part in parts
@@ -395,6 +458,8 @@ def _values_to_watch(body, inputs):
     ]
     watched = []
     for name, value in found:
+        if hasattr(value, "called"):
+            continue  # _seeder's
         if isinstance(value, types.FunctionType):
             for variable, cell in zip(
                 value.__code__.co_freevars, value.__closure__ or ()
@@ -426,60 +491,91 @@ def _installed(name):
     )
 
 
-def _generators_reached(body, inputs):
-    """``[(what to call it, generator)]`` for the random generators that the
-    loop, and the user's own functions and objects it uses, can draw from.
+class _Reached:
+    """What the loop, and the user's own functions and objects it uses, reach.
 
-    A piece starts from a copy of each, in the same state, so the pieces would
-    repeat each other's numbers. Libraries are not searched: one may keep a
-    generator of its own whose draws do not matter (``tempfile``).
+    Libraries are not searched: one may keep a generator of its own whose
+    draws do not matter (``tempfile``).
     """
-    shared = [random.random.__self__]  # the global ones: _GlobalGenerators
-    if "numpy" in sys.modules:
-        shared.append(importlib.import_module("numpy.random").mtrand._rand)
-    if "torch" in sys.modules:
-        shared.append(importlib.import_module("torch").default_generator)
-    seen = {id(value) for value in shared}
-    found = []
-    todo = [(body, "the loop", "")] + [(v, f"`{n}`", "") for n, v in inputs]
-    while todo:
-        value, name, user = todo.pop()
-        if id(value) in seen:
-            continue
-        seen.add(id(value))
+
+    def __init__(self, body, inputs):
+        #: ``[(what to call it, generator)]``: random generators a pass can draw
+        #: from. A piece starts from a copy of each, in the same state, so the
+        #: pieces would repeat each other's numbers.
+        self.generators = []
+        #: The namespaces of the user's functions.
+        self.spaces = [body.__globals__]
+        #: Functions and classes of the script or the notebook.
+        self.defined = []
+        seen = {id(value) for value in _global_generators().values()}
+        todo = [(body, "the loop", "")] + [(v, f"`{n}`", "") for n, v in inputs]
+        while todo:
+            value, name, user = todo.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if _is_generator(value):
+                called = name + (f", which {user} uses," if user else "")
+                self.generators.append((called, value))
+            else:
+                todo += [(v, called, name) for called, v in self._parts(value, name)]
+
+    def _parts(self, value, name):
         kind = type(value)
-        parts = []
-        if _is_generator(value):
-            found.append((name + (f", which {user} uses," if user else ""), value))
-        elif kind is types.MethodType:
-            parts = [(name, value.__func__), (name, value.__self__)]
-        elif kind is types.FunctionType and not _installed(value.__module__):
-            names = {n for code in _codes(value.__code__) for n in code.co_names}
-            space = value.__globals__
-            used = [(n, space[n]) for n in names if n in space]
-            for _, module in list(used):
-                if isinstance(module, types.ModuleType) and not _installed(
-                    module.__name__
-                ):
-                    used += [(n, vars(module)[n]) for n in names if n in vars(module)]
-            used += (value.__kwdefaults__ or {}).items()
-            used += [("a default argument", v) for v in value.__defaults__ or ()]
-            for variable, cell in zip(
-                value.__code__.co_freevars, value.__closure__ or ()
-            ):
-                with contextlib.suppress(ValueError):
-                    used.append((variable, cell.cell_contents))
-            parts = [(n if " " in n else f"`{n}`", v) for n, v in used]
-        elif isinstance(value, type) and not _installed(value.__module__):
-            parts = [(f"`{n}`", v) for n, v in list(vars(value).items())]
-        elif isinstance(value, (list, tuple, dict)) and len(value) <= 100:
+        if isinstance(value, (types.FunctionType, type)):
+            if value.__module__ == "__main__":
+                self.defined.append(value)
+            elif _installed(value.__module__):
+                return []
+        if kind is types.MethodType:
+            return [(name, value.__func__), (name, value.__self__)]
+        if kind is types.BuiltinFunctionType:
+            owner = value.__self__
+            return [] if isinstance(owner, types.ModuleType) else [(name, owner)]
+        if kind is functools.partial:
+            held = [value.func, *value.args, *value.keywords.values()]
+            return [(name, part) for part in held]
+        if kind is types.FunctionType:
+            return self._used(value)
+        if isinstance(value, type):
+            held = list(vars(value).items())
+            held = [(n, getattr(v, "__func__", v)) for n, v in held]
+            return [(f"`{n}`", v) for n, v in held] + [(name, value.__base__)]
+        if isinstance(value, (list, tuple, dict)) and len(value) <= 100:
             held = value.values() if isinstance(value, dict) else value
-            parts = [(f"a generator in {name}", v) for v in held]
-        elif hasattr(value, "__dict__") and not _installed(kind.__module__):
-            parts = [(f"`{n}`", v) for n, v in list(vars(value).items())]
-            parts.append((name, kind))
-        todo += [(part, called, name) for called, part in parts]
-    return found
+            return [(f"a generator in {name}", v) for v in held]
+        if hasattr(value, "__dict__") and not _installed(kind.__module__):
+            held = list(vars(value).items())
+            return [(f"`{n}`", v) for n, v in held] + [(name, kind)]
+        return []
+
+    def _used(self, function):
+        names = {n for code in _codes(function.__code__) for n in code.co_names}
+        space = function.__globals__
+        self.spaces.append(space)
+        used = [(n, space[n]) for n in names if n in space]
+        for _, module in list(used):
+            if isinstance(module, types.ModuleType) and not _installed(module.__name__):
+                self.spaces.append(vars(module))
+                used += [(n, vars(module)[n]) for n in names if n in vars(module)]
+        used += (function.__kwdefaults__ or {}).items()
+        used += [("a default argument", v) for v in function.__defaults__ or ()]
+        for variable, cell in zip(
+            function.__code__.co_freevars, function.__closure__ or ()
+        ):
+            with contextlib.suppress(ValueError):
+                used.append((variable, cell.cell_contents))
+        return [(n if " " in n else f"`{n}`", v) for n, v in used]
+
+
+def _define_in_main(defined):
+    """Make the script's functions and classes attributes of ``__main__``,
+    which is not the script here. ``pickle``, and so ``torch.save`` and a
+    process pool, finds them there by name."""
+    main = sys.modules["__main__"]
+    for value in defined:
+        if "." not in value.__qualname__:
+            setattr(main, value.__qualname__, value)
 
 
 def _check_unchanged(watched, before, events):
@@ -513,6 +609,129 @@ def _check_unchanged(watched, before, events):
                     "only filled in a cache, nothing is wrong.",
                 )
             )
+
+
+# --------------------------------------------------------------------------
+# What the passes write
+# --------------------------------------------------------------------------
+
+
+class _Unknown(Exception):
+    """A value of a type whose copy may not be what Python would have used."""
+
+
+def _copied(value):
+    """``value`` as it is now, for a statement that takes its content."""
+    kind = type(value)
+    if kind in _ATOMS or isinstance(value, _CODE):
+        return value
+    if kind in (list, tuple, collections.deque):
+        return kind([_copied(part) for part in value])
+    if kind in _DICTS:
+        made = value.copy()
+        for key, part in value.items():
+            made[key] = _copied(part)
+        return made
+    if kind in (set, frozenset, bytearray):
+        return kind(value)
+    package = str(kind.__module__).partition(".")[0]
+    if package == "numpy" and hasattr(value, "dtype"):
+        if value.dtype.hasobject:
+            raise _Unknown
+        return value.copy() if hasattr(value, "setflags") else value
+    if package == "torch" and hasattr(value, "requires_grad"):
+        if value.grad_fn is not None:
+            return value  # refused when the piece ends, with a better reason
+        return value.detach().clone().requires_grad_(value.requires_grad)
+    if package == "pandas" and hasattr(value, "copy"):
+        return value.copy()
+    raise _Unknown
+
+
+class _Writes:
+    """Turns the values of a collecting statement into what is sent back.
+
+    An ordinary loop runs the statement at once. A divided one runs it when
+    the piece has ended, so a value the statement would have *used up* by then
+    is taken as it is now. ``sites`` says how each statement uses its values:
+    None if it keeps the object itself (``append``), and otherwise one word
+    for each value:
+
+    * ``keep``: the object itself is kept;
+    * ``copy``: its content is taken (``array[i] = v``, ``total += v``);
+    * ``items``: it is gone through (``extend``);
+    * ``index``: it says where to write;
+    * ``shown``: it is formatted (a log message);
+    * ``watch``: cannot be known. A later change in the same pass is an error.
+
+    ``unpack`` before a word: ``a[i], b[i] = v``.
+    """
+
+    def __init__(self, events, sites):
+        self._events = events
+        self._sites = sites
+        self._watched = []
+
+    def log(self, site, *values):
+        words = self._sites[site]
+        if words is not None and not _ATOMS.issuperset(map(type, values)):
+            values = tuple(
+                self._taken(site, word, value)
+                for word, value in zip(words[0], values, strict=True)
+            )
+        self._events.append((site, values))
+
+    def _taken(self, site, word, value):
+        if word == "keep" or type(value) in _ATOMS:
+            return value
+        if word.startswith("unpack "):
+            try:
+                value = tuple(value)
+            except TypeError:
+                return value  # the statement will say so
+            return tuple(self._taken(site, word[7:], part) for part in value)
+        if word == "shown":
+            try:
+                # bandit B301: bytes this process has just written itself.
+                return cloudpickle.loads(cloudpickle.dumps(value))  # nosec B301
+            except Exception:  # noqa: BLE001 - _packed says what cannot be sent
+                return value
+        if word == "items":
+            if isinstance(value, (str, bytes, range)):
+                return value
+            numbers = not getattr(getattr(value, "dtype", None), "hasobject", True)
+            if not numbers or value.ndim != 1:
+                try:
+                    return list(value)
+                except TypeError:
+                    return value
+        if word == "index" and type(value) is tuple:
+            return tuple(self._taken(site, word, part) for part in value)
+        if word == "inner" and type(value) in (list, set, collections.deque, *_DICTS):
+            # ``C[k] += v``: a list keeps the parts of v, an array does not.
+            for part in value.values() if type(value) in _DICTS else value:
+                self._taken(site, "watch", part)
+            return value.copy()
+        if word != "watch":
+            with contextlib.suppress(_Unknown):
+                return _copied(value)
+            if word == "index":
+                return value  # a dict keeps the key itself
+        self._watched.append((site, value, _state_of(value)))
+        return value
+
+    def check(self):
+        """Called after each pass."""
+        for site, value, before in self._watched:
+            if before is not None and _state_of(value) != before:
+                raise _Refused(
+                    f"{self._sites[site][1]} writes a {type(value).__name__} that "
+                    f"the same pass changes afterwards. Whether the change "
+                    f"should be in the result depends on what it is written "
+                    f"to, which is not known here. Write a copy, for example "
+                    f"`value.copy()`."
+                )
+        self._watched.clear()
 
 
 # --------------------------------------------------------------------------
@@ -577,30 +796,79 @@ def _packed(events):
         raise
 
 
-def failure_of(error):
-    """``error`` in a form that can be sent; see ``loop_workers.rebuilt_error``.
+def _made_error(category, builtin, given, arguments):
+    """An exception of ``category``, without calling its own ``__init__``: that
+    one may take other arguments than ``error.args``, or format them again."""
+    try:
+        error = builtin.__new__(category, *given)
+        builtin.__init__(error, *given)
+    except TypeError:  # not what the built-in class takes either
+        error = BaseException.__new__(category)
+    error.args = arguments
+    return error
 
-    An exception whose ``__init__`` takes more than the message can be pickled
-    and not unpickled. It is sent in parts then, and put together without
-    calling ``__init__``; only if the parts cannot travel is it described.
+
+def _with_attributes(error, attributes):
+    for name, value in attributes.items():
+        # Past a ``__setattr__`` of its own that refuses attributes.
+        object.__setattr__(error, name, value)
+
+
+class _Errors(cloudpickle.Pickler):
+    """Pickles exceptions so that they are rebuilt with :func:`_made_error`."""
+
+    def reducer_override(self, value):
+        kind = type(value)
+        if isinstance(value, BaseException):
+            # 1 << 9 marks a class made by a class statement.
+            made = [c for c in kind.__mro__ if c.__flags__ & 1 << 9]
+            own = {name for c in made for name in vars(c)}
+            if own & {"__init__", "__new__"} and not own & {
+                "__reduce__",
+                "__reduce_ex__",
+            }:
+                builtin = next(c for c in kind.__mro__ if c not in made)
+                # An OSError's file name is here and not in its ``args``.
+                _, given, *state = value.__reduce__()
+                return (
+                    _made_error,
+                    (kind, builtin, given, value.args),
+                    state[0] if state else {},
+                    None,
+                    None,
+                    _with_attributes,
+                )
+        return super().reducer_override(value)
+
+
+def failure_of(error):
+    """``error`` in a form that can be sent: ``("raised", bytes, traceback)``.
+
+    The bytes hold what :func:`exception_links` returns, for
+    ``loop_workers.rebuilt_error``. If the chain cannot be sent the error is
+    sent alone, and if it cannot be sent it is described.
     """
     # From the body's own frame on: the first is run_piece's.
     inner = error.__traceback__.tb_next if error.__traceback__ else None
     trace = "".join(traceback.format_exception(type(error), error, inner))
-    chain = exception_links(error)
-    if _survives(chain):
-        return ("raised", chain, trace)
-    parts = (type(error), error.args, dict(vars(error)))
-    if _survives(parts):
-        return ("raised in parts", parts, trace)
+    alone = [(None, None, False)]
     described = RuntimeError(f"{type(error).__name__}: {error}")
-    return ("raised", ([described], [(None, None, False)]), trace)
+    for chain in (exception_links(error), ([error], alone)):
+        try:
+            sink = io.BytesIO()
+            _Errors(sink).dump(chain)
+            # bandit B301: bytes this process has just written itself.
+            cloudpickle.loads(sink.getvalue())  # nosec B301
+            return ("raised", sink.getvalue(), trace)
+        except Exception:  # noqa: BLE001  # nosec B112 - try with less of it
+            continue
+    return ("raised", cloudpickle.dumps(([described], alone)), trace)
 
 
 _UNSET = re.compile(r"variable '([^']+)'")
 
 
-def _carried_name(error, body, assigned):
+def carried_name(error, body, assigned):
     """The body's own name an ``UnboundLocalError`` is about, or None."""
     if not isinstance(error, NameError) or error.__traceback__ is None:
         return None
@@ -616,17 +884,21 @@ def _carried_name(error, body, assigned):
 # --------------------------------------------------------------------------
 
 
-def run_piece(body, names, inputs, items, held, assigned, filters, pack):
-    """Run ``body`` over ``items``; return ``(events, failure, seconds)``.
+def run_piece(
+    body, names, inputs, missing, items, held, assigned, sites, filters, pack
+):
+    """Run ``body`` over ``items``; return ``(events, writes, failure, seconds)``.
 
     Args:
         body: ``body(item, log, *inputs)``: one pass through the loop.
         names: The name of each of ``inputs``.
-        inputs: The values the body reads. ``NotImplemented`` stands for a
-            variable that had no value when the loop began.
+        inputs: The values the body reads.
+        missing: The positions in ``inputs`` of variables that had no value
+            when the loop began.
         items: This piece's share of what the loop goes over.
         held: The positions in ``items`` of objects the caller also holds.
         assigned: The names the body gives a value.
+        sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
         pack: Return the events as bytes (a worker process), not as they are.
 
@@ -634,35 +906,38 @@ def run_piece(body, names, inputs, items, held, assigned, filters, pack):
         The events are ``(site, values)`` for a collecting statement,
         ``("stdout" | "stderr", text)``, ``("warning", (message, category,
         file, line))`` and ``("lost", message)``, in the order they happened.
-        ``failure`` is None, ``("refused", why)`` or the exception of the
-        pass that raised (``failure_of``) and that pass's place in ``items``. ``seconds`` is what the passes took.
+        ``writes`` is how many ``(site, values)`` each pass made. ``failure``
+        is None, ``("refused", why)`` or the exception of the pass that raised
+        (:func:`failure_of`) and that pass's place in ``items``. ``seconds`` is
+        what the passes took.
     """
     events = []
+    ends = []
     failure = None
     seconds = 0.0
-
-    def log(site, *values):
-        events.append((site, values))
-
+    writes = _Writes(events, sites)
+    log = writes.log
     try:
         with _captured(events, filters):
             given = [
                 (name, value)
-                for name, value in zip(names, inputs)
-                if value is not NotImplemented
+                for position, (name, value) in enumerate(zip(names, inputs))
+                if position not in missing
             ]
-            watched = _values_to_watch(body, given)
-            watched += _generators_reached(body, given)
+            reached = _Reached(body, given)
+            _define_in_main(reached.defined)
+            watched = reached.generators + _values_to_watch(body, given)
             watched += [("an item the loop goes over", items[i]) for i in held]
             before = [_state_of(value) for _, value in watched]
-            generators = _GlobalGenerators(body)
-            arguments = [log if v is NotImplemented else v for v in inputs]
+            generators = _GlobalGenerators(body, reached.spaces)
+            # In the body, ``if name is __cx_log__: del name``.
+            arguments = [log if i in missing else v for i, v in enumerate(inputs)]
             started = time.perf_counter()
             for position, item in enumerate(items):
                 try:
                     body(item, log, *arguments)
                 except BaseException as error:  # noqa: BLE001 - raised in the caller
-                    name = _carried_name(error, body, assigned)
+                    name = carried_name(error, body, assigned)
                     if name is not None:
                         raise _Refused(
                             f"`{name}` has no value in this pass of the loop. "
@@ -674,14 +949,14 @@ def run_piece(body, names, inputs, items, held, assigned, filters, pack):
                     failure = (*failure_of(error), position)
                     break
                 generators.check()
+                writes.check()
+                ends.append(len(events))
             seconds = time.perf_counter() - started
             if failure is None:
                 _check_unchanged(watched, before, events)
-        packed = _packed(_joined(events))
+        ends.append(len(events))
+        joined, counts = _joined(events, ends)
+        return (_packed(joined) if pack else joined, counts, failure, seconds)
     except _Refused as refusal:
-        return (
-            cloudpickle.dumps([]) if pack else [],
-            ("refused", str(refusal)),
-            seconds,
-        )
-    return (packed if pack else _joined(events), failure, seconds)
+        nothing = cloudpickle.dumps([]) if pack else []
+        return (nothing, [], ("refused", str(refusal)), seconds)

@@ -1181,6 +1181,8 @@ def _dumps_by_value(
 
 def _encode_by_value(obj: Any, local_modules: List[Any]) -> bytes:
     """The bytes for ``obj``, with ``local_modules`` embedded rather than named."""
+    # A piece of a divided loop pickles its arguments itself.
+    dumps = getattr(obj, "dumps", None)
     if local_modules:
         # No silent degradation here. Falling back to a by-reference payload
         # would produce exactly the ModuleNotFoundError this branch exists to
@@ -1189,7 +1191,7 @@ def _encode_by_value(obj: Any, local_modules: List[Any]) -> bytes:
         try:
             with _pickled_by_value(local_modules):
                 try:
-                    return cloudpickle.dumps(obj, protocol=4)
+                    return (dumps or cloudpickle.dumps)(obj, protocol=4)
                 except Exception as exc:
                     where = _unpicklable_location(obj, "submitted payload")
                     raise RuntimeError(
@@ -1217,11 +1219,13 @@ def _encode_by_value(obj: Any, local_modules: List[Any]) -> bytes:
     # Richest serializer first, degrading to the next on failure. Each step
     # that fails says why: three silent `except Exception: pass` blocks meant
     # that when the whole cascade misbehaved there was nothing at all to read.
-    strategies = (
+    strategies: Tuple[Tuple[str, Callable[[], bytes]], ...] = (
         ("dill(recurse=True)", lambda: dill.dumps(obj, protocol=4, recurse=True)),
         ("dill", lambda: dill.dumps(obj, protocol=4)),
         ("cloudpickle", lambda: cloudpickle.dumps(obj, protocol=4)),
     )
+    if dumps is not None:
+        strategies = (("its own", lambda: dumps(obj, protocol=4)),)
     failures = []
     for label, dump in strategies:
         try:

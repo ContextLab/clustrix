@@ -63,20 +63,28 @@ Moved here from `CLAUDE.md`, which keeps the rules and points at this section. E
 
 **Mechanism.** `plan` finds the loop (first top-level `for`, else the first statement whose value is a comprehension) and makes two functions. The *caller* is the user's function with the loop statement replaced by a replay loop; it runs in the user's process, on the real objects and real closure cells, on every backend. The *body* is one pass: each collecting statement in it is a call `__cx_log(site, values)`. `LoopPlan.run` lists the items, cuts them into contiguous pieces and gives them to a `dispatch` function; the caller then runs the original statements with the logged values, in loop order. There is no list of allowed collector types, because the user's own statement runs on the user's own object.
 
-**`loop_piece.py`** runs where the piece does. It has no clustrix import and is loaded under a name nothing can import, so it is pickled by value: a cluster job has no clustrix. `run_piece` captures text and warnings, runs the passes and the checks, and returns `(events, failure, seconds)`. A user's exception is part of the result: the job itself succeeds.
+**`loop_piece.py`** runs where the piece does. It has no clustrix import and is loaded under a name nothing can import, so it is pickled by value: a cluster job has no clustrix. `run_piece` captures text and warnings, runs the passes and the checks, and returns `(events, writes, failure, seconds)`. A user's exception is part of the result: the job itself succeeds.
 
 **Checks.**
 
 | # | What | Where |
 |-|-|-|
-| 1 | A name read in a pass before the pass gives it a value | `plan` when it is certain; `_carried_name` for the rest |
-| 2 | `break`, `return`, `yield`, `for ... else` | `plan` |
-| 3 | A collection the loop also reads | `plan` |
+| 1 | A name read in a pass before the pass gives it a value | `plan` when it is certain; `carried_name` for the rest |
+| 2 | `break`, `return`, `yield` | `plan` |
+| 3 | A collection the loop also reads | `plan`; by another route (alias, closure, attribute, partial, view), `_SendingApart` while the inputs are pickled, and `_share_memory` |
 | 4 | An unseeded global generator (`random`, NumPy, torch CPU) | `_GlobalGenerators`, after each pass |
 | 5, 6 | Something the loop was given is changed: arrays, frames, tensors, containers, iterators are an error; other objects a warning, because a cache filled in is harmless | `_state_of` before and after the piece |
-| 5 | A generator reached through a helper, a default or an object of the user's | `_generators_reached`; installed packages are not searched |
-| 7 | Something that cannot be sent, either way; a tensor with a graph | `what_cannot_be_sent`, `_packed` |
+| 5 | A generator reached through a helper, a default or an object of the user's | `_Reached`; installed packages are not searched |
+| 7 | Something that cannot be sent, either way; a tensor with a graph | `PieceArguments.why_not_sent`, `_packed` |
 | 8 | A loop variable or a name set in the loop, used after it | `plan` |
+
+**A write holds what Python would have used.** The statement runs later, in the caller, so a value it would have used up is taken when the pass reaches it. The caller knows the collector's type and sends one word per value (`_Site.uses`, `_word`; the words are in `loop_piece._Writes`): `append` keeps the object, `array[i] = v` takes its content, `extend` goes through it once. Where the type is not known (`out[k][j] = v`) the value is kept and digested after the pass; a change is an error. Never guess there. A failed write gets the note of `_Run.where_written`.
+
+**One per process: by name.** The global generators, the functions that seed them and the standard streams are pickled as `by_name(...)`, found by identity (`_one_in_a_process`). A copy of a generator would be seeded while the real one is drawn from.
+
+**The items.** `_listed` reads `itertools.groupby` groups on the way and refuses an iterator that yields one object again with other content. An item may be changed in a pass only if nothing but the list of items refers to it, or to the array it is a view of (`_held_elsewhere`).
+
+**Code of the script inside a pass.** A worker's `__main__` is not the script. `_define_in_main` puts the classes and functions the body reaches there, so `pickle.dump` and `torch.save` work, and `loop_workers._send_script_code_to_child_processes` sends such code by value to processes a pass starts.
 
 **What no check sees.** Files, databases, GPU generators; state kept by another module or on a class; an object whose pickle omits its state; a `try` in the body that catches the `NameError` check 1 relies on; set order and `hash(str)`. Document these with the feature, always.
 

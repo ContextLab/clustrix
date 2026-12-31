@@ -31,6 +31,8 @@ def test_a_loop_does_what_its_class_says(probe, outcomes):
     outcome = outcomes.get(as_case(probe).name)
     if outcome is None:
         pytest.skip(f"{probe.needs} is not installed")
+    if "No module named 'torch'" in outcome.direct:
+        pytest.skip("torch is not installed")
     print("direct: ", outcome.direct)
     print("divided:", outcome.divided)
     print("refused:", outcome.refused)

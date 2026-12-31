@@ -60,6 +60,7 @@ import sysconfig
 import sys
 import threading
 import time
+import types
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -137,8 +138,11 @@ def add_remote_traceback(error: BaseException, trace: str, where: str = "") -> N
     which has no notes, it is kept in ``error.__notes__`` all the same.
     """
     text = f"{REMOTE_TRACEBACK_NOTE}\n{trace.rstrip()}"
-    if where:
-        text = f"{where}\n{text}"
+    add_note(error, f"{where}\n{text}" if where else text)
+
+
+def add_note(error: BaseException, text: str) -> None:
+    """``error.add_note(text)``, on Python 3.10 too."""
     try:
         notes = getattr(error, "__notes__", None)
         if not isinstance(notes, list):
@@ -168,20 +172,38 @@ def restore_chain(found: List[BaseException], links: List[Any]) -> BaseException
     return found[0]
 
 
-def rebuilt_error(failure: Tuple[str, Any, str], where: str = "") -> BaseException:
+def rebuilt_error(failure: Tuple[str, bytes, str], where: str = "") -> BaseException:
     """The exception ``loop_piece.failure_of`` described, with a note that
     says ``where`` it was raised and carries its traceback."""
-    kind, sent, trace = failure
-    if kind == "raised":
-        error = restore_chain(*sent)
-    else:
-        # In parts: put together without calling its ``__init__``.
-        category, arguments, attributes = sent
-        error = BaseException.__new__(category)
-        error.args = arguments
-        vars(error).update(attributes)
+    _, sent, trace = failure
+    # bandit B301: from this process's own worker, or a verified job result.
+    error = restore_chain(*cloudpickle.loads(sent))  # nosec B301
     add_remote_traceback(error, trace, where)
     return error
+
+
+def _defined_in_main(name: str, code: bytes) -> Any:
+    """A function or class of the user's script, in a process started by a
+    pass (``multiprocessing``), whose ``__main__`` is not the script."""
+    # bandit B301: from the worker that started this process.
+    made = cloudpickle.loads(code)  # nosec B301
+    setattr(sys.modules["__main__"], name, made)
+    return made
+
+
+def _send_script_code_to_child_processes() -> None:
+    """Let ``multiprocessing`` in a pass send what the user's script defines:
+    it sends a function by name, and there is no script to find it in."""
+    from multiprocessing.reduction import ForkingPickler
+
+    def reducer_override(pickler: Any, value: Any) -> Any:
+        if isinstance(value, (type, types.FunctionType)) and (
+            value.__module__ == "__main__" and "." not in value.__qualname__
+        ):
+            return _defined_in_main, (value.__qualname__, cloudpickle.dumps(value))
+        return NotImplemented
+
+    setattr(ForkingPickler, "reducer_override", reducer_override)
 
 
 def _send(stream: IO[bytes], payload: bytes) -> None:
@@ -316,6 +338,7 @@ def worker_main() -> None:
     # process -- goes to stderr instead of corrupting a reply.
     os.dup2(os.open(os.devnull, os.O_RDONLY), sys.stdin.fileno())
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    _send_script_code_to_child_processes()
 
     #: The environment the parent last sent. Enforced before every task, so
     #: a variable one task set is not still there for the next.
@@ -755,6 +778,7 @@ class WorkerPool:
         function: Callable,
         argument_lists: Sequence[Sequence[Any]],
         limit: Optional[int] = None,
+        dumps: Callable[[Any], bytes] = cloudpickle.dumps,
     ) -> Generator[Any, None, None]:
         """Call ``function(*arguments)`` for each list, in parallel, and yield
         the results in the order of ``argument_lists``, each as soon as it
@@ -775,7 +799,7 @@ class WorkerPool:
         payloads = []
         for position, arguments in enumerate(argument_lists):
             try:
-                payloads.append(cloudpickle.dumps((function, tuple(arguments))))
+                payloads.append(dumps((function, tuple(arguments))))
             except Exception as error:  # noqa: BLE001 - whatever pickling raises
                 # The type only: a pickling error's text can name the value
                 # it failed on. The error is the cause.

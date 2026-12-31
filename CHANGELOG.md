@@ -418,8 +418,8 @@ Remote jobs:
   and applied in loop order, by the function's own statements on the caller's
   own objects. The code before and after the loop runs in the caller.
   - *What stops with a `LoopError`:* a name that carries a value from one pass
-    to the next; `break`, `return`, `yield` and `for ... else`; reading what
-    the loop collects; an unseeded global random generator (`random`, NumPy,
+    to the next; `break`, `return` and `yield`; reading what
+    the loop collects, also through another name, a function or a view; an unseeded global random generator (`random`, NumPy,
     torch on the CPU); a random generator made outside the loop, also when a
     helper function uses it; a changed array, data frame, tensor, container or
     iterator that was made before the loop; something that cannot be pickled;
@@ -429,6 +429,9 @@ Remote jobs:
   - *What is not noticed:* passes that share a file, a database, state kept by
     an imported module or on a class, or a GPU's random state. The result can
     then be wrong without an error.
+  - A pass may change a value after it has written it: the result is what an
+    ordinary loop gives. The writes are carried out after the passes, outside
+    any `try` in the loop.
   - An exception from a pass arrives as its own type, with a note that says
     which pass it was and the worker's traceback.
   - Comparing the inputs before and after costs time proportional to their

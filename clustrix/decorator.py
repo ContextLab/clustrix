@@ -1,8 +1,10 @@
 import contextlib
 import functools
+import inspect
 import logging
 import os
 import signal
+import sys
 import threading
 import time as clock
 from typing import (
@@ -42,7 +44,7 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from .parallelize import LoopPlan
+    from .parallelize import LoopPlan, PieceArguments
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +159,11 @@ def cluster(
             Any other keyword has no effect and is reported, except
             ``environment``, which is refused: it named an existing conda
             environment to run in, and that has been removed.
+
+    A call of the decorated function goes through one more Python frame. A
+    recursive function that calls itself through its decorated name therefore
+    reaches Python's recursion limit at half the depth, and a warning raised
+    with ``stacklevel=2`` names clustrix's file as the caller.
 
     Returns:
         Decorated function that executes on cluster
@@ -519,7 +526,8 @@ def cluster(
         }
         cluster_config.update(kwargs)
         setattr(wrapper, "_cluster_config", cluster_config)
-
+        if inspect.iscoroutinefunction(func):
+            return _marked_as_coroutine_function(wrapper)
         return wrapper
 
     # Handle both @cluster and @cluster() usage
@@ -529,6 +537,21 @@ def cluster(
     else:
         # Called as @cluster (without parentheses)
         return decorator(_func)
+
+
+def _marked_as_coroutine_function(wrapper: Any) -> Callable:
+    """``wrapper`` such that ``inspect.iscoroutinefunction`` is true of it, as
+    of the ``async def`` it wraps."""
+    if sys.version_info >= (3, 12):
+        return inspect.markcoroutinefunction(wrapper)
+
+    @functools.wraps(wrapper)
+    async def call(*args, **kwargs):
+        result = wrapper(*args, **kwargs)
+        return await result if inspect.isawaitable(result) else result
+
+    setattr(call, "__wrapped__", wrapper.__wrapped__)
+    return call
 
 
 #: One async executor per process, not one per submission.
@@ -1031,8 +1054,6 @@ def _divide_remotely(
     ``@cluster(cores=4, memory="8GB")`` describes *a* job, not the total. The
     code before and after the loop runs in this process.
     """
-    from .parallelize import what_cannot_be_sent
-
     name = plan.name
     pieces = max(1, executor.config.max_parallel_jobs)
     # A scheduler assigns GPUs to jobs. A plain host has nobody to do that,
@@ -1052,19 +1073,18 @@ def _divide_remotely(
         return items, named
 
     def dispatch(
-        function: Callable, argument_lists: List[tuple]
+        function: Callable, calls: List["PieceArguments"]
     ) -> Generator[Any, None, None]:
         started = clock.perf_counter()
-        logger.info("%s: running its loop as %d job(s).", name, len(argument_lists))
+        logger.info("%s: running its loop as %d job(s).", name, len(calls))
         # Every piece is known to pickle before any is submitted. A payload
         # is made again when its job is submitted: all at once, a large
         # array would be in memory once per piece.
-        calls = [(*arguments, False) for arguments in argument_lists]
         for call in calls:
             try:
                 serialize_function(function, call, {})
             except Exception as error:  # noqa: BLE001 - whatever pickling raises
-                raise what_cannot_be_sent(call, error) from error
+                raise call.why_not_sent(error) from error
         # Keyed with the records secret, so only where records are kept.
         group = (
             job_records.group_key(executor.config, function, None, calls)
@@ -1097,14 +1117,14 @@ def _divide_remotely(
                 job_ids.append(job_id)
             worked = 0.0
             for job_id in job_ids:
-                events, failure, seconds = executor.wait_for_result(job_id)
+                events, writes, failure, seconds = executor.wait_for_result(job_id)
                 collected += 1
                 worked += seconds
                 if failure is not None:
                     # Delivered, so that an identical call runs this piece
                     # again rather than taking its failure back.
                     executor.deliver([job_id])
-                yield events, failure
+                yield events, writes, failure
             executor.deliver(job_ids)
         except JobWaitTimeout:
             # A job outlasted job_wait_timeout. As for a single job, nothing
@@ -1145,7 +1165,7 @@ def _divide_remotely(
                 worked,
             )
 
-    return plan.run(args, kwargs, pieces, dispatch, staged)
+    return plan.run(args, kwargs, pieces, dispatch, staged, pack=False)
 
 
 def _refuse_a_backend_with_no_host(config) -> None:
@@ -1418,7 +1438,7 @@ def _divide_locally(
     (:func:`clustrix.utils.one_gpu_per_worker`); the number of workers is
     still the number of CPUs.
     """
-    from .parallelize import LoopError, run_here, what_cannot_be_sent
+    from .parallelize import LoopError, run_here
 
     if in_worker():
         # This call is itself in a pass of a loop that is divided among
@@ -1452,16 +1472,17 @@ def _divide_locally(
         pool = gpu_pool(shared) if shared else shared_pool(workers)
 
     def dispatch(
-        function: Callable, argument_lists: List[tuple]
+        function: Callable, calls: List["PieceArguments"]
     ) -> Generator[Any, None, None]:
-        calls = [(*arguments, True) for arguments in argument_lists]
         logger.info("%s: running its loop as %d pieces.", plan.name, len(calls))
-        with contextlib.closing(pool.imap(function, calls, workers)) as outcomes:
+        with contextlib.closing(
+            pool.imap(function, calls, workers, dumps=calls[0].dumps)
+        ) as outcomes:
             try:
-                for events, failure, _ in outcomes:
-                    yield events, failure
+                for events, writes, failure, _ in outcomes:
+                    yield events, writes, failure
             except NotPicklable as error:
-                raise what_cannot_be_sent(calls[0], error.__cause__ or error) from error
+                raise calls[0].why_not_sent(error.__cause__ or error) from error
             except NotLoadable as error:
                 raise LoopError(
                     f"{plan.name}: {error}. Something the loop uses is known "

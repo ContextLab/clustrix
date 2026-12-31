@@ -20,10 +20,14 @@ comes here.
 
 import ast
 import builtins
+import collections
 import contextvars
 import dis
 import importlib.util
 import inspect
+import io
+import itertools
+import numbers
 import re
 import sys
 import types
@@ -48,7 +52,7 @@ from typing import (
 import __future__
 import cloudpickle
 
-from .loop_workers import rebuilt_error
+from .loop_workers import add_note, rebuilt_error
 
 #: Names in the generated code. They end in underscores so that a class does
 #: not mangle them.
@@ -64,6 +68,7 @@ _BEGIN = "__cx_begin__"
 _COLLECTING = frozenset({"append", "extend", "add"})
 _LOGGING = frozenset({"debug", "info", "warning", "error", "critical"})
 _INDEXERS = frozenset({"loc", "iloc", "at", "iat"})
+_EVALUATES = frozenset({"query", "eval", "evaluate"})  # of pandas, numexpr
 _SEES_EVERY_NAME = frozenset({"locals", "vars", "eval", "exec", "dir"})
 _COMPREHENSIONS = {ast.ListComp: "list", ast.SetComp: "set", ast.DictComp: "dict"}
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -144,6 +149,16 @@ class _Bound(ast.NodeVisitor):
     visit_MatchMapping = _named
 
 
+def _own_nodes(nodes: Iterable[ast.AST]) -> Iterator[ast.AST]:
+    """Every node in ``nodes``; of a nested function, only its definition."""
+    pending = list(nodes)
+    while pending:
+        node = pending.pop()
+        yield node
+        if not isinstance(node, _FUNCTIONS):
+            pending += ast.iter_child_nodes(node)
+
+
 def _parameters(arguments: ast.arguments) -> Set[str]:
     every = arguments.posonlyargs + arguments.args + arguments.kwonlyargs
     every += [a for a in (arguments.vararg, arguments.kwarg) if a is not None]
@@ -190,9 +205,11 @@ class _Flow:
     first; otherwise every read that some path leaves without one.
     """
 
-    def __init__(self, names: Set[str], certain: bool):
+    def __init__(self, names: Set[str], certain: bool, loops_run: bool = False):
         self.names = names
         self.certain = certain
+        #: Whether a loop is taken to run at least once.
+        self.loops_run = certain or loops_run
         self.found: List[ast.Name] = []
 
     def _read(self, have: Set[str], *nodes: Optional[ast.AST]) -> None:
@@ -245,7 +262,7 @@ class _Flow:
             if self.certain:
                 inside = inside | bound
             self.block(node.body, inside)
-            after = have | bound if self.certain else have
+            after = have | bound if self.loops_run else have
             self.block(node.orelse, after)
             return after
         if isinstance(node, (ast.With, ast.AsyncWith)):
@@ -348,10 +365,16 @@ def _compiled(func: types.FunctionType, definition: ast.FunctionDef) -> types.Co
     free = [name for name in func.__code__.co_freevars if name != "__class__"]
     owner = _class_of(func)
     template = f"def {_SCOPE}({', '.join(free)}):\n"
+    # A function that names itself, or its class, reads a global.
+    for name in {definition.name, owner} - {None, *free}:
+        template += f" global {name}\n"
     template += f" class {owner}:\n  pass" if owner else " pass"
     tree = ast.parse(template)
     scope: Any = tree.body[0]
-    (scope.body[0] if owner else scope).body = [definition]
+    if owner:
+        scope.body[-1].body = [definition]
+    else:
+        scope.body[-1] = definition
     ast.fix_missing_locations(tree)
     with warnings.catch_warnings():
         # The user has seen the warnings of this source already.
@@ -500,8 +523,7 @@ class _Body(ast.NodeTransformer):
         self.modules = modules
         #: The collecting statements, with the logged values in place of the
         #: expressions that computed them.
-        self.sites: List[ast.stmt] = []
-        self.written: List[str] = []
+        self.sites: List[_Site] = []
         #: What is collected into -> the first statement that does.
         self.collectors: Dict[str, ast.stmt] = {}
         #: Those a statement makes longer or adds to as a whole.
@@ -560,46 +582,60 @@ class _Body(ast.NodeTransformer):
             return node.id
         return None
 
-    def _collection(self, node: ast.AST) -> Optional[str]:
+    def _collection(self, node: ast.AST) -> Optional["_Place"]:
         """``C`` for ``C[k]``, ``C[k][j]`` and ``C.loc[k]``."""
         if not isinstance(node, ast.Subscript):
             return None
+        sliced = any(isinstance(n, ast.Slice) for n in ast.walk(node.slice))
+        depth = 0
         while isinstance(node, ast.Subscript):
             node = node.value
+            depth += 1
+        indexer = None
         if isinstance(node, ast.Attribute) and node.attr in _INDEXERS:
-            node = node.value
+            indexer, node = node.attr, node.value
         if isinstance(node, ast.Name) and node.id not in self.own | self.modules:
-            return node.id
+            return _Place(node.id, depth, indexer, sliced)
         return None
 
     def _site(
         self,
         original: ast.stmt,
         replayed: ast.stmt,
+        how: str,
         values: List[ast.expr],
-        collected: Iterable[str],
-        grown: bool,
+        indices: int,
+        places: List["_Place"],
+        unpacked: bool = False,
     ) -> ast.stmt:
-        for name in collected:
-            self.collectors.setdefault(name, original)
-            if grown:
-                self.grown.add(name)
-        self.sites.append(ast.copy_location(replayed, original))
-        self.written.append(f"line {original.lineno}: {_text(original)}")
+        """``indices``: how many of ``values`` say where to write. They are in
+        the order Python computes them: those come first, but for ``=``."""
+        for place in places:
+            self.collectors.setdefault(place.root, original)
+            if how in ("append", "items", "add") and not place.depth:
+                self.grown.add(place.root)
+        ast.copy_location(replayed, original)
+        text = f"line {original.lineno}: {_text(original)}"
+        others = len(values) - indices
+        self.sites.append(_Site(replayed, text, how, places, others, indices, unpacked))
         call = _log_call(len(self.sites) - 1, values)
         return ast.fix_missing_locations(ast.copy_location(call, original))
 
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.stmt:
+        if node.value is None or self._collection(node.target) is None:
+            return node
+        plain = ast.Assign([node.target], node.value)
+        return self.visit_Assign(ast.copy_location(plain, node))
+
     def visit_Assign(self, node: ast.Assign) -> ast.stmt:
         parts: List[ast.expr] = []
-        for target in node.targets:
-            group = (
-                target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
-            )
-            parts += group
-        roots = [self._collection(part) for part in parts]
-        if not any(roots):
+        unpacked = [isinstance(t, (ast.Tuple, ast.List)) for t in node.targets]
+        for target, several in zip(node.targets, unpacked):
+            parts += target.elts if several else [target]  # type: ignore[attr-defined]
+        places = [self._collection(part) for part in parts]
+        if not any(places):
             return node
-        if not all(roots):
+        if not all(places) or len(set(unpacked)) > 1:
             self._refuse(
                 node,
                 f"{_text(node)} sets a variable and collects a value in one "
@@ -609,21 +645,27 @@ class _Body(ast.NodeTransformer):
         original = _copied(node)
         values: List[ast.expr] = []
         node.value = _hole(node.value, values)
+        before = len(values)
         for part in parts:
             _fill_index(part, values)
-        return self._site(original, node, values, filter(None, roots), False)
+        found = [place for place in places if place is not None]
+        indices = len(values) - before
+        return self._site(original, node, "assign", values, indices, found, unpacked[0])
 
     def visit_AugAssign(self, node: ast.AugAssign) -> ast.stmt:
         target = node.target
-        whole = isinstance(target, ast.Name) and target.id not in self.own
-        root = target.id if whole else self._collection(target)  # type: ignore[union-attr]
-        if root is None:
+        if isinstance(target, ast.Name) and target.id not in self.own:
+            place: Optional[_Place] = _Place(target.id)
+        else:
+            place = self._collection(target)
+        if place is None:
             return node
         original = _copied(node)
         values: List[ast.expr] = []
         _fill_index(target, values)
+        indices = len(values)
         node.value = _hole(node.value, values)
-        return self._site(original, node, values, [root], whole)
+        return self._site(original, node, "add", values, indices, [place])
 
     def visit_Expr(self, node: ast.Expr) -> ast.stmt:
         call = node.value
@@ -639,8 +681,11 @@ class _Body(ast.NodeTransformer):
             and len(call.args) == 1
             and not call.keywords
         ):
-            root = self._collection(base) or self._dotted(base)
-            if root is None or root in self.modules:
+            place = self._collection(base)
+            root = self._dotted(base)
+            if place is None and root is not None and root not in self.modules:
+                place = _Place(root)
+            if place is None:
                 return node
             if isinstance(base, ast.Attribute):
                 self._refuse(
@@ -652,22 +697,98 @@ class _Body(ast.NodeTransformer):
                 )
             if isinstance(base, ast.Subscript):
                 _fill_index(base, values)
+            indices = len(values)
             call.args = [_hole(call.args[0], values)]
-            return self._site(
-                original, node, values, [root], isinstance(base, ast.Name)
-            )
+            how = "items" if method == "extend" else "append"
+            return self._site(original, node, how, values, indices, [place])
         keywords = {keyword.arg for keyword in call.keywords}
         if (
             method in _LOGGING
-            and plain
             and self._dotted(base)
             and keywords.isdisjoint({None, "exc_info", "stack_info"})
         ):
-            call.args = [_hole(argument, values) for argument in call.args]
+            call.args = [
+                (
+                    ast.Starred(_hole(ast.List([a], ast.Load()), values), ast.Load())
+                    if isinstance(a, ast.Starred)
+                    else _hole(a, values)
+                )
+                for a in call.args
+            ]
             for keyword in call.keywords:
                 keyword.value = _hole(keyword.value, values)
-            return self._site(original, node, values, [], False)
+            return self._site(original, node, "log", values, 0, [])
         return node
+
+
+@dataclass(frozen=True)
+class _Place:
+    """What a collecting statement writes to: ``C``, ``C[k]``, ``C.at[k]``."""
+
+    root: str
+    depth: int = 0
+    indexer: Optional[str] = None
+    sliced: bool = False
+
+
+@dataclass
+class _Site:
+    """A collecting statement."""
+
+    #: With the logged values in place of the expressions that computed them.
+    statement: ast.stmt
+    text: str
+    how: str  # append, items (extend), assign, add (+=), log
+    places: List[_Place]
+    #: How many values are written, and how many say where.
+    values: int
+    indices: int
+    unpacked: bool  # a[i], b[i] = v
+
+    def uses(self, collectors: Dict[str, Any]) -> Optional[Tuple[List[str], str]]:
+        """How the statement uses its values, in the words of
+        ``loop_piece._Writes``; None if it keeps every one."""
+        if self.how == "log":
+            return ["shown"] * self.values, self.text
+        found = {_word(self.how, p, collectors.get(p.root)) for p in self.places}
+        word = found.pop() if len(found) == 1 else "watch"
+        if self.unpacked:
+            word = f"unpack {word}"
+        words, index = [word] * self.values, ["index"] * self.indices
+        words = words + index if self.how == "assign" else index + words
+        return None if set(words) <= {"keep"} else (words, self.text)
+
+
+def _word(how: str, place: _Place, into: Any) -> str:
+    """What becomes of a value that ``how`` writes to ``place`` of ``into``."""
+    package = type(into).__module__.partition(".")[0]
+    array = (package == "numpy" or hasattr(into, "__array_finalize__")) and not getattr(
+        getattr(into, "dtype", None), "hasobject", True
+    )
+    array = array or (package == "torch" and hasattr(into, "requires_grad"))
+    frame = package == "pandas" and hasattr(into, "iloc")
+    listed = isinstance(into, (list, collections.deque))
+    if how in ("append", "items"):
+        if place.depth or listed or isinstance(into, set):
+            return "keep" if how == "append" else "items"
+        return "watch"
+    if array or (frame and place.indexer not in ("at", "iat") and place.depth < 2):
+        return "copy"
+    if how == "assign":
+        if place.depth == 1 and isinstance(into, dict):
+            return "keep"
+        if place.depth == 1 and listed:
+            return "items" if place.sliced else "keep"
+        return "watch"
+    if place.depth:
+        return "copy" if isinstance(into, collections.Counter) else "inner"
+    if listed:
+        return "items"
+    if isinstance(into, (tuple, str, bytes)):
+        return "keep"
+    if isinstance(into, (set, dict)):
+        return "inner"
+    return "copy" if isinstance(into, numbers.Number) else "watch"
 
 
 def _hole(node: ast.expr, values: List[ast.expr]) -> ast.expr:
@@ -726,8 +847,9 @@ class LoopPlan:
     #: Those of the inputs that only a string in the body names.
     mentioned: FrozenSet[str]
     assigned: Tuple[str, ...]
-    #: The collecting statements, for :func:`explain`.
-    written: Tuple[str, ...]
+    #: The collecting statements, and what a comprehension builds.
+    sites: Tuple[_Site, ...]
+    builds: Optional[str]
     #: The loop variable, when it is a single name.
     target: Optional[str] = None
 
@@ -736,20 +858,33 @@ class LoopPlan:
         args: tuple,
         kwargs: dict,
         pieces: int,
-        dispatch: Callable[[Callable, List[tuple]], Generator[Any, None, None]],
+        dispatch: "Dispatch",
         stage: Optional[Callable] = None,
+        pack: bool = True,
     ) -> Any:
         """Call the function, its loop divided into at most ``pieces``.
 
         ``dispatch(function, argument_lists)`` starts one piece per argument
         list and yields what each returned, in order; closed early, it stops
         the others. ``stage(items, inputs)`` may replace values with what a
-        piece elsewhere should be given (``auto_stage``).
+        piece elsewhere should be given (``auto_stage``). ``pack``: a piece
+        returns what it collected as bytes.
         """
-        run = _Run(self, pieces, dispatch, stage)
+        run = _Run(self, pieces, dispatch, stage, pack)
         token = _CURRENT.set(run)
         try:
             return self.caller(*args, **kwargs)
+        except Exception as error:
+            if run.writing:
+                add_note(error, run.where_written())
+            name = _PIECE.carried_name(error, self.caller, self.assigned)
+            if name is not None:
+                raise LoopError(
+                    f"{self.name}: `{name}` is set inside the loop and read "
+                    f"after it. A divided loop leaves no variables behind. "
+                    f"Collect the value, or compute it after the loop."
+                ) from error
+            raise
         finally:
             _CURRENT.reset(token)
             run.close()
@@ -773,25 +908,23 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
 
     everything = _Bound(definition.body)
     parameters = _parameters(definition.args)
-    modules = _imported_modules(definition) | {
-        name
-        for name, value in func.__globals__.items()
-        if isinstance(value, types.ModuleType)
-    }
     shared: Set[str] = set()  # declared global
     outer: Set[str] = set()  # declared nonlocal
-    for node in ast.walk(definition):
+    for node in _own_nodes(definition.body):
         if isinstance(node, (ast.Global, ast.Nonlocal)):
             (shared if isinstance(node, ast.Global) else outer).update(node.names)
 
+    local = (parameters | everything.names | everything.augmented) - shared
+    modules = _imported_modules(definition) | {
+        name
+        for name, value in func.__globals__.items()
+        if isinstance(value, types.ModuleType) and name not in local
+    }
+
     if is_statement:
         target, iterable, body = loop.target, loop.iter, loop.body
-        if loop.orelse:
-            raise LoopError(
-                f"line {loop.lineno}: the loop has an `else`. Without `break`, "
-                f"which a divided loop cannot have, `else` always runs: put "
-                f"its statements after the loop."
-            )
+        # A divided loop has no ``break``, so its ``else`` always runs.
+        after = loop.orelse + after
     else:
         target, iterable = loop.generators[0].target, loop.generators[0].iter
         body = _as_statements(loop)
@@ -809,7 +942,8 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
 
     bound = _Bound([target, *body])
     own = bound.names
-    for name in sorted((own | bound.augmented) & outer) + sorted(own & shared):
+    escaping = (own | bound.augmented) & outer | own & shared
+    for name in sorted(escaping | _set_outside(body, own)):
         raise LoopError(
             f"line {loop.lineno}: the loop sets `{name}`, a variable from "
             f"outside the function. Each piece of the loop has its own copy, "
@@ -818,14 +952,16 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
         )
 
     transformer = _Body(own, modules)
-    hoisted = [n for part in body for n in ast.walk(part) if isinstance(n, ast.Global)]
+    hoisted = [n for n in _own_nodes(body) if isinstance(n, ast.Global)]
+    first = (definition.args.posonlyargs + definition.args.args)[:1]
+    body = [_Super(first).visit(_copied(part)) for part in body]
     if is_statement:
-        body = [transformer.visit(_copied(part)) for part in body]
+        _check_walk(iterable, target, body)
+        body = [transformer.visit(part) for part in body]
     _check_reads(loop, iterable, body, transformer)
     _check_writes(body, transformer)
     _check_names(own, target, body, before, after, is_statement, loop)
 
-    local = (parameters | everything.names | everything.augmented) - shared
     owner = _class_of(func)
     free = set(func.__code__.co_freevars)
     inputs, mentioned = _inputs_of(
@@ -858,7 +994,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
     definition.body = [
         *before,
         *hoisted,
-        *_replay(loop, statement, iterable, inputs, transformer.sites),
+        *_replay(loop, statement, iterable, inputs, transformer),
         *after,
     ]
     caller_code = _compiled(func, definition)
@@ -887,8 +1023,8 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
         inputs=tuple(inputs),
         mentioned=frozenset(mentioned),
         assigned=tuple(sorted(own)),
-        written=tuple(transformer.written)
-        or ((f"line {loop.lineno}: the {kind} it builds",) if kind else ()),
+        sites=tuple(transformer.sites),
+        builds=kind or None,
         target=target.id if isinstance(target, ast.Name) else None,
     )
 
@@ -900,6 +1036,78 @@ def _imported_modules(definition: ast.FunctionDef) -> Set[str]:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             found |= {a.asname or a.name.split(".")[0] for a in node.names}
     return found
+
+
+def _set_outside(body: Iterable[ast.AST], have: Set[str]) -> Set[str]:
+    """The names that functions defined in ``body`` set outside of it.
+    ``have``: the names set in ``body`` and around it, within a pass."""
+    found: Set[str] = set()
+    for function in _own_nodes(body):
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bound = _Bound(function.body)
+            sets = bound.names | bound.augmented
+            for node in _own_nodes(function.body):
+                if isinstance(node, ast.Global):
+                    found |= sets & set(node.names)
+                elif isinstance(node, ast.Nonlocal):
+                    found |= sets & set(node.names) - have
+            inner = have | _parameters(function.args) | bound.names
+            found |= _set_outside(function.body, inner)
+    return found
+
+
+class _Super(ast.NodeTransformer):
+    """``super()`` in the loop's body as ``super(__class__, self)``: the body
+    is a function of its own, and is given both."""
+
+    def __init__(self, first: List[ast.arg]):
+        self._first = first
+
+    def _nested(self, node: Any) -> Any:
+        for name in _reads(node):
+            if name.id in ("super", "__class__"):
+                raise LoopError(
+                    f"line {name.lineno}: `{name.id}` is used in a function "
+                    f"defined inside the loop. Name the class instead."
+                )
+        return node
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _nested
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        named = isinstance(node.func, ast.Name) and node.func.id == "super"
+        if named and not node.args and self._first:
+            names = ("__class__", self._first[0].arg)
+            node.args = [ast.Name(name, ast.Load()) for name in names]
+            ast.fix_missing_locations(node)
+        return node
+
+
+def _check_walk(iterable: ast.expr, target: ast.expr, body: List[ast.stmt]) -> None:
+    """Refuse ``dirs[:] = ...`` in a loop over ``os.walk``."""
+    if (
+        not isinstance(iterable, ast.Call)
+        or ast.unparse(iterable.func).split(".")[-1] != "walk"
+        or not isinstance(target, ast.Tuple)
+        or len(target.elts) != 3
+        or not isinstance(target.elts[1], ast.Name)
+    ):
+        return
+    folders = target.elts[1].id
+    for node in (n for part in body for n in ast.walk(part)):
+        changed = isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load)
+        changed = changed or (
+            isinstance(node, ast.Attribute)
+            and node.attr in ("remove", "clear", "pop", "sort", "append", "extend")
+        )
+        if changed and ast.unparse(node.value) == folders:  # type: ignore[attr-defined]
+            raise LoopError(
+                f"line {node.lineno}: the loop changes `{folders}` to tell "  # type: ignore[attr-defined]
+                f"os.walk where to go. The folders are listed before the first "
+                f"pass, so this has no effect. List the folders in a function "
+                f"of your own, and go over its result."
+            )
 
 
 def _check_reads(
@@ -987,7 +1195,7 @@ def _check_names(
     else:
         # A comprehension's names are its own; ``:=`` sets the function's.
         own = _Bound([loop]).names
-    flow = _Flow(own, certain=False)
+    flow = _Flow(own, certain=False, loops_run=True)
     flow.block(after, set())
     earlier = [
         name
@@ -997,18 +1205,19 @@ def _check_names(
         for name in _reads(node)
         if name.id in own
     ]
-    for name in flow.found + earlier:
+    for name in earlier:
+        raise LoopError(
+            f"line {name.lineno}: a function defined before the loop reads "
+            f"`{name.id}`, which the loop sets. A pass has variables of its "
+            f"own, which that function does not see. Give it `{name.id}` as an "
+            f"argument, or define it inside the loop."
+        )
+    for name in flow.found:
         raise LoopError(
             f"line {name.lineno}: `{name.id}` is set inside the loop and read "
             f"outside it. A divided loop leaves no variables behind. Collect "
             f"the value (`last.append({name.id})`), or compute it after the loop."
         )
-    for node in (n for part in body for n in ast.walk(part)):
-        if isinstance(node, ast.Name) and node.id in ("super", "__class__"):
-            raise LoopError(
-                f"line {node.lineno}: `{node.id}` cannot be used inside the "
-                f"loop. Call it before the loop, or name the class."
-            )
 
 
 def _inputs_of(
@@ -1047,6 +1256,11 @@ def _inputs_of(
                 marked |= set(re.findall(r"@([^\W\d]\w*)", node.value))
             elif isinstance(node, ast.Attribute):
                 evaluates = evaluates or node.attr in ("eval", "evaluate")
+            elif isinstance(node, ast.Call) and node.args:
+                # ``df.query(expr)``: which names it reads is not known.
+                called = getattr(node.func, "attr", None)
+                if called in _EVALUATES and not isinstance(node.args[0], ast.Constant):
+                    words |= local | free
     if named & {"eval", "exec"} or evaluates:
         marked = words
     if named & _SEES_EVERY_NAME:
@@ -1054,7 +1268,7 @@ def _inputs_of(
     given = {n for n in named | words if is_variable(n)} | {
         n for n in marked - named - shared if not is_variable(n) and n in outside
     }
-    given -= not_inputs | {"__class__"}
+    given -= not_inputs
     return sorted(given), given - named
 
 
@@ -1063,12 +1277,14 @@ def _replay(
     statement: ast.stmt,
     iterable: ast.expr,
     inputs: List[str],
-    sites: List[ast.stmt],
+    found: _Body,
 ) -> List[ast.stmt]:
     """The statements that stand where the loop stood."""
     lines = [f"{_LOOP} = {_BEGIN!r}()"]
     for name in inputs:
         lines.append(f"try: {_LOOP}.give({name!r}, {name})\nexcept: pass")
+    for name in found.collectors:
+        lines.append(f"try: {_LOOP}.collectors[{name!r}] = {name}\nexcept: pass")
     if isinstance(loop, ast.For):
         lines.append(
             f"for {_LOOP} in {_LOOP}.events():\n"
@@ -1086,10 +1302,10 @@ def _replay(
     made[0].value.args = [iterable]
     if isinstance(loop, ast.For):
         branch = made[-2].body[0]
-        for number, site in enumerate(sites):
+        for number, site in enumerate(found.sites):
             test: Any = ast.parse(f"{_LOOP}[0] == {number}", mode="eval").body
-            arm = ast.If(test, [site], [])
-            ast.copy_location(arm, site)
+            arm = ast.If(test, [site.statement], [])
+            ast.copy_location(arm, site.statement)
             branch.orelse = [arm]
             branch = arm
         return [ast.fix_missing_locations(node) for node in made]
@@ -1119,10 +1335,74 @@ def _begin(iterable: Any) -> "_Run":
     run = _CURRENT.get()
     if isinstance(iterable, range):
         run.items = iterable
+    elif isinstance(iterable, Iterator):
+        run.items = _listed(iterable)
+        run.held = _held_elsewhere(run.items, iterable, unheld)
     else:
         run.items = list(iterable)
         run.held = _held_elsewhere(run.items, iterable, unheld)
     return run
+
+
+def _listed(iterator: Iterator) -> List[Any]:
+    """What ``iterator`` yields, each item as it is when it is yielded.
+
+    The groups of ``itertools.groupby`` are empty once the next one is asked
+    for, so they are read on the way. An iterator that fills one buffer again
+    and again yields the same object each time, and is refused.
+    """
+    items: List[Any] = []
+    states: Dict[int, Any] = {}
+    for item in iterator:
+        kind = type(item)
+        if kind in _ATOMS:
+            items.append(item)
+            continue
+        if kind is _GROUP:
+            item = iter(list(item))
+        elif kind is tuple and _holds_a_group(item):
+            item = _with_groups_read(item)
+        for part in item if kind is tuple else (item,):
+            if type(part) in _ATOMS or states.get(id(part)) == "same":
+                continue
+            before = states.get(id(part))
+            if before is None and items:
+                states[id(part)] = before = "once"
+            else:
+                now = _PIECE._state_of(part)
+                if before not in (None, "once", now):
+                    raise LoopError(
+                        f"what the loop goes over yields the same "
+                        f"{type(part).__name__} again with other content. The "
+                        f"items are listed before the first pass, so every "
+                        f"pass would see the last content. Yield a copy each "
+                        f"time."
+                    )
+                # A large object that is only repeated is not looked at again.
+                states[id(part)] = "same" if before == now else now
+        items.append(item)
+    return items
+
+
+_GROUP = type(next(itertools.groupby("a"))[1])
+
+
+def _holds_a_group(item: tuple) -> bool:
+    return any(
+        type(part) is _GROUP or type(part) is tuple and _holds_a_group(part)
+        for part in item
+    )
+
+
+def _with_groups_read(item: tuple) -> tuple:
+    return tuple(
+        (
+            iter(list(part))
+            if type(part) is _GROUP
+            else _with_groups_read(part) if type(part) is tuple else part
+        )
+        for part in item
+    )
 
 
 def _references(value: Any) -> int:
@@ -1144,7 +1424,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[int]:
     container = isinstance(iterable, (list, tuple, set, dict))
     # A temporary container's own reference to each item does not count.
     outside = alone + (unheld and container)
-    views = not (unheld and type(iterable).__name__ == "ndarray")
+    views: Dict[int, List[Any]] = {}  # id of an array -> it, and its views
     held = []
     for position in range(len(items)):
         kind = type(items[position])
@@ -1155,7 +1435,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[int]:
             if all(isinstance(value, _ATOMS) for value in row):
                 continue
             inside = any(
-                sys.getrefcount(row[i]) > alone or _is_view(row[i])
+                sys.getrefcount(row[i]) > alone or _is_view(row[i], position, views)
                 for i in range(len(row))
                 if not isinstance(row[i], _ATOMS)
             )
@@ -1163,18 +1443,43 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[int]:
             # ``enumerate`` and ``zip`` keep the tuple they made last.
             if inside or container and sys.getrefcount(items[position]) > outside:
                 held.append(position)
-        elif sys.getrefcount(items[position]) > outside or (
-            views and _is_view(items[position])
+        elif sys.getrefcount(items[position]) > outside or _is_view(
+            items[position], position, views
         ):
             held.append(position)
-    return held
+    # An array that only the items are views of was made for the loop.
+    for owner, seen, positions in views.values():
+        others = sys.getrefcount(owner) - _VIEWED - seen
+        if unheld and type(iterable).__name__ == "ndarray":
+            others -= _UNHELD if iterable is owner else iterable.base is owner
+        if others > 0:
+            held += positions
+    return sorted(set(held))
 
 
-def _is_view(value: Any) -> bool:
-    """Whether changing ``value`` changes another array."""
-    if hasattr(value, "__array_interface__"):
-        return getattr(value, "base", None) is not None
+def _is_view(value: Any, position: int, views: Dict[int, List[Any]]) -> bool:
+    """Whether changing ``value`` changes something the caller has. For a view
+    of an array that is not known yet: it is added to ``views``."""
+    base = getattr(value, "base", None)
+    if hasattr(value, "__array_interface__") and base is not None:
+        if not hasattr(base, "__array_interface__") or base.base is not None:
+            return True
+        entry = views.setdefault(id(base), [base, 0, []])
+        entry[1] += 1
+        entry[2].append(position)
+        return False
     return hasattr(value, "_is_view") and bool(value._is_view())
+
+
+def _viewed() -> int:
+    """What ``_held_elsewhere`` counts of an array nothing refers to."""
+    views = {0: [[], 0, []]}
+    for owner, _, _ in views.values():
+        return sys.getrefcount(owner)
+    raise AssertionError
+
+
+_VIEWED = _viewed()
 
 
 @dataclass
@@ -1183,12 +1488,22 @@ class _Run:
 
     plan: LoopPlan
     pieces: int
-    dispatch: Callable[[Callable, List[tuple]], Generator[Any, None, None]]
+    dispatch: "Dispatch"
     stage: Optional[Callable]
+    pack: bool
     items: Sequence[Any] = ()
     held: List[int] = field(default_factory=list)
     given: Dict[str, Any] = field(default_factory=dict)
+    #: What is collected into, by name.
+    collectors: Dict[str, Any] = field(default_factory=dict)
     outcomes: Optional[Generator[Any, None, None]] = None
+    #: Whether the caller's copy is carrying out a write; how many writes it
+    #: has been given of the piece that starts at ``first``, and how many
+    #: writes each of that piece's passes made.
+    writing: bool = False
+    written: int = 0
+    first: int = 0
+    writes: Sequence[int] = ()
 
     def give(self, name: str, value: Any) -> None:
         self.given[name] = value
@@ -1198,7 +1513,21 @@ class _Run:
         if self.outcomes is not None:
             self.outcomes.close()
 
-    def _argument_lists(self) -> List[tuple]:
+    def where_written(self) -> str:
+        """The note for an exception that a write raised."""
+        place, left = self.first, self.written
+        for count in self.writes:
+            if left <= count:
+                break
+            place, left = place + 1, left - count
+        return (
+            f"In pass {place + 1} of {len(self.items)} of the loop at line "
+            f"{self.plan.line} of {self.plan.name}, when what the pass collected "
+            f"was written. That is done after the passes of a piece have run, "
+            f"outside any `try` in the loop."
+        )
+
+    def _argument_lists(self) -> List["PieceArguments"]:
         items, given = self.items, self.given
         if self.stage is not None:
             items, given = self.stage(items, given)
@@ -1209,17 +1538,30 @@ class _Run:
             for name, value in given.items()
             if name not in self.plan.mentioned or _can_be_sent(value)
         }
-        inputs = tuple(given.get(name, NotImplemented) for name in self.plan.inputs)
+        names = self.plan.inputs
+        inputs = tuple(given.get(name) for name in names)
+        missing = [i for i, name in enumerate(names) if name not in given]
+        for name, value in given.items():
+            for collector, into in self.collectors.items():
+                if _share_memory(value, into):
+                    raise _reads_a_collector(collector, f"`{name}`")
+        sites = tuple(site.uses(self.collectors) for site in self.plan.sites)
         filters = _caller_filters()
         return [
-            (
-                self.plan.body,
-                self.plan.inputs,
-                inputs,
-                items[low:high],
-                [position - low for position in self.held if low <= position < high],
-                self.plan.assigned,
-                filters,
+            PieceArguments(
+                (
+                    self.plan.body,
+                    names,
+                    inputs,
+                    missing,
+                    items[low:high],
+                    [p - low for p in self.held if low <= p < high],
+                    self.plan.assigned,
+                    sites or (None,),  # a comprehension
+                    filters,
+                    self.pack,
+                ),
+                self.collectors,
             )
             for low, high in self._edges()
         ]
@@ -1233,7 +1575,7 @@ class _Run:
         modules: Dict[str, Any] = {}
         outcomes = self.dispatch(_piece_runner(self.plan.name), self._argument_lists())
         self.outcomes = outcomes
-        for (events, failure), (first, _) in zip(outcomes, self._edges()):
+        for (events, writes, failure), (first, _) in zip(outcomes, self._edges()):
             if failure is not None and failure[0] == "refused":
                 raise LoopError(
                     f"{self.plan.name} ({_file_of(self.plan.body)}), "
@@ -1241,8 +1583,14 @@ class _Run:
                 )
             if isinstance(events, bytes):
                 events = self._loaded(events)
+            self.first, self.writes, self.written = first, writes, 0
             for kind, value in events:
-                if kind == "stdout":
+                if type(kind) is int:
+                    self.written += 1
+                    self.writing = True
+                    yield kind, value
+                    self.writing = False
+                elif kind == "stdout":
                     sys.stdout.write(value)
                 elif kind == "stderr":
                     sys.stderr.write(value)
@@ -1257,8 +1605,6 @@ class _Run:
                             self.plan.body.__code__.co_filename,
                             self.plan.line,
                         )
-                else:
-                    yield kind, value
             if failure is not None:
                 yield -1, self._error(first, *failure)
                 return
@@ -1271,7 +1617,7 @@ class _Run:
         return list(zip(edges, edges[1:]))
 
     def _error(
-        self, first: int, kind: str, sent: Any, trace: str, position: int
+        self, first: int, kind: str, sent: bytes, trace: str, position: int
     ) -> BaseException:
         """A pass's exception, with a note of which pass and where."""
         name, file = self.plan.name, self.plan.body.__code__.co_filename
@@ -1400,54 +1746,155 @@ def _piece_runner(name: str) -> Callable:
     return types.FunctionType(run.__code__, run.__globals__, f"{name}.loop")
 
 
+def _reads_a_collector(collector: str, route: str) -> LoopError:
+    return LoopError(
+        f"the loop collects into `{collector}`, and also reaches it through "
+        f"{route}. A pass cannot see what other passes collected. Collect into "
+        f"a list, dict or array that nothing else in the loop uses."
+    )
+
+
+def _share_memory(one: Any, other: Any) -> bool:
+    if not (type(one).__name__ == type(other).__name__ == "ndarray"):
+        return False
+    import numpy
+
+    try:
+        return numpy.shares_memory(one, other, max_work=10_000)
+    except numpy.exceptions.TooHardError:
+        return False
+
+
+def _one_in_a_process() -> Dict[int, Tuple[str, ...]]:
+    """What a piece must be given its own process's one of, by identity: the
+    global random generators, the functions that seed them, and the standard
+    streams."""
+    found: Dict[int, Tuple[str, ...]] = {}
+    for name in ("stdin", "stdout", "stderr"):
+        for stream in (getattr(sys, name), getattr(sys, f"__{name}__")):
+            found[id(stream)] = ("stream", name)
+    for name, generator in _PIECE._global_generators().items():
+        found[id(generator)] = ("generator", name)
+    for package, (holder, _, seeders, _) in _PIECE._GENERATORS.items():
+        module = sys.modules.get(holder)
+        for name in seeders if module is not None else ():
+            found[id(getattr(module, name))] = ("seeder", package, name)
+    found.pop(id(None), None)
+    return found
+
+
+class _Sending(cloudpickle.Pickler):
+    """Pickles what a piece is given."""
+
+    def __init__(self, sink: io.BytesIO, protocol: int):
+        super().__init__(sink, protocol=protocol)
+        self._one = _one_in_a_process()
+
+    def reducer_override(self, value: Any) -> Any:
+        if id(value) in self._one:
+            return _PIECE.by_name, self._one[id(value)]
+        return super().reducer_override(value)
+
+
+class _SendingApart(_Sending):
+    """Raises if it meets something the loop collects into."""
+
+    def __init__(self, sink: io.BytesIO, protocol: int, collectors: Dict[int, str]):
+        super().__init__(sink, protocol)
+        self._collectors = collectors
+
+    def persistent_id(self, value: Any) -> None:
+        if id(value) in self._collectors:
+            raise _reads_a_collector(self._collectors[id(value)], "")
+
+
+class PieceArguments(tuple):
+    """The arguments of one piece, and how to pickle them."""
+
+    _collectors: Dict[int, str]
+
+    def __new__(cls, values: Iterable[Any], collectors: Dict[str, Any]) -> Any:
+        made = super().__new__(cls, values)
+        made._collectors = {
+            id(value): name
+            for name, value in collectors.items()
+            if not isinstance(value, (*_ATOMS, tuple))
+        }
+        return made
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return tuple, (list(self),)  # clustrix may not be there where it runs
+
+    def dumps(self, value: Any, protocol: int = 5) -> bytes:
+        sink = io.BytesIO()
+        if self._collectors:
+            _SendingApart(sink, protocol, self._collectors).dump(value)
+        else:
+            _Sending(sink, protocol).dump(value)
+        return sink.getvalue()
+
+    def why_not_sent(self, error: BaseException) -> LoopError:
+        """The error for a piece that could not be pickled."""
+        body, names, inputs, _, items = self[:5]
+        values = [(f"`{name}`", value) for name, value in zip(names, inputs)]
+        values += [("an item the loop goes over", item) for item in items]
+        values += [
+            (f"the global `{name}`", body.__globals__[name])
+            for name in body.__code__.co_names
+            if name in body.__globals__
+        ]
+        for name, value in values:
+            try:
+                self.dumps(value)
+            except LoopError:
+                for collector, place in self._collectors.items():
+                    alone = PieceArguments((), {})
+                    alone._collectors = {collector: place}
+                    try:
+                        alone.dumps(value)
+                    except LoopError:
+                        return _reads_a_collector(place, name)
+            except Exception as reason:  # noqa: BLE001 - any failure is the answer
+                return LoopError(
+                    f"the loop uses {name} (a {type(value).__name__}), which "
+                    f"cannot be sent to where a piece runs "
+                    f"({type(reason).__name__}: {reason}). Files open for "
+                    f"writing, locks and connections cannot be copied: open or "
+                    f"make them inside the loop."
+                )
+        return LoopError(
+            f"what the loop needs cannot be sent to where a piece runs "
+            f"({type(error).__name__}: {error})"
+        )
+
+
+#: Starts one piece per element of the list, and yields ``(events, writes,
+#: failure)`` of each in order.
+Dispatch = Callable[[Callable, List[PieceArguments]], Generator[Any, None, None]]
+
+
 def _can_be_sent(value: Any) -> bool:
     try:
-        cloudpickle.dumps(value)
+        PieceArguments((), {}).dumps(value)
     except Exception:  # noqa: BLE001 - whatever pickling raises
         return False
     return True
 
 
-def what_cannot_be_sent(arguments: tuple, error: BaseException) -> LoopError:
-    """The error for a piece whose arguments could not be pickled."""
-    body, names, inputs, items = arguments[:4]
-    values = [(f"`{name}`", value) for name, value in zip(names, inputs)]
-    values += [("an item the loop goes over", item) for item in items]
-    values += [
-        (f"the global `{name}`", body.__globals__[name])
-        for name in body.__code__.co_names
-        if name in body.__globals__
-    ]
-    for name, value in values:
-        try:
-            cloudpickle.dumps(value)
-        except Exception as reason:  # noqa: BLE001 - any failure is the answer
-            return LoopError(
-                f"the loop uses {name} (a {type(value).__name__}), which cannot "
-                f"be sent to where a piece runs ({type(reason).__name__}: "
-                f"{reason}). Open files, locks and connections cannot be "
-                f"copied: open or make them inside the loop."
-            )
-    return LoopError(
-        f"what the loop needs cannot be sent to where a piece runs "
-        f"({type(error).__name__}: {error})"
-    )
-
-
 def run_here(
-    function: Callable, argument_lists: List[tuple]
+    function: Callable, calls: List[PieceArguments]
 ) -> Generator[Any, None, None]:
     """Dispatch for a marked function called inside a piece of another loop:
     in this process, on copies, one piece after the other."""
-    for arguments in argument_lists:
+    for arguments in calls:
         try:
-            sent = cloudpickle.dumps((function, arguments))
+            sent = arguments.dumps((function, arguments))
         except Exception as error:  # noqa: BLE001 - whatever pickling raises
-            raise what_cannot_be_sent(arguments, error) from error
+            raise arguments.why_not_sent(error) from error
         # bandit B301: bytes this process has just written itself.
-        function, arguments = cloudpickle.loads(sent)  # nosec B301
-        events, failure, _ = function(*arguments, True)
-        yield events, failure
+        function, given = cloudpickle.loads(sent)  # nosec B301
+        events, writes, failure, _ = function(*given)
+        yield events, writes, failure
 
 
 def explain(func: Callable) -> str:
@@ -1464,9 +1911,11 @@ def explain(func: Callable) -> str:
     except LoopError as error:
         return f"The loop cannot be divided. {error}"
     lines = [f"{found.name}: the loop at line {found.line} can be divided."]
-    if found.written:
+    if found.sites or found.builds:
         lines.append("Brought back, in loop order:")
-        lines += [f"  {written}" for written in found.written]
+        lines += [f"  {site.text}" for site in found.sites]
+        if found.builds:
+            lines.append(f"  line {found.line}: the {found.builds} it builds")
     else:
         lines.append("Brought back: nothing but what is printed.")
     given = ", ".join(found.inputs) or "nothing but the item"
