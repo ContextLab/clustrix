@@ -1102,6 +1102,24 @@ def test_a_class_of_the_script_can_be_pickled_in_a_pass(tmp_path):
     assert shown.splitlines() == ["[0, 1, 2]", "[[0, 18], [2, 18]]"]
 
 
+RESUMABLE = """
+import threading
+from clustrix import job_records, parallelize
+
+def key():
+    return job_records.canonical_digest(parallelize._piece_runner("f"))
+
+first = key()
+LOCK = threading.Lock()
+print(first == key())
+"""
+
+
+def test_a_piece_s_job_does_not_depend_on_the_rest_of_the_script(tmp_path):
+    """An identical call takes back the finished pieces by this key."""
+    assert run_script(tmp_path, RESUMABLE).strip() == "True"
+
+
 NETWORK = """
 import sys, torch
 from clustrix import cluster

@@ -589,8 +589,9 @@ def _define_in_main(defined):
     """Make the script's functions and classes attributes of ``__main__``,
     which is not the script here. ``pickle``, and so ``torch.save`` and a
     process pool, finds them there by name."""
-    import __main__ as main
-
+    # Not an ``import`` statement: the key of a job, and what is shipped with
+    # it, follow those, and would take in the user's whole script.
+    main = importlib.import_module("__main__")
     for value in defined:
         if "." not in value.__qualname__:
             setattr(main, value.__qualname__, value)
