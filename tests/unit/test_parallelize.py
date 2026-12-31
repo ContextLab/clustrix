@@ -5289,12 +5289,15 @@ def test_a_category_named_like_a_builtin_is_not_sent_to_a_job():
     not the interpreter's own is not sent; neither is an object that only
     says its class is ``type``."""
 
-    class Fake(UserWarning):
+    class NamedLikeABuiltin(UserWarning):
         pass
 
-    Fake.__module__ = "builtins"
-    Fake.__qualname__ = "UserWarning"
-    assert parallelize._named_categories([("error", None, Fake, None, 0)]) is None
+    NamedLikeABuiltin.__module__ = "builtins"
+    NamedLikeABuiltin.__qualname__ = "UserWarning"
+    assert (
+        parallelize._named_categories([("error", None, NamedLikeABuiltin, None, 0)])
+        is None
+    )
 
     class Pretends:
         @property

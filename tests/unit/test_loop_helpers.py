@@ -252,13 +252,13 @@ def test_a_library_object_holding_a_set_digests_the_same_under_any_hash_seed():
     worker had seen. A set is digested by its elements whatever their
     order."""
     program = (
-        "import types\n"
+        "import argparse\n"
         "ns = {}\n"
         f"exec(compile({parallelize._HELPERS_SOURCE!r}, '<h>', 'exec'), ns)\n"
         f"P = {parallelize._P!r}\n"
         "words = ['w%d' % i for i in range(40)]\n"
-        "held = types.SimpleNamespace(options=set(words),\n"
-        "                             frozen=frozenset(words), nested=[{'a', 'b', 'c'}])\n"
+        "held = argparse.Namespace(options=set(words),\n"
+        "                          frozen=frozenset(words), nested=[{'a', 'b', 'c'}])\n"
         "print(ns[P + 'state'](held))\n"
     )
     digests = set()
@@ -276,13 +276,13 @@ def test_a_library_object_holding_a_set_digests_the_same_under_any_hash_seed():
 
 
 def test_a_set_s_digest_still_tells_its_elements_apart():
-    import types
+    import argparse
 
-    assert state(types.SimpleNamespace(s={"a", "b"})) != state(
-        types.SimpleNamespace(s={"a", "c"})
+    assert state(argparse.Namespace(s={"a", "b"})) != state(
+        argparse.Namespace(s={"a", "c"})
     )
-    assert state(types.SimpleNamespace(s={"a"})) != state(
-        types.SimpleNamespace(s=frozenset({"a"}))
+    assert state(argparse.Namespace(s={"a"})) != state(
+        argparse.Namespace(s=frozenset({"a"}))
     )
 
 
@@ -1390,16 +1390,14 @@ def test_a_set_subclass_is_digested_by_its_pickle_not_as_a_plain_set():
     qualified name and elements alone, so two holding different attributes
     digested the same inside a library object. Only an exact set or
     frozenset is written as its sorted elements."""
-    import types
+    import argparse
 
     class Tagged(set):
         pass
 
     first, second = Tagged({1}), Tagged({1})
     first.tag, second.tag = "a", "b"
-    assert state(types.SimpleNamespace(s=first)) != state(
-        types.SimpleNamespace(s=second)
-    )
+    assert state(argparse.Namespace(s=first)) != state(argparse.Namespace(s=second))
 
 
 class _Node:
@@ -1411,13 +1409,13 @@ def test_a_set_that_reaches_itself_still_digests():
     set (``n.peers = {n}``) recursed without end, and a value the pickle
     reads became one no check could read. It digests, and differs from one
     whose set holds an object that does not reach back."""
-    import types
+    import argparse
 
-    looped = types.SimpleNamespace(peers=None)
+    looped = argparse.Namespace(peers=None)
     member = _Node()
     member.back = looped
     looped.peers = {member}
-    other = types.SimpleNamespace(peers={_Node()})
+    other = argparse.Namespace(peers={_Node()})
     print(state(looped), state(other))
     assert state(looped) is not None
     assert state(looped) != state(other)
