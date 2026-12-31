@@ -829,6 +829,26 @@ def fills_a_zipped_copy(table):
     return out
 
 
+def changes_columns_in_place(frame):
+    for _, column in frame.items():
+        column.iloc[0] = -1.0
+    return frame
+
+
+def test_a_column_that_is_a_view_of_the_frame_is_checked():
+    """From pandas 3 on it is a copy, and an ordinary loop loses the change."""
+
+    def frame():
+        return pd.DataFrame(np.ones((3, 2)), columns=["a", "b"])
+
+    direct = changes_columns_in_place(frame())
+    if direct.equals(frame()):
+        divided = cluster(parallel=True, cores=2)(changes_columns_in_place)
+        assert divided(frame()).equals(direct)
+    else:
+        refused(changes_columns_in_place, frame(), match="an item the loop goes over")
+
+
 def centred(table):
     out = []
     for row, mean in zip(table.copy(), table[::-1]):

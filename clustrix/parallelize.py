@@ -1430,6 +1430,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace
     container = isinstance(iterable, (list, tuple, set, dict))
     # A temporary container's own reference to each item does not count.
     outside = alone + (unheld and container)
+    grouped = type(iterable).__module__.startswith("pandas.core.groupby")
     views: Dict[int, List[Any]] = {}  # id of an array -> it, and its views
     held: List[_HeldPlace] = []
     for position in range(len(items)):
@@ -1443,7 +1444,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace
             for i in range(len(row)):
                 if not isinstance(row[i], _ATOMS) and (
                     sys.getrefcount(row[i]) > alone
-                    or _is_view(row[i], (position, i), views)
+                    or _is_view(row[i], (position, i), views, grouped)
                 ):
                     held.append((position, i))
             del row
@@ -1451,7 +1452,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace
             if container and sys.getrefcount(items[position]) > outside:
                 held.append((position, None))
         elif sys.getrefcount(items[position]) > outside or _is_view(
-            items[position], (position, None), views
+            items[position], (position, None), views, grouped
         ):
             held.append((position, None))
     # An array that only the items are views of was made for the loop.
@@ -1464,9 +1465,12 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace
     return held
 
 
-def _is_view(value: Any, place: _HeldPlace, views: Dict[int, List[Any]]) -> bool:
+def _is_view(
+    value: Any, place: _HeldPlace, views: Dict[int, List[Any]], grouped: bool
+) -> bool:
     """Whether changing ``value`` changes something the caller has. For a view
-    of an array that is not known yet: it is added to ``views``."""
+    of an array that is not known yet: it is added to ``views``. ``grouped``:
+    it is a group of a data frame, which views a copy pandas made."""
     base = getattr(value, "base", None)
     if hasattr(value, "__array_interface__") and base is not None:
         if not hasattr(base, "__array_interface__") or base.base is not None:
@@ -1475,7 +1479,9 @@ def _is_view(value: Any, place: _HeldPlace, views: Dict[int, List[Any]]) -> bool
         entry[1] += 1
         entry[2].append(place)
         return False
-    return hasattr(value, "_is_view") and bool(value._is_view())
+    # A method of a tensor; before pandas 3, a property of a data frame.
+    view = not grouped and getattr(value, "_is_view", False)
+    return bool(view() if callable(view) else view)
 
 
 def _viewed() -> int:
