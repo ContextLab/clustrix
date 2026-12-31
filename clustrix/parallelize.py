@@ -7539,6 +7539,7 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     # The frames the user's statements run in are named after the function,
     # as a direct call's is: ``sys._getframe(1).f_code.co_name`` in a helper,
     # a logging record's funcName, a traceback's "in ..." line.
+    live = _LiveGlobals(func, namespace)
     for part, (sent, moved) in _named_parts(parallel_plan, func, namespace).items():
         generated = namespace[f"{_P}{part}"]
         generated.__code__ = sent
@@ -7546,6 +7547,7 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
         # a warning or a traceback names it, as a direct call's does. Sent
         # elsewhere it keeps the split's name, which names its job.
         _RUN_HERE[generated] = moved
+        _GLOBALS_HERE[generated] = live
     return SplitFunctions(
         pre=namespace[f"{_P}pre"],
         body=namespace[f"{_P}body"],
@@ -8228,8 +8230,8 @@ def _named_categories(filters: List[Any]) -> Optional[List[Any]]:
 
     sent = []
     for entry in filters:
-        # (action, message, category, module, lineno), each of an exact
-        # type: a subclass of str or int can carry anything.
+        # (action, message, category, module, lineno). Each must be of an
+        # exact type, since a subclass of str or int can carry anything.
         if type(entry) is not tuple or len(entry) != 5:
             return None
         action, message, _, module, lineno = entry
@@ -8759,10 +8761,43 @@ def _witness_disagrees(
     return None
 
 
+class _LiveGlobals(dict):
+    """The globals of a split function run here: the split's own names, and
+    for any other what the user's function would read at that moment -- its
+    closure's variable, else its module's global. ``bind`` copies both when
+    the call starts, and a helper the function calls may set one since.
+
+    Python looks a name up in the globals of a function through
+    ``__missing__`` when they are a subclass of dict, then in the builtins.
+    """
+
+    def __init__(self, func: Callable, namespace: Dict[str, Any]) -> None:
+        super().__init__(
+            (name, value) for name, value in namespace.items() if name.startswith("__")
+        )
+        self._space = func.__globals__
+        self._cells = dict(zip(func.__code__.co_freevars, func.__closure__ or ()))
+
+    def __missing__(self, name: str) -> Any:
+        if name in self._cells:
+            try:
+                return self._cells[name].cell_contents
+            except ValueError:  # an empty cell
+                raise KeyError(name) from None
+        return self._space[name]
+
+    def __contains__(self, name: object) -> bool:
+        return super().__contains__(name) or name in self._cells or name in self._space
+
+
 #: What ``_here`` runs for a split function: its code as compiled from the
 #: file of the user's function (``bind``).
 #: Weak, so a call's split functions go with the call.
 _RUN_HERE: "weakref.WeakKeyDictionary[Callable, types.CodeType]" = (
+    weakref.WeakKeyDictionary()
+)
+#: The globals it reads there.
+_GLOBALS_HERE: "weakref.WeakKeyDictionary[Callable, _LiveGlobals]" = (
     weakref.WeakKeyDictionary()
 )
 
@@ -8785,7 +8820,7 @@ def _here(function: Callable, *arguments: Any) -> Any:
     if code is not None and type(function) is types.FunctionType:
         moved = types.FunctionType(
             code,
-            function.__globals__,
+            _GLOBALS_HERE[function],
             function.__name__,
             function.__defaults__,
             function.__closure__,
@@ -9196,7 +9231,7 @@ def run(
             # error did. Running the loop in order here settles both, and
             # raises what a direct call raises. Not a failed check, so
             # nobody is told.
-            return split.rest(env, in_order)
+            return _here(split.rest, env, in_order)
         if may_raise:
             # Away from here the caller's objects are copies either way, but
             # which error comes first is still only known by running the

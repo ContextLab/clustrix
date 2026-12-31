@@ -653,6 +653,9 @@ Remote jobs:
 
 ### Fixed
 
+- **Code after a divided loop reads the module's globals, and the closure's
+  variables, as they are when it runs.** It ran on copies taken when the
+  call started, so it missed what a helper called after the loop had set.
 - **A divided loop answers as a direct call in more of the ways review E
   found it did not.** An object both an item (or an argument) and held by
   a module global, or by two globals, was two objects in a piece

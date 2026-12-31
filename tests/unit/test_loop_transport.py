@@ -432,3 +432,41 @@ observe = lambda: None
     )
     assert not found.fell_back
     assert not found.differs
+
+
+@pytest.mark.parametrize("divides", [True])
+def test_code_after_the_loop_reads_the_globals_of_that_moment(divides):
+    """What follows the loop ran on a copy of the module's globals and of the
+    closure's variables taken before it, so it missed what a helper had set."""
+    kept = "x" if divides else "lambda x=x: x"
+    found = divided(
+        "globals_after",
+        f"""
+K = 1
+
+def bump():
+    global K, LATE
+    K += 1
+    LATE = "made by the call"
+
+def outer():
+    count = 0
+    def add():
+        nonlocal count
+        count += 1
+    def f(xs):
+        out = []
+        for x in xs:
+            out.append({kept})
+        bump()
+        add()
+        return len(out), K, LATE, count, (lambda: K)()
+    return f
+
+f = outer()
+ARGS = lambda: ([1, 2, 3, 4],)
+observe = lambda: K
+""",
+    )
+    assert found.fell_back is not divides
+    assert not found.differs
