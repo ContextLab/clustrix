@@ -5508,3 +5508,27 @@ def test_reading_pandas_options_silences_no_thread_s_warnings():
     assert "pandas" not in settings.get("unreadable", {})
     with pandas.option_context("display.precision", 3):
         assert parallelize._library_settings()["pandas"]["display.precision"] == 3
+
+
+def test_the_split_s_code_is_named_once_and_apart_for_each_function():
+    """A plan is found by a function's code, and code objects that differ
+    only in their file are equal: each function's parts keep its own name
+    and file. For one function they are made once -- a small function called
+    thousands of times spent most of clustrix's time remaking them."""
+    plan = parallelize.plan(squares)
+    elsewhere = types.FunctionType(
+        squares.__code__.replace(co_filename="/elsewhere/other.py"), squares.__globals__
+    )
+    assert elsewhere.__code__ == squares.__code__
+
+    def files(func):
+        split = parallelize.bind(plan, func)
+        here = parallelize._RUN_HERE[split.rest]
+        assert here.co_name == split.rest.__code__.co_name == "squares"
+        assert "clustrix split of" in split.rest.__code__.co_filename
+        return here, split.rest.__code__
+
+    first, again, other = files(squares), files(squares), files(elsewhere)
+    assert first[0] is again[0] and first[1] is again[1]
+    assert first[0].co_filename == __file__
+    assert other[0].co_filename == "/elsewhere/other.py"

@@ -447,6 +447,13 @@ class ParallelPlan:
     unavailable: Optional[str] = None
     chosen: Optional[LoopAnalysis] = None
     code: Optional[types.CodeType] = None
+    #: The code of each generated part under the user's function's name, and
+    #: the same under its file (``_named_parts``), by that name and file: a
+    #: plan is shared by functions whose code is equal, which says nothing of
+    #: the file. Made once, not at every call.
+    named: Dict[
+        Tuple[str, str, str], Dict[str, Tuple[types.CodeType, types.CodeType]]
+    ] = field(default_factory=dict, repr=False, compare=False)
     #: True when ``pre`` only unpacks arguments, so it can run in the caller.
     pre_is_cheap: bool = False
     #: True when ``post`` only replays and returns, so it can run in the caller.
@@ -7011,12 +7018,25 @@ class SplitFunctions:
     keeps: Callable[..., Tuple[Optional[str], Dict[str, str], FrozenSet[str]]]
 
 
-#: A generated function's code renamed after the user's function, by
-#: (co_name, co_qualname), made once per code object.
-_RenamedCodes = Dict[Tuple[str, Optional[str]], types.CodeType]
-_RENAMED_CODE: "weakref.WeakKeyDictionary[types.CodeType, _RenamedCodes]" = (
-    weakref.WeakKeyDictionary()
-)
+def _named_parts(
+    parallel_plan: ParallelPlan, func: Callable, namespace: Dict[str, Any]
+) -> Dict[str, Tuple[types.CodeType, types.CodeType]]:
+    """``ParallelPlan.named`` for ``func``: the code of each part that runs
+    the user's statements, as it is sent and as it is run here (``_here``)."""
+    code = func.__code__
+    qualname = getattr(code, "co_qualname", "")  # 3.11+
+    key = (code.co_name, qualname, code.co_filename)
+    parts = parallel_plan.named.get(key)
+    if parts is None:
+        renamed = {"co_name": code.co_name}
+        if qualname:
+            renamed["co_qualname"] = qualname
+        parts = {}
+        for part in ("pre", "body", "post", "rest", "whole"):
+            sent = namespace[f"{_P}{part}"].__code__.replace(**renamed)
+            parts[part] = (sent, _in_file(sent, code.co_filename))
+        parallel_plan.named[key] = parts
+    return parts
 
 
 def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
@@ -7059,22 +7079,13 @@ def bind(parallel_plan: ParallelPlan, func: Callable) -> SplitFunctions:
     # The frames the user's statements run in are named after the function,
     # as a direct call's is: ``sys._getframe(1).f_code.co_name`` in a helper,
     # a logging record's funcName, a traceback's "in ..." line.
-    renamed = {"co_name": func.__code__.co_name}
-    if hasattr(func.__code__, "co_qualname"):
-        renamed["co_qualname"] = func.__code__.co_qualname
-    for part in ("pre", "body", "post", "rest", "whole"):
+    for part, (sent, moved) in _named_parts(parallel_plan, func, namespace).items():
         generated = namespace[f"{_P}{part}"]
-        # The plan's compiled code is the same object at every call, and so
-        # is each function's code in it: rename it once, not per call.
-        made = _RENAMED_CODE.setdefault(generated.__code__, {})
-        key = (renamed["co_name"], renamed.get("co_qualname"))
-        if key not in made:
-            made[key] = generated.__code__.replace(**renamed)
-        generated.__code__ = made[key]
+        generated.__code__ = sent
         # Run here (``_here``), its frames are in the function's own file:
         # a warning or a traceback names it, as a direct call's does. Sent
         # elsewhere it keeps the split's name, which names its job.
-        _CALLER_FILES[generated] = func.__code__.co_filename
+        _RUN_HERE[generated] = moved
     return SplitFunctions(
         pre=namespace[f"{_P}pre"],
         body=namespace[f"{_P}body"],
@@ -8281,10 +8292,12 @@ def _witness_disagrees(
     return None
 
 
-#: The file of the function each split function's code was made from
-#: (``bind``), for ``_here`` to run it as from there.
+#: What ``_here`` runs for a split function: its code as compiled from the
+#: file of the user's function (``bind``).
 #: Weak, so a call's split functions go with the call.
-_CALLER_FILES: "weakref.WeakKeyDictionary[Callable, str]" = weakref.WeakKeyDictionary()
+_RUN_HERE: "weakref.WeakKeyDictionary[Callable, types.CodeType]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _in_file(code: types.CodeType, filename: str) -> types.CodeType:
@@ -8300,22 +8313,11 @@ def _in_file(code: types.CodeType, filename: str) -> types.CodeType:
     return code.replace(co_filename=filename, co_consts=constants)
 
 
-#: Each split function's code re-filed by :func:`_in_file`, by file, made
-#: once per code object (``bind`` keeps that object the same across calls):
-#: a new code object on every call cost a small loop's calls their time.
-_MOVED_CODE: "weakref.WeakKeyDictionary[types.CodeType, Dict[str, types.CodeType]]" = (
-    weakref.WeakKeyDictionary()
-)
-
-
 def _here(function: Callable, *arguments: Any) -> Any:
-    filename = _CALLER_FILES.get(function)
-    if filename is not None and type(function) is types.FunctionType:
-        made = _MOVED_CODE.setdefault(function.__code__, {})
-        if filename not in made:
-            made[filename] = _in_file(function.__code__, filename)
+    code = _RUN_HERE.get(function)
+    if code is not None and type(function) is types.FunctionType:
         moved = types.FunctionType(
-            made[filename],
+            code,
             function.__globals__,
             function.__name__,
             function.__defaults__,
