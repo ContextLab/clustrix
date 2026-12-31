@@ -21,6 +21,7 @@ from clustrix.executor import ClusterExecutor
 from clustrix.hf_jobs import JOB_MOUNT, UnreadableResultError
 from clustrix.job_records import JobRecord
 from clustrix.utils import ResultTooLargeError, serialize_function
+from tests.markers import requires_job_records
 
 ACCOUNT = "someone"
 
@@ -142,6 +143,13 @@ def _records():
 
 
 class TestAResultIsNotLost:
+    def test_when_the_download_failed_it_stays_in_the_bucket(self, hub):
+        hub.problems["download"] = [ConnectionError("network")]
+        with pytest.raises(ConnectionError):
+            clustrix.cluster(returns_and_crashes)()
+        assert hub.files() == ["result"]
+
+    @requires_job_records
     def test_when_the_job_crashed_after_returning_and_the_download_failed(self, hub):
         hub.problems["download"] = [ConnectionError("network")]
         call = clustrix.cluster(returns_and_crashes)
@@ -153,6 +161,7 @@ class TestAResultIsNotLost:
         assert len(hub.jobs) == 1, "taken back, not run again"
         assert hub.files() == [] and _records() == ["delivered"]
 
+    @requires_job_records
     def test_when_such_a_result_was_over_the_limit(self, hub):
         clustrix.configure(max_result_bytes=10)
         with pytest.raises(ResultTooLargeError):
@@ -213,6 +222,7 @@ class TestNothingIsLeftBehind:
 
 
 class TestAResultThatCanNeverBeRead:
+    @requires_job_records
     def test_is_not_asked_for_again(self, hub):
         """Changed in the bucket: it fails once, and the next call runs."""
         call = clustrix.cluster(shout)

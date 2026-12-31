@@ -20,14 +20,7 @@ import pytest
 
 from clustrix import job_records
 from clustrix.config import ClusterConfig
-from tests.markers import requires_posix_modes
-
-#: For a test of what a job record does: none is kept on Windows, where
-#: test_on_windows_no_record_is_written_or_read says what happens instead.
-requires_job_records = pytest.mark.skipif(
-    bool(job_records.records_refused_on(os.name)),
-    reason=job_records.NO_RECORDS_ON_WINDOWS,
-)
+from tests.markers import requires_job_records, requires_posix_modes
 
 SCRIPT = textwrap.dedent("""
     import sys
