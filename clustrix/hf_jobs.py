@@ -218,7 +218,7 @@ class InvalidHuggingFaceTokenError(RuntimeError):
 #: A token travels in an HTTP header: one line of printable ASCII, no spaces.
 _TOKEN_SHAPE = re.compile(r"[\x21-\x7e]+")
 
-_NOT_A_TOKEN = (
+_REFUSAL_OF_IT = (
     "{where} does not look like a HuggingFace token: it is not one line of "
     "plain letters, digits and symbols without spaces. It was not sent, and no "
     "other token was tried. Copy a token from "
@@ -236,9 +236,9 @@ def checked_huggingface_token(token: Any, where: str, remedy: str) -> str:
     """
     token = str(token).strip()
     if not _TOKEN_SHAPE.fullmatch(token):
-        token = ""
+        del token  # not in a frame that a traceback may print
         raise InvalidHuggingFaceTokenError(
-            _NOT_A_TOKEN.format(where=where, remedy=remedy)
+            _REFUSAL_OF_IT.format(where=where, remedy=remedy)
         )
     return token
 
