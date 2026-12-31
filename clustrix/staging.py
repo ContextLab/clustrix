@@ -448,16 +448,14 @@ def _format_bytes(count: int) -> str:
 
 
 def _hf_token(config) -> str:
-    """Resolve a HuggingFace token, or say exactly how to supply one.
+    """The HuggingFace token, or exactly how to supply one.
 
-    Same order, and the same CLI-cache reader, as ``hf_jobs.py``: there is one
+    Found and checked by ``hf_jobs.huggingface_token``: there is one
     credential path for HuggingFace in this project, not two.
     """
-    from clustrix.hf_jobs import _token_from_hf_cli_cache
+    from clustrix.hf_jobs import huggingface_token
 
-    token = getattr(config, "hf_token", None) or os.environ.get("HF_TOKEN")
-    if not token:
-        token = _token_from_hf_cli_cache()
+    token = huggingface_token(config)
     if not token:
         raise StagingError(
             "No HuggingFace token configured, so a data package cannot be "
@@ -466,7 +464,7 @@ def _hf_token(config) -> str:
             "must be present in the job environment -- clustrix deliberately "
             "does not pickle your token into the job payload."
         )
-    return str(token)
+    return token
 
 
 def _hf_api(config):

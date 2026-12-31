@@ -26,6 +26,7 @@ from .credential_release import (
     huggingface_client_kwargs,
     release_credential,
 )
+from .hf_jobs import InvalidHuggingFaceTokenError, checked_huggingface_token
 from .ssh_security import configure_host_key_policy
 
 logger = logging.getLogger(__name__)
@@ -240,8 +241,13 @@ def _validate_huggingface_credentials_real(credentials: Dict[str, str]) -> bool:
 
         # from huggingface_hub.utils import RepositoryNotFoundError  # Currently unused
 
+        token = checked_huggingface_token(
+            credentials["HF_TOKEN"],
+            "The HuggingFace token typed in, or in clustrix's credential store,",
+            "enter it with `clustrix credentials setup`",
+        )
         # Create HF API client
-        api = HfApi(token=credentials["HF_TOKEN"], **huggingface_client_kwargs())
+        api = HfApi(token=token, **huggingface_client_kwargs())
 
         # Make real API call to get user info
         user_info = api.whoami()
@@ -251,6 +257,9 @@ def _validate_huggingface_credentials_real(credentials: Dict[str, str]) -> bool:
         )
         return True
 
+    except InvalidHuggingFaceTokenError as e:
+        print(f"❌ {e}")
+        return False
     except Exception as e:
         logger.debug(f"HuggingFace validation error: {e}")
         return False

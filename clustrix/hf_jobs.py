@@ -167,8 +167,74 @@ JOB_FOLDER = re.compile(r"[0-9a-f]{32}")
 PAYLOAD_FILE, RESULT_FILE, ERROR_FILE = "payload", "result", "error"
 
 
-def _token_from_hf_cli_cache() -> Optional[str]:
-    """The token `hf auth login` writes, if there is one.
+class InvalidHuggingFaceTokenError(RuntimeError):
+    """What was found where a HuggingFace token belongs cannot be one."""
+
+
+#: A token travels in an HTTP header: one line of printable ASCII, no spaces.
+_TOKEN_SHAPE = re.compile(r"[\x21-\x7e]+")
+
+_NOT_A_TOKEN = (
+    "{where} does not look like a HuggingFace token: it is not one line of "
+    "plain letters, digits and symbols without spaces. It was not sent, and no "
+    "other token was tried. Copy a token from "
+    "https://huggingface.co/settings/tokens, then {remedy}."
+)
+
+
+def checked_huggingface_token(token: Any, where: str, remedy: str) -> str:
+    """``token`` without the space around it, if it can be a token.
+
+    Raises :class:`InvalidHuggingFaceTokenError` with ``where`` it came from
+    and the ``remedy``. Unchecked, pasted text failed inside the HTTP client
+    with a ``UnicodeEncodeError`` that named neither. No part of the text is
+    in the error, nor in a variable of the frames it passes through.
+    """
+    token = str(token).strip()
+    if not _TOKEN_SHAPE.fullmatch(token):
+        token = ""
+        raise InvalidHuggingFaceTokenError(
+            _NOT_A_TOKEN.format(where=where, remedy=remedy)
+        )
+    return token
+
+
+def huggingface_token(config: Any) -> Optional[str]:
+    """The token every HuggingFace client of clustrix is given, or ``None``.
+
+    The first of the ``hf_token`` setting, ``HF_TOKEN`` and the saved login
+    that is set at all; if that one is no token, this raises instead of
+    trying the next.
+    """
+    if getattr(config, "hf_token", None):
+        return checked_huggingface_token(
+            config.hf_token,
+            "The text in the hf_token setting",
+            "set it again: clustrix.configure(hf_token=...), or the Token field "
+            "of the widget",
+        )
+    if os.environ.get("HF_TOKEN"):
+        return checked_huggingface_token(
+            os.environ["HF_TOKEN"],
+            "The text in the HF_TOKEN environment variable",
+            "set HF_TOKEN to it. If a Colab secret supplies HF_TOKEN, correct "
+            "the secret and run the cell that reads it again",
+        )
+    saved = _token_from_hf_cli_cache()
+    if saved is None:
+        return None
+    try:
+        return checked_huggingface_token(
+            saved,
+            f"The saved HuggingFace login, the file {_hf_token_file()},",
+            "log in again with huggingface_hub.login() or `hf auth login`",
+        )
+    finally:
+        del saved  # not in a frame that a traceback may print
+
+
+def _hf_token_file() -> str:
+    """The file `hf auth login` writes.
 
     Looked for where ``huggingface_hub`` looks: ``HF_TOKEN_PATH`` names the
     file, ``HF_HOME`` its directory, ``XDG_CACHE_HOME`` the directory above.
@@ -180,8 +246,15 @@ def _token_from_hf_cli_cache() -> Optional[str]:
     cache = os.environ.get("XDG_CACHE_HOME") or os.path.join("~", ".cache")
     home = os.environ.get("HF_HOME") or os.path.join(cache, "huggingface")
     path = os.environ.get("HF_TOKEN_PATH") or os.path.join(home, "token")
+    return os.path.expandvars(os.path.expanduser(path))
+
+
+def _token_from_hf_cli_cache() -> Optional[str]:
+    """What the file `hf auth login` writes holds, if there is one."""
     try:
-        with open(os.path.expandvars(os.path.expanduser(path))) as handle:
+        # A byte that is not text is replaced, and so refused with the rest:
+        # a UnicodeDecodeError carries the file's content.
+        with open(_hf_token_file(), encoding="utf-8", errors="replace") as handle:
             return handle.read().strip() or None
     except OSError:
         return None
@@ -572,13 +645,7 @@ class HFJobsManager:
                     "huggingface_hub is not installed. "
                     "Install it with: pip install huggingface_hub"
                 )
-            # The error used to say "or export HF_TOKEN" while reading only the
-            # config field, so following its own advice did not work. Honour
-            # the environment variable it names -- and the one the HuggingFace
-            # CLI itself writes.
-            token = getattr(self.config, "hf_token", None) or os.environ.get("HF_TOKEN")
-            if not token:
-                token = _token_from_hf_cli_cache()
+            token = huggingface_token(self.config)
             if not token:
                 raise RuntimeError(
                     "No HuggingFace token configured. Set hf_token in your "
