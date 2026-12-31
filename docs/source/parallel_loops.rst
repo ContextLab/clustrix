@@ -116,18 +116,35 @@ know which of the two applies. If ``v`` is then changed in the same pass, that
 is an error: write a copy, such as ``v.copy()``.
 
 *When it is written.* The statements are carried out after the passes of a
-piece have run, outside any ``try`` in the loop. This does not work:
+piece have run, outside any ``try`` in the loop. A ``try`` around
+``table[i] = text`` therefore does not catch the error of a text that is not a
+number. Compute the value in the ``try`` and write it after:
 
 .. code-block:: python
 
-   for i, text in enumerate(texts):
-       try:
-           table[i] = text              # fails later, outside the try
-       except ValueError:
-           table[i] = -1
+   import numpy as np
+   from clustrix import cluster
 
-Compute the value in the ``try``, with ``float(text)`` here, and write it
-after. In the same way, counting with ``try: counts[w] += 1`` and
+
+   @cluster(parallel=True, cores=2)
+   def parse(texts):
+       table = np.zeros(len(texts))
+       for i, text in enumerate(texts):
+           try:
+               value = float(text)
+           except ValueError:
+               value = -1
+           table[i] = value
+       return table
+
+
+   print(parse(["1.5", "none", "2"]))
+
+.. code-block:: text
+
+   [ 1.5 -1.   2. ]
+
+In the same way, counting with ``try: counts[w] += 1`` and
 ``except KeyError: counts[w] = 1`` raises a ``KeyError``. Use a ``Counter`` or
 a ``defaultdict(int)`` made before the loop.
 
