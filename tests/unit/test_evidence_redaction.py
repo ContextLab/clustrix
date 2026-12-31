@@ -427,3 +427,16 @@ def test_every_failure_site_in_the_script_reports_in_full():
     assert 'print(f"  FAIL  {_said(' not in text
     assert "print(_said(e))" not in text
     assert text.count("_failed(e,") == 4
+
+
+def test_a_reverse_dns_name_does_not_make_a_digit_this_machine(redaction):
+    """``socket.getfqdn()`` can give the name a reverse lookup asks for
+    (``1.0.0...ip6.arpa``, an address in reverse). Its first label was taken
+    as this machine's short name, and every ``1`` was printed "local"."""
+    reverse = "1." + "0." * 31 + "ip6.arpa"
+    redact = redaction.Redactor()
+    redact.name(reverse, "local")
+    redact.name("17.2.0.10.in-addr.arpa", "local")
+    assert redact(f"1 and 17 at {reverse}, 17.2.0.10.in-addr.arpa") == (
+        "1 and 17 at local, local"
+    )

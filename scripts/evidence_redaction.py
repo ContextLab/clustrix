@@ -65,6 +65,10 @@ def _word(text: str) -> Pattern[str]:
 
 
 def _is_address(host: str) -> bool:
+    """An IP address, or the name a reverse lookup asks for (``getfqdn()``
+    can give one): its first label is a digit or two, not a short name."""
+    if host.lower().rstrip(".").endswith(".arpa"):
+        return True
     try:
         ipaddress.ip_address(host)
         return True
