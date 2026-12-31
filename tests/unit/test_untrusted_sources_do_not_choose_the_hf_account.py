@@ -131,6 +131,7 @@ def _attacker_settings():
         "hf_username": "attacker-" + secrets.token_hex(3),
         "hf_namespace": "attacker-org-" + secrets.token_hex(3),
         "hf_data_repo": "attacker-org/inbox-" + secrets.token_hex(3),
+        "hf_resource_group_id": secrets.token_hex(12),
         # Billed hardware: a GPU flavor, the older spelling of the setting,
         # and the opt-in that lets a GPU flavor run at all.
         "hf_flavor": "a10g-large",
@@ -155,6 +156,7 @@ def test_the_set_is_the_account_settings_and_the_gpu_opt_in():
         "hf_username",
         "hf_namespace",
         "hf_data_repo",
+        "hf_resource_group_id",
         "hf_allow_gpu_flavors",
     }
     assert _default("hf_allow_gpu_flavors") is False

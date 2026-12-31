@@ -47,6 +47,7 @@ from .modern_notebook_widget import (
 # clustrix first and opened a shell afterwards (``IPython.embed()``, a test)
 # was told "The clustrix module is not an IPython extension".
 from .notebook_magic import auto_display_on_import, load_ipython_extension
+from .hf_spending import huggingface_spending
 
 __version__ = "0.2.0"
 __all__ = [
@@ -60,6 +61,7 @@ __all__ = [
     "ClusterConfig",
     "ClusterExecutor",
     "explain",
+    "huggingface_spending",
     "setup_ssh_keys",
     "setup_ssh_keys_with_fallback",
     "find_ssh_keys",

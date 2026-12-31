@@ -665,6 +665,13 @@ Remote jobs:
   job HuggingFace stopped carries the reason HuggingFace gives, with the
   settings for time and memory; a function killed with status -9 names memory
   as the likely cause.
+- **`%%remote` alone in a cell shows the widget**, as the documentation says.
+  IPython refused it: "the cell body is empty".
+- **`hf_resource_group_id` bills HuggingFace jobs to a resource group**, so that
+  its monthly spending limit applies. A group that the token does not belong to
+  is refused: HuggingFace would run the job and bill the organization. A job
+  refused or stopped at the limit says so, and `clustrix.huggingface_spending()`
+  returns the month's limits and spending.
 - **A HuggingFace job returns results, and takes arguments, of any size.**
   Results came back through the job's log, and HuggingFace keeps nothing of a
   log that is too long, so a job that returned 11 MB completed and the call

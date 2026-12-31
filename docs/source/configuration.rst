@@ -1112,6 +1112,12 @@ HuggingFace Jobs (``cluster_type="huggingface"``)
      - Org or user the job runs under. Falls back to ``hf_username``. Usually
        needs to be an org: a personal account is often not on a plan that can
        run jobs.
+   * - ``hf_resource_group_id``
+     - ``None``
+     - A resource group of the ``hf_namespace`` organization to bill jobs to,
+       so that the group's monthly spending limit applies. See
+       :ref:`hf-resource-groups`. Honoured **only from a configuration you
+       chose**.
    * - ``hf_token``
      - ``None``
      - Falls back to the token ``hf auth login`` wrote (honouring ``HF_HOME``).
@@ -1129,6 +1135,39 @@ HuggingFace Jobs (``cluster_type="huggingface"``)
    * - ``hf_job_timeout``
      - ``None`` -> ``"30m"``
      - Job timeout. Per-call override: ``@cluster(hf_timeout="2h")``.
+
+.. _hf-resource-groups:
+
+**Spending limits.** On an Enterprise plan, an organization's administrators can
+give a resource group a monthly spending limit. HuggingFace applies it to jobs
+billed to the group:
+
+.. code-block:: python
+
+    import clustrix
+
+    clustrix.configure(
+        cluster_type="huggingface",
+        hf_namespace="my-org",
+        hf_resource_group_id="0123456789abcdef01234567",
+    )
+
+Then ``clustrix.huggingface_spending()`` shows the month's limits and spending.
+
+* HuggingFace accepts a job whose group does not exist and bills the
+  organization. So clustrix asks which groups the token belongs to before each
+  session's first job, and refuses a group that is not one of them.
+* It needs ``huggingface_hub`` 2.0 or later, and says so with an older one.
+* When the limit is reached, HuggingFace refuses new jobs and stops running
+  ones. The error says that this is the reason.
+* ``huggingface_spending()`` returns this month's limits and spending. A token
+  that may not read HuggingFace's own figures gets an estimate, marked
+  ``estimated``, of the jobs that clustrix submitted. The widget's **Test
+  connection** shows the same.
+* The setting limits the jobs of whoever uses it. It does not stop somebody from
+  submitting a job without it; only the organization's own settings can.
+* Job folders and large data packages go to a bucket and a repository of the
+  group's own, named after it.
 
 Two of these can be overridden per call: ``@cluster(hf_flavor=...)`` and
 ``@cluster(hf_timeout=...)``. ``hf_namespace``, ``hf_token`` and

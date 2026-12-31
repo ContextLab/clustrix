@@ -215,6 +215,7 @@ EVERYTHING_SET = dict(
     use_env_password=True,
     remote_work_dir="/scratch/researcher/clustrix",
     hf_namespace="contextlab",
+    hf_resource_group_id="0123456789abcdef01234567",
     hf_flavor="t4-small",
     hf_token="typed-token",
     hf_allow_gpu_flavors=True,

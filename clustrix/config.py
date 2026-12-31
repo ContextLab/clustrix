@@ -203,6 +203,9 @@ class ClusterConfig:
     # usually an org rather than the personal account, which is often not on a
     # plan that can run jobs.
     hf_namespace: Optional[str] = None
+    # A resource group of the hf_namespace organization to bill jobs to, so
+    # that its monthly spending limit applies to them.
+    hf_resource_group_id: Optional[str] = None
     hf_flavor: Optional[str] = None  # defaults to cpu-basic
     hf_image: Optional[str] = None  # defaults to python:<local minor>-slim
     hf_job_timeout: Optional[str] = None  # e.g. "30m"
@@ -1652,7 +1655,7 @@ def normalize_hostname(hostname: object) -> str:
 
 #: Settings that choose whose HuggingFace account is used: the token a job or
 #: data package is created with, the namespace jobs run in (``hf_username`` is
-#: its older spelling), and the repo staged data is uploaded to. A file
+#: its older spelling), the resource group they are billed to, and the repo staged data is uploaded to. A file
 #: nobody chose that sets them sends the user's jobs and data to whoever wrote
 #: the file, so they are removed when an untrusted source is read. So is
 #: ``hf_allow_gpu_flavors``, the opt-in to GPU flavors that bill by the
@@ -1669,6 +1672,7 @@ HF_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET = (
     "hf_token",
     "hf_username",
     "hf_namespace",
+    "hf_resource_group_id",
     "hf_data_repo",
     "hf_allow_gpu_flavors",
 )

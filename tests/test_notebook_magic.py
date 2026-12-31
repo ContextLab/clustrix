@@ -605,6 +605,23 @@ class TestTheRemoteCellMagic:
         assert returned is None
         assert len(_widgets_displayed(captured)) == 1
 
+    @pytest.mark.parametrize("cell", ["%%remote", "%%remote\n", "\n%%remote  \n\n"])
+    def test_typed_alone_in_a_cell_it_shows_the_widget(self, loaded, cell):
+        """As the README shows it. IPython itself refuses a cell magic with
+        nothing below it, before the magic is called."""
+        clustrix.load_ipython_extension(loaded)  # loading twice changes nothing
+        result, captured = _run(loaded, cell)
+
+        assert result.success, captured.stdout + captured.stderr
+        assert len(_widgets_displayed(captured)) == 1
+
+    def test_another_cell_magic_typed_alone_is_still_refused(self, loaded):
+        with capture_output():
+            result = loaded.run_cell("%%time")
+            other = loaded.run_cell("%%remotely")
+
+        assert not result.success and not other.success
+
     def test_the_body_runs_in_the_notebook_namespace(self, loaded):
         """It can see earlier cells' names and leave its own behind, and
         ``cluster`` is the one ``%load_ext`` put there."""

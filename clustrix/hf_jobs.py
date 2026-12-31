@@ -45,6 +45,7 @@ import collections
 import contextlib
 import hashlib
 import hmac
+import inspect
 import logging
 import os
 import re
@@ -512,6 +513,20 @@ def _job_payload(func_data: Dict[str, Any]) -> bytes:
 HF_JOB_ID = re.compile(r"[0-9a-f]{24}")
 
 
+#: On each job billed to a resource group. HuggingFace does not say which
+#: group a job is billed to; :mod:`clustrix.hf_spending` reads this.
+RESOURCE_GROUP_LABEL = "clustrix-resource-group"
+
+#: HuggingFace's own words are "Resource group spend limit reached".
+_SPEND_LIMIT = re.compile(r"spend(ing)? limit", re.IGNORECASE)
+SPEND_LIMIT_ADVICE = (
+    "The resource group has reached its spending limit for this calendar month. "
+    "Jobs billed to it are refused, and running ones stopped, until the month "
+    "ends or an administrator of the group raises the limit. "
+    "clustrix.huggingface_spending() shows the limit and what was spent."
+)
+
+
 def stage_status(stage: str) -> str:
     """clustrix's status for a HuggingFace job stage (``JobStage``'s values).
 
@@ -540,6 +555,7 @@ class HFJobsManager:
         self.config = config
         self._api: Optional[Any] = None
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._group: Optional[Dict[str, str]] = None
 
     # -- setup ---------------------------------------------------------
 
@@ -664,15 +680,63 @@ class HFJobsManager:
             )
         return flavor
 
+    def resource_group(self) -> Optional[Dict[str, str]]:
+        """The ``id`` and ``name`` of the group jobs are billed to, or ``None``.
+
+        **Checked here because HuggingFace does not.** A job whose group does
+        not exist, or belongs to another organization than its namespace, is
+        accepted and billed to the organization, outside the group's spending
+        limit (tried 2026-12-31). So a group that cannot be confirmed to be
+        one of the token's own stops the submission.
+        """
+        wanted = getattr(self.config, "hf_resource_group_id", None)
+        if not wanted:
+            return None
+        if self._group is not None and self._group["id"] == wanted:
+            return self._group
+        organization = getattr(self.config, "hf_namespace", None)
+        if not organization:
+            raise ValueError(
+                "hf_resource_group_id needs hf_namespace, the organization the "
+                "group belongs to: without it HuggingFace ignores the group."
+            )
+        if "resource_group_id" not in inspect.signature(HfApi.run_job).parameters:
+            raise RuntimeError(
+                "Billing a job to a resource group needs huggingface_hub 2.0 or "
+                "later: pip install -U 'huggingface_hub>=2'"
+            )
+        groups = [
+            group
+            for org in self.api.whoami().get("orgs", [])
+            if org.get("name") == organization
+            for group in org.get("resourceGroups") or []
+        ]
+        for group in groups:
+            if group["id"] == wanted:
+                self._group = {"id": group["id"], "name": group["name"]}
+                return self._group
+        yours = ", ".join(f"{g['name']} ({g['id']})" for g in groups) or "none"
+        raise ValueError(
+            f"{wanted!r} is not a resource group of {organization} that this "
+            "HuggingFace token belongs to, so the job was not submitted: "
+            "HuggingFace would have billed it to the organization, outside the "
+            f"group's spending limit. The token's groups there: {yours}."
+        )
+
     # -- the job's folder -----------------------------------------------
 
     def _job_bucket(self) -> str:
-        """The private bucket that holds a folder for each job."""
+        """The private bucket that holds a folder for each job.
+
+        One for each resource group: a bucket belongs to one, and only its
+        members can use it.
+        """
         # Without a namespace the job runs under the token's own account
         # (HfApi.run_job resolves namespace=None the same way), so the
         # bucket is there too rather than at "None/...".
         namespace = self._namespace() or self.api.whoami()["name"]
-        return f"{namespace}/{JOB_BUCKET_NAME}"
+        group = getattr(self.config, "hf_resource_group_id", None)
+        return f"{namespace}/{JOB_BUCKET_NAME}" + (f"-{group}" if group else "")
 
     def _new_folder(self) -> Optional[Dict[str, str]]:
         """A new job's folder, or ``None`` if the token may have no bucket.
@@ -681,8 +745,14 @@ class HFJobsManager:
         bucket is made here.
         """
         bucket = self._job_bucket()
+        group = self.resource_group()
         try:
-            self.api.create_bucket(bucket, private=True, exist_ok=True)
+            self.api.create_bucket(
+                bucket,
+                private=True,
+                exist_ok=True,
+                resource_group_id=group["id"] if group else None,
+            )
         except HfHubHTTPError as refusal:
             if refusal.response.status_code not in (401, 403):
                 self._explain_refusal(refusal)
@@ -764,6 +834,7 @@ class HFJobsManager:
         if not DILL_AVAILABLE:
             raise RuntimeError("dill is required to submit HuggingFace Jobs")
 
+        group = self.resource_group()
         # serialize_function() has already done the work: "function" is dill
         # (or cloudpickle, or pickle) bytes and "args"/"kwargs" are pickle
         # bytes. Re-wrapping them rather than re-serializing keeps this
@@ -829,6 +900,12 @@ class HFJobsManager:
             # can read back from the job, during and after it.
             job_secrets["CLUSTRIX_PAYLOAD"] = encoded
 
+        # Only when there is a group: older huggingface_hub takes neither.
+        billing: Dict[str, Any] = {}
+        if group:
+            billing["resource_group_id"] = group["id"]
+            billing["labels"] = {RESOURCE_GROUP_LABEL: group["id"]}
+
         if record is not None:
             # Before the job exists, as on ssh/slurm: a client that dies
             # between here and the id leaves a record that says so.
@@ -854,6 +931,7 @@ class HFJobsManager:
                     if folder
                     else None
                 ),
+                **billing,
             )
         except Exception as refusal:
             # Nothing is going to collect this payload now.
@@ -877,6 +955,11 @@ class HFJobsManager:
         """Add to HuggingFace's own message what to do about it."""
         status = getattr(getattr(refusal, "response", None), "status_code", None)
         where = self._namespace() or "your own account"
+        group = getattr(self.config, "hf_resource_group_id", None)
+        if status in (402, 403) and _SPEND_LIMIT.search(str(refusal)):
+            assert isinstance(refusal, HfHubHTTPError)
+            refusal.append_to_message(f"\n\n{SPEND_LIMIT_ADVICE}")
+            return
         advice = {
             401: "The HuggingFace token was not accepted: it is mistyped, "
             "expired or revoked. Log in again, or set hf_token.",
@@ -884,7 +967,13 @@ class HFJobsManager:
             "left, or was never set up to pay for them.",
             403: f"The HuggingFace token may not start jobs in {where}. A "
             "fine-grained token needs the permission to run Jobs there, and you "
-            "need to be a member who may (hf_namespace names the organization).",
+            "need to be a member who may (hf_namespace names the organization)."
+            + (
+                f" Or resource group {group} has reached its spending limit for "
+                "the month: clustrix.huggingface_spending() shows it."
+                if group
+                else ""
+            ),
         }.get(status or 0)
         if advice and isinstance(refusal, HfHubHTTPError):
             refusal.append_to_message(f"\n\n{advice}")
@@ -1232,6 +1321,10 @@ class HFJobsManager:
         tail = "\n".join(tail_lines) if tail_lines else "<no logs returned>"
         stage = str(getattr(info.status, "stage", "") or "unknown")
         reason = getattr(info.status, "message", None) or "no reason given"
+        if _SPEND_LIMIT.search(reason):
+            raise RuntimeError(
+                f"HuggingFace stopped Job {job_id} ({reason}). {SPEND_LIMIT_ADVICE}"
+            )
         raise RuntimeError(
             f"HuggingFace Job {job_id} produced no clustrix result marker. "
             f"HuggingFace says it ended as {stage}: {reason}. If it ran out of "

@@ -237,6 +237,18 @@ class ClusterfyMagics(Magics):
         return self.remote(line, cell)
 
 
+def _give_remote_a_body(lines):
+    """Let ``%%remote`` stand alone in a cell.
+
+    IPython refuses a cell magic with nothing below it before calling it, and
+    showing the widget is what ``%%remote`` alone is for.
+    """
+    typed = "".join(lines).strip()
+    if "\n" not in typed and typed.split()[:1] in (["%%remote"], ["%%clusterfy"]):
+        return [typed + "\n", "\n"]
+    return lines
+
+
 def load_ipython_extension(ipython):
     """Load the extension in IPython."""
     if IPYTHON_AVAILABLE:
@@ -255,5 +267,7 @@ def load_ipython_extension(ipython):
         ipython.register_magic_function(magics.remote, "cell", "remote")
         # Deprecated alias -- see ClusterfyMagics.clusterfy
         ipython.register_magic_function(magics.clusterfy, "cell", "clusterfy")
+        if _give_remote_a_body not in ipython.input_transformers_cleanup:
+            ipython.input_transformers_cleanup.insert(0, _give_remote_a_body)
         # No print here: the widget is shown by %%remote or by
         # display_config_widget(), not as a side effect of importing.
