@@ -660,6 +660,11 @@ Remote jobs:
   notebook failed alike. On `ssh`, `slurm` and HuggingFace Jobs. Processes
   must be forked, the default on Linux up to Python 3.13; `spawn` and
   `forkserver` raise a `PicklingError` that says so.
+- **A HuggingFace job that fails says why.** A submission refused for the
+  token, its permissions or the account's credit names which and what to do; a
+  job HuggingFace stopped carries the reason HuggingFace gives, with the
+  settings for time and memory; a function killed with status -9 names memory
+  as the likely cause.
 - **A HuggingFace result over 8 MB is reported.** The job completed and the
   call failed with "produced no clustrix result marker", because HuggingFace
   keeps nothing of a log that long.

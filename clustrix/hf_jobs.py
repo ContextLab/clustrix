@@ -72,10 +72,12 @@ except ImportError:  # pragma: no cover - dill is a hard dependency of clustrix
 
 try:
     from huggingface_hub import HfApi
+    from huggingface_hub.errors import HfHubHTTPError
 
     HF_AVAILABLE = True
 except ImportError:
     HfApi = None  # type: ignore[assignment,misc]
+    HfHubHTTPError = None  # type: ignore[assignment,misc]
     HF_AVAILABLE = False
 
 
@@ -358,8 +360,12 @@ def _bootstrap_source() -> str:
         # signal, the kernel's OOM killer. Say so, signed, rather than leave
         # the caller to find no block at all.
         "    _kind=b'e'\n"
-        "    _b=dill.dumps({'error':'the function process ended with status '+"
-        "str(_rc)+' before it reported a result','traceback':''})\n"
+        "    _why='the function process ended with status '+str(_rc)+"
+        "' before it reported a result'\n"
+        "    if _rc==-9:\n"
+        "        _why+='. Status -9 means it was killed, which is what happens when '"
+        "+'a job runs out of memory. Use less, or a larger hf_flavor'\n"
+        "    _b=dill.dumps({'error':_why,'traceback':''})\n"
         f"if _kind==b'r' and len(_b)>{MAX_RESULT_BYTES}:\n"
         "    _kind=b'e'\n"
         "    _b=dill.dumps({'error':'an error: the function finished, but its result '"
@@ -734,9 +740,10 @@ class HFJobsManager:
                 timeout=timeout,
                 namespace=self._namespace(),
             )
-        except Exception:
+        except Exception as refusal:
             # Nothing is going to collect this payload now.
             self._unstage_payload(staged)
+            self._explain_refusal(refusal)
             raise
 
         self._jobs[job.id] = {
@@ -749,6 +756,22 @@ class HFJobsManager:
             record.submitted(job.id)
         logger.info("HuggingFace Job %s submitted", job.id)
         return job.id
+
+    def _explain_refusal(self, refusal: Exception) -> None:
+        """Add to HuggingFace's own message what to do about it."""
+        status = getattr(getattr(refusal, "response", None), "status_code", None)
+        where = self._namespace() or "your own account"
+        advice = {
+            401: "The HuggingFace token was not accepted: it is mistyped, "
+            "expired or revoked. Log in again, or set hf_token.",
+            402: f"HuggingFace Jobs are billed to {where}, which has no credit "
+            "left, or was never set up to pay for them.",
+            403: f"The HuggingFace token may not start jobs in {where}. A "
+            "fine-grained token needs the permission to run Jobs there, and you "
+            "need to be a member who may (hf_namespace names the organization).",
+        }.get(status or 0)
+        if advice and isinstance(refusal, HfHubHTTPError):
+            refusal.append_to_message(f"\n\n{advice}")
 
     def recorded_job_problem(
         self, job_id: Any, staged: Optional[Dict[str, Any]]
@@ -1010,7 +1033,7 @@ class HFJobsManager:
         )
 
     def _wait_for_result(self, job_id: str, hmac_key: str) -> Any:
-        self.api.wait_for_job(job_id, namespace=self._namespace())
+        info = self.api.wait_for_job(job_id, namespace=self._namespace())
 
         # fetch_job_logs returns whatever is available now, and a job that has
         # only just finished may still be flushing. A truncated tail looks
@@ -1037,9 +1060,13 @@ class HFJobsManager:
             raise last_error
 
         tail = "\n".join(tail_lines) if tail_lines else "<no logs returned>"
+        stage = str(getattr(info.status, "stage", "") or "unknown")
+        reason = getattr(info.status, "message", None) or "no reason given"
         raise RuntimeError(
             f"HuggingFace Job {job_id} produced no clustrix result marker. "
-            f"Last log lines:\n{tail}"
+            f"HuggingFace says it ended as {stage}: {reason}. If it ran out of "
+            "time, raise hf_job_timeout, or @cluster(hf_timeout=...); if out of "
+            f"memory, use a larger hf_flavor. Last log lines:\n{tail}"
         )
 
     def cancel_job(self, job_id: str) -> bool:

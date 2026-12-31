@@ -711,6 +711,109 @@ def jobs_api():
         api.close()
 
 
+def _serve(status, body):
+    """A real HTTP server answering every request with ``body`` as JSON, or
+    with an empty log for a request for one."""
+    import http.server
+    import json
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _answer(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            is_log = "/logs" in self.path
+            sent = b"" if is_log else json.dumps(body).encode()
+            self.send_response(200 if is_log else status)
+            kind = "text/event-stream" if is_log else "application/json"
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(sent)))
+            self.end_headers()
+            self.wfile.write(sent)
+
+        do_GET = do_POST = _answer
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+class TestAFailureSaysWhatToDo:
+    """The client is a real ``HfApi``; only the address it calls is local."""
+
+    @pytest.mark.parametrize(
+        "status, said, advice",
+        [
+            (401, "Invalid credentials", "expired or revoked"),
+            (402, "the balance is too low", "an-org, which has no credit"),
+            (403, "Forbidden", "may not start jobs in an-org"),
+        ],
+    )
+    def test_a_refused_submission(self, status, said, advice):
+        from huggingface_hub import HfApi
+        from huggingface_hub.errors import HfHubHTTPError
+
+        from clustrix.utils import serialize_function
+
+        server = _serve(status, {"error": said})
+        try:
+            manager = _manager(hf_namespace="an-org", hf_token="not-a-token")
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            manager._api = HfApi(endpoint=url, token="not-a-token")
+            with pytest.raises(HfHubHTTPError) as refused:
+                manager.submit_job(serialize_function(len, ("abc",), {}), {})
+        finally:
+            server.shutdown()
+            server.server_close()
+        print(refused.value)
+        assert said in str(refused.value)
+        assert advice in str(refused.value)
+
+    def test_a_job_huggingface_stopped(self, monkeypatch):
+        """Its own reason is passed on, with the settings that change it."""
+        from huggingface_hub import HfApi
+
+        monkeypatch.setattr("clustrix.hf_jobs.LOG_FETCH_DELAY_SECONDS", 0)
+        job = {
+            "id": "6b0ba8256c5d61fff18ea793",
+            "createdAt": "2026-12-31T00:00:00.000Z",
+            "owner": {"id": "1", "name": "an-org", "type": "org"},
+            "status": {"stage": "ERROR", "message": "the reason it gives"},
+        }
+        server = _serve(200, job)
+        try:
+            manager = _manager(hf_namespace="an-org")
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            manager._api = HfApi(endpoint=url, token="not-a-token")
+            manager.track(job["id"], "k" * 64)
+            with pytest.raises(RuntimeError) as stopped:
+                manager.wait_for_result(job["id"])
+        finally:
+            server.shutdown()
+            server.server_close()
+        print(stopped.value)
+        assert "ERROR: the reason it gives" in str(stopped.value)
+        assert "hf_timeout" in str(stopped.value)
+
+    @pytest.mark.skipif(not hasattr(__import__("signal"), "SIGKILL"), reason="POSIX")
+    def test_a_function_killed_for_memory(self):
+        from clustrix.utils import serialize_function
+
+        def killed():
+            import os
+            import signal
+
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        completed = _run_real_bootstrap(serialize_function(killed, (), {}))
+        error = _manager()._decode_between(
+            completed.stdout.splitlines(), ERROR_BEGIN, ERROR_END, BOOTSTRAP_KEY
+        )
+        assert "out of memory" in error["error"], error
+
+
 class TestAFailedCancelKeepsTheJob:
     """R8: a job whose cancel failed was dropped from the manager, so it
     could be neither cancelled again nor have its result verified, while it
