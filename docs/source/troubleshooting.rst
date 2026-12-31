@@ -379,6 +379,22 @@ a different environment on the same host reuses the downloads.
 ``configure(replicate_local_environment=False)`` builds a smaller
 environment from only the packages the job was found to need.
 
+**"... could not be installed for HuggingFace Job ..."**
+
+pip failed on that package before the function ran. By default a job is given
+every package installed on your machine, needed or not. Set
+``configure(replicate_local_environment=False)`` (in the widget, untick "Install
+my local packages on the worker") to install only what the function imports, and
+name anything that misses in ``cluster_packages``. pip's own output is in the
+exception's ``error_log``.
+
+**"... does not look like a HuggingFace token"**
+
+The text found where the token belongs has spaces, several lines or characters
+outside ASCII, so it was not sent. The message says where it was found: the
+``hf_token`` setting, the ``HF_TOKEN`` environment variable or the saved login.
+In Colab, ``HF_TOKEN`` is often copied from a secret; correct the secret.
+
 When the answer looks wrong rather than missing
 -----------------------------------------------
 

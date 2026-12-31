@@ -496,6 +496,12 @@ How it is fetched:
 - Messages show the URL without its query or fragment, so a
   ``?token=...`` does not end up in a traceback.
 
+In a notebook, ``clustrix.configurator("https://example.org/lab/clustrix.yml")``
+opens the widget with that configuration in the form. The Result box names the
+URL and the settings that were left out. Nothing is applied until **Apply** is
+pressed. A file that cannot be fetched or read is reported in the Result box, and
+the widget opens without it.
+
 **A URL configuration is never trusted**, although you named it. A path
 names bytes you hold; a URL names bytes whoever controls the server can
 change between one run and the next, unseen. Its source is ``url``, one of
@@ -503,8 +509,8 @@ change between one run and the next, unseen. Its source is ``url``, one of
 record in the document cannot change that. So, when it is read, these are
 reset to their defaults, each named in a ``UserWarning``:
 
-- ``hf_token``, ``hf_username``, ``hf_namespace``, ``hf_data_repo``,
-  ``hf_allow_gpu_flavors`` -- they choose whose Hugging Face account and
+- ``hf_token``, ``hf_username``, ``hf_namespace``, ``hf_resource_group_id``,
+  ``hf_data_repo``, ``hf_allow_gpu_flavors`` -- they choose whose Hugging Face account and
   repository your jobs and data go to and what hardware you are billed for;
 - ``cluster_packages``, ``venv_post_install_commands``, ``module_loads``,
   ``pre_execution_commands``, ``environment_variables``,
@@ -542,9 +548,11 @@ and ``hf_image`` are honoured. The reasoning is that trust follows who chose
 the content. Without a digest, whoever controls the server chose it; with
 one, the digest in your own code fixes the content exactly, as if you had
 pasted its text into the call. A ``config_sources`` record in a pinned
-document is dropped as well. There is no other way to make a URL
+document is dropped as well. An ``hf_token`` or ``password`` in a pinned file
+is used too, and everyone who can read the URL can read it. There is no other way to make a URL
 configuration trusted. ``import_profile`` and
-:meth:`~clustrix.ModernClustrixWidget.load_url` take ``sha256=`` too, and
+:meth:`~clustrix.ModernClustrixWidget.load_url` take ``sha256=`` too, as does
+``clustrix.configurator``, and
 ``load_config`` and ``import_profile`` check it for a local path as well.
 
 ``load_config`` goes further and suggests the field you probably meant:
@@ -986,7 +994,7 @@ Paths and the remote environment
        plus ``cluster_packages``.
    * - ``excluded_packages``
      - ``[]``
-     - Names to leave out of that mirror. A package that cannot be
+     - Names to leave out of either set. A package that cannot be
        installed on the cluster is skipped and named in a warning without
        this (see :ref:`two-venv`); listing it here leaves it out before the
        install is tried.
@@ -1116,13 +1124,15 @@ HuggingFace Jobs (``cluster_type="huggingface"``)
    * - ``hf_resource_group_id``
      - ``None``
      - A resource group of the ``hf_namespace`` organization to bill jobs to,
-       so that the group's monthly spending limit applies. See
+       so that the group's monthly spending limit applies; or ``"auto"``. See
        :ref:`Spending limits <hf-resource-groups>`. Honoured **only from a configuration you
        chose**.
    * - ``hf_token``
      - ``None``
      - Falls back to the token ``hf auth login`` wrote (honouring
-       ``HF_TOKEN_PATH``, ``HF_HOME`` and ``XDG_CACHE_HOME``).
+       ``HF_TOKEN_PATH``, ``HF_HOME`` and ``XDG_CACHE_HOME``). The first
+       source that is set is used. Space around the token is dropped; text
+       that is not one line of ASCII without spaces is refused.
    * - ``hf_flavor``
      - ``None`` -> ``"cpu-basic"``
      - Hardware tier. Falls back to ``hf_hardware``.
@@ -1156,6 +1166,10 @@ billed to the group:
 
 Then ``clustrix.huggingface_spending()`` shows the month's limits and spending.
 
+* ``hf_resource_group_id="auto"`` stands for the only group the token's account
+  has in ``hf_namespace``. When it has none there, or several, the job is not
+  submitted; the error lists the groups with their ids. In the widget, **Find my
+  groups** looks them up, and several are offered in a list.
 * HuggingFace accepts a job whose group does not exist and bills the
   organization. So before a job is submitted clustrix asks which groups the
   token belongs to, and refuses a group that is not one of them.

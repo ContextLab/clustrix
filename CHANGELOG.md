@@ -559,6 +559,9 @@ Remote jobs:
 
 ### Changed
 
+- The widget's built-in HuggingFace profiles have "Install my local packages on
+  the worker" off. The default of `replicate_local_environment`, and profiles
+  already saved, are unchanged.
 - **How the remote environment is built on `ssh` and `slurm`.** The build
   downloads uv 0.13.10 into `<remote_work_dir>/tools/`, verifying the
   archive's SHA-256 against a digest in `clustrix.utils.UV_ARCHIVES` (Linux
@@ -655,6 +658,21 @@ Remote jobs:
 
 ### Fixed
 
+- Text that cannot be a HuggingFace token (several words or lines, characters
+  outside ASCII) is refused before it is sent, with where it came from and how
+  to replace it. The job failed with a `UnicodeEncodeError`. Space around a
+  token is dropped.
+- A HuggingFace job that cannot install a package says which one, the reason
+  pip gave and what to change. It showed the end of a Python traceback with the
+  whole `pip install` command, which was in the job's log too. pip's output is
+  in the exception's `error_log`.
+- `replicate_local_environment=False` installs the packages a function imports
+  on HuggingFace Jobs, as on SSH and SLURM. It installed only the serializers.
+- The widget's **Run test job** installs none of the local packages: its
+  function needs none.
+- When HuggingFace refuses a job for want of `job.write` and no resource group
+  is set, the error lists the account's groups in that organization and how to
+  use one.
 - The HuggingFace token is found where `huggingface_hub` finds it: `HF_TOKEN_PATH`
   and `XDG_CACHE_HOME` were ignored, and `~` in `HF_HOME` was not expanded.
 - The error for a HuggingFace job canceled with no reason says that clustrix did
@@ -684,6 +702,15 @@ Remote jobs:
   HuggingFace a package written with spaces, `numpy >= 2`, is no longer left out.
 - **`%%remote` alone in a cell shows the widget**, as the documentation says.
   IPython refused it: "the cell body is empty".
+- **`clustrix.configurator(url)` opens the widget on the configuration at an
+  `https://` URL**, with `sha256=` to pin it, under the rules of `load_url`.
+  Nothing is applied until **Apply**. The Result box names the URL and the
+  settings that were left out because the file is not trusted; a file that
+  cannot be read is reported there and the widget opens without it.
+- **`hf_resource_group_id="auto"`** uses the one resource group the account has
+  in `hf_namespace`. With none, or several, the submission is refused with
+  their names and ids. The widget has a **Find my groups** button and a list to
+  choose from.
 - **`hf_resource_group_id` bills HuggingFace jobs to a resource group**, so that
   its monthly spending limit applies. A group that the token does not belong to
   is refused: HuggingFace would run the job and bill the organization. A job

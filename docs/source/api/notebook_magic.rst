@@ -170,7 +170,11 @@ Controls
      - Connects and authenticates through the same code a job uses, without
        running a job.
    * - Run test job
-     - Runs one small job end to end and shows where it ran.
+     - Runs one small job end to end and shows where it ran. The job installs
+       none of your local packages.
+   * - Find my groups
+     - Hugging Face only. Looks up the resource groups the account has in the
+       namespace: one is filled in, several are offered in a list.
    * - Trust this host
      - Appears when a connection is refused because the host is unknown; see
        below.
@@ -357,11 +361,14 @@ their configurations this way. ``apply()`` raises
 ``RuntimeError`` when the form is not applied, and the Result box says why.
 
 ``clustrix.configurator()`` displays a new widget and returns ``None``.
+``clustrix.configurator(url)`` does the same with the configuration at ``url``
+in the form, through ``load_url``; ``sha256=`` pins it. A problem with the file
+is shown in the Result box instead of being raised.
 ``show_widget()`` is another name for it. ``create_modern_cluster_widget()``
 returns the container without displaying it.
 
 .. autoclass:: clustrix.ModernClustrixWidget
-   :members: get_widget, display, set_status, load_url, apply
+   :members: get_widget, display, set_status, load_url, show_url, apply
    :no-undoc-members:
    :no-special-members:
 
