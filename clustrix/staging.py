@@ -508,7 +508,9 @@ def _hf_repo(config) -> str:
             "Could not determine a HuggingFace namespace for the data repo. "
             "Set hf_namespace or hf_data_repo in your config."
         )
-    return f"{namespace}/{DATA_REPO_NAME}"
+    # A repo belongs to one resource group, and only its members can use it.
+    group = getattr(config, "hf_resource_group_id", None)
+    return f"{namespace}/{DATA_REPO_NAME}" + (f"-{group}" if group else "")
 
 
 # ---------------------------------------------------------------------------
@@ -1298,7 +1300,7 @@ def _upload(
     prefix = f"{PACKAGE_PREFIX}/{package.package_id}"
     api = _hf_api(config)
 
-    _require_private_repo(api, repo_id)
+    _require_private_repo(api, repo_id, getattr(config, "hf_resource_group_id", None))
 
     operations = [
         CommitOperationAdd(
@@ -1365,7 +1367,9 @@ def _upload(
     )
 
 
-def _require_private_repo(api, repo_id: str) -> None:
+def _require_private_repo(
+    api, repo_id: str, resource_group_id: Optional[str] = None
+) -> None:
     """Create the data repo if it is missing, and refuse it if it is public.
 
     ``create_repo(private=True, exist_ok=True)`` creates a private repo but
@@ -1380,7 +1384,11 @@ def _require_private_repo(api, repo_id: str) -> None:
     """
     try:
         api.create_repo(
-            repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True
+            repo_id=repo_id,
+            repo_type="dataset",
+            private=True,
+            exist_ok=True,
+            resource_group_id=resource_group_id,
         )
     except Exception as exc:  # noqa: BLE001
         raise StagingError(

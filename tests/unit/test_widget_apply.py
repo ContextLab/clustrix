@@ -882,6 +882,29 @@ class TestTheControlsAddedForSettingsThatHadNone:
         assert get_config().default_partition is None
 
 
+class TestThePackagesField:
+    def test_one_a_line_and_empty_means_unset(self, capsys):
+        widget = _widget_showing(cluster_type="huggingface")
+        assert widget.widgets["packages"].value == ""
+        widget.widgets["packages"].value = "scikit-learn\n\n  torch==2.15.0 \n"
+        _apply(widget, capsys)
+        assert get_config().cluster_packages == ["scikit-learn", "torch==2.15.0"]
+        widget.widgets["packages"].value = ""
+        _apply(widget, capsys)
+        assert get_config().cluster_packages == []
+
+    def test_a_package_with_options_of_its_own_is_kept(self, capsys):
+        """One line cannot say it, and editing the others must not lose it."""
+        with_options = {"package": "torch", "index_url": "https://example.org/simple"}
+        widget = _widget_showing(
+            cluster_type="huggingface", cluster_packages=["numpy", with_options]
+        )
+        assert widget.widgets["packages"].value == "numpy"
+        widget.widgets["packages"].value = "numpy\npandas"
+        _apply(widget, capsys)
+        assert get_config().cluster_packages == ["numpy", "pandas", with_options]
+
+
 class TestWhatApplySaysAndShows:
     def test_the_result_says_applied_and_the_header_says_in_use(self, capsys):
         widget = ModernClustrixWidget()

@@ -30,6 +30,7 @@ from clustrix.hf_jobs import (
     RESULT_BEGIN,
     RESULT_END,
     HFJobsManager,
+    _sealed,
 )
 from clustrix.utils import ResultTooLargeError
 
@@ -108,6 +109,7 @@ def test_the_limit_is_a_setting_and_must_be_positive():
 
 
 def _block(payload: bytes, key: str, width: int = 76):
+    payload = _sealed(key, payload)
     encoded = base64.b64encode(payload).decode()
     tag = hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()
     return [
@@ -118,17 +120,27 @@ def _block(payload: bytes, key: str, width: int = 76):
     ]
 
 
-def test_a_huggingface_result_within_the_limit_is_decoded():
+@pytest.mark.parametrize("extra", [0, 1, 2])
+def test_a_huggingface_result_within_the_limit_is_decoded(extra):
+    """Exactly at the limit, whatever base64 pads the result's length with."""
     key = "k" * 64
-    payload = dill.dumps(list(range(1000)))
+    expected = [*range(1000), "x" * extra]
+    payload = dill.dumps(expected)
     manager = HFJobsManager(ClusterConfig(max_result_bytes=len(payload)))
 
     lines, tail = manager._bounded_logs(["hello", *_block(payload, key)], "job-1")
     assert tail == ["hello"]
 
-    assert manager._decode_between(lines, RESULT_BEGIN, RESULT_END, key) == list(
-        range(1000)
-    )
+    assert manager._decode_between(lines, RESULT_BEGIN, RESULT_END, key) == expected
+
+
+def test_a_small_huggingface_result_exactly_at_the_limit_is_read():
+    """The tag, the markers and the encryption are not the result's size."""
+    key = "k" * 64
+    payload = dill.dumps("x" * 66)
+    manager = HFJobsManager(ClusterConfig(max_result_bytes=len(payload)))
+    lines, _ = manager._bounded_logs(_block(payload, key), "job-1")
+    assert manager._read_blocks("job-1", lines, key)[0] == "x" * 66
 
 
 def test_a_huggingface_result_over_the_limit_is_refused_before_decoding():
@@ -154,8 +166,10 @@ def test_a_huggingface_log_that_never_ends_is_refused_while_it_is_read():
     with pytest.raises(ResultTooLargeError, match="job-2's log"):
         manager._bounded_logs(endless(), "job-2")
 
-    # Four times the base64 size of a 3,000-byte result, counted in memory.
-    bound = 4 * (3_000 // 3 + 1) * 4
+    # Four times the base64 size of a 3,000-byte result and the 28 bytes its
+    # encryption adds, counted in memory, and 1 KB for the lines around it:
+    # without them a small result exactly at the limit was refused.
+    bound = 4 * (3_028 // 3 + 1) * 4 + 1024
     per_line = sys.getsizeof("A" * 76)
     assert len(produced) <= bound // per_line + 1, len(produced)
 

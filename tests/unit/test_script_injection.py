@@ -431,12 +431,30 @@ class TestSecretsLeaveTheEnvironment:
         # Before pip runs: a package's own install hooks are third-party code.
         assert source.index("CLUSTRIX_HMAC_KEY") < source.index("pip','install")
 
-    def test_hf_bootstrap_pops_the_account_token_too(self):
+    def test_hf_bootstrap_pops_the_payload_before_installing_anything(self):
+        """A package that fails to build may print its environment."""
         from clustrix.hf_jobs import _bootstrap_source
 
         source = _bootstrap_source()
-        assert "os.environ.pop('CLUSTRIX_HF_TOKEN')" in source
-        assert "os.environ['CLUSTRIX_HF_TOKEN']" not in source
+        assert "os.environ.pop('CLUSTRIX_PAYLOAD','')" in source
+        assert source.index("CLUSTRIX_PAYLOAD") < source.index("pip','install")
+
+    def test_no_hf_job_is_given_the_account_token(self):
+        """It was, to download a payload staged in a dataset. A job's folder is
+        mounted by HuggingFace, so nothing in the container needs a token."""
+        import inspect
+        import re
+
+        from clustrix.hf_jobs import HFJobsManager, _bootstrap_source
+
+        source = _bootstrap_source()
+        assert set(re.findall("CLUSTRIX_[A-Z_]+", source)) == {
+            "CLUSTRIX_HMAC_KEY",
+            "CLUSTRIX_PAYLOAD",
+            "CLUSTRIX_PACKAGES",
+        }
+        assert "token=" not in source
+        assert "_TOKEN" not in inspect.getsource(HFJobsManager.submit_job)
 
     def test_generated_job_scripts_never_export_the_result_key(self):
         """R1: the key is a shell variable only stage 3 is handed; it used to
@@ -468,7 +486,9 @@ class TestLogBlockSelectionIsNotSpoofable:
 
         import dill
 
-        raw = dill.dumps(obj)
+        from clustrix.hf_jobs import _sealed
+
+        raw = _sealed(key, dill.dumps(obj))
         tag = hmac.new(key.encode(), raw, hashlib.sha256).hexdigest()
         return [begin, tag, base64.b64encode(raw).decode(), end]
 

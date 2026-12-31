@@ -40,7 +40,7 @@ from hypothesis import strategies as st
 from clustrix.config import ClusterConfig
 from clustrix.executor_core import ClusterExecutor
 from clustrix.executor_scheduler_status import SchedulerStatusManager
-from clustrix.hf_jobs import RESULT_BEGIN, RESULT_END, HFJobsManager
+from clustrix.hf_jobs import RESULT_BEGIN, RESULT_END, HFJobsManager, _cipher
 from clustrix.utils import (
     JOB_RESULT_KEY_NAME,
     PayloadAuthenticationError,
@@ -304,6 +304,12 @@ def test_the_genuine_error_report_is_loaded_over_ssh(ssh, tmp_path):
 # -- HuggingFace: verified and loaded from log lines ------------------------
 
 
+def _encrypted(payload: bytes, key: str) -> bytes:
+    """As the job encrypts it, with a fixed nonce so examples reproduce."""
+    nonce = bytes(12)
+    return nonce + _cipher(key).encrypt(nonce, payload, None)
+
+
 def _block(payload: bytes, tag: str, width: int = 76):
     import base64
 
@@ -326,7 +332,7 @@ def hf_marker(tmp_path_factory):
 @given(data=st.data(), key=keys)
 def test_a_forged_huggingface_block_is_never_loaded(data, key, hf_marker):
     marker = hf_marker
-    payload = dill.dumps(_Marker(str(marker)), protocol=4)
+    payload = _encrypted(dill.dumps(_Marker(str(marker)), protocol=4), key)
     genuine = _sign(payload, key)
     if data.draw(st.booleans()):
         lines = _block(data.draw(tampered_payloads(payload)), genuine)
@@ -344,7 +350,7 @@ def test_a_forged_huggingface_block_is_never_loaded(data, key, hf_marker):
 
 @given(payload=payloads, key=keys)
 def test_the_genuine_huggingface_block_round_trips(payload, key):
-    value = dill.dumps(payload)
+    value = _encrypted(dill.dumps(payload), key)
     manager = HFJobsManager(ClusterConfig(max_result_bytes=1_000_000))
 
     got = manager._decode_between(

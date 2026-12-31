@@ -210,6 +210,7 @@ NOT_KEY_SETTINGS = (
     "hf_token",
     "hf_username",
     "hf_namespace",
+    "hf_resource_group_id",
     "hf_flavor",
     "hf_job_timeout",
     "hf_allow_gpu_flavors",
@@ -687,6 +688,9 @@ def target_of(config) -> Dict[str, Any]:
     if config.cluster_type == "huggingface":
         target["hf_namespace"] = getattr(config, "hf_namespace", None)
         target["hf_username"] = getattr(config, "hf_username", None)
+        group = getattr(config, "hf_resource_group_id", None)
+        if group:  # only then, so that earlier records keep their target
+            target["hf_resource_group_id"] = group
     return target
 
 

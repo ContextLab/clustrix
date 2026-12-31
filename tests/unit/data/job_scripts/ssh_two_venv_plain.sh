@@ -110,10 +110,12 @@ try:
         exec_data = _ser.load(f)
     
     _local_modules = exec_data.get('local_modules_bytes')
+    _shipped_modules = set()
     if _local_modules:
         import sys as _sys
         for _name, _module in _ser.loads(_local_modules).items():
-            _sys.modules.setdefault(_name, _module)
+            if _sys.modules.setdefault(_name, _module) is _module:
+                _shipped_modules.add(_name)
     # The caller's own bytes: dill first, cloudpickle when dill
     # cannot, which is the order the caller's serializer uses. When
     # neither can, both reasons are reported -- they usually differ,
@@ -132,6 +134,65 @@ try:
             ) from _second
     args = _ser.loads(exec_data['args_bytes'])
     kwargs = _ser.loads(exec_data['kwargs_bytes'])
+    def _number_shipped_code(shipped_modules):
+        import copyreg, gc, multiprocessing.reduction, pickle, sys, types
+        code, numbers = [], {}
+        def importable(name, qualname, o):
+            if type(name) is not str or name == '__main__' or name in shipped_modules:
+                return False
+            found = sys.modules.get(name)
+            for part in qualname.split('.'):
+                named = issubclass(type(found), (types.ModuleType, type))
+                found = vars(found).get(part) if named else None
+                if type(found) is staticmethod:
+                    found = found.__func__
+            return found is o
+        def look_at(o):
+            if type(o) is types.FunctionType:
+                name = o.__module__
+            elif issubclass(type(o), type) and type(o) not in copyreg.dispatch_table:
+                # Only a class made by a class statement says its module here.
+                name = vars(o).get('__module__')
+                if name is None:
+                    return
+            else:
+                return
+            if not importable(name, o.__qualname__, o):
+                numbers[id(o)] = len(code)
+                code.append(o)
+        for o in gc.get_objects():
+            try:
+                look_at(o)
+            except Exception:
+                pass  # a library's class that will not be looked at
+        def shipped_code(number):
+            return code[number]
+        shipped_code.__module__ = '_clustrix_shipped'
+        shipped_code.__qualname__ = 'shipped_code'
+        module = types.ModuleType('_clustrix_shipped')
+        module.shipped_code = shipped_code
+        sys.modules['_clustrix_shipped'] = module
+        def reducer_override(pickler, o):
+            number = numbers.get(id(o))
+            if number is None:
+                return NotImplemented
+            import multiprocessing.context, multiprocessing.process
+            spawning = multiprocessing.context.get_spawning_popen()
+            started = [c._popen for c in list(multiprocessing.process._children)]
+            for popen in [spawning] + started:
+                if (
+                    type(popen).__module__.startswith('multiprocessing.')
+                    and popen.method != 'fork'
+                    and (popen is spawning or popen.poll() is None)
+                ):
+                    raise pickle.PicklingError(
+                        repr(o) + ' was sent with the job, and a process started by '
+                        + popen.method + ' cannot load it. Use '
+                        + 'multiprocessing.get_context(' + repr('fork') + ').'
+                    )
+            return shipped_code, (number,)
+        multiprocessing.reduction.ForkingPickler.reducer_override = reducer_override
+    _number_shipped_code(_shipped_modules)
     
     # Execute the function
     import signal as _signal

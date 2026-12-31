@@ -1085,9 +1085,8 @@ def test_rule_seven_b_accepts_generated_code_that_names_its_endpoint():
 #: * ``ssh_host_key_policy``: ``auto_add`` removes the host key barrier, and
 #:   the removal is persisted in ``~/.ssh/known_hosts`` for every later
 #:   process on the machine.
-#: * ``hf_image``: a staged HuggingFace job hands ``CLUSTRIX_HF_TOKEN`` to
-#:   the container as a job secret, so naming the image names the
-#:   recipient.
+#: * ``hf_image``: a HuggingFace job hands the container its payload and
+#:   signing key as job secrets, so naming the image names the recipient.
 PROVENANCE_GOVERNED_SETTINGS = ("ssh_host_key_policy", "hf_image")
 
 #: The one place each of those may be read, as ``(module, enclosing

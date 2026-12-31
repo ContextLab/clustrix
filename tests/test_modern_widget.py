@@ -215,6 +215,7 @@ EVERYTHING_SET = dict(
     use_env_password=True,
     remote_work_dir="/scratch/researcher/clustrix",
     hf_namespace="contextlab",
+    hf_resource_group_id="0123456789abcdef01234567",
     hf_flavor="t4-small",
     hf_token="typed-token",
     hf_allow_gpu_flavors=True,
@@ -225,6 +226,7 @@ EVERYTHING_SET = dict(
     plain_environment_variables=["MKL_NUM_THREADS=2", "MODE=fast run"],
     environment_variables={"OMP_NUM_THREADS": "4", "URL": "a=b=c"},
     module_loads=["python/3.11", "cuda/12.1"],
+    cluster_packages=["numpy >= 2", {"package": "torch", "pip_args": ["-U"]}],
     pre_execution_commands=["source /etc/profile", "ulimit -n 4096"],
 )
 

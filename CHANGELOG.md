@@ -820,7 +820,44 @@ Remote jobs:
   a global's name, could not be loaded by a local worker (`AttributeError:
   Can't get attribute ... on __main__`). The loop now runs in order in the
   calling process, and says why.
-
+- **A divided loop is no longer run in order for state it has nothing to do
+  with.** An `object()` among the items was sent as a reference to any project
+  module's global or class attribute that holds the class `object` (an enum's
+  `_member_type_`), so each piece imported that module. And a module global
+  that is an `exec` namespace differed from every worker's once IPython had
+  added `display` to the interpreter's builtins.
+- **A function that runs its own project's code in a process pool works in a
+  job.** `multiprocessing` pickles functions by name, and the worker has no
+  module of that name, so `pool.map` failed with `PicklingError: Can't pickle
+  <function ...>: import of module '...' failed`; helpers defined in a
+  notebook failed alike. On `ssh`, `slurm` and HuggingFace Jobs. Processes
+  must be forked, the default on Linux up to Python 3.13; `spawn` and
+  `forkserver` raise a `PicklingError` that says so.
+- **A HuggingFace job that fails says why.** A submission refused for the
+  token, its permissions or the account's credit names which and what to do; a
+  job HuggingFace stopped carries the reason HuggingFace gives, with the
+  settings for time and memory; a function killed with status -9 names memory
+  as the likely cause.
+- **The widget has a field for packages to install** (`cluster_packages`), and on
+  HuggingFace a package written with spaces, `numpy >= 2`, is no longer left out.
+- **`%%remote` alone in a cell shows the widget**, as the documentation says.
+  IPython refused it: "the cell body is empty".
+- **`hf_resource_group_id` bills HuggingFace jobs to a resource group**, so that
+  its monthly spending limit applies. A group that the token does not belong to
+  is refused: HuggingFace would run the job and bill the organization. A job
+  refused or stopped at the limit says so, and `clustrix.huggingface_spending()`
+  returns the month's limits and spending.
+- **A HuggingFace job returns results, and takes arguments, of any size.**
+  Results came back through the job's log, and HuggingFace keeps nothing of a
+  log that is too long, so a job that returned 11 MB completed and the call
+  failed with "produced no clustrix result marker". Arguments between 128 KB
+  and 256 KB were refused. Both now go through the job's own folder in a
+  private bucket, encrypted, and the folder is deleted when the result has
+  arrived. A token that may not write to buckets still gets results up to 8 MB.
+- **An exception raised on HuggingFace Jobs is not raised again by the next
+  identical call.** The job counted as completed, so its record was taken back.
+- **`from multiprocessing import Pool` in a project module** no longer takes the
+  submitting machine's way of starting processes along to the worker.
 - **Dividing a loop no longer slows a hundredfold after a notebook
   traceback.** IPython's traceback display sets a ``parent`` attribute on
   every syntax node it reads, including the ``Load``/``Store`` objects that
@@ -1124,7 +1161,15 @@ The test suite and CI:
   class holds; a filter's pattern goes as a copy of its text and flags,
   never the pattern object. A read through a class attribute (`Settings.N`) no longer
   sends the class with every attribute it holds.
-
+- **A HuggingFace job no longer shows its function, arguments or result to
+  the rest of an organization.** The payload was an environment variable, and
+  the result was printed in the log as base64; members of an organization can
+  read both. The payload and the package list are now job secrets, and what is
+  stored in a bucket or printed for the caller is encrypted. No job is given
+  the account's token any more, and the payload has left the environment before
+  a package is installed. What the function prints, and its traceback,
+  are still plain text there. `cryptography`, which `paramiko` already
+  required, is now a direct dependency and is installed in the job.
 - **A trusted configuration file is read from the directory it was judged
   in.** Trust was decided from the path, and the file then opened by the
   path again; renaming a listed directory (or the file, for a symlink)

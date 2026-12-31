@@ -3,6 +3,8 @@ import hashlib
 import hmac
 import logging
 import contextlib
+import copyreg
+import multiprocessing.context
 import os
 import posixpath
 import re
@@ -1115,6 +1117,24 @@ def _payload_import_names(payload: bytes) -> Set[str]:
         recent.append(pushed)
         del recent[:-4]
     return {name.split(".")[0] for name in names if name}
+
+
+def _reduce_default_context(context: Any) -> str:
+    """The name of ``multiprocessing``'s default context in its module.
+
+    ``multiprocessing.Pool`` is a method of it, so a module that says ``from
+    multiprocessing import Pool`` holds it. By value it took the caller's way
+    of starting processes along: from a Mac every pool in a job was spawned,
+    and a spawned process cannot load the job's code. By name it is the
+    worker's own.
+    """
+    return "_default_context"
+
+
+copyreg.pickle(
+    type(multiprocessing.context._default_context),  # type: ignore[attr-defined]
+    _reduce_default_context,
+)
 
 
 def _dumps_by_value(
@@ -3451,6 +3471,9 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "            ) from _second",
             "    args = _ser.loads(exec_data['args_bytes'])",
             "    kwargs = _ser.loads(exec_data['kwargs_bytes'])",
+        ]
+        + shipped_code_in_pools_lines()
+        + [
             "    ",
             "    # Execute the function",
             "    import signal as _signal",
@@ -3660,10 +3683,106 @@ def local_module_registration_lines(source: str) -> list:
     """
     return [
         f"    _local_modules = {source}",
+        "    _shipped_modules = set()",
         "    if _local_modules:",
         "        import sys as _sys",
         "        for _name, _module in _ser.loads(_local_modules).items():",
-        "            _sys.modules.setdefault(_name, _module)",
+        "            if _sys.modules.setdefault(_name, _module) is _module:",
+        "                _shipped_modules.add(_name)",
+    ]
+
+
+def shipped_code_in_pools_lines() -> list:
+    """Worker lines that let ``multiprocessing`` send the job's own code.
+
+    ``multiprocessing`` pickles functions and classes by name, and code that
+    travelled by value has none on the worker: its module is not importable
+    there, and ``__main__`` is the worker's program rather than the caller's.
+    So once the job is loaded, each function and class that no other process
+    could import is numbered, and ``multiprocessing``'s pickler writes the
+    number. A forked process has the same list, so it finds the very same
+    object -- which is what makes a global set by a pool's ``initializer``
+    visible to its tasks, as it would be with an importable module. A copy
+    pickled by value would have globals of its own.
+
+    They are found in the garbage collector's list of live objects. A search
+    of the job's arguments would have to look inside objects of the caller's,
+    whose attributes may be computed, and would miss containers it did not
+    know.
+
+    Only ``multiprocessing``'s pickler is told. Giving the modules names in
+    ``sys.modules`` instead would make joblib's cloudpickle send names to new
+    interpreters that cannot import them.
+
+    A process that was spawned, or forked from a fork server, starts without
+    the list. That is refused with a ``PicklingError`` where the task is
+    sent; a pool whose worker cannot load its task would wait forever. The
+    pickler is not told which process it writes to, so one such process of
+    ``multiprocessing``'s own is enough to refuse.
+
+    Follows :func:`local_module_registration_lines`, whose
+    ``_shipped_modules`` it reads.
+    """
+    return [
+        "    def _number_shipped_code(shipped_modules):",
+        "        import copyreg, gc, multiprocessing.reduction, pickle, sys, types",
+        "        code, numbers = [], {}",
+        "        def importable(name, qualname, o):",
+        "            if type(name) is not str or name == '__main__' or name in shipped_modules:",
+        "                return False",
+        "            found = sys.modules.get(name)",
+        "            for part in qualname.split('.'):",
+        "                named = issubclass(type(found), (types.ModuleType, type))",
+        "                found = vars(found).get(part) if named else None",
+        "                if type(found) is staticmethod:",
+        "                    found = found.__func__",
+        "            return found is o",
+        "        def look_at(o):",
+        "            if type(o) is types.FunctionType:",
+        "                name = o.__module__",
+        "            elif issubclass(type(o), type) and type(o) not in copyreg.dispatch_table:",
+        "                # Only a class made by a class statement says its module here.",
+        "                name = vars(o).get('__module__')",
+        "                if name is None:",
+        "                    return",
+        "            else:",
+        "                return",
+        "            if not importable(name, o.__qualname__, o):",
+        "                numbers[id(o)] = len(code)",
+        "                code.append(o)",
+        "        for o in gc.get_objects():",
+        "            try:",
+        "                look_at(o)",
+        "            except Exception:",
+        "                pass  # a library's class that will not be looked at",
+        "        def shipped_code(number):",
+        "            return code[number]",
+        "        shipped_code.__module__ = '_clustrix_shipped'",
+        "        shipped_code.__qualname__ = 'shipped_code'",
+        "        module = types.ModuleType('_clustrix_shipped')",
+        "        module.shipped_code = shipped_code",
+        "        sys.modules['_clustrix_shipped'] = module",
+        "        def reducer_override(pickler, o):",
+        "            number = numbers.get(id(o))",
+        "            if number is None:",
+        "                return NotImplemented",
+        "            import multiprocessing.context, multiprocessing.process",
+        "            spawning = multiprocessing.context.get_spawning_popen()",
+        "            started = [c._popen for c in list(multiprocessing.process._children)]",
+        "            for popen in [spawning] + started:",
+        "                if (",
+        "                    type(popen).__module__.startswith('multiprocessing.')",
+        "                    and popen.method != 'fork'",
+        "                    and (popen is spawning or popen.poll() is None)",
+        "                ):",
+        "                    raise pickle.PicklingError(",
+        "                        repr(o) + ' was sent with the job, and a process started by '",
+        "                        + popen.method + ' cannot load it. Use '",
+        "                        + 'multiprocessing.get_context(' + repr('fork') + ').'",
+        "                    )",
+        "            return shipped_code, (number,)",
+        "        multiprocessing.reduction.ForkingPickler.reducer_override = reducer_override",
+        "    _number_shipped_code(_shipped_modules)",
     ]
 
 

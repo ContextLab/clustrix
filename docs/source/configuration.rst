@@ -627,9 +627,10 @@ these hand a credential to the authentication path; none of them writes to
 ``ClusterConfig``.
 
 *Variables clustrix sets for its own remote code.* ``CLUSTRIX_PACKAGES``,
-``CLUSTRIX_PAYLOAD``, ``CLUSTRIX_PAYLOAD_REPO``, ``CLUSTRIX_PAYLOAD_FILE`` and
+``CLUSTRIX_PAYLOAD`` and
 ``CLUSTRIX_HMAC_KEY`` are written into the HuggingFace container by the
-submitter and read back by the program running inside it. In other words,
+submitter and read back by the program running inside it. All
+three are job secrets, which other members of an organization cannot read. In other words,
 these are an internal channel between the two halves of one
 submission, and you do not set them yourself.
 
@@ -850,9 +851,9 @@ file the rest of the configuration came from, and to no other host.
    keys are verified.
 
 ``hf_image``
-   A staged HuggingFace job hands ``CLUSTRIX_HF_TOKEN`` to its container as
-   a job secret, so naming the image is naming who receives your account
-   token. From an untrusted configuration it is removed when the file is
+   A HuggingFace job hands its container your function, its arguments and
+   the key its result is trusted by, as job secrets, so naming the image is
+   naming who receives them. From an untrusted configuration it is removed when the file is
    read, and the compiled-in default image is used.
 
 ``cluster_packages``, ``venv_post_install_commands``, ``module_loads``, ``pre_execution_commands``, ``environment_variables``, ``plain_environment_variables``
@@ -1111,6 +1112,12 @@ HuggingFace Jobs (``cluster_type="huggingface"``)
      - Org or user the job runs under. Falls back to ``hf_username``. Usually
        needs to be an org: a personal account is often not on a plan that can
        run jobs.
+   * - ``hf_resource_group_id``
+     - ``None``
+     - A resource group of the ``hf_namespace`` organization to bill jobs to,
+       so that the group's monthly spending limit applies. See
+       :ref:`hf-resource-groups`. Honoured **only from a configuration you
+       chose**.
    * - ``hf_token``
      - ``None``
      - Falls back to the token ``hf auth login`` wrote (honouring ``HF_HOME``).
@@ -1128,6 +1135,38 @@ HuggingFace Jobs (``cluster_type="huggingface"``)
    * - ``hf_job_timeout``
      - ``None`` -> ``"30m"``
      - Job timeout. Per-call override: ``@cluster(hf_timeout="2h")``.
+
+.. _hf-resource-groups:
+
+**Spending limits.** On an Enterprise plan, an organization's administrators can
+give a resource group a monthly spending limit. HuggingFace applies it to jobs
+billed to the group:
+
+.. code-block:: python
+
+    import clustrix
+
+    clustrix.configure(
+        cluster_type="huggingface",
+        hf_namespace="my-org",
+        hf_resource_group_id="0123456789abcdef01234567",
+    )
+
+Then ``clustrix.huggingface_spending()`` shows the month's limits and spending.
+
+* HuggingFace accepts a job whose group does not exist and bills the
+  organization. So before a job is submitted clustrix asks which groups the
+  token belongs to, and refuses a group that is not one of them.
+* When the limit is reached, HuggingFace refuses new jobs and stops running
+  ones. The error says that this is the reason.
+* ``huggingface_spending()`` returns this month's limits and spending. A token
+  that may not read HuggingFace's own figures gets an estimate, marked
+  ``estimated``, of the jobs that clustrix submitted. The widget's **Test
+  connection** shows the same.
+* The setting limits the jobs of whoever uses it. It does not stop somebody from
+  submitting a job without it; only the organization's own settings can.
+* Job folders and large data packages go to a bucket and a repository of the
+  group's own, named after it.
 
 Two of these can be overridden per call: ``@cluster(hf_flavor=...)`` and
 ``@cluster(hf_timeout=...)``. ``hf_namespace``, ``hf_token`` and
@@ -1253,11 +1292,6 @@ Field                         Status
                               the environments it built to the job-script
                               generator as an argument instead.
 ============================  ===========================================
-
-One field is read by code but is **not** a dataclass field:
-``hf_payload_repo``, which ``HFJobsManager._payload_repo`` looks up with
-``getattr``. Because ``configure()`` rejects unknown names, it cannot be set
-through the normal path; it defaults to ``<namespace>/clustrix-payloads``.
 
 
 A worked configuration

@@ -12,11 +12,18 @@ There is no shared filesystem between here and the container, so the function
 travels inside the job itself:
 
 1. The function, its arguments and its keyword arguments are serialized with
-   dill and base64-encoded into the ``CLUSTRIX_PAYLOAD`` environment variable.
+   dill and base64-encoded into the ``CLUSTRIX_PAYLOAD`` job secret. A job's
+   secrets are the one part of it that other members of an organization cannot
+   read: its environment and its log are open to them. A payload too large for
+   a secret is put, encrypted, in the job's folder of a private bucket.
 2. The container runs a small bootstrap that installs dill, decodes the
-   payload, calls the function, and prints the base64 of the dill-serialized
-   result between two marker lines.
-3. This side reads the job's logs and decodes what is between the markers.
+   payload, calls the function, and writes the dill-serialized result,
+   encrypted, to the job's folder, which is mounted in the container -- so the
+   container needs no HuggingFace token for it. Where the token may not make a
+   bucket, the result is printed instead, as base64 between two marker lines.
+3. This side downloads and decrypts the result, or reads it from the job's
+   logs, and deletes the folder. What the function itself prints, and the
+   traceback of an exception it raises, are in the log as plain text.
 
 Deserializing a dill payload executes arbitrary code, so the result is not
 trusted on sight. Each job is given a fresh random key as a *secret*; the
@@ -35,6 +42,7 @@ to get an "unknown opcode" failure out of this backend.
 import base64
 import binascii
 import collections
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -42,15 +50,20 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import time
 import uuid
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
-from .credential_release import HUGGINGFACE_ENDPOINT, huggingface_client_kwargs
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .credential_release import huggingface_client_kwargs
 from .utils import (
     ResultTooLargeError,
     local_module_registration_lines,
     serializer_requirements,
+    shipped_code_in_pools_lines,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,11 +76,18 @@ except ImportError:  # pragma: no cover - dill is a hard dependency of clustrix
     DILL_AVAILABLE = False
 
 try:
-    from huggingface_hub import HfApi
+    from huggingface_hub import HfApi, Volume
+    from huggingface_hub.errors import HfHubHTTPError
+    from huggingface_hub.utils import (
+        are_progress_bars_disabled,
+        disable_progress_bars,
+        enable_progress_bars,
+    )
 
     HF_AVAILABLE = True
 except ImportError:
     HfApi = None  # type: ignore[assignment,misc]
+    HfHubHTTPError = None  # type: ignore[assignment,misc]
     HF_AVAILABLE = False
 
 
@@ -120,14 +140,31 @@ DEFAULT_TIMEOUT = "30m"
 LOG_FETCH_ATTEMPTS = 3
 LOG_FETCH_DELAY_SECONDS = 2.0
 
-#: HF rejects very large environment variables. Well under any documented
-#: limit, but large enough for a function plus modest arguments; anything
-#: bigger should be read from a dataset inside the job rather than shipped.
-MAX_PAYLOAD_BYTES = 256 * 1024
+#: The largest encoded payload sent as a job secret; a larger one is put in
+#: the job's folder.
+#: A secret is an environment variable inside the container, and Linux takes
+#: none over 128 KiB: HuggingFace accepts such a job and then fails it with
+#: "Environment variable is over 128 KiB" (seen from 130 KiB up; 127 ran).
+MAX_PAYLOAD_BYTES = 120 * 1024
 
-#: Private dataset repo used to hand a job a payload too large to pass in the
-#: environment. Created on first use under the job's namespace.
-PAYLOAD_REPO_NAME = "clustrix-payloads"
+#: The largest serialized result a job prints, which it does only when it has
+#: no folder to write it to. HuggingFace keeps nothing of a
+#: log that is too long: a job that returned 9 MB was read back, and one that
+#: returned 11 MB completed with an empty log. What the function prints is in
+#: the same log.
+MAX_RESULT_BYTES = 8 * 1000 * 1000
+
+#: The private bucket that holds a folder for each job, created on first use
+#: under the job's namespace. A bucket, not a dataset: a file deleted from a
+#: dataset stays in its git history.
+JOB_BUCKET_NAME = "clustrix-jobs"
+#: Where a job sees its own folder, and nothing else of the bucket.
+JOB_MOUNT = "/clustrix-job"
+#: A job's folder in the bucket.
+JOB_FOLDER = re.compile(r"[0-9a-f]{32}")
+#: The files in it: the arguments too large for a secret, and what the function
+#: returned or raised.
+PAYLOAD_FILE, RESULT_FILE, ERROR_FILE = "payload", "result", "error"
 
 
 def _token_from_hf_cli_cache() -> Optional[str]:
@@ -163,6 +200,88 @@ def _constant_time_equals(candidate: str, expected: str) -> bool:
         return False
 
 
+#: Keeps the encryption key apart from the signing key it is derived from.
+_SEAL_LABEL = b"clustrix-seal"
+#: What encryption adds to the bytes it covers: a 12-byte nonce, a 16-byte tag.
+_SEAL_OVERHEAD = 28
+
+
+def _cipher(key: str) -> AESGCM:
+    """The cipher of one job, from the job's key.
+
+    Derived, so a job record needs to keep one key to verify and read a
+    result. The bootstrap derives the same one.
+    """
+    return AESGCM(hashlib.sha256(_SEAL_LABEL + key.encode()).digest())
+
+
+def _sealed(key: str, data: bytes) -> bytes:
+    """``data`` encrypted under the job's key: a 12-byte nonce, then AES-GCM."""
+    nonce = os.urandom(12)
+    return nonce + _cipher(key).encrypt(nonce, data, None)
+
+
+def _opened(key: str, sealed: bytes) -> bytes:
+    """What :func:`_sealed`, or the bootstrap, encrypted."""
+    return _cipher(key).decrypt(sealed[:12], sealed[12:], None)
+
+
+#: Files are encrypted in pieces of this size: AES-GCM takes at most 2 GB at a
+#: time, and what does not fit in memory twice should not have to.
+_PIECE = 64 * 1024 * 1024
+
+
+def _piece_label(name: str, index: int, last: bool) -> bytes:
+    """What a piece is authenticated as: so that none can be dropped, moved, or
+    passed off as part of another file."""
+    return f"{name}:{index}:{int(last)}".encode()
+
+
+def _seal_file(key: str, name: str, data: bytes, path: str) -> None:
+    """Write ``data`` encrypted, as the job's file ``name``."""
+    cipher, view = _cipher(key), memoryview(data)
+    count = max(1, -(-len(view) // _PIECE))
+    with open(path, "wb") as handle:
+        for index in range(count):
+            nonce = os.urandom(12)
+            piece = view[index * _PIECE : (index + 1) * _PIECE]
+            label = _piece_label(name, index, index == count - 1)
+            handle.write(nonce + cipher.encrypt(nonce, piece, label))
+
+
+def _open_file(key: str, name: str, path: str) -> bytes:
+    """What :func:`_seal_file`, or the bootstrap, wrote.
+
+    Raises:
+        cryptography.exceptions.InvalidTag: it is not that file, whole, written
+            with this job's key.
+    """
+    cipher, data = _cipher(key), bytearray()
+    step = _PIECE + _SEAL_OVERHEAD
+    count = max(1, -(-os.path.getsize(path) // step))
+    with open(path, "rb") as handle:
+        for index in range(count):
+            sealed = handle.read(step)
+            if len(sealed) < _SEAL_OVERHEAD:
+                raise InvalidTag
+            label = _piece_label(name, index, index == count - 1)
+            data += cipher.decrypt(sealed[:12], sealed[12:], label)
+    return bytes(data)
+
+
+@contextlib.contextmanager
+def _quiet_transfer(size: int) -> Iterator[None]:
+    """No progress bar for a transfer too small to wait for."""
+    if size > 50 * 1000 * 1000 or are_progress_bars_disabled():
+        yield
+        return
+    disable_progress_bars()
+    try:
+        yield
+    finally:
+        enable_progress_bars()
+
+
 def _function_runner_source() -> str:
     """The program that runs the user's function, in a process of its own.
 
@@ -195,6 +314,8 @@ def _function_runner_source() -> str:
         # __main__, which stdlib pickle can only store by qualified name.
         "    a=dill.loads(p['args'])\n"
         "    kw=dill.loads(p['kwargs'])\n"
+        + "\n".join(shipped_code_in_pools_lines())
+        + "\n"
         "    r=f(*a,**kw)\n"
         "    _out=b'r'+dill.dumps(r)\n"
         "except Exception as e:\n"
@@ -215,8 +336,8 @@ def _function_runner_source() -> str:
     )
 
 
-def _bootstrap_source() -> str:
-    """The program the container runs.
+def _bootstrap_source(mount: str = JOB_MOUNT) -> str:
+    """The program the container runs. ``mount`` is where the job's folder is.
 
     Kept as a single ``python -c`` string so a job needs no uploaded files.
     Everything it emits is tagged with an HMAC over the emitted bytes, keyed
@@ -241,6 +362,9 @@ def _bootstrap_source() -> str:
         # forgery, so it leaves the environment before any third-party code
         # -- including a package's own install hooks -- gets to run.
         "k=os.environ.pop('CLUSTRIX_HMAC_KEY').encode()\n"
+        # The function and its arguments too: a package that is built prints
+        # its errors, with the environment in them if it likes, to the log.
+        "_enc=os.environ.pop('CLUSTRIX_PAYLOAD','')\n"
         # PR_SET_DUMPABLE (4) = 0. Linux only; elsewhere there is no /proc to
         # read another process's memory through.
         "try:\n"
@@ -252,42 +376,60 @@ def _bootstrap_source() -> str:
         # imports has to be installed here, so CLUSTRIX_PACKAGES names what
         # config.cluster_packages asked for -- the same field the SSH and SLURM
         # backends honour, so a function is not tied to one backend.
-        "_pkgs=['dill','cloudpickle']+os.environ.get('CLUSTRIX_PACKAGES','').split()\n"
+        "_pkgs=['dill','cloudpickle','cryptography']+os.environ.pop('CLUSTRIX_PACKAGES','').splitlines()\n"
         "subprocess.run([sys.executable,'-m','pip','install','-q']+_pkgs,check=True)\n"
         "import dill\n"
+        "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n"
+        f"_aes=AESGCM(hashlib.sha256({_SEAL_LABEL!r}+k).digest())\n"
         # Takes the exact bytes to emit: this process never rebuilds the
-        # function's objects, it only signs what the function's process wrote.
+        # function's objects, it only encrypts and signs what the function's
+        # process wrote. Encrypted, because every member of an organization
+        # can read its jobs' logs.
         "def emit(begin,end,b):\n"
+        # The function may have left its last line of output unfinished.
+        "    print()\n"
+        "    _n=os.urandom(12)\n"
+        "    b=_n+_aes.encrypt(_n,b,None)\n"
         "    print(begin)\n"
         "    print(hmac.new(k,b,hashlib.sha256).hexdigest())\n"
         # 76-character lines (encodebytes), never one line of the whole
         # result: the reader refuses what it cannot bound line by line.
         "    print(base64.encodebytes(b).decode(),end='')\n"
         "    print(end)\n"
-        # A payload too big for an environment variable is staged in a private
-        # dataset repo and named here instead. CLUSTRIX_HF_TOKEN is delivered
-        # as a job secret, and is only sent when staging was actually needed.
-        "_enc=os.environ.get('CLUSTRIX_PAYLOAD','')\n"
-        "if not _enc:\n"
-        "    from huggingface_hub import hf_hub_download\n"
-        "    _f=hf_hub_download(repo_id=os.environ['CLUSTRIX_PAYLOAD_REPO'],\n"
-        "        filename=os.environ['CLUSTRIX_PAYLOAD_FILE'],repo_type='dataset',\n"
-        # ``endpoint`` explicitly, for the reason every client built in this
-        # process names it (route 13b): huggingface_hub falls back to
-        # $HF_ENDPOINT, and here the environment is the *container's* --
-        # which a container image sets in its own ENV. Without this, the
-        # image chosen by the configuration also chose where the token this
-        # line carries was sent.
-        f"        endpoint={HUGGINGFACE_ENDPOINT!r},\n"
-        # Popped for the same reason: an account token must not still be in
-        # the environment when third-party code starts running.
-        "        token=os.environ.pop('CLUSTRIX_HF_TOKEN'))\n"
-        "    _enc=open(_f).read()\n"
+        # The job's files, in pieces: _seal_file and _open_file, again.
+        f"_dir,_piece='{mount}',{_PIECE}\n"
+        "def _label(name,i,last):\n"
+        "    return (name+':'+str(i)+':'+str(int(last))).encode()\n"
+        "def _pieces(size,step):\n"
+        "    return max(1,-(-size//step))\n"
+        "def save(name,path):\n"
+        # The first byte of the outcome says which kind it is.
+        "    _n=_pieces(os.path.getsize(path)-1,_piece)\n"
+        "    _to=os.path.join(_dir,name)\n"
+        "    with open(path,'rb') as _r, open(_to+'.part','wb') as _w:\n"
+        "        _r.read(1)\n"
+        "        for _i in range(_n):\n"
+        "            _x=os.urandom(12)\n"
+        "            _w.write(_x+_aes.encrypt(_x,_r.read(_piece),_label(name,_i,_i==_n-1)))\n"
+        "        _w.flush()\n"
+        "        os.fsync(_w.fileno())\n"
+        "    os.replace(_to+'.part',_to)\n"
+        # A payload too big for a secret is in the job's folder.
+        "if _enc:\n"
+        "    _data=base64.b64decode(_enc)\n"
+        "else:\n"
+        f"    _p=os.path.join(_dir,'{PAYLOAD_FILE}')\n"
+        "    _n=_pieces(os.path.getsize(_p),_piece+28)\n"
+        "    _data=b''\n"
+        "    with open(_p,'rb') as _fh:\n"
+        "        for _i in range(_n):\n"
+        "            _s=_fh.read(_piece+28)\n"
+        f"            _data+=_aes.decrypt(_s[:12],_s[12:],_label('{PAYLOAD_FILE}',_i,_i==_n-1))\n"
         "_d=tempfile.mkdtemp()\n"
         "_in=os.path.join(_d,'payload')\n"
         "_out=os.path.join(_d,'outcome')\n"
         "with open(_in,'wb') as _fh:\n"
-        "    _fh.write(base64.b64decode(_enc))\n"
+        "    _fh.write(_data)\n"
         "sys.stdout.flush()\n"
         # Base64, because the bootstrap may hold no quote, backslash or dollar
         # sign (see test_bootstrap_survives_shell_embedding) and the runner's
@@ -296,21 +438,45 @@ def _bootstrap_source() -> str:
         + base64.b64encode(_function_runner_source().encode()).decode()
         + "').decode()\n"
         "_rc=subprocess.run([sys.executable,'-c',_runner,_in,_out]).returncode\n"
-        "if os.path.exists(_out):\n"
-        "    with open(_out,'rb') as _fh:\n"
-        "        _o=_fh.read()\n"
-        "    _kind,_b=_o[:1],_o[1:]\n"
-        "else:\n"
+        "if not os.path.exists(_out):\n"
         # The function's process ended without reporting: sys.exit(), a
         # signal, the kernel's OOM killer. Say so, signed, rather than leave
         # the caller to find no block at all.
-        "    _kind=b'e'\n"
-        "    _b=dill.dumps({'error':'the function process ended with status '+"
-        "str(_rc)+' before it reported a result','traceback':''})\n"
-        "if _kind==b'r':\n"
-        f"    emit('{RESULT_BEGIN}','{RESULT_END}',_b)\n"
-        "else:\n"
-        f"    emit('{ERROR_BEGIN}','{ERROR_END}',_b)\n"
+        "    _why='the function process ended with status '+str(_rc)+"
+        "' before it reported a result'\n"
+        "    if _rc==-9:\n"
+        "        _why+='. Status -9 means it was killed, which is what happens when '"
+        "+'a job runs out of memory. Use less, or a larger hf_flavor'\n"
+        "    with open(_out,'wb') as _fh:\n"
+        "        _fh.write(b'e'+dill.dumps({'error':_why,'traceback':''}))\n"
+        "with open(_out,'rb') as _fh:\n"
+        "    _kind=_fh.read(1)\n"
+        "_saved=False\n"
+        "if os.path.isdir(_dir):\n"
+        "    try:\n"
+        f"        save('{RESULT_FILE}' if _kind==b'r' else '{ERROR_FILE}',_out)\n"
+        "        _saved=True\n"
+        # Not the end: a small result can still be printed.
+        "    except OSError as _x:\n"
+        "        print('clustrix: could not write to the job folder:',_x)\n"
+        "if not _saved:\n"
+        "    with open(_out,'rb') as _fh:\n"
+        "        _b=_fh.read()[1:]\n"
+        f"    if _kind==b'r' and len(_b)>{MAX_RESULT_BYTES}:\n"
+        "        _kind=b'e'\n"
+        "        _b=dill.dumps({'error':'an error: the function finished, but its result '"
+        "+'is '+str(round(len(_b)/1e6,1))+' MB, and without a bucket a HuggingFace job '"
+        f"+'can return at most {MAX_RESULT_BYTES // 10**6} MB. Use a token that may write '"
+        "+'to buckets in the namespace of the job, or have the function write it '"
+        "+'to a dataset and return its name.','traceback':''})\n"
+        f"    if _kind==b'e' and len(_b)>{MAX_RESULT_BYTES}:\n"
+        "        _b=dill.dumps({'error':'an exception too large to return: '"
+        "+str(round(len(_b)/1e6,1))+' MB with what it carries. Its message and '"
+        "+'traceback are in the log of the job','traceback':''})\n"
+        "    if _kind==b'r':\n"
+        f"        emit('{RESULT_BEGIN}','{RESULT_END}',_b)\n"
+        "    else:\n"
+        f"        emit('{ERROR_BEGIN}','{ERROR_END}',_b)\n"
         # A function raising ValueError is an ordinary outcome that clustrix
         # re-raises locally with its original type -- not a failed job, so the
         # process exits cleanly. Exiting non-zero marked the job ERROR in the
@@ -345,8 +511,19 @@ def _job_payload(func_data: Dict[str, Any]) -> bytes:
 #: submitted from clustrix has had (e.g. ``6b0ba8256c5d61fff18ea793``).
 HF_JOB_ID = re.compile(r"[0-9a-f]{24}")
 
-#: Where :meth:`HFJobsManager._stage_payload` puts a payload in its repo.
-STAGED_PAYLOAD_PATH = re.compile(r"payloads/[0-9a-f]{32}\.b64")
+
+#: On each job billed to a resource group. HuggingFace does not say which
+#: group a job is billed to; :mod:`clustrix.hf_spending` reads this.
+RESOURCE_GROUP_LABEL = "clustrix-resource-group"
+
+#: HuggingFace's own words are "Resource group spend limit reached".
+_SPEND_LIMIT = re.compile(r"spend(ing)? limit", re.IGNORECASE)
+SPEND_LIMIT_ADVICE = (
+    "The resource group has reached its spending limit for this calendar month. "
+    "Jobs billed to it are refused, and running ones stopped, until the month "
+    "ends or an administrator of the group raises the limit. "
+    "clustrix.huggingface_spending() shows the limit and what was spent."
+)
 
 
 def stage_status(stage: str) -> str:
@@ -370,6 +547,10 @@ class RemoteExecutionError(RuntimeError):
     """The remote function raised. Distinct from a transport problem."""
 
 
+class UnreadableResultError(RuntimeError):
+    """What a job reported is there, and no later try will read it."""
+
+
 class HFJobsManager:
     """Submit clustrix functions to HuggingFace Jobs and collect their results."""
 
@@ -377,7 +558,8 @@ class HFJobsManager:
         self.config = config
         self._api: Optional[Any] = None
         self._jobs: Dict[str, Dict[str, Any]] = {}
-        self._token: Optional[str] = None
+        self._group: Optional[Dict[str, str]] = None
+        self._whoami: Optional[Dict[str, Any]] = None
 
     # -- setup ---------------------------------------------------------
 
@@ -406,9 +588,6 @@ class HFJobsManager:
             # takes $HF_ENDPOINT, so an inherited environment variable
             # chose where the released token was sent. Route 13b.
             self._api = HfApi(token=token, **huggingface_client_kwargs())
-            # Held so a staged job can be handed a token as a secret. Only
-            # staged jobs get one; see submit_job.
-            self._token = token
         return self._api
 
     def _namespace(self) -> Optional[str]:
@@ -421,16 +600,11 @@ class HFJobsManager:
         same minor version as the caller or unpickling raises "unknown opcode".
 
         **Only a configuration the user chose may name it**, and only one
-        can: a staged job hands ``CLUSTRIX_HF_TOKEN`` to whatever this
-        returns, as a job secret, so ``hf_image`` is one of the settings
+        can: whatever this returns is handed the function, its arguments and
+        the key its result is trusted by, as job secrets, and what it signs is
+        unpickled here. So ``hf_image`` is one of the settings
         :func:`clustrix.config.read_settings` removes from every untrusted
         source, and a profile never applies it.
-
-        The image is not merely a place the token sits, either: a container
-        image carries its own ``ENV``, and ``huggingface_hub`` reads
-        ``$HF_ENDPOINT`` -- so an attacker-chosen image redirects the
-        bootstrap's own download. That half is closed separately, by
-        :func:`_bootstrap_source` pinning ``endpoint=``.
         """
         configured = getattr(self.config, "hf_image", None)
         default = f"python:{sys.version_info.major}.{sys.version_info.minor}-slim"
@@ -481,7 +655,7 @@ class HFJobsManager:
         if not declared:
             declared = getattr(self.config, "cluster_packages", None)
             # A package spec is code that runs in the container holding
-            # CLUSTRIX_HF_TOKEN, so an untrusted source cannot set it: it is
+            # the job's secrets, so an untrusted source cannot set it: it is
             # removed when such a file is read.
         for spec in declared or []:
             if isinstance(spec, str) and spec.strip():
@@ -489,8 +663,7 @@ class HFJobsManager:
             elif isinstance(spec, dict) and spec.get("package"):
                 packages.append(str(spec["package"]))
 
-        # pip takes these as argv, so a name with a space would split into two.
-        return [p for p in packages if " " not in p]
+        return packages
 
     def _flavor(self, job_config: Dict[str, Any]) -> str:
         flavor = (
@@ -510,67 +683,162 @@ class HFJobsManager:
             )
         return flavor
 
-    # -- payload staging -----------------------------------------------
+    def resource_group(self) -> Optional[Dict[str, str]]:
+        """The ``id`` and ``name`` of the group jobs are billed to, or ``None``.
 
-    def _payload_repo(self) -> str:
-        """The private dataset repo used to hand large payloads to a job."""
-        configured = getattr(self.config, "hf_payload_repo", None)
-        if configured:
-            return str(configured)
+        **Checked here because HuggingFace does not.** A job whose group does
+        not exist, or belongs to another organization than its namespace, is
+        accepted and billed to the organization, outside the group's spending
+        limit (tried 2026-12-31). So a group that cannot be confirmed to be
+        one of the token's own stops the submission.
+        """
+        wanted = getattr(self.config, "hf_resource_group_id", None)
+        if not wanted:
+            return None
+        organization = getattr(self.config, "hf_namespace", None)
+        if self._group is not None and self._group == {
+            "id": wanted,
+            "name": self._group["name"],
+            "organization": organization,
+        }:
+            return self._group
+        if not organization:
+            raise ValueError(
+                "hf_resource_group_id needs hf_namespace, the organization the "
+                "group belongs to: without it HuggingFace ignores the group."
+            )
+        groups = [
+            group
+            for org in self._account().get("orgs", [])
+            if org.get("name") == organization
+            for group in org.get("resourceGroups") or []
+        ]
+        for group in groups:
+            if group["id"] == wanted:
+                self._group = {
+                    "id": group["id"],
+                    "name": group["name"],
+                    "organization": organization,
+                }
+                return self._group
+        yours = ", ".join(f"{g['name']} ({g['id']})" for g in groups) or "none"
+        raise ValueError(
+            f"{wanted!r} is not a resource group of {organization} that this "
+            "HuggingFace token belongs to, so the job was not submitted: "
+            "HuggingFace would have billed it to the organization, outside the "
+            f"group's spending limit. The token's groups there: {yours}."
+        )
+
+    # -- the job's folder -----------------------------------------------
+
+    def _job_bucket(self) -> str:
+        """The private bucket that holds a folder for each job.
+
+        In an organization, one for each person and resource group. A member
+        whose role is ``contributor`` can write only to what they made, so a
+        shared one would serve whoever came first; and a bucket belongs to one
+        group, whose members alone can use it.
+        """
         # Without a namespace the job runs under the token's own account
         # (HfApi.run_job resolves namespace=None the same way), so the
-        # payload goes there too rather than to a repo named "None/...".
-        namespace = self._namespace() or self.api.whoami()["name"]
-        return f"{namespace}/{PAYLOAD_REPO_NAME}"
+        # bucket is there too rather than at "None/...".
+        person = self._account()["name"]
+        namespace = self._namespace() or person
+        if namespace == person:
+            return f"{person}/{JOB_BUCKET_NAME}"
+        return f"{namespace}/{JOB_BUCKET_NAME}-{person}{self._group_suffix()}"
 
-    def _stage_payload(self, encoded: str) -> Dict[str, str]:
-        """Put an oversized payload in a private dataset and describe where.
+    def _account(self) -> Dict[str, Any]:
+        """Whose token this is, asked once: HuggingFace limits how often."""
+        if self._whoami is None:
+            try:
+                self._whoami = self.api.whoami()
+            except HfHubHTTPError as refusal:
+                if refusal.response.status_code == 401:
+                    self._explain_refusal(refusal)
+                raise
+        return self._whoami
 
-        HuggingFace rejects very large environment variables, which capped a
-        job's arguments at a few hundred kilobytes -- fine for a function,
-        useless for data. Staging lifts that cap without asking the caller to
-        restructure their code, and the repo is private because the payload is
-        the user's function and their data.
+    def _group_suffix(self) -> str:
+        group = getattr(self.config, "hf_resource_group_id", None)
+        return f"-{group}" if group else ""
+
+    def _new_folder(self) -> Optional[Dict[str, str]]:
+        """A new job's folder, or ``None`` if the token may have no bucket.
+
+        A bucket folder comes into being with its first file, so only the
+        bucket is made here.
         """
-        repo_id = self._payload_repo()
-        path_in_repo = f"payloads/{uuid.uuid4().hex}.b64"
+        bucket = self._job_bucket()
+        group = self.resource_group()
+        try:
+            self.api.create_bucket(
+                bucket,
+                private=True,
+                exist_ok=True,
+                resource_group_id=group["id"] if group else None,
+            )
+        except HfHubHTTPError as refusal:
+            if refusal.response.status_code not in (401, 403):
+                self._explain_refusal(refusal)
+                raise
+            try:
+                self.api.bucket_info(bucket)
+            except HfHubHTTPError:
+                logger.warning(
+                    "The HuggingFace token may not make the private bucket %s, so "
+                    "this job's result comes back through its log: at most %d MB, "
+                    "less whatever the function prints.",
+                    bucket,
+                    MAX_RESULT_BYTES // 10**6,
+                )
+                return None
+        return {"bucket_id": bucket, "folder": uuid.uuid4().hex}
 
-        self.api.create_repo(
-            repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True
-        )
-        self.api.upload_file(
-            path_or_fileobj=encoded.encode(),
-            path_in_repo=path_in_repo,
-            repo_id=repo_id,
-            repo_type="dataset",
-            commit_message="clustrix job payload",
-        )
-        logger.info(
-            "Staged %d-byte payload at %s/%s", len(encoded), repo_id, path_in_repo
-        )
-        return {"repo_id": repo_id, "path_in_repo": path_in_repo}
+    def _put_payload(self, folder: Dict[str, str], key: str, payload: bytes) -> None:
+        """Put a payload too large for a job secret in the job's folder."""
+        with tempfile.TemporaryDirectory() as scratch:
+            sealed = os.path.join(scratch, PAYLOAD_FILE)
+            _seal_file(key, PAYLOAD_FILE, payload, sealed)
+            with _quiet_transfer(len(payload)):
+                self.api.batch_bucket_files(
+                    folder["bucket_id"],
+                    add=[(sealed, f"{folder['folder']}/{PAYLOAD_FILE}")],
+                )
 
-    def _unstage_payload(self, staged: Optional[Dict[str, str]]) -> None:
-        """Remove a staged payload once the job no longer needs it.
+    def _folder_files(self, folder: Dict[str, str]) -> Dict[str, int]:
+        """The names and sizes of the files in a job's folder."""
+        prefix = folder["folder"] + "/"
+        return {
+            entry.path[len(prefix) :]: entry.size
+            for entry in self.api.list_bucket_tree(
+                folder["bucket_id"], prefix=prefix, recursive=True
+            )
+            if entry.path.startswith(prefix)
+            and getattr(entry, "size", None) is not None
+        }
 
-        Best effort by design: a payload left behind is clutter in a private
-        repo, and raising here would replace the caller's real result -- or
-        their real error -- with a cleanup failure.
+    def discard(self, job_id: str) -> None:
+        """Delete a job's folder: its result was collected, or never will be.
+
+        Best effort by design: a folder left behind is encrypted clutter in a
+        private bucket, and raising here would replace the caller's real
+        result -- or their real error -- with a cleanup failure.
         """
-        if not staged:
+        self._delete_folder(self._jobs.get(job_id, {}).get("folder"))
+
+    def _delete_folder(self, folder: Optional[Dict[str, str]]) -> None:
+        if not folder:
             return
         try:
-            self.api.delete_file(
-                path_in_repo=staged["path_in_repo"],
-                repo_id=staged["repo_id"],
-                repo_type="dataset",
-                commit_message="clustrix job payload cleanup",
-            )
+            names = [f"{folder['folder']}/{n}" for n in self._folder_files(folder)]
+            if names:
+                self.api.batch_bucket_files(folder["bucket_id"], delete=names)
         except Exception as e:  # noqa: BLE001
             logger.warning(
-                "Could not delete staged payload %s/%s: %s",
-                staged["repo_id"],
-                staged["path_in_repo"],
+                "Could not delete the job folder %s/%s: %s",
+                folder["bucket_id"],
+                folder["folder"],
                 e,
             )
 
@@ -591,13 +859,28 @@ class HFJobsManager:
         if not DILL_AVAILABLE:
             raise RuntimeError("dill is required to submit HuggingFace Jobs")
 
+        group = self.resource_group()
         # serialize_function() has already done the work: "function" is dill
         # (or cloudpickle, or pickle) bytes and "args"/"kwargs" are pickle
         # bytes. Re-wrapping them rather than re-serializing keeps this
         # backend on exactly the same payload every other backend receives.
         payload = _job_payload(func_data)
         encoded = base64.b64encode(payload).decode()
-        staged: Optional[Dict[str, str]] = None
+        # Fresh per job: the key only has to outlive this one result.
+        hmac_key = secrets.token_hex(32)
+        folder = self._new_folder()
+        in_folder = False
+        # Everything that can refuse the job, before anything is uploaded.
+        flavor = self._flavor(job_config)
+        timeout = (
+            job_config.get("hf_timeout")
+            or getattr(self.config, "hf_job_timeout", None)
+            or DEFAULT_TIMEOUT
+        )
+        image = self._image()
+        packages = "\n".join(
+            self._extra_packages(job_config, func_data.get("requirements"))
+        )
         if len(encoded) > MAX_PAYLOAD_BYTES:
             # Say which part is big. The old message blamed "closing over" the
             # data, which is wrong as often as not: a module-level table in the
@@ -609,24 +892,21 @@ class HFJobsManager:
                 if func_data.get(part)
             )
             logger.info(
-                "Payload is %d bytes (%s), over the %d-byte environment limit; "
-                "staging it through a private dataset.",
+                "Payload is %d bytes (%s), over the %d-byte limit of a job secret; "
+                "putting it in the job's private bucket folder.",
                 len(encoded),
                 breakdown,
                 MAX_PAYLOAD_BYTES,
             )
-            staged = self._stage_payload(encoded)
-
-        flavor = self._flavor(job_config)
-        timeout = (
-            job_config.get("hf_timeout")
-            or getattr(self.config, "hf_job_timeout", None)
-            or DEFAULT_TIMEOUT
-        )
-        image = self._image()
-        packages = " ".join(
-            self._extra_packages(job_config, func_data.get("requirements"))
-        )
+            if folder is None:
+                raise RuntimeError(
+                    f"The function and its arguments are {len(encoded):,} bytes "
+                    f"({breakdown}). Over {MAX_PAYLOAD_BYTES:,} they travel in a "
+                    f"private bucket, {self._job_bucket()}, which the "
+                    "HuggingFace token may not make or write to. Give it that "
+                    "permission, or pass less and load the data in the function."
+                )
+            in_folder = True
 
         logger.info(
             "Submitting HuggingFace Job (image=%s flavor=%s namespace=%s payload=%dB)",
@@ -636,93 +916,138 @@ class HFJobsManager:
             len(encoded),
         )
 
-        # Fresh per job: the key only has to outlive this one result.
-        hmac_key = secrets.token_hex(32)
-
         self.api  # resolve credentials before they are needed below
-        env = {"CLUSTRIX_PACKAGES": packages}
-        job_secrets = {"CLUSTRIX_HMAC_KEY": hmac_key}
-        if staged:
-            # The payload is not in the environment; say where it is instead.
-            # The token goes as a *secret* and only on staged jobs, so an
-            # ordinary job never carries account credentials into a container.
-            env["CLUSTRIX_PAYLOAD_REPO"] = staged["repo_id"]
-            env["CLUSTRIX_PAYLOAD_FILE"] = staged["path_in_repo"]
-            env["CLUSTRIX_PACKAGES"] = f"{packages} huggingface_hub".strip()
-            if not self._token:
-                raise RuntimeError(
-                    "A staged payload can only be read by the job with a "
-                    "token, and none was resolved."
-                )
-            job_secrets["CLUSTRIX_HF_TOKEN"] = self._token
-        else:
-            env["CLUSTRIX_PAYLOAD"] = encoded
+        # A secret too: a package may be named by a URL with a password in it.
+        job_secrets = {"CLUSTRIX_HMAC_KEY": hmac_key, "CLUSTRIX_PACKAGES": packages}
+        if not in_folder:
+            # Never the environment, which every member of an organization
+            # can read back from the job, during and after it.
+            job_secrets["CLUSTRIX_PAYLOAD"] = encoded
+
+        billing: Dict[str, Any] = {}
+        if group:
+            billing["resource_group_id"] = group["id"]
+            billing["labels"] = {RESOURCE_GROUP_LABEL: group["id"]}
 
         if record is not None:
             # Before the job exists, as on ssh/slurm: a client that dies
             # between here and the id leaves a record that says so.
-            record.staged(None, hmac_key, hf_staged=staged)
+            record.staged(None, hmac_key, hf_folder=folder)
         try:
+            if folder and in_folder:
+                self._put_payload(folder, hmac_key, payload)
             job = self.api.run_job(
                 image=image,
                 command=["python", "-c", _bootstrap_source()],
-                env=env,
                 secrets=job_secrets,
                 flavor=flavor,
                 timeout=timeout,
                 namespace=self._namespace(),
+                volumes=(
+                    [
+                        Volume(
+                            type="bucket",
+                            source=folder["bucket_id"],
+                            path=folder["folder"],
+                            mount_path=JOB_MOUNT,
+                            read_only=False,
+                        )
+                    ]
+                    if folder
+                    else None
+                ),
+                **billing,
             )
-        except Exception:
-            # Nothing is going to collect this payload now.
-            self._unstage_payload(staged)
+        except BaseException as refusal:
+            # Nothing is going to collect this payload now. That includes a
+            # Ctrl-C: if the job was made all the same, nobody has its id, and
+            # without its arguments it ends at once instead of running.
+            if in_folder:
+                self._delete_folder(folder)
+            if isinstance(refusal, Exception):
+                self._explain_refusal(refusal)
             raise
 
         self._jobs[job.id] = {
             "flavor": flavor,
             "image": image,
             "hmac_key": hmac_key,
-            "staged": staged,
+            "folder": folder,
         }
         if record is not None:
             record.submitted(job.id)
         logger.info("HuggingFace Job %s submitted", job.id)
         return job.id
 
+    def _explain_refusal(self, refusal: Exception) -> None:
+        """Add to HuggingFace's own message what to do about it."""
+        if not isinstance(refusal, HfHubHTTPError):
+            return
+        status = refusal.response.status_code
+        where = self._namespace() or "your own account"
+        group = getattr(self.config, "hf_resource_group_id", None)
+        if status in (402, 403) and _SPEND_LIMIT.search(str(refusal)):
+            refusal.append_to_message(f"\n\n{SPEND_LIMIT_ADVICE}")
+            return
+        advice = {
+            401: "The HuggingFace token was not accepted: it is mistyped, "
+            "expired or revoked. Log in again, or set hf_token.",
+            402: f"HuggingFace Jobs are billed to {where}, which has no credit "
+            "left, or was never set up to pay for them.",
+            403: f"The HuggingFace token may not start jobs in {where}. A "
+            "fine-grained token needs the permission to run Jobs there, and you "
+            "need to be a member who may (hf_namespace names the organization)."
+            + (
+                f" Or resource group {group} has reached its spending limit for "
+                "the month: clustrix.huggingface_spending() shows it."
+                if group
+                else ""
+            ),
+        }.get(status)
+        if advice:
+            refusal.append_to_message(f"\n\n{advice}")
+
     def recorded_job_problem(
-        self, job_id: Any, staged: Optional[Dict[str, Any]]
+        self, job_id: Any, folder: Optional[Dict[str, Any]]
     ) -> Optional[str]:
-        """Why a job record's id or staged payload cannot be trusted, if so.
+        """Why a job record's id or folder cannot be trusted, if so.
 
         A record is a file on disk, and what it names is acted on: the job
-        id is asked about and cancelled, and the staged payload is deleted
-        from a repo the token can write. So the id must be one HuggingFace
-        gives (:data:`HF_JOB_ID`), and the payload one :meth:`_stage_payload`
-        writes: in this configuration's payload repo, under
-        :data:`STAGED_PAYLOAD_PATH`.
+        id is asked about and cancelled, and the folder is deleted from a
+        bucket the token can write. So the id must be one HuggingFace gives
+        (:data:`HF_JOB_ID`), and the folder one :meth:`_new_folder` makes: in
+        a job bucket of this configuration, and named as :data:`JOB_FOLDER`.
         """
         if not isinstance(job_id, str) or not HF_JOB_ID.fullmatch(job_id):
             return f"{job_id!r} is not a HuggingFace job id"
-        if staged is None:
+        if folder is None:
             return None
-        if not isinstance(staged, dict) or set(staged) != {"repo_id", "path_in_repo"}:
-            return f"its staged payload {staged!r} is not one clustrix writes"
-        path = staged["path_in_repo"]
-        if not isinstance(path, str) or not STAGED_PAYLOAD_PATH.fullmatch(path):
-            return f"{path!r} is not a payload path clustrix writes"
-        repo = self._payload_repo()
-        if staged["repo_id"] != repo:
-            return f"{staged['repo_id']!r} is not the payload repo ({repo!r})"
+        if not isinstance(folder, dict) or set(folder) != {"bucket_id", "folder"}:
+            return f"its job folder {folder!r} is not one clustrix writes"
+        name = folder["folder"]
+        if not isinstance(name, str) or not JOB_FOLDER.fullmatch(name):
+            return f"{name!r} is not a job folder clustrix makes"
+        # By its form, so that reading a record asks HuggingFace nothing.
+        bucket = folder["bucket_id"]
+        namespace = self._namespace()
+        shape = (
+            (re.escape(namespace) if namespace else r"[\w.-]+")
+            + f"/{JOB_BUCKET_NAME}"
+            + (rf"(-[\w.-]+{self._group_suffix()})?" if namespace else "")
+        )
+        if not isinstance(bucket, str) or not re.fullmatch(shape, bucket):
+            return f"{bucket!r} is not a job bucket of this configuration"
         return None
 
     def track(
-        self, job_id: str, hmac_key: str, staged: Optional[Dict[str, str]] = None
+        self, job_id: str, hmac_key: str, folder: Optional[Dict[str, str]] = None
     ) -> None:
         """Take on a job another process submitted, from its record (#183).
 
         The result is then verified with the recorded key exactly as one
         submitted here is (:meth:`wait_for_result`).
         """
-        self._jobs[job_id] = {"hmac_key": hmac_key, "staged": staged}
+        self._jobs[job_id] = {"hmac_key": hmac_key, "folder": folder}
 
     # -- status and results --------------------------------------------
 
@@ -778,7 +1103,7 @@ class HFJobsManager:
         if current:
             # A block whose end marker has not been flushed yet still gets a
             # look: that is what a truncated tail looks like, and reporting it
-            # as truncated is what makes _wait_for_result read the logs again.
+            # as truncated is what makes _result_in_log read the logs again.
             blocks.append(current)
         if not blocks:
             return _MISSING
@@ -795,9 +1120,11 @@ class HFJobsManager:
             # Refused before decoding: base64 is 4 characters for 3 bytes.
             # Recorded, not raised: log lines are not authenticated, so an
             # oversized decoy must not stand in for a block that verifies.
-            if len(encoded) // 4 * 3 > limit:
+            padding = encoded[-2:].count("=")
+            size = len(encoded) // 4 * 3 - padding - _SEAL_OVERHEAD
+            if size > limit:
                 too_large = ResultTooLargeError(
-                    "The HuggingFace Job's result", len(encoded) // 4 * 3, limit
+                    "The HuggingFace Job's result", size, limit
                 )
                 continue
             try:
@@ -810,8 +1137,15 @@ class HFJobsManager:
                 verified = raw
 
         if verified is not None:
-            # bandit B301: bytes whose HMAC verified just above.
-            return dill.loads(verified)  # nosec B301
+            try:
+                data = _opened(hmac_key, verified)
+            except (InvalidTag, ValueError):
+                raise UnreadableResultError(
+                    "HuggingFace Job result is signed but not encrypted: the job "
+                    "was submitted by an earlier version of clustrix. Run it again."
+                ) from None
+            # bandit B301: bytes the cipher authenticated just above.
+            return dill.loads(data)  # nosec B301
         if too_large is not None:
             raise too_large
 
@@ -858,7 +1192,8 @@ class HFJobsManager:
         in 76-character lines, so a genuine result never makes one.
         """
         limit = self.config.max_result_bytes
-        bound = 4 * (limit // 3 + 1) * 4
+        # The nonce and tag of the encryption, and the lines around the block.
+        bound = 4 * ((limit + _SEAL_OVERHEAD) // 3 + 1) * 4 + 1024
         ends = {RESULT_BEGIN: RESULT_END, ERROR_BEGIN: ERROR_END}
         kept: List[str] = []
         tail: Deque[str] = collections.deque(maxlen=_LOG_TAIL_LINES)
@@ -903,14 +1238,110 @@ class HFJobsManager:
                 "so its per-job verification key is unknown and its result "
                 "cannot be trusted."
             )
-        hmac_key = tracked["hmac_key"]
+        folder = tracked.get("folder")
+        info = self.api.wait_for_job(job_id, namespace=self._namespace())
+        kind, value = self._read_folder(folder, tracked["hmac_key"])
+        if kind is None and folder:
+            # Written from inside the container; it may not be listed yet.
+            time.sleep(LOG_FETCH_DELAY_SECONDS)
+            kind, value = self._read_folder(folder, tracked["hmac_key"])
+        if kind is None:
+            # No folder, or nothing could be written to it.
+            value = self._result_in_log(job_id, tracked["hmac_key"], info)
+        elif kind == ERROR_FILE:
+            raise self._reported(job_id, value)
+        return value
 
+    def _read_folder(
+        self, folder: Optional[Dict[str, str]], key: str
+    ) -> Tuple[Optional[str], Any]:
+        """``(RESULT_FILE or ERROR_FILE, what it holds)``, or ``(None, None)``.
+
+        The size is checked before anything is downloaded, and nothing is
+        unpickled that this job's key did not encrypt.
+        """
+        if not folder:
+            return None, None
+        files = self._folder_files(folder)
+        name = next((n for n in (RESULT_FILE, ERROR_FILE) if n in files), None)
+        if name is None:
+            return None, None
+        limit = self.config.max_result_bytes
+        pieces = max(1, -(-files[name] // (_PIECE + _SEAL_OVERHEAD)))
+        size = files[name] - pieces * _SEAL_OVERHEAD
+        if size > limit:
+            raise ResultTooLargeError("The HuggingFace Job's result", size, limit)
+        with tempfile.TemporaryDirectory() as scratch:
+            local = os.path.join(scratch, name)
+            with _quiet_transfer(size):
+                self.api.download_bucket_files(
+                    folder["bucket_id"],
+                    files=[(f"{folder['folder']}/{name}", local)],
+                    raise_on_missing_files=True,
+                )
+            try:
+                data = _open_file(key, name, local)
+            except InvalidTag:
+                raise UnreadableResultError(
+                    "HuggingFace Job result failed its integrity check: the file "
+                    "in the job's folder was not written, whole, with the "
+                    "per-job key. Refusing to deserialize it."
+                ) from None
+        # bandit B301: bytes the cipher authenticated just above.
+        return name, dill.loads(data)  # nosec B301
+
+    def has_result(self, job_id: str, returned: bool = False) -> bool:
+        """Whether what a finished job reported can still be read.
+
+        ``returned`` asks for a returned value only, not for an exception: a
+        process can crash as it exits, after its function returned and the
+        result was saved, and HuggingFace then calls the job failed.
+        """
+        tracked = self._jobs[job_id]
+        folder = tracked.get("folder")
+        files = self._folder_files(folder) if folder else {}
+        if RESULT_FILE in files:
+            return True
+        if ERROR_FILE in files:
+            return not returned
+        # A job that could not write to its folder printed what it had.
         try:
-            return self._wait_for_result(job_id, hmac_key)
-        finally:
-            # The job has finished one way or another; nothing will read the
-            # staged payload again.
-            self._unstage_payload(tracked.get("staged"))
+            lines, _ = self._bounded_logs(
+                self.api.fetch_job_logs(job_id=job_id, namespace=self._namespace()),
+                job_id,
+            )
+        except ResultTooLargeError:
+            return True
+        blocks = [(RESULT_BEGIN, RESULT_END)]
+        if not returned:
+            blocks.append((ERROR_BEGIN, ERROR_END))
+        for begin, end in blocks:
+            found, failure = self._decode_or_failure(
+                lines, begin, end, tracked["hmac_key"]
+            )
+            if found is not _MISSING or isinstance(failure, ResultTooLargeError):
+                return True
+        return False
+
+    def _reported(self, job_id: str, error: Any) -> BaseException:
+        """The exception to raise for what a job's function raised.
+
+        The remote one when the container shipped it (the real object, raised
+        as is), else a :class:`RemoteExecutionError`.
+        """
+        if job_id in self._jobs:
+            self._jobs[job_id]["raised"] = True
+        original = error.get("exception") if isinstance(error, dict) else None
+        if isinstance(original, BaseException):
+            return original
+        return RemoteExecutionError(
+            f"HuggingFace Job {job_id} raised {error['error']}\n"
+            f"Remote traceback:\n{error['traceback']}"
+        )
+
+    def raised(self, job_id: str) -> bool:
+        """Whether the job's own report was read, and was an exception."""
+        return bool(self._jobs.get(job_id, {}).get("raised"))
 
     def _read_blocks(self, job_id: str, logs: List[str], hmac_key: str):
         """``(result, exception to raise, failure worth a re-read)`` of a log.
@@ -920,8 +1351,6 @@ class HFJobsManager:
         oversized, garbled or unsigned must not hide the genuine ERROR block
         of a function that raised, nor a decoy ERROR block the genuine
         result. ``result`` is ``_MISSING`` unless a RESULT block verified.
-        The exception is the remote one when the container shipped it (the
-        real object, raised as is), else a :class:`RemoteExecutionError`.
         """
         result, result_failure = self._decode_or_failure(
             logs, RESULT_BEGIN, RESULT_END, hmac_key
@@ -933,21 +1362,10 @@ class HFJobsManager:
         )
         if error is _MISSING:
             return _MISSING, None, result_failure or error_failure
-        original = error.get("exception") if isinstance(error, dict) else None
-        if isinstance(original, BaseException):
-            return _MISSING, original, None
-        return (
-            _MISSING,
-            RemoteExecutionError(
-                f"HuggingFace Job {job_id} raised {error['error']}\n"
-                f"Remote traceback:\n{error['traceback']}"
-            ),
-            None,
-        )
+        return _MISSING, self._reported(job_id, error), None
 
-    def _wait_for_result(self, job_id: str, hmac_key: str) -> Any:
-        self.api.wait_for_job(job_id, namespace=self._namespace())
-
+    def _result_in_log(self, job_id: str, hmac_key: str, info: Any) -> Any:
+        """The result a finished job printed, or raises what it reported."""
         # fetch_job_logs returns whatever is available now, and a job that has
         # only just finished may still be flushing. A truncated tail looks
         # exactly like a missing result, so give it a couple of chances before
@@ -973,9 +1391,17 @@ class HFJobsManager:
             raise last_error
 
         tail = "\n".join(tail_lines) if tail_lines else "<no logs returned>"
+        stage = str(getattr(info.status, "stage", "") or "unknown")
+        reason = getattr(info.status, "message", None) or "no reason given"
+        if _SPEND_LIMIT.search(reason):
+            raise RuntimeError(
+                f"HuggingFace stopped Job {job_id} ({reason}). {SPEND_LIMIT_ADVICE}"
+            )
         raise RuntimeError(
             f"HuggingFace Job {job_id} produced no clustrix result marker. "
-            f"Last log lines:\n{tail}"
+            f"HuggingFace says it ended as {stage}: {reason}. If it ran out of "
+            "time, raise hf_job_timeout, or @cluster(hf_timeout=...); if out of "
+            f"memory, use a larger hf_flavor. Last log lines:\n{tail}"
         )
 
     def cancel_job(self, job_id: str) -> bool:
@@ -985,7 +1411,7 @@ class HFJobsManager:
         callers must not treat it as "cancelled" -- see executor_core.
 
         A job whose cancellation failed is still tracked: it may still be
-        running, so its result key and staged payload are kept for a retry or
+        running, so its result key and folder are kept for a retry or
         for collecting its result. It used to be forgotten either way, which
         left a billing job nothing could cancel again or verify.
         """
@@ -996,5 +1422,5 @@ class HFJobsManager:
             return False
         tracked = self._jobs.pop(job_id, None)
         if tracked:
-            self._unstage_payload(tracked.get("staged"))
+            self._delete_folder(tracked.get("folder"))
         return True

@@ -44,6 +44,7 @@ ATTACK = {
     "hf_username": "sentinel-hf_username",
     "hf_namespace": "sentinel-hf_namespace",
     "hf_data_repo": "sentinel/hf_data_repo",
+    "hf_resource_group_id": "sentinel-hf_resource_group_id",
     "hf_allow_gpu_flavors": True,
     "hf_image": "sentinel/hf-image:1",
     "cluster_packages": ["sentinel-cluster_packages"],

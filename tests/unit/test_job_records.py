@@ -770,7 +770,7 @@ def test_a_huggingface_record_names_its_namespace_and_is_kept_to_it():
     assert job_records.target_of(config)["hf_namespace"] == "lab-a"
 
     record = job_records.JobRecord.new(key, config)
-    record.staged(None, "k" * 64, hf_staged=None)
+    record.staged(None, "k" * 64, hf_folder=None)
     record.submitted("6b0ba8256c5d61fff18ea793")
     assert job_records.JobRecord.load(key, config).data["remote_dir"] is None
     assert job_records.JobRecord.load(key, other) is None
@@ -790,38 +790,50 @@ def test_a_huggingface_record_names_its_namespace_and_is_kept_to_it():
     assert "huggingface@lab-a" in listed.output and "k" * 64 not in listed.output
 
 
-def _hf_staged_record(key, config, job_id, staged):
+def _hf_record(key, config, job_id, folder):
     record = job_records.JobRecord.new(key, config)
-    record.staged(None, "k" * 64, hf_staged=staged)
+    record.staged(None, "k" * 64, hf_folder=folder)
     record.submitted(job_id)
     return record
 
 
 GOOD_HF_ID = "6b0ba8256c5d61fff18ea793"  # a real cpu-basic job's id
-GOOD_STAGED = {
-    "repo_id": "lab-a/clustrix-payloads",
-    "path_in_repo": "payloads/" + "0123456789abcdef" * 2 + ".b64",
+GOOD_FOLDER = {
+    "bucket_id": "lab-a/clustrix-jobs-someone",
+    "folder": "0123456789abcdef" * 2,
 }
 
 
 @pytest.mark.parametrize(
-    "field, job_id, staged",
+    "field, job_id, folder",
     [
-        ("job id", "../../api/repos/delete", GOOD_STAGED),
+        ("job id", "../../api/repos/delete", GOOD_FOLDER),
         ("job id", GOOD_HF_ID.upper(), None),
-        ("repo_id", GOOD_HF_ID, {**GOOD_STAGED, "repo_id": "lab-a/precious-model"}),
-        ("path_in_repo", GOOD_HF_ID, {**GOOD_STAGED, "path_in_repo": "README.md"}),
+        ("bucket_id", GOOD_HF_ID, {**GOOD_FOLDER, "bucket_id": "lab-a/precious"}),
         (
-            "path_in_repo",
+            "bucket_id",
             GOOD_HF_ID,
-            {**GOOD_STAGED, "path_in_repo": GOOD_STAGED["path_in_repo"] + "/../x"},
+            {**GOOD_FOLDER, "bucket_id": "lab-b/clustrix-jobs-someone"},
+        ),
+        (
+            "bucket_id",
+            GOOD_HF_ID,
+            {**GOOD_FOLDER, "bucket_id": "lab-a/clustrix-jobs-x/../y"},
+        ),
+        ("bucket_id", GOOD_HF_ID, {**GOOD_FOLDER, "bucket_id": 7}),
+        ("folder", GOOD_HF_ID, {**GOOD_FOLDER, "folder": ""}),
+        ("folder", GOOD_HF_ID, {**GOOD_FOLDER, "folder": "models"}),
+        (
+            "folder",
+            GOOD_HF_ID,
+            {**GOOD_FOLDER, "folder": GOOD_FOLDER["folder"] + "/../x"},
         ),
     ],
 )
 @requires_job_records
-def test_a_tampered_huggingface_record_is_refused(field, job_id, staged, caplog):
-    """A record's job id and staged payload are acted on -- asked about,
-    cancelled, deleted from a repo the token can write -- so a record that
+def test_a_tampered_huggingface_record_is_refused(field, job_id, folder, caplog):
+    """A record's job id and folder are acted on -- asked about, cancelled,
+    deleted from a bucket the token can write -- so a record that
     names anything clustrix would not have written is refused, before any
     call to HuggingFace, on every path that reads one."""
     import logging
@@ -829,21 +841,21 @@ def test_a_tampered_huggingface_record_is_refused(field, job_id, staged, caplog)
     import clustrix
     from clustrix.config import configure
     from clustrix.executor_core import ClusterExecutor
-    from clustrix.hf_jobs import PAYLOAD_REPO_NAME
+    from clustrix.hf_jobs import JOB_BUCKET_NAME
 
-    assert GOOD_STAGED["repo_id"] == f"lab-a/{PAYLOAD_REPO_NAME}"
+    assert GOOD_FOLDER["bucket_id"] == f"lab-a/{JOB_BUCKET_NAME}-someone"
     configure(**HF)
     config = ClusterConfig(**HF)
     key = _key(_plain, config=config, job_config={"hf_flavor": "cpu-basic"})
-    record = _hf_staged_record(key, config, job_id, staged)
+    record = _hf_record(key, config, job_id, folder)
 
     with ClusterExecutor(config) as executor:
         # The genuine shape is accepted: the check is not refusing everything.
         assert (
-            executor.hf_jobs_manager.recorded_job_problem(GOOD_HF_ID, GOOD_STAGED)
+            executor.hf_jobs_manager.recorded_job_problem(GOOD_HF_ID, GOOD_FOLDER)
             is None
         )
-        problem = executor.hf_jobs_manager.recorded_job_problem(job_id, staged)
+        problem = executor.hf_jobs_manager.recorded_job_problem(job_id, folder)
         print(field, "->", problem)
         assert problem is not None
         with caplog.at_level(logging.WARNING, logger="clustrix.executor_core"):

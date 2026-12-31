@@ -30,6 +30,8 @@ the page that documents it. The list on this page was compared with
    * - ``setup_ssh_keys``, ``setup_ssh_keys_with_fallback``,
        ``add_host_key``, ``find_ssh_keys``, ``list_ssh_keys``
      - :doc:`../ssh_setup` and below
+   * - ``huggingface_spending``
+     - Below, and :ref:`hf-resource-groups`
    * - ``jobs``, ``status``, ``resume``, ``cancel``
      - Below (`Job records`_), and ``clustrix jobs`` / ``clustrix status KEY``
        / ``clustrix cancel KEY`` in :doc:`../cli`. The handle an
@@ -130,6 +132,8 @@ machine that holds it: the result's key is in it and nowhere else.
 .. autofunction:: clustrix.resume
 
 .. autofunction:: clustrix.cancel
+
+.. autofunction:: clustrix.huggingface_spending
 
 .. _async-calls:
 

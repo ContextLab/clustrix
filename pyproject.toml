@@ -41,6 +41,8 @@ classifiers = [
 ]
 keywords = ["distributed-computing", "cluster", "slurm", "ssh", "huggingface", "parallel"]
 dependencies = [
+    "cryptography>=3.3",  # encrypts what other members of a HuggingFace
+                         # organization could read; paramiko needs it too
     "paramiko>=2.7.0",
     "pyyaml>=5.4.0", 
     "cloudpickle>=3.0.0",  # 2.x cannot ship a by-value package that
@@ -50,7 +52,7 @@ dependencies = [
     "click>=8.0.0",
     # run_job / inspect_job / fetch_job_logs -- the whole Jobs API the
     # huggingface backend is built on -- arrived well after 0.16.
-    "huggingface_hub>=0.34.0",
+    "huggingface_hub>=1.26.0",  # run_job(resource_group_id=...)
     "python-dotenv>=1.0.0",
 ]
 

@@ -1010,7 +1010,9 @@ bounded by ``max_result_bytes`` (default ``1000000000``, one gigabyte).
   1 MiB, counted as they arrive, and the read stops one byte past the limit,
   for a file that grew after it was measured or reports no size. Nothing is
   written to local disk.
-* **huggingface.** The result arrives base64-encoded in the job's log.
+* **huggingface.** The result is a file in the job's bucket folder. Its size is
+  checked before it is downloaded, to a temporary directory. A job without a
+  folder prints its result, base64-encoded, in its log.
   Only the lines of the result and error blocks are kept, with the last 30
   other lines (each cut to 2,000 characters) for the message when no result
   is found. What is kept is refused once it exceeds four times the base64
@@ -1100,9 +1102,9 @@ Backend              How the flow differs
                      ``CLUSTRIX_HMAC_KEY`` from the environment *before* pip runs,
                      installs ``dill``, ``cloudpickle`` and ``CLUSTRIX_PACKAGES``
                      (your mirrored environment plus ``cluster_packages``), then
-                     runs the function and prints an HMAC-tagged base64 dill blob
-                     between marker lines. Payloads over 256 KB are staged through
-                     a **private dataset repo** instead of the environment. A
+                     runs the function and writes its result, encrypted, to the
+                     job's folder in a **private bucket**. Payloads over 120 KB
+                     are read from there; smaller ones are a job secret. A
                      function that raises exits 0 -- an exception is an ordinary
                      outcome, not a failed job.
 ===================  ==================================================================

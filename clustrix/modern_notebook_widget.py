@@ -102,6 +102,7 @@ WIDGET_MANAGED_FIELDS = frozenset(
         "use_env_password",
         "remote_work_dir",
         "hf_namespace",
+        "hf_resource_group_id",
         "hf_flavor",
         "hf_job_timeout",
         "hf_token",
@@ -112,6 +113,7 @@ WIDGET_MANAGED_FIELDS = frozenset(
         "environment_variables",
         "module_loads",
         "pre_execution_commands",
+        "cluster_packages",
     }
 )
 
@@ -200,6 +202,7 @@ FORM_CONTROLS = (
     "local_env_var",
     "home_dir",
     "hf_namespace",
+    "hf_resource_group",
     "hf_flavor",
     "hf_timeout",
     "hf_token",
@@ -209,6 +212,7 @@ FORM_CONTROLS = (
     "plain_env_vars",
     "env_vars",
     "modules",
+    "packages",
     "pre_exec_commands",
 )
 
@@ -508,6 +512,7 @@ class ModernClustrixWidget:
         # Whether the profile on screen set no flavor at all (neither
         # hf_flavor nor its older spelling hf_hardware) and nobody has chosen
         # one in the menu since; see _config_data_from_widgets.
+        self._packages_with_options: List[Any] = []
         self._flavor_unset = True
         self.widgets: Dict[str, Any] = {}
 
@@ -634,6 +639,9 @@ class ModernClustrixWidget:
 
         # HuggingFace Jobs
         w["hf_namespace"] = self._text("Namespace", "your username, or an organisation")
+        w["hf_resource_group"] = self._text(
+            "Resource group ID", "optional: whose monthly limit applies"
+        )
         w["hf_flavor"] = widgets.Dropdown(
             description="Hardware", options=list(HF_FLAVORS), value=HF_FLAVORS[0]
         )
@@ -684,6 +692,12 @@ class ModernClustrixWidget:
         w["modules"] = self._text(
             "Modules to load", "space-separated, e.g. python/3.11 cuda", mono=True
         )
+        w["packages"] = widgets.Textarea(
+            description="Packages to install for the job",
+            placeholder="one per line, e.g. torch==2.15.0",
+            rows=3,
+            continuous_update=False,
+        )
         w["pre_exec_commands"] = widgets.Textarea(
             description="Shell commands to run before the job",
             placeholder="one per line, e.g. source ~/setup.sh",
@@ -727,6 +741,7 @@ class ModernClustrixWidget:
             "hf_token",
             "plain_env_vars",
             "env_vars",
+            "packages",
             "pre_exec_commands",
         ):
             w[key].add_class("cx-field")
@@ -837,6 +852,7 @@ class ModernClustrixWidget:
                 (w["hf_flavor"], "1 1 140px"),
                 (w["hf_timeout"], "1 1 140px"),
             ),
+            self._row((w["hf_resource_group"], "1 1 240px")),
             self._row((self._with_forget("hf_token"), "1 1 240px")),
             self._row((w["hf_allow_gpu"], "1 1 240px")),
         )
@@ -849,6 +865,7 @@ class ModernClustrixWidget:
         w["advanced_section"] = self._section(
             "Advanced",
             self._row((w["clone_env"], "1 1 240px"), (w["cleanup"], "1 1 240px")),
+            self._row((w["packages"], "1 1 240px")),
             self._row((w["modules"], "1 1 240px")),
             w["environment_row"],
             self._row((w["pre_exec_commands"], "1 1 240px")),
@@ -1743,8 +1760,10 @@ class ModernClustrixWidget:
 
         if config.cluster_type == "huggingface":
             from .hf_jobs import HFJobsManager
+            from .hf_spending import huggingface_spending, spending_line
 
-            account = HFJobsManager(config).api.whoami()
+            manager = HFJobsManager(config)
+            account = manager.api.whoami()
             name = account.get("name", "unknown")
             lines = [f"Authenticated to HuggingFace as {name}."]
             namespaces = {name} | {org.get("name") for org in account.get("orgs", [])}
@@ -1756,6 +1775,10 @@ class ModernClustrixWidget:
                     f"Note: {namespace!r} is not this account or one of "
                     "its organisations; jobs there may be refused."
                 )
+            group = manager.resource_group()
+            if group:
+                lines.append(f"Jobs are billed to resource group {group['name']}.")
+                lines.append(spending_line(huggingface_spending(config)))
             return lines
 
         from .executor import ClusterExecutor
@@ -2204,6 +2227,7 @@ class ModernClustrixWidget:
         ),
         ("huggingface",): (
             "hf_namespace",
+            "hf_resource_group_id",
             "hf_flavor",
             "hf_job_timeout",
             "hf_token",
@@ -2326,6 +2350,7 @@ class ModernClustrixWidget:
             "remote_work_dir": text("home_dir") or ClusterConfig().remote_work_dir,
             # HuggingFace
             "hf_namespace": text("hf_namespace") or None,
+            "hf_resource_group_id": text("hf_resource_group") or None,
             # The menu shows its first entry for a profile that chose no
             # flavor; saving that entry would add a setting nobody made. Any
             # flavor the profile set, or the user picked, is saved as shown.
@@ -2340,6 +2365,14 @@ class ModernClustrixWidget:
             # Malformed lines are reported by validation; the valid ones are
             # still recorded so a typo does not cost the rest.
             "environment_variables": self._environment_variables(),
+            # A package with pip options of its own is a mapping, which one
+            # line cannot say; the profile's are kept as they are.
+            "cluster_packages": [
+                line.strip()
+                for line in w["packages"].value.splitlines()
+                if line.strip()
+            ]
+            + self._packages_with_options,
             "module_loads": w["modules"].value.replace(",", " ").split(),
             "pre_execution_commands": [
                 line.strip()
@@ -2399,6 +2432,7 @@ class ModernClustrixWidget:
         # validated, so a saved value newer than this menu must widen it
         # rather than make the widget unopenable.
         w["hf_namespace"].value = data.get("hf_namespace") or ""
+        w["hf_resource_group"].value = data.get("hf_resource_group_id") or ""
         # hf_hardware is the older spelling and is what a job uses when
         # hf_flavor is unset, so the menu shows it; Apply then writes it as
         # hf_flavor and clears hf_hardware.
@@ -2419,6 +2453,9 @@ class ModernClustrixWidget:
         self._environment = dict(data.get("environment_variables") or {})
         self._environment_notes = []
         self._show_environment()
+        packages = data.get("cluster_packages") or []
+        self._packages_with_options = [p for p in packages if not isinstance(p, str)]
+        w["packages"].value = "\n".join(p for p in packages if isinstance(p, str))
         w["modules"].value = " ".join(data.get("module_loads") or [])
         w["pre_exec_commands"].value = "\n".join(
             data.get("pre_execution_commands") or []

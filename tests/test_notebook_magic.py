@@ -605,6 +605,36 @@ class TestTheRemoteCellMagic:
         assert returned is None
         assert len(_widgets_displayed(captured)) == 1
 
+    @pytest.mark.parametrize("cell", ["%%remote", "%%remote\n", "\n%%remote  \n\n"])
+    def test_typed_alone_in_a_cell_it_shows_the_widget(self, loaded, cell):
+        """As the README shows it. IPython itself refuses a cell magic with
+        nothing below it, before the magic is called."""
+        clustrix.load_ipython_extension(loaded)  # loading twice changes nothing
+        result, captured = _run(loaded, cell)
+
+        assert result.success, captured.stdout + captured.stderr
+        assert len(_widgets_displayed(captured)) == 1
+
+    def test_in_a_terminal_enter_still_asks_for_the_body(self):
+        """There, a cell that is complete runs as soon as Enter is pressed."""
+        code = (
+            "from IPython.terminal.interactiveshell import TerminalInteractiveShell\n"
+            "shell = TerminalInteractiveShell.instance()\n"
+            "shell.run_line_magic('load_ext', 'clustrix')\n"
+            "print(shell.check_complete('%%remote')[0])\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True
+        )
+        assert done.stdout.split()[-1:] == ["incomplete"], done.stderr
+
+    def test_another_cell_magic_typed_alone_is_still_refused(self, loaded):
+        with capture_output():
+            result = loaded.run_cell("%%time")
+            other = loaded.run_cell("%%remotely")
+
+        assert not result.success and not other.success
+
     def test_the_body_runs_in_the_notebook_namespace(self, loaded):
         """It can see earlier cells' names and leave its own behind, and
         ``cluster`` is the one ``%load_ext`` put there."""
@@ -669,8 +699,9 @@ class TestTheDeprecatedAlias:
             with capture_output() as captured:
                 loaded.run_cell_magic("clusterfy", "", "legacy_value = 'ran'\n")
 
-        deprecations = [w for w in caught if w.category is DeprecationWarning]
-        assert len(deprecations) == 1
+        # clustrix's own: an older ipywidgets has deprecations of its own.
+        deprecations = [w for w in caught if "clusterfy" in str(w.message)]
+        assert [w.category for w in deprecations] == [DeprecationWarning]
         assert "%%clusterfy is deprecated; use %%remote instead" in str(
             deprecations[0].message
         )
@@ -683,7 +714,7 @@ class TestTheDeprecatedAlias:
             with capture_output():
                 loaded.run_cell_magic("remote", "", "pass\n")
 
-        assert [w for w in caught if w.category is DeprecationWarning] == []
+        assert [w for w in caught if "clusterfy" in str(w.message)] == []
 
 
 # --------------------------------------------------------------------------
