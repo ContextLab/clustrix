@@ -277,7 +277,8 @@ def by_name(kind, *names):
         return _Standard(*names)
     if kind == "seeder":
         seeder = _seeder(*names)
-        setattr(sys.modules[_GENERATORS[names[0]][0]], names[1], seeder)
+        place = importlib.import_module(_GENERATORS[names[0]][0])
+        setattr(place, names[1], seeder)
         return seeder
     importlib.import_module(names[0].split()[0])
     return _global_generators()[names[0]]
