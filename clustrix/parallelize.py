@@ -5669,6 +5669,401 @@ def {_P}seal({_P}record, {_P}known):
     return digest.sha1.hexdigest()
 
 
+def {_P}sent_classes():
+    # The ids of the classes cloudpickle rebuilt or sent by value here: the
+    # caller knows each by the number it travelled under, so an instance
+    # goes back to be one of the caller's own class.
+    import sys
+    module = sys.modules.get("cloudpickle.cloudpickle")
+    tracked = getattr(module, "_DYNAMIC_CLASS_TRACKER_BY_CLASS", None) or {{}}
+    return frozenset(id(kind) for kind in list(tracked))
+
+
+def {_P}uncertified({_P}log, {_P}known, {_P}classes):
+    # Why what the loop collected may not come back from another process as
+    # what it is here, or [] (invariant T, clustrix/AGENTS.md): each object
+    # in the log is one the loop was handed (written as its path), or of a
+    # type listed here whose pickle is known to keep all of it, and held by
+    # nothing but the log -- something else that holds it would go on
+    # holding the original while the caller got a copy. ``classes``: the
+    # ids of the classes sent by value that were here before the loop ran;
+    # one made since would be another class in the caller.
+    import collections
+    import copyreg
+    import datetime
+    import decimal
+    import enum
+    import functools
+    import gc
+    import pathlib
+    import random
+    import re
+    import sys
+    import types
+    known, classes = {_P}known, {_P}classes
+    cls, isa, digest = {_P}cls, {_P}isa, {_P}state
+    numpy = sys.modules.get("numpy")
+    torch = sys.modules.get("torch")
+    pandas = sys.modules.get("pandas")
+    tree = sys.modules.get("sklearn.tree._tree")
+    ids = lambda kinds: frozenset(map(id, kinds))
+    # Values: they cannot change, and only ``is`` tells one from its copy.
+    values = [int, float, complex, str, bytes, bool, type(None), range,
+              type(Ellipsis), type(NotImplemented), decimal.Decimal, re.Pattern,
+              datetime.date, datetime.time, datetime.datetime,
+              datetime.timedelta, datetime.timezone,
+              # What a path keeps of its own text is worked out again.
+              pathlib.PosixPath, pathlib.WindowsPath,
+              pathlib.PurePosixPath, pathlib.PureWindowsPath]
+    frames, indexes, opaque = (), (), [random.Random]
+    if pandas is not None:
+        values += [pandas.Timestamp, pandas.Timedelta, pandas.Period,
+                   pandas.Interval, type(pandas.NaT), type(pandas.NA)]
+        frames, indexes = (pandas.DataFrame, pandas.Series), (pandas.Index,)
+        # From pandas 3 a frame never writes through to another's memory.
+        copies_on_write = int(pandas.__version__.split(".")[0]) >= 3
+    if tree is not None:
+        opaque.append(tree.Tree)
+    generators = ()
+    if numpy is not None:
+        generators = (numpy.random.Generator, numpy.random.RandomState)
+        opaque += [numpy.random.PCG64, numpy.random.PCG64DXSM, numpy.random.MT19937,
+                   numpy.random.Philox, numpy.random.SFC64]
+    values, opaque = ids(values), ids(opaque)
+    sequences = (list, tuple, set, frozenset, collections.deque)
+    mappings = (dict, collections.OrderedDict, collections.Counter,
+                collections.defaultdict)
+    exact = ids(sequences + mappings)
+    code = (types.FunctionType, types.BuiltinFunctionType, type)
+    c_methods = (types.MethodDescriptorType, types.WrapperDescriptorType)
+    reducers = ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__",
+                "__getnewargs__", "__getnewargs_ex__")
+
+    def by_reference(obj):
+        # Whether importing the name an object gives finds that object.
+        name = getattr(obj, "__module__", None)
+        found = sys.modules.get(name) if type(name) is str else None
+        if found is None or name == "__main__":
+            return False
+        for part in str(getattr(obj, "__qualname__", "")).split("."):
+            found = getattr(found, part, None)
+        return found is obj
+
+    def of_c(klass):
+        return not (cls(klass, "__flags__") & 512) or any(
+            # Its own: ``__setattr__ = dict.__setitem__`` in a class
+            # statement is dict's.
+            any(type(member) is t for t in c_methods) and member.__objclass__ is klass
+            for member in cls(klass, "__dict__").values()
+        )
+
+    def is_value(obj):
+        kind = type(obj)
+        if id(kind) in values:
+            return True
+        if kind is tuple or kind is frozenset:
+            return all(map(is_value, obj))
+        if kind is slice:
+            return all(map(is_value, (obj.start, obj.stop, obj.step)))
+        if numpy is not None and issubclass(kind, (numpy.generic, numpy.dtype)):
+            return cls(kind, "__module__").split(".")[0] == "numpy" and (
+                not issubclass(kind, numpy.void)
+            )
+        return False
+
+    def slots(obj):
+        for klass in cls(type(obj), "__mro__"):
+            if cls(klass, "__flags__") & 512:
+                for name, member in cls(klass, "__dict__").items():
+                    if type(member) is types.MemberDescriptorType:
+                        try:
+                            yield name, member.__get__(obj, type(obj))
+                        except AttributeError:
+                            pass
+
+    def base_content(obj):
+        # What an instance of a subclass of a container holds as one.
+        for base in sequences + mappings[:2]:
+            if isa(obj, base):
+                read = cls(base, "__dict__")
+                if base in mappings:
+                    return [part for pair in dict.items(obj) for part in pair]
+                return list(read["__iter__"](obj))
+        return []
+
+    def own_reduce(kind):
+        # Whether anything but object's own code says what a pickle holds.
+        if any(kind is known_kind for known_kind in list(copyreg.dispatch_table)):
+            return True
+        for klass in cls(kind, "__mro__"):
+            if klass is not object and any(
+                name in cls(klass, "__dict__") for name in reducers
+            ):
+                return True
+        return issubclass(kind, sequences + mappings)  # rebuilt by its methods
+
+    def alike(one, other):
+        # Whether two objects are the same type, value and sharing.
+        pairs, there, back = [(one, other)], {{}}, {{}}
+        while pairs:
+            a, b = pairs.pop()
+            kind = type(a)
+            if a is b:
+                continue
+            if kind is not type(b):
+                return False
+            if is_value(a):
+                if repr(a) != repr(b):
+                    return False
+                continue
+            if id(a) in there or id(b) in back:
+                if there.get(id(a), (None,))[0] is not b:
+                    return False
+                continue
+            there[id(a)], back[id(b)] = (b, a), a
+            if numpy is not None and kind is numpy.ndarray:
+                if (a.dtype, a.shape, a.flags.writeable) != (
+                    b.dtype, b.shape, b.flags.writeable
+                ):
+                    return False
+                if a.dtype.hasobject:
+                    pairs.extend(zip(a.ravel().tolist(), b.ravel().tolist()))
+                elif a.tobytes() != b.tobytes():
+                    return False
+            elif id(kind) in exact or not of_c(kind):
+                if isa(a, (set, frozenset)):
+                    # In no order of its own: compared as a digest.
+                    if digest(a) is None or digest(a) != digest(b):
+                        return False
+                    continue
+                left, right = base_content(a), base_content(b)
+                left.append(getattr(a, "default_factory", None))
+                right.append(getattr(b, "default_factory", None))
+                for base in (int, float, complex, str, bytes):
+                    if isa(a, base) and base.__repr__(a) != base.__repr__(b):
+                        return False
+                if id(kind) not in exact:
+                    for held, into in ((a, left), (b, right)):
+                        space = getattr(held, "__dict__", None) or {{}}
+                        members = dict(space, **dict(slots(held)))
+                        for name in sorted(members, key=str):
+                            into.extend((name, members[name]))
+                if len(left) != len(right):
+                    return False
+                pairs.extend(zip(left, right))
+            elif digest(a) is None or digest(a) != digest(b):
+                return False
+        return True
+
+    # Each object the log holds and how many of its references are the
+    # log's own: ``kept`` holds the only other one.
+    kept, edges, stack, checked, storages = {{}}, {{}}, [], set(), {{}}
+    reasons = []
+
+    def refuse(obj, why):
+        kind = type(obj)
+        reasons.append("a %s.%s %s" % (
+            cls(kind, "__module__"), cls(kind, "__qualname__"), why
+        ))
+
+    def visit(child):
+        if id(type(child)) in values:
+            return
+        key = id(child)
+        if key in known and known[key][1] is child:
+            return
+        if key in edges:
+            edges[key] += 1
+        elif not is_value(child):
+            edges[key] = 1
+            kept[key] = child
+            stack.append(key)
+
+    def visit_all(children):
+        if not values.issuperset(map(id, map(type, children))):
+            for child in children:
+                visit(child)
+
+    def class_travels(kind):
+        return by_reference(kind) or id(kind) in classes
+
+    def expand(obj):
+        kind = type(obj)
+        if isa(obj, code) or isa(obj, types.ModuleType):
+            del kept[id(obj)]
+            if isa(obj, types.ModuleType):
+                if sys.modules.get(obj.__name__) is not obj:
+                    refuse(obj, "that cannot be imported by its name")
+            elif not (by_reference(obj) or id(obj) in classes):
+                refuse(obj, "that is not found by its name (%s)" % obj.__qualname__)
+        elif isa(obj, enum.Enum):
+            del kept[id(obj)]
+            if not class_travels(kind):
+                refuse(obj, "of a class made in the loop")
+        elif id(kind) in exact:
+            visit_all(base_content(obj))
+            if kind is collections.OrderedDict:
+                visit_all(list(dict.keys(obj)))  # held by its links as well
+            if kind is collections.defaultdict:
+                visit(obj.default_factory)
+        elif numpy is not None and kind is numpy.ndarray:
+            expand_array(obj)
+        elif torch is not None and kind in (torch.Tensor, torch.nn.Parameter):
+            expand_tensor(obj)
+        elif kind in frames:
+            for name in vars(obj):
+                # Before pandas 3, two notes about where a frame was taken
+                # from, for a warning and for the other's cache.
+                if name not in ("_mgr", "_item_cache", "_attrs", "_flags", "_name",
+                                "_is_copy", "_cacher"):
+                    refuse(obj, "with an attribute (%s) its pickle leaves out" % name)
+            visit_all(list(obj.attrs.values()))
+            if not copies_on_write:
+                for block in obj._mgr.blocks:
+                    held = getattr(block.values, "_ndarray", block.values)
+                    if type(held) is numpy.ndarray:
+                        visit(held)
+                    else:
+                        refuse(obj, "whose memory's owners cannot be counted")
+                    held = None
+            columns = [obj] if kind is pandas.Series else [
+                obj.iloc[:, at] for at in range(obj.shape[1])
+            ]
+            for held in columns + list(obj.axes):
+                if held.dtype == object and not all(map(is_value, held)):
+                    refuse(obj, "holding objects")
+            if not copies_on_write and kind is pandas.DataFrame:
+                obj._clear_item_cache()  # columns looked up, over its memory
+        elif indexes and isa(obj, indexes) and (
+            cls(kind, "__module__").split(".")[0] == "pandas"
+        ):
+            if obj.dtype == object and not all(map(is_value, obj)):
+                refuse(obj, "holding objects")
+        elif kind in generators:
+            visit(getattr(obj, "bit_generator", None) or obj._bit_generator)
+        elif id(kind) in opaque:
+            pass
+        elif kind is functools.partial:
+            visit_all([obj.func, obj.args, obj.keywords, *vars(obj).values()])
+        elif kind is types.SimpleNamespace:
+            visit_all(list(vars(obj).values()))
+        else:
+            expand_instance(obj, kind)
+
+    def expand_array(obj):
+        if not obj.flags.writeable:
+            refuse(obj, "that is read-only")
+        if obj.dtype.hasobject:
+            if obj.dtype != object:
+                refuse(obj, "with object fields")
+            visit_all(obj.ravel().tolist())
+        if obj.base is not None:
+            base = obj.base
+            if type(base) is numpy.ndarray or (
+                torch is not None and type(base) is torch.Tensor
+            ):
+                visit(base)
+                if id(base) in known:
+                    refuse(obj, "that is a view of one the loop was handed")
+            else:
+                refuse(obj, "whose memory belongs to a %s" % cls(type(base), "__name__"))
+
+    def expand_tensor(obj):
+        if obj.grad_fn is not None:
+            refuse(obj, "with a graph (grad_fn)")
+        elif obj.grad is not None:
+            refuse(obj, "with a gradient (.grad)")
+        elif obj.layout is not torch.strided:
+            refuse(obj, "that is not dense")
+        elif getattr(obj, "__dict__", None):
+            refuse(obj, "with attributes of its own")
+        else:
+            storage = obj.untyped_storage()
+            storages.setdefault(storage._cdata, []).append(obj)
+
+    def expand_instance(obj, kind):
+        if issubclass(kind, BaseException):
+            return refuse(obj, "(an exception: its traceback and cause are lost)")
+        if of_c(kind):
+            return refuse(obj, "that is not on the list")
+        for base in cls(kind, "__mro__"):
+            if of_c(base) and base is not object and id(base) not in exact and (
+                id(base) not in values
+            ):
+                return refuse(obj, "built on %s.%s" % (
+                    cls(base, "__module__"), cls(base, "__qualname__")
+                ))
+        if not class_travels(kind):
+            return refuse(obj, "of a class made in the loop")
+        if own_reduce(kind) and id(obj) not in checked:
+            copy = pickled(obj)
+            if not alike(obj, copy):
+                return refuse(obj, "whose pickle does not keep all of it")
+        space = getattr(obj, "__dict__", None)
+        if type(space) is dict:
+            visit_all(list(space.values()))
+        visit_all([value for _, value in slots(obj)])
+        visit_all(base_content(obj))
+
+    def pickled(obj):
+        try:
+            from cloudpickle import dumps, loads
+        except ImportError:
+            from pickle import dumps, loads
+        return loads(dumps(obj))
+
+    def held_elsewhere():
+        # One entry of a dict and nothing else: what a reference count reads
+        # for ``kept[key]`` beyond the references the log holds.
+        alone = {{0: []}}
+        base = sys.getrefcount(alone[0])
+        return [
+            key for key in kept
+            if sys.getrefcount(kept[key]) - base != edges[key]
+        ]
+
+    def storages_elsewhere():
+        count = getattr(torch._C, "_storage_Use_Count", None)
+        lone = torch.empty(1)
+        for key, tensors in storages.items():
+            if len(tensors) > 1:
+                refuse(tensors[0], "that shares its memory with another collected")
+            elif count is None:
+                refuse(tensors[0], "whose memory's owners cannot be counted")
+            elif count(key) != count(lone.untyped_storage()._cdata):
+                refuse(tensors[0], "whose memory something else holds")
+
+    try:
+        for record in {_P}log:
+            visit(record)
+        record = None
+        while stack:
+            expand(kept[stack.pop()])
+            if len(reasons) > 20:
+                break
+        else:
+            if not getattr(sys, "_is_gil_enabled", lambda: True)() or (
+                sys.version_info >= (3, 14)
+            ):
+                if kept:
+                    reasons.append("references cannot be counted on this Python")
+            else:
+                if storages:
+                    storages_elsewhere()
+                storages.clear()
+                held = held_elsewhere()
+                if held:
+                    gc.collect()  # a cycle nothing reaches may hold one
+                    held = held_elsewhere()
+                for key in held:
+                    refuse(kept[key], "that something besides the log holds")
+    except Exception as error:
+        reasons.append("something that could not be examined (%s: %s)" % (
+            cls(type(error), "__name__"), error
+        ))
+    return sorted(set(reasons))
+
+
 def {_P}silence():
     # What the witness's iteration prints, logs or warns is thrown away: it
     # ran once already, or will, in the piece it belongs to. Python's
@@ -6173,6 +6568,7 @@ def _generate(
             {_P}unlike_here = {_P}unlike({_P}here, {_P}globals_before)
             {_P}log = []
             {_P}marks = []
+            {_P}classes = {_P}sent_classes()
             {_P}first = None
             {_P}warnings_done = {_P}watch_warnings({_P}filters)
             try:
@@ -6280,6 +6676,15 @@ def _generate(
             )
             if {_P}problem is not None:
                 {_P}changed.append({_P}problem)
+            """))
+    # What the last iteration left in the loop's own variables is not the
+    # log's: let go of, so that ``uncertified`` counts only who else holds
+    # what was collected. The witness binds what it reads again.
+    temporaries = sorted(_stored([loop.target, *loop.body]))
+    for name in temporaries:
+        body_statements.extend(_parse_statements(f"{name} = None\ndel {name}"))
+    body_statements.extend(_parse_statements(f"""
+            {_P}doubts = {_P}uncertified({_P}log, {_P}known, {_P}classes)
             {_P}witnessed = None
             {_P}again = {_P}witness_items(
                 {_P}witness, {_P}items, {_P}refs, {_P}caller_pid
@@ -6322,12 +6727,13 @@ def _generate(
     attempt = witness_if.body[4]
     assert isinstance(attempt, ast.Try)  # nosec B101 -- parsed just above
     attempt.body = [
+        *_bind_from_env([name for name in body_names if name in temporaries]),
         ast.For(
             target=_clone(loop.target),
             iter=ast.Name(id=f"{_P}again", ctx=ast.Load()),
             body=[_LogWrites(witness_numbers).visit(stmt) for stmt in witness_body],
             orelse=[],
-        )
+        ),
     ]
     body_statements.extend(witness_loop)
     body_statements.extend(_parse_statements(f"""
@@ -6341,6 +6747,7 @@ def _generate(
                     "globals": {_P}theirs,
                     "first": {_P}first,
                     "witness": {_P}witnessed,
+                    "uncertified": {_P}doubts,
                 }},
             )
             """))
@@ -8874,6 +9281,9 @@ def run(
             local,
         )
     )
+    doubts = {doubt for result in results for doubt in result[4]["uncertified"]}
+    if doubts:
+        logger.debug("%s: uncertified: %s", name, "; ".join(sorted(doubts)))
     witnessed = _witness_disagrees(chunks, [result[4] for result in results])
     if _HANDED in modified:
         return unsplit(_HANDED)
