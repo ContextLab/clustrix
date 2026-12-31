@@ -67,7 +67,7 @@ from .profile_manager import (
     _mkdir_private,
 )
 from .hf_jobs import DEFAULT_FLAVOR as HF_DEFAULT_FLAVOR
-from .hf_jobs import job_namespace
+from .hf_jobs import CLONE_ENVIRONMENT_LABEL, PACKAGES_LABEL, job_namespace
 from .ssh_security import HostKeyVerificationError, trust_offered_host_key
 from .widget_controls import set_choice
 from .widget_style import STYLESHEET
@@ -658,7 +658,7 @@ class ModernClustrixWidget:
 
         # Advanced
         w["clone_env"] = widgets.Checkbox(
-            description="Install my local packages on the worker",
+            description=CLONE_ENVIRONMENT_LABEL,
             value=True,
             indent=False,
         )
@@ -693,7 +693,7 @@ class ModernClustrixWidget:
             "Modules to load", "space-separated, e.g. python/3.11 cuda", mono=True
         )
         w["packages"] = widgets.Textarea(
-            description="Packages to install for the job",
+            description=PACKAGES_LABEL,
             placeholder="one per line, e.g. torch==2.15.0",
             rows=3,
             continuous_update=False,

@@ -659,6 +659,41 @@ class TestPackages:
         assert asked[-2:] == ["numpy >= 2", "a ; python_version>'3'"]
         assert "" not in asked
 
+    @pytest.mark.parametrize(
+        "cell",
+        [
+            "import numpy as np\ndef total(n):\n    return int(np.arange(n).sum())",
+            "def total(n):\n    import numpy\n    return int(numpy.arange(n).sum())",
+        ],
+    )
+    def test_with_replication_off_what_a_notebook_function_imports_is_installed(
+        self, cell
+    ):
+        """Only the serializers were, so numpy was missing in the container."""
+        import importlib.metadata
+
+        from IPython.core.interactiveshell import InteractiveShell
+
+        from clustrix.utils import serialize_function
+
+        shell = InteractiveShell()
+        assert shell.run_cell(cell).success
+        payload = serialize_function(shell.user_ns["total"], (4,), {})
+        packages = _manager(replicate_local_environment=False)._extra_packages(
+            {}, payload
+        )
+        print(packages)
+        assert f"numpy=={importlib.metadata.version('numpy')}" in packages
+        assert {p.split("==")[0] for p in packages} == {"numpy", "dill", "cloudpickle"}
+        assert _decoded_result(_run_real_bootstrap(payload)) == 6
+        leaner = _manager(
+            replicate_local_environment=False, excluded_packages=["NumPy", "dill"]
+        )
+        assert {p.split("==")[0] for p in leaner._extra_packages({}, payload)} == {
+            "dill",
+            "cloudpickle",
+        }
+
 
 class TestTheJobsFolder:
     """Results and large arguments go through the job's own bucket folder."""

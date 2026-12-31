@@ -409,6 +409,9 @@ class ProfileManager:
         "HuggingFace Jobs (CPU)": {
             "cluster_type": "huggingface",
             "hf_flavor": "cpu-basic",
+            # A container is empty and lives for one job: only what the
+            # function imports is installed, not this whole environment.
+            "replicate_local_environment": False,
             "default_cores": 2,
             "default_memory": "8GB",
             "default_time": "01:00:00",
@@ -421,6 +424,7 @@ class ProfileManager:
             "cluster_type": "huggingface",
             "hf_flavor": "a10g-small",
             "hf_allow_gpu_flavors": False,
+            "replicate_local_environment": False,
             "default_cores": 4,
             "default_memory": "16GB",
             "default_time": "01:00:00",

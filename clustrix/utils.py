@@ -1615,6 +1615,27 @@ def serializer_requirements() -> Dict[str, str]:
     return pins
 
 
+def job_requirements(config: Any, func_data: Dict[str, Any]) -> Dict[str, str]:
+    """The packages a job's environment is built from, on every backend.
+
+    By default the whole local environment, which cannot miss anything the
+    function needs. With ``replicate_local_environment=False`` it is the set
+    the function, its arguments and the project-local code shipped with it
+    were found to import, closed over their dependencies -- a small
+    environment that builds in seconds. That setting used to install nothing
+    at all, so a function importing numpy could not run.
+
+    Either way the serializers are pinned at the versions that wrote the
+    payload (:func:`serializer_requirements`).
+    """
+    if getattr(config, "replicate_local_environment", True):
+        return func_data.get("requirements") or {}
+    return {
+        **(func_data.get("required_packages") or {}),
+        **serializer_requirements(),
+    }
+
+
 def required_distributions(import_names: Set[str]) -> Dict[str, str]:
     """The installed distributions behind ``import_names``, with what they need.
 
@@ -2006,7 +2027,7 @@ def _mirrored_requirements(
     ``requirements`` less the serializers (which are installed on their own,
     first) and anything in ``excluded_packages``. Which set ``requirements``
     is -- the whole local environment, or only what the job was found to use
-    -- is the submitter's choice; see ``SchedulerManager._job_requirements``.
+    -- is the submitter's choice; see :func:`job_requirements`.
     """
     excluded = {
         str(name).lower() for name in (getattr(config, "excluded_packages", None) or [])

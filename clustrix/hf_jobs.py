@@ -59,8 +59,10 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .credential_release import huggingface_client_kwargs
+from .pip_failure import pip_failure
 from .utils import (
     ResultTooLargeError,
+    job_requirements,
     local_module_registration_lines,
     serializer_requirements,
     shipped_code_in_pools_lines,
@@ -409,6 +411,17 @@ def _function_runner_source() -> str:
     )
 
 
+#: The widget's names for the two settings the message below points at.
+CLONE_ENVIRONMENT_LABEL = "Install my local packages on the worker"
+PACKAGES_LABEL = "Packages to install for the job"
+
+#: Lines of a job's log kept in :attr:`PackageInstallError.error_log`.
+_INSTALL_LOG_LINES = 2000
+
+#: The last line of a job whose packages could not be installed.
+PIP_FAILED = "clustrix: pip could not install the packages of this job"
+
+
 def _bootstrap_source(mount: str = JOB_MOUNT) -> str:
     """The program the container runs. ``mount`` is where the job's folder is.
 
@@ -450,7 +463,24 @@ def _bootstrap_source(mount: str = JOB_MOUNT) -> str:
         # config.cluster_packages asked for -- the same field the SSH and SLURM
         # backends honour, so a function is not tied to one backend.
         "_pkgs=['dill','cloudpickle','cryptography']+os.environ.pop('CLUSTRIX_PACKAGES','').splitlines()\n"
-        "subprocess.run([sys.executable,'-m','pip','install','-q']+_pkgs,check=True)\n"
+        # Nothing of pip in the log unless it fails, and then not the command
+        # or the list of packages: HuggingFace shows a job's log to its whole
+        # organization. What it printed about the last package it collected is
+        # what failed; older pips do not name that package in the error.
+        "_piplog=tempfile.TemporaryFile('w+',errors='replace')\n"
+        "_pip=subprocess.run([sys.executable,'-m','pip','install','--progress-bar','off']+_pkgs,"
+        "stdout=_piplog,stderr=subprocess.STDOUT)\n"
+        "if _pip.returncode:\n"
+        "    _piplog.seek(0)\n"
+        "    _said=_piplog.read().splitlines()\n"
+        "    _at=[0]+[_i for _i,_l in enumerate(_said) if _l.startswith(('Collecting ','Processing '))]\n"
+        # Each of these names packages that were no trouble.
+        "    _fine=('Downloading ','Using cached ','Installing collected packages')\n"
+        "    for _l in _said[_at[-1]:]:\n"
+        "        if not _l.strip().startswith(_fine):\n"
+        "            print(_l)\n"
+        f"    print('{PIP_FAILED}')\n"
+        "    sys.exit(1)\n"
         "import dill\n"
         "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n"
         f"_aes=AESGCM(hashlib.sha256({_SEAL_LABEL!r}+k).digest())\n"
@@ -620,6 +650,17 @@ class RemoteExecutionError(RuntimeError):
     """The remote function raised. Distinct from a transport problem."""
 
 
+class PackageInstallError(RuntimeError):
+    """A job ended because pip could not install one of its packages.
+
+    ``error_log`` is the job's log, which holds what pip said of it.
+    """
+
+    def __init__(self, message: str, error_log: str = ""):
+        super().__init__(message)
+        self.error_log = error_log
+
+
 class UnreadableResultError(RuntimeError):
     """What a job reported is there, and no later try will read it."""
 
@@ -680,17 +721,20 @@ class HFJobsManager:
         return configured
 
     def _extra_packages(
-        self, job_config: Dict[str, Any], requirements: Optional[Dict[str, str]] = None
+        self, job_config: Dict[str, Any], func_data: Optional[Dict[str, Any]] = None
     ) -> List[str]:
         """Packages to pip install in the container before the function runs.
 
         Two sources, both the same fields the SSH and SLURM backends read, so a
         dependency declared once works on every backend:
 
-        * the local environment, mirrored when ``replicate_local_environment``
-          is on, minus anything in ``excluded_packages``. The container starts
-          from a bare Python image, so without this a function importing numpy
-          fails here while running fine on a cluster;
+        * the local environment when ``replicate_local_environment`` is on,
+          else only what the function was found to import
+          (:func:`clustrix.utils.job_requirements`), and either way minus
+          anything in ``excluded_packages`` but the serializers. The
+          container starts from a bare Python image. With the setting off,
+          this backend used to install only the serializers, so a function
+          importing numpy could not run;
         * ``cluster_packages``, for anything the local environment does not
           have. Entries may be bare names, pinned specs, or the dict form the
           SSH path accepts for pip options.
@@ -703,20 +747,17 @@ class HFJobsManager:
             str(name).lower()
             for name in (getattr(self.config, "excluded_packages", None) or [])
         }
-        packages: List[str] = []
-
-        if getattr(self.config, "replicate_local_environment", True):
-            for name, version in sorted((requirements or {}).items()):
-                if name.lower() not in excluded:
-                    packages.append(f"{name}=={version}")
-        else:
-            # The serializers are pinned whatever else is installed: the
-            # payload was written by these versions, and the bootstrap's own
-            # unpinned `dill` would otherwise be whatever the index has.
-            packages += [
-                f"{name}=={version}"
-                for name, version in sorted(serializer_requirements().items())
-            ]
+        # The serializers are pinned whatever else is installed: the
+        # payload was written by these versions, and the bootstrap's own
+        # unpinned `dill` would otherwise be whatever the index has.
+        serializers = serializer_requirements()
+        packages: List[str] = [
+            f"{name}=={version}"
+            for name, version in sorted(
+                job_requirements(self.config, func_data or {}).items()
+            )
+            if name in serializers or name.lower() not in excluded
+        ]
 
         declared = job_config.get("cluster_packages")
         if not declared:
@@ -945,9 +986,7 @@ class HFJobsManager:
             or DEFAULT_TIMEOUT
         )
         image = self._image()
-        packages = "\n".join(
-            self._extra_packages(job_config, func_data.get("requirements"))
-        )
+        packages = "\n".join(self._extra_packages(job_config, func_data))
         if len(encoded) > MAX_PAYLOAD_BYTES:
             # Say which part is big. The old message blamed "closing over" the
             # data, which is wrong as often as not: a module-level table in the
@@ -1456,11 +1495,48 @@ class HFJobsManager:
 
         if last_error is not None:
             raise last_error
+        if tail_lines and tail_lines[-1].strip() == PIP_FAILED:
+            raise self._install_failure(job_id)
 
         tail = "\n".join(tail_lines) if tail_lines else "<no logs returned>"
         stage = str(getattr(info.status, "stage", "") or "unknown")
         reason = getattr(info.status, "message", None)
         raise RuntimeError(self._why_no_result(job_id, stage, reason, tail))
+
+    def _install_failure(self, job_id: str) -> PackageInstallError:
+        """Which package pip could not install, why, and what to change."""
+        log = self.api.fetch_job_logs(job_id=job_id, namespace=self._namespace())
+        lines = list(
+            collections.deque(
+                (line.rstrip("\n")[:_LOG_TAIL_LINE_CHARS] for line in log),
+                maxlen=_INSTALL_LOG_LINES,
+            )
+        )
+        packages, reason = pip_failure(lines)
+        if getattr(self.config, "replicate_local_environment", True):
+            advice = (
+                "This job was given every package installed on this machine. To "
+                "install only what the function imports, use "
+                "clustrix.configure(replicate_local_environment=False), or untick "
+                f"'{CLONE_ENVIRONMENT_LABEL}' in the widget's advanced settings. "
+                "A package the function needs all the same can be named in "
+                f"cluster_packages ('{PACKAGES_LABEL}' in the widget)."
+            )
+        else:
+            advice = (
+                "The function imports it, something it imports needs it, or "
+                "cluster_packages names it. Name a version that can be installed "
+                f"in cluster_packages ('{PACKAGES_LABEL}' in the widget), and "
+                "leave out the version of this machine with excluded_packages."
+            )
+        return PackageInstallError(
+            f"{' and '.join(packages) or 'A package'} could not be installed for "
+            f"HuggingFace Job {job_id}{': ' + reason if reason else ''}. "
+            f"The function did not run.\n{advice}\n"
+            "What pip said is in this exception's .error_log, and in the job's log "
+            "on HuggingFace.",
+            "\n".join(lines),
+        )
 
     def _why_no_result(
         self, job_id: str, stage: str, reason: Optional[str], tail: str

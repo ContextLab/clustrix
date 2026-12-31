@@ -34,7 +34,7 @@ from .utils import (
     process_tree_cancel_command,
     refuse_uninstallable_imports,
     secret_environment_file,
-    serializer_requirements,
+    job_requirements,
     setup_two_venv_environment,
 )
 from .auto_stage import link_into_job_directory
@@ -148,24 +148,8 @@ class SchedulerManager:
         return remote_job_dir, result_key
 
     def _job_requirements(self, func_data: Dict[str, Any]) -> Dict[str, str]:
-        """The packages this job's execution environment is built from.
-
-        By default the whole local environment, which cannot miss anything
-        the function needs. With ``replicate_local_environment=False`` it is
-        the set the function, its arguments and the project-local code
-        shipped with it were found to import, closed over their dependencies
-        -- a small environment that builds in seconds. That setting used to
-        install nothing at all, so a function importing numpy could not run.
-
-        Either way the serializers are pinned at the versions that wrote the
-        payload (:func:`clustrix.utils.serializer_requirements`).
-        """
-        if getattr(self.config, "replicate_local_environment", True):
-            return func_data["requirements"]
-        return {
-            **(func_data.get("required_packages") or {}),
-            **serializer_requirements(),
-        }
+        """:func:`clustrix.utils.job_requirements` for this configuration."""
+        return job_requirements(self.config, func_data)
 
     def _prove_build_directories(self, tools: str, envs: str, environment: str) -> None:
         """Make ``tools/``, ``envs/`` and ``environment`` safe to build in.
