@@ -718,16 +718,18 @@ def _pieces_problem(pieces, per_piece: int) -> Optional[str]:
     return None
 
 
-def case_gpu_pair(decorate):
-    """``gpus=2`` and no loop: the one job sees two devices and uses both.
+def _several_gpus_in_one_job(count: int):
+    """``gpus=count`` and no loop: the one job sees that many and uses each.
 
     The same sum of squares as ``gpu_computation``, done once on each
-    device the job was given; ``torch.cuda.device_count()`` must be 2,
+    device the job was given; ``torch.cuda.device_count()`` must be ``count``,
     not every GPU on the host.
     """
     _only_on("ssh", "slurm")
-    if _needs_gpus() < 2:
-        raise NotApplicable("this target was said to have fewer than 2 GPUs a job")
+    if _needs_gpus() < count:
+        raise NotApplicable(
+            f"this target was said to have fewer than {count} GPUs a job"
+        )
 
     def sum_of_squares_on_each_gpu(n):
         import os
@@ -760,8 +762,8 @@ def case_gpu_pair(decorate):
     def check(actual):
         if actual.get("torch") is None:
             return None, f"PyTorch is not on the worker ({actual.get('why')})"
-        if actual["device_count"] != 2:
-            return False, f"torch saw {actual['device_count']} device(s), not 2"
+        if actual["device_count"] != count:
+            return False, f"torch saw {actual['device_count']} device(s), not {count}"
         expected = float((n - 1) * n * (2 * n - 1) // 6)
         wrong = [
             d
@@ -772,26 +774,28 @@ def case_gpu_pair(decorate):
             return False, f"expected total {expected} on each device: {wrong}"
         names = ", ".join(d["name"] for d in actual["devices"])
         return True, (
-            f"2 devices, CUDA_VISIBLE_DEVICES={actual['CUDA_VISIBLE_DEVICES']!r}, "
+            f"{count} devices, CUDA_VISIBLE_DEVICES={actual['CUDA_VISIBLE_DEVICES']!r}, "
             f"computed on each: {names}"
         )
 
-    remote = cluster(cores=1, gpus=2)(sum_of_squares_on_each_gpu)
+    remote = cluster(cores=1, gpus=count)(sum_of_squares_on_each_gpu)
     return remote, sum_of_squares_on_each_gpu, (n,), {}, check
 
 
-def case_gpu_pair_loop(decorate):
-    """A divided loop with ``gpus=2``: every piece has two devices of its own.
+def _several_gpus_for_each_piece(count: int):
+    """A divided loop with ``gpus=count``: every piece has that many of its own.
 
     Each iteration reports ``CUDA_VISIBLE_DEVICES`` and what PyTorch counts
     under it. On an ssh host and locally clustrix hands the devices out, so
-    there are at most ``GPUs // 2`` pieces and no device is in two.
+    there are at most ``GPUs // count`` pieces and no device is in two.
     """
     _only_on("ssh", "slurm", "local")
-    if _needs_gpus() < 2:
-        raise NotApplicable("this target was said to have fewer than 2 GPUs a job")
+    if _needs_gpus() < count:
+        raise NotApplicable(
+            f"this target was said to have fewer than {count} GPUs a job"
+        )
 
-    def device_pairs_for_each(labels):
+    def devices_for_each(labels):
         import os
         import socket
 
@@ -819,7 +823,7 @@ def case_gpu_pair_loop(decorate):
     labels = [f"i{n}" for n in range(8)]
     if TARGET["kind"] == "local":
         labels = [f"i{n}" for n in range(2 * _needs_gpus())]
-    remote = cluster(cores=_loop_cores(), gpus=2, parallel=True)(device_pairs_for_each)
+    remote = cluster(cores=_loop_cores(), gpus=count, parallel=True)(devices_for_each)
     print(textwrap.indent(explain(remote), "  plan: "))
 
     def check(actual):
@@ -830,21 +834,37 @@ def case_gpu_pair_loop(decorate):
         wrong = [
             row
             for row in actual
-            if row[4] != 2 or not row[3] or len(set(row[3].split(","))) != 2
+            if row[4] != count or not row[3] or len(set(row[3].split(","))) != count
         ]
         if wrong:
-            return False, f"an iteration did not see exactly two devices: {wrong}"
+            return False, f"an iteration did not see exactly {count} devices: {wrong}"
         pieces = sorted({tuple(row[1:4]) for row in actual})
         if TARGET["kind"] in ("ssh", "local"):
-            problem = _pieces_problem(pieces, 2)
+            problem = _pieces_problem(pieces, count)
             if problem:
                 return False, problem
         return True, (
-            f"{len(pieces)} piece(s), each with 2 devices torch counts, "
+            f"{len(pieces)} piece(s), each with {count} devices torch counts, "
             f"as (host, pid, devices): {pieces}"
         )
 
-    return remote, device_pairs_for_each, (labels,), {}, check
+    return remote, devices_for_each, (labels,), {}, check
+
+
+def case_gpu_pair(decorate):
+    return _several_gpus_in_one_job(2)
+
+
+def case_gpu_pair_loop(decorate):
+    return _several_gpus_for_each_piece(2)
+
+
+def case_gpu_triple(decorate):
+    return _several_gpus_in_one_job(3)
+
+
+def case_gpu_triple_loop(decorate):
+    return _several_gpus_for_each_piece(3)
 
 
 def case_gpu_too_many(decorate):
@@ -911,6 +931,8 @@ CASES = {
     "gpu_loop": case_gpu_loop,
     "gpu_pair": case_gpu_pair,
     "gpu_pair_loop": case_gpu_pair_loop,
+    "gpu_triple": case_gpu_triple,
+    "gpu_triple_loop": case_gpu_triple_loop,
     "gpu_too_many": case_gpu_too_many,
 }
 
@@ -1254,6 +1276,7 @@ WITH_NEUTRAL_HOSTS: Dict[str, Callable[[Any], Any]] = {
     ),
     "gpu_loop": lambda actual: _rows_with_neutral_hosts(actual, 1),
     "gpu_pair_loop": lambda actual: _rows_with_neutral_hosts(actual, 1),
+    "gpu_triple_loop": lambda actual: _rows_with_neutral_hosts(actual, 1),
 }
 
 
