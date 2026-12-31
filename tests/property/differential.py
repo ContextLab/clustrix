@@ -38,7 +38,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from tests.property.loop_cases import Case
 
@@ -109,6 +109,80 @@ def reset():
         sys.modules["matplotlib.pyplot"].close("all")
 
 
+def sharing(*roots):
+    # Which objects are one, and what a repr does not say of them: every
+    # object that can be changed, or is a NaN, found from ``roots`` (the
+    # result, then the case's module), numbered in the order it is met.
+    # A pickle's copy has equal values and other sharing (review F).
+    import types
+    numbers, memory, found, pending = {}, {}, [], []
+    atoms = (int, str, bytes, bool, type(None), range, type(Ellipsis))
+
+    def atom(o):
+        if type(o) in (float, complex):
+            return o == o
+        if type(o) in (tuple, frozenset):
+            return all(map(atom, o))
+        return isinstance(o, atoms) or isinstance(o, types.ModuleType)
+
+    def place(owner):
+        return memory.setdefault(owner, len(memory))
+
+    def visit(o, path):
+        if atom(o) or len(found) > 3000:
+            return
+        if id(o) in numbers:
+            found.append((path, "is", numbers[id(o)]))
+            return
+        numbers[id(o)] = len(numbers)
+        keep.append(o)
+        said = [type(o).__name__]
+        inside = []
+        if isinstance(o, dict):
+            inside = [("[%r]" % (k,) if atom(k) else "[key]", v)
+                      for k, v in list(o.items())]
+        elif isinstance(o, (list, tuple)):
+            inside = [("[%d]" % i, v) for i, v in enumerate(o)]
+        elif isinstance(o, type):
+            if o.__module__ == case["name"]:
+                inside = [("." + k, v) for k, v in sorted(vars(o).items())
+                          if not k.startswith("__")]
+        elif isinstance(o, types.FunctionType):
+            if o.__module__ == case["name"]:
+                inside = [("cell", c.cell_contents) for c in o.__closure__ or ()]
+                inside += [("default", v) for v in o.__defaults__ or ()]
+        elif isinstance(o, BaseException):
+            said += [o.__traceback__ is not None, type(o.__cause__).__name__,
+                     type(o.__context__).__name__, o.__suppress_context__]
+        elif type(o).__module__ == "torch" and hasattr(o, "untyped_storage"):
+            said += [o.requires_grad, type(o.grad_fn).__name__, o.grad is not None,
+                     o._is_view(), place(o.untyped_storage()._cdata)]
+        elif type(o).__module__.split(".")[0] == "numpy" and hasattr(o, "flags"):
+            base = o
+            while getattr(base, "base", None) is not None:
+                base = base.base
+            keep.append(base)
+            if hasattr(o, "__array_interface__") and hasattr(o, "base"):
+                said += [o.flags.writeable, place(id(base))]
+            if hasattr(o, "hardmask"):
+                import numpy
+                said += [o.hardmask, o._mask is numpy.ma.nomask, repr(o.fill_value)]
+        else:
+            attributes = getattr(o, "__dict__", None)
+            if type(attributes) is dict and type(o).__module__ == case["name"]:
+                inside = [("." + str(k), v) for k, v in attributes.items()]
+        found.append((path, numbers[id(o)]) + tuple(said))
+        for step, part in inside:
+            pending.append((part, path + step))
+
+    keep = []
+    for name, root in roots:
+        pending.append((root, name))
+        while pending:
+            visit(*pending.pop(0))
+    return found
+
+
 def world():
     # What a case could leave in the process, as the canary compares it;
     # the generators just after they are reseeded.
@@ -168,11 +242,17 @@ for line in sys.stdin:
                     None if seen.__suppress_context__ else seen.__context__
                 )
             result = ("raised",) + chain[0] + (tuple(chain[1:]),)
+        shares = sharing(("result", result), *(
+            (name, value) for name, value in sorted(vars(module).items())
+            if not name.startswith("__") and name != "f"
+        ))
         shown = repr((result, module.observe()))
     except Exception as error:
         shown = "harness error: %s: %s" % (type(error).__name__, error)
+        shares = []
     said = [m[:300] for m in records if "not split" in m or "in order" in m]
-    print(json.dumps({"name": case["name"], "shown": shown, "said": said}), flush=True)
+    print(json.dumps({"name": case["name"], "shown": shown, "said": said,
+                      "shares": repr(shares)}), flush=True)
 """
 
 
@@ -184,10 +264,17 @@ class Outcome:
     direct: str
     divided: str
     said: List[str]
+    #: What ``sharing`` found, directly and divided: which objects are one.
+    shares: Tuple[str, str] = ("", "")
 
     @property
     def differs(self) -> bool:
-        return self.direct != self.divided
+        # A case neither side could run says nothing: not a match.
+        return (
+            self.direct != self.divided
+            or self.shares[0] != self.shares[1]
+            or self.direct.startswith("harness error")
+        )
 
     @property
     def fell_back(self) -> bool:
@@ -426,6 +513,7 @@ def run_cases(
             direct[c.name]["shown"],
             divided[c.name]["shown"],
             divided[c.name]["said"],
+            (direct[c.name]["shares"], divided[c.name]["shares"]),
         )
         for c in runnable
     ]

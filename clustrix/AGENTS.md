@@ -86,7 +86,7 @@ Moved here from `CLAUDE.md`, which keeps the rules and points at this section. E
 
 ### Loop division: the contract (invariants T and P)
 
-Review a divided loop against these two, not against the list of cases found so far. Review F found eight classes that broke them (`tests/property/review_f.py`; `tests/unit/test_review_f_loops.py` names the step of the plan each still waits for).
+Review a divided loop against these two, not against the list of cases found so far. Review F found eight classes that broke them (`tests/property/review_f.py`; `tests/unit/test_review_f_loops.py` runs each, and `DOCUMENTED` there holds the one that is a limit).
 
 - **T (transport).** Every object that crosses a process boundary, either way, is rebuilt with the same exact type, value and sharing, including sharing with objects that existed before the loop, and holds no state beyond what a closed, tested list of types carries. Anything else runs the loop in order.
 - **P (postponement, purity).** A write is postponed only onto an exact collector type through a listed operation, and every call goes to code shown, by source analysis or an enumerated audit, to change no process state and observe no address.
@@ -103,6 +103,13 @@ A finding is a divided loop that collects a type or state not on the list, or po
 A type whose own pickle loses state is taken apart whole (`__cx_rebuilt`): read-only arrays, masked arrays, NumPy polynomials. Not on the list, on purpose: exceptions (traceback and cause are lost), sympy expressions (its cache makes identity part of what one means), tensors with a graph, views of memory something else holds. Known and documented: `is` between equal numbers or strings, and an array that is not contiguous comes back contiguous. A refusal here comes **after** the pieces ran, and the message says so.
 
 **P, the writes made later.** `__cx_postponable` is the list, applied by the caller to the real collectors before anything is divided and by each piece to the values it logged (`__cx_unlisted`); `tests/unit/test_loop_collectors.py`. Exact `list`, `deque`, `dict`, `set`, `defaultdict`, `OrderedDict`, `Counter` (any public method but `sort`); item assignment on those, on a NumPy array, a torch tensor and, with a plain label as key, a pandas DataFrame; `+=` on a number, text, container, array, tensor or pandas object; a plain attribute of a project object (no `__setattr__`, no property); a logger all of whose handlers, filters and formatters are a library's. A step on the way (`groups[k].append`, `run.losses.append`) must be a container's item or a plain attribute, and a `default_factory`, a key's `__hash__`/`__eq__` must be shown by their bytecode to compute only (`__cx_side_effect_free`). Any other collector, a class of the user's above all, runs in order. What runs in the caller (`_here`) reads the module's real globals and the function's real cells.
+
+**P, the calls.** Three checks (`tests/unit/test_loop_calls.py`, `tests/unit/test_loop_settings.py`):
+- The tier `addresses` in `library_calls.json`: calls that tell which object they are handed, or how many references it has (`id`, `hash`, `sys.getrefcount`, `weakref.getweakrefs`, ...). A piece has copies, so the loop runs in order. `hash()` inside a `__hash__` is exempt: a dict or set shows no address.
+- `loop_calls.sets_shared_state(called, owner)`: applied to a function the table calls safe, on the object itself, so it speaks of the installed version. True for a setter by name (`_SETTER`), code that assigns or changes a global, code that hands out `mtrand._rand`, or a method of a module's object that stores into it. A C function is judged by its name alone, and what a function calls in turn is not read: that found only private caches. A Cython function is looked up by the name it gives itself.
+- `__cx_probes`: settings of the loaded libraries and every logger's state, compared around each piece's loop and with the caller's values. A logger is exempt only when the piece itself loaded the installed library it is named for.
+
+**Not kept, by design:** which object a number, string, or tuple/frozenset of those is (NaN is kept); an array's non-contiguous layout; the address in a default `repr`. The fuzzer (`tests/property/differential.py`, `sharing`) compares everything else: which objects are one, shared array and tensor memory, `grad_fn`, flags, exception chains.
 
 ### Loop division: design note (what a piece can reach)
 

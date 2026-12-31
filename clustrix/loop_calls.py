@@ -23,8 +23,12 @@ the name decides:
   (``to_``, ``read_``) and not listed in ``pure_methods``, counts as one
   whatever it is called on;
 * **varies** -- returns something else in another process or at another
-  moment whatever earlier iterations did: a process id, a clock, ``id()``,
-  a fresh UUID, the working directory;
+  moment whatever earlier iterations did: a process id, a clock, a fresh
+  UUID, the working directory;
+* **addresses** -- tells where an object is, or how many hold it: ``id()``,
+  ``hash()`` (an object's own, unless its class says otherwise, and a
+  string's under this process's seed), ``sys.getrefcount()``. A piece has
+  copies, so ``id(x) in skip`` is false there for the very object;
 * **logs** -- hands a record to the logging handlers of the process it
   runs in (``Logger.info``): in a worker those are not the caller's, and a
   record a direct call would have handed the caller's handlers is lost
@@ -82,10 +86,13 @@ processes; a value that varies would differ there by itself.
 import ast
 import builtins
 import dataclasses
+import dis
 import reprlib
 import functools
 import inspect
 import json
+import re
+import textwrap
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -106,7 +113,7 @@ from typing import (
 #: How many calls deep the project's functions are read.
 _DEPTH = 4
 
-TIERS = ("safe", "stateful", "effects", "varies", "logs")
+TIERS = ("safe", "stateful", "effects", "varies", "addresses", "logs")
 _MISSING = object()
 
 _Key = Union[int, str]
@@ -229,6 +236,95 @@ def tier_of(dotted: str, constructor: bool = False) -> Optional[str]:
     return None
 
 
+#: The name of a function that sets something of its module's or of the
+#: process: ``np.setbufsize``, ``calendar.setfirstweekday``,
+#: ``Sized.register``, ``matplotlib.style.use``, ``zoneinfo.reset_tzpath``.
+#: The only evidence there is for one written in C.
+_SETTER = re.compile(
+    r"^(?!__)_?((un)?(register|set|reset|enable|disable|install|use|switch|activate"
+    r"|deactivate|configure|interactive|seed)(_|$)|(set|reset)[a-z])"
+)
+_NOT_SETTERS = frozenset({"setdiff1d", "setxor1d"})
+
+
+def sets_shared_state(called: Any, owner: Any = None) -> bool:
+    """Whether a library's function sets something other calls read: by its
+    name (``_SETTER``), or because its own code assigns a global, changes
+    one, or hands out NumPy's global generator (``check_random_state``).
+
+    ``owner`` is what it was looked up on. A method of an instance is judged
+    by its code alone: ``model.set_params(...)`` sets the model's own state.
+    The rule reads the function in hand, so it speaks of the version that is
+    installed. What the function calls is not followed: at one to three
+    calls deep, that finds private caches (``re._cache``) and no setter.
+    """
+    shared = owner is None or isinstance(owner, (type, types.ModuleType))
+    if isinstance(called, types.MethodType) and owner is None:
+        # ``calendar.setfirstweekday``: a method of an object the module
+        # holds; one that stores into it changes it for everyone.
+        if _stores_into_first(called.__func__):
+            return True
+    if shared and isinstance(owner, type):
+        found = _mro_lookup(owner, getattr(called, "__name__", ""))[1]
+        shared = not isinstance(found, types.FunctionType)
+    name = getattr(called, "__name__", "")
+    if shared and type(name) is str and _SETTER.match(name):
+        if name not in _NOT_SETTERS:
+            return True
+    function = getattr(called, "__func__", called)
+    for _ in range(20):
+        if isinstance(function, types.FunctionType) and _changes_a_global(function):
+            return True
+        inner = getattr(function, "__wrapped__", None)
+        if inner is None or inner is function:
+            break
+        function = inner
+    return False
+
+
+@functools.lru_cache(maxsize=4096)
+def _changes_a_global(function: types.FunctionType) -> bool:
+    from .parallelize import _global_changes
+
+    pending = [function.__code__]
+    while pending:
+        code = pending.pop()
+        before = None
+        for step in dis.get_instructions(code):
+            if step.opname in ("STORE_GLOBAL", "DELETE_GLOBAL"):
+                return True
+            if step.opname == "RETURN_VALUE" and before == "_rand":
+                return True  # np.random.mtrand._rand, handed out
+            before = step.argval
+        pending.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
+    try:
+        node = ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
+    except (OSError, TypeError, SyntaxError, IndexError):
+        return False  # no source (a frozen module): the bytecode was read
+    return (
+        isinstance(node, ast.FunctionDef)
+        and _global_changes(node, function) is not None
+    )
+
+
+@functools.lru_cache(maxsize=1024)
+def _stores_into_first(function: Any) -> bool:
+    if not isinstance(function, types.FunctionType):
+        return False
+    code = function.__code__
+    first = code.co_varnames[:1]
+    held = None
+    for step in dis.get_instructions(code):
+        if step.opname == "STORE_ATTR" and held in [(name,) for name in first]:
+            return True
+        if "FAST" in step.opname and step.opname.startswith("LOAD"):
+            named = step.argval
+            held = (named[-1] if isinstance(named, tuple) else named,)
+        elif step.opname != "STORE_ATTR":
+            held = None
+    return False
+
+
 def is_effect_method(name: str, by_prefix: bool = True) -> bool:
     """Whether a method named ``name`` reaches outside the process. The
     prefixes (``to_``, ``read_``) are for methods of objects, not module
@@ -300,12 +396,15 @@ class Calls:
     stateful: List[str] = field(default_factory=list)
     effects: List[str] = field(default_factory=list)
     varies: List[str] = field(default_factory=list)
+    addresses: List[str] = field(default_factory=list)
     unknown: List[str] = field(default_factory=list)
     unresolved: List[str] = field(default_factory=list)
     logs: List[str] = field(default_factory=list)
     #: The package to trust for an unknown entry whose text does not start
     #: with the call it names (an operator on a value of untold type).
     packages: Dict[str, str] = field(default_factory=dict, compare=False)
+    #: The project classes whose code the calls run, and the items'.
+    classes: FrozenSet[type] = field(default=frozenset(), compare=False)
 
     def why_not_divided(self) -> Optional[str]:
         """Why the loop must run in order, or None when it may be divided:
@@ -316,6 +415,12 @@ class Calls:
                 f"{self.stateful[0]} changes state of the process that no check "
                 "reads, so pieces in other processes would each start from their "
                 "own and the caller's would not be changed"
+            )
+        if self.addresses:
+            return (
+                f"{self.addresses[0]} tells which object it is handed, or how many "
+                "references it has; a piece in another process has copies, for "
+                "which the answer is another"
             )
         if self.unknown:
             entry = self.unknown[0]
@@ -1037,12 +1142,16 @@ class _Reader:
         for kind in item_types:
             self.value_of_class(kind, "the items: ")
         self.done: Set[Tuple[type, str]] = set()
+        #: Reading a class's ``__hash__``: the ``hash()`` it is made of goes
+        #: to a dict or a set, which show no address, not to the loop.
+        self.hashing = False
 
     def add(self, tier: Optional[str], entry: str) -> None:
         bucket = {
             "stateful": self.calls.stateful,
             "effects": self.calls.effects,
             "varies": self.calls.varies,
+            "addresses": self.calls.addresses,
             "logs": self.calls.logs,
             "unresolved": self.calls.unresolved,
             None: self.calls.unknown,
@@ -1059,9 +1168,23 @@ class _Reader:
         if _module_of(kind) != "builtins" and not _is_project(kind):
             self.sources.setdefault(_type_name(kind), where)
 
-    def tier(self, name: str, where: str, constructor: bool = False) -> None:
+    def tier(
+        self,
+        name: str,
+        where: str,
+        constructor: bool = False,
+        called: Any = None,
+        owner: Any = None,
+    ) -> None:
         self.sources.setdefault(name, where)
         tier = tier_of(name, constructor)
+        if self.hashing and name == "builtins.hash":
+            return
+        if tier == "safe" and called is not None:
+            # A listed package is listed for what its functions compute; one
+            # of them that sets something of the process is not covered.
+            if sets_shared_state(called, owner):
+                tier = "stateful"
         if tier is None and is_trusted(name, self.trust):
             # Not listed, and the caller vouches for its package.
             return
@@ -1456,7 +1579,7 @@ class _Reader:
                     )
                     return None
                 name = f"{_type_name(defining)}.{method}"
-                self.tier(name, where)
+                self.tier(name, where, called=value, owner=owner)
                 return name
         if isinstance(value, functools.partial):
             self.called_value(value.func, None, None, None, entry, where, depth)
@@ -1477,10 +1600,16 @@ class _Reader:
                 self.function(value, entry, depth)
                 return None
             name = dotted or f"{value.__module__}.{value.__qualname__}"
-            self.tier(name, where)
+            self.tier(name, where, called=value)
             return name
         if isinstance(value, type):
             return self.construct(value, dotted, entry, where, depth)
+        if type(value).__name__ == "cython_function_or_method":
+            # Its type is of a module Cython makes up (``_cython_3_2_9``),
+            # which no package holds; the function names its own.
+            name = dotted or f"{value.__module__}.{value.__name__}"
+            self.tier(name, where, called=value)
+            return name
         if isinstance(value, (types.BuiltinFunctionType, types.BuiltinMethodType)):
             bound = getattr(value, "__self__", None)
             if bound is None or isinstance(bound, types.ModuleType):
@@ -1490,13 +1619,13 @@ class _Reader:
                 name = dotted or f"{module}.{value.__name__}"
             else:
                 name = f"{_type_name(type(bound))}.{value.__name__}"
-            self.tier(name, where)
+            self.tier(name, where, called=value)
             return name
         if callable(value):
             kind = type(value)
             if not _is_project(kind):
                 name = dotted or _type_name(kind)
-                self.tier(name, where)
+                self.tier(name, where, called=value)
                 return name
             defining, call = _mro_lookup(kind, "__call__")
             if defining is None:
@@ -1723,8 +1852,11 @@ class _Reader:
             defining,
             receiver,
         )
+        hashing = self.hashing
+        self.hashing = cls is not None and node.name == "__hash__"
         for site in sites(node.body):
             self.site(site, scope, depth - 1)
+        self.hashing = hashing
 
 
 def classify_calls(
@@ -1760,6 +1892,8 @@ def classify_calls(
     scope = _Scope(lookup, loop_locals, inline, imports)
     for site in loop_sites:
         reader.site(site, scope, _DEPTH)
+    # Before every class an untold value *may* be of is added.
+    reader.calls.classes = frozenset(reader.classes | reader.item_types)
     reader.untyped_operands(_DEPTH)
     return reader.calls
 

@@ -343,6 +343,7 @@ def agree(found):
     print("said:   ", found.said)
     assert not found.direct.startswith("harness error"), found.direct
     assert found.divided == found.direct
+    assert not found.differs, found.shares
 
 
 @pytest.fixture(scope="module")
@@ -417,3 +418,44 @@ def f(xs):
     )["a_mask"]
     agree(found)
     assert found.fell_back
+
+
+KEY_THAT_COUNTS = """
+import os
+HASHED = []
+class Key:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        HASHED.append(1)
+        return 7
+    def __eq__(self, other):
+        return self.v == other.v
+def note(x):
+    with open("ran_%s.log" % __name__, "a") as log:
+        log.write("%d\\n" % x)
+    return x
+def f():
+    out = {}
+    for x in range(8):
+        out[KEY] = note(x)
+    return list(out.values())
+ARGS = lambda: ()
+observe = lambda: sorted(open("ran_%s.log" % __name__).read().split())
+"""
+
+
+def test_a_key_s_own_code_is_found_before_a_loop_with_effects_runs():
+    """A key whose ``__hash__`` does more than compute keeps the loop in
+    order. Found only in what the pieces logged, the lines they wrote to a
+    file were there twice."""
+    found = outcomes({"counts": KEY_THAT_COUNTS.replace("KEY]", "Key(x)]")})["counts"]
+    agree(found)
+    assert found.fell_back
+    assert "after the loop had been run in pieces" not in str(found.said)
+
+
+def test_a_class_the_loop_does_not_use_does_not_keep_it_in_order():
+    found = outcomes({"unused": KEY_THAT_COUNTS.replace("KEY]", "x]")})["unused"]
+    agree(found)
+    assert not found.fell_back

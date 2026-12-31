@@ -17,6 +17,7 @@ import pathlib
 import random
 import re
 import sys
+import tempfile
 
 import pytest
 
@@ -834,3 +835,32 @@ observe = lambda: None
     )
     assert not found.fell_back
     assert not found.differs
+
+
+def test_where_references_cannot_be_counted_objects_run_in_order_and_explain_says_so():
+    """From Python 3.14 a reference count no longer tells who holds an
+    object: numbers still divide there, a list the body made does not."""
+    source = """
+def f():
+    out = []
+    for x in range(8):
+        out.append(%s)
+    return out
+ARGS = lambda: ()
+observe = lambda: None
+"""
+    counted = sys.version_info < (3, 14)
+    numbers = divided("numbers", source % "x * 2")
+    lists = divided("lists", source % "[x]")
+    assert not numbers.differs and not lists.differs
+    assert not numbers.fell_back
+    assert lists.fell_back is not counted
+
+    space = {}
+    path = tempfile.mkdtemp() + "/cx_counted.py"
+    with open(path, "w") as module:
+        module.write(source % "[x]")
+    exec(compile(source % "[x]", path, "exec"), space)
+    said = parallelize.plan(space["f"]).explain()
+    print(said)
+    assert ("cannot tell whether something else holds" in said) is not counted

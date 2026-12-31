@@ -276,13 +276,12 @@ def test_a_function_without_source_is_unresolved_and_says_so():
     [
         ("os.getpid()", "os.getpid"),
         ("time.time()", "time.time"),
-        ("id(x)", "builtins.id"),
         ("uuid.uuid4()", "uuid.uuid4"),
     ],
 )
 def test_a_call_whose_value_varies_by_process_or_moment_gets_no_witness(call, name):
     """The witness compares what an iteration wrote in two processes. A
-    process id, a clock or ``id()`` differs there by itself: with one, every
+    process id or a clock differs there by itself: with one, every
     loop that records it (``(value, os.getpid())``) was run in order for no
     reason, and the test suite's own pid-labelled loops failed."""
     import os
@@ -1443,3 +1442,199 @@ def test_a_loaded_submodule_its_package_does_not_hold_is_still_found(
         sys.modules.pop("mutmut_pkg_7f3", None)
 
     assert calls.unresolved == [] and calls != loop_calls.Calls(), calls
+
+
+def test_every_built_in_has_a_tier():
+    """A name of ``builtins`` the table says nothing of would be refused as
+    unknown, or worse, be covered by a prefix nobody weighed it under."""
+    import builtins
+
+    interactive = {"copyright", "credits", "exit", "quit", "license", "help"}
+    missing = [
+        name
+        for name in dir(builtins)
+        if callable(getattr(builtins, name))
+        and not name.startswith("__")
+        and name not in interactive
+        and loop_calls.tier_of(f"builtins.{name}") is None
+    ]
+    assert missing == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "id(x)",
+        "hash(x)",
+        "sys.getrefcount(x)",
+        "sorted(xs, key=id)",
+        "list(map(id, xs))",
+    ]
+    + ["seen(x)"],
+)
+def test_a_call_that_tells_which_object_it_has_runs_in_order(call):
+    space = {}
+    source = f"""
+import sys
+
+def seen(x):
+    return id(x)
+
+def f(xs):
+    out = []
+    for x in xs:
+        out.append({call})
+    return out
+"""
+    path = Path(tempfile.mkdtemp()) / "cx_addresses.py"
+    path.write_text(source)
+    exec(compile(source, str(path), "exec"), space)
+    plan = parallelize.plan(space["f"])
+    calls = loop_calls.classify_calls(
+        plan.call_sites,
+        space["f"],
+        {"xs": [object()]},
+        set(plan.loop_locals),
+        set(plan.loop_definitions),
+        dict(plan.loop_imports),
+        (),
+        [object()],
+    )
+    print(calls)
+    assert calls.addresses
+    assert "tells which object it is handed" in calls.why_not_divided()
+
+
+def _setters():
+    import calendar
+    import zoneinfo
+
+    yield calendar.setfirstweekday, None
+    yield calendar.TextCalendar(0).setfirstweekday, None
+    yield zoneinfo.reset_tzpath, None
+    yield collections.abc.Sized.register, collections.abc.Sized
+    yield functools.singledispatch(len).register, None
+    yield np.setbufsize, None
+    yield np.polynomial.set_default_printstyle, None
+
+
+def test_a_library_function_that_sets_something_shared_is_found():
+    for called, owner in _setters():
+        print(called)
+        assert loop_calls.sets_shared_state(called, owner)
+
+
+@pytest.mark.parametrize(
+    "library, names",
+    [
+        ("matplotlib", ["interactive", "style.use"]),
+        ("scipy.special", ["seterr"]),
+        ("sklearn.utils", ["check_random_state"]),
+        (
+            "torch",
+            [
+                "nn.modules.module.register_module_forward_hook",
+                "distributions.Distribution.set_default_validate_args",
+            ],
+        ),
+    ],
+)
+def test_a_package_s_function_that_sets_something_shared_is_found(library, names):
+    package = pytest.importorskip(library)
+    if library == "matplotlib":
+        pytest.importorskip("matplotlib.style")
+    for name in names:
+        owner, called = None, package
+        for part in name.split("."):
+            owner, called = called, getattr(called, part)
+        assert loop_calls.sets_shared_state(
+            called, owner if isinstance(owner, type) else None
+        ), name
+
+
+def test_a_library_function_that_only_computes_is_not_a_setter():
+    import json as library
+    import statistics
+
+    class Holder:
+        pass
+
+    for called, owner in [
+        (np.setdiff1d, None),
+        (np.mean, None),
+        (np.linalg.solve, None),
+        (statistics.mean, None),
+        (library.dumps, None),
+        (os.path.join, None),
+        (collections.Counter(a=1).most_common, collections.Counter(a=1)),
+        (textwrap.dedent, None),
+    ]:
+        assert not loop_calls.sets_shared_state(called, owner), called
+
+
+def test_a_method_that_sets_its_own_object_s_state_is_not_a_setter():
+    """``model.set_params(...)`` changes the model, which the checks see."""
+    linear_model = pytest.importorskip("sklearn.linear_model")
+    model = linear_model.Ridge()
+    assert not loop_calls.sets_shared_state(model.set_params, model)
+    assert not loop_calls.sets_shared_state(model.fit, model)
+
+
+def test_a_compiled_function_is_judged_by_its_own_name():
+    """Cython's functions have a type of a module no package holds, and were
+    taken for the project's: every one of them passed, listed or not."""
+    special = pytest.importorskip("scipy.special")
+    space = {"seterr": special.seterr, "geterr": special.geterr}
+    exec(
+        "def f(xs):\n"
+        "    out = []\n"
+        "    for x in xs:\n"
+        "        out.append(geterr())\n"
+        "        seterr(all='ignore')\n"
+        "    return out\n",
+        space,
+    )
+    tree = ast.parse("geterr()\nseterr(all='ignore')\n")
+    calls = loop_calls.classify_calls(
+        loop_calls.sites(tree.body), space["f"], {}, set(), set(), {}
+    )
+    assert calls.stateful == ["line 2: scipy.special._ufuncs.seterr()"]
+    assert calls.unknown == []
+
+
+def test_a_class_whose_hash_calls_hash_can_be_a_key():
+    """``return hash((self.a, self.b))`` is how a ``__hash__`` is written: a
+    dict shows no address, so a loop that writes to one still divides."""
+    space = {}
+    source = """
+class Key:
+    def __init__(self, a):
+        self.a = a
+
+    def __hash__(self):
+        return hash((self.a, 1))
+
+    def __eq__(self, other):
+        return self.a == other.a
+
+def f(xs):
+    out = {}
+    for x in xs:
+        out[x] = x.a
+    return out
+"""
+    path = Path(tempfile.mkdtemp()) / "cx_hashes.py"
+    path.write_text(source)
+    exec(compile(source, str(path), "exec"), space)
+    plan = parallelize.plan(space["f"])
+    calls = loop_calls.classify_calls(
+        plan.call_sites,
+        space["f"],
+        {"out": {}},
+        {"x"},
+        set(),
+        {},
+        (),
+        [space["Key"](1)],
+    )
+    assert calls.addresses == []

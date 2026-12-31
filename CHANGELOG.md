@@ -653,6 +653,13 @@ Remote jobs:
 
 ### Fixed
 
+- **A loop that asks for an object's address, or changes a library's setting,
+  runs in order.** `id(x)`, `hash(x)` and `sys.getrefcount(x)` answered for a
+  piece's copy; `calendar.setfirstweekday`, `np.setbufsize`,
+  `matplotlib.style.use`, `Sized.register` and the like changed the worker
+  and not the caller. Settings of the loaded libraries, and every logger's,
+  are now compared around each piece and with the caller's. A function
+  compiled by Cython is looked up by its own name; any of them used to pass.
 - **A divided loop makes a write after the loop only on an exact type whose
   write is known to do nothing else**: a built-in container, a number, text,
   an array, a tensor, a pandas object's sum, a logger with library handlers,

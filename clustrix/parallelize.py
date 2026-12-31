@@ -290,6 +290,8 @@ _WITNESS = f"{_P}witness"
 _ALIVE = f"{_P}alive"
 #: What each value the loop logs must be for its write to be made later.
 _WANTED = f"{_P}wanted"
+#: The caller's process settings that no getter of ``_library_settings`` reads.
+_PROBED = f"{_P}probed"
 #: The key of a piece's ``env`` that holds the caller's warning filters and
 #: ``defaultaction``, which the piece's iterations run under.
 _WARNINGS = f"{_P}warnings"
@@ -541,6 +543,12 @@ class ParallelPlan:
             remote = "as its own job (on ssh and slurm; locally, in the caller)"
             where_pre = "in the caller" if self.pre_is_cheap else remote
             where_post = "in the caller" if self.post_is_cheap else remote
+            if not _references_are_counted():
+                lines.append(
+                    "  runs in order if it collects anything but plain values: on "
+                    "this Python (3.14 or later, or without the GIL) clustrix "
+                    "cannot tell whether something else holds an object"
+                )
             lines.append(f"  code before the loop runs {where_pre}")
             lines.append(f"  code after the loop runs {where_post}")
             if self.pre_changes_files is not None and not self.pre_is_cheap:
@@ -2043,6 +2051,34 @@ def _write_of(site: "_Site") -> _Write:
         steps.insert(0, "[]" if isinstance(target, ast.Subscript) else target.attr)
         target = target.value
     return _Write(site.root, tuple(steps), operation, slots)
+
+
+def _references_are_counted() -> bool:
+    """Whether ``sys.getrefcount`` tells who holds an object here: the test
+    ``__cx_uncertified`` makes in each piece."""
+    return sys.version_info < (3, 14) and bool(
+        getattr(sys, "_is_gil_enabled", lambda: True)()
+    )
+
+
+def _impure_keys(
+    classes: FrozenSet[type],
+    wanted: Dict[int, Dict[int, Any]],
+    helpers: Dict[str, Any],
+) -> Optional[str]:
+    """Why a key the loop writes to a dict or set may run code of its own
+    when that is done after the loop, judged by the classes its calls and
+    items are of, or None."""
+    if not any("hashed" in needs.values() for needs in wanted.values()):
+        return None
+    for kind in sorted(classes, key=lambda kind: kind.__qualname__):
+        if not helpers[f"{_P}pure_key_class"](kind):
+            return (
+                f"the loop writes to a dict or a set and uses {kind.__qualname__}, "
+                "whose __hash__ or __eq__ does more than compute; as a key it "
+                "would do so after the loop"
+            )
+    return None
 
 
 def _postponed_writes(
@@ -3686,6 +3722,152 @@ def {_P}watch_warnings({_P}sent):
         return list(reasons)
 
     return done
+
+
+def {_P}probes():
+    # What the libraries loaded here keep for the whole process and any code
+    # can set: {{(module, setting): (value, default)}}, each read by the
+    # module's own getter. Compared around a piece's loop, since a change is
+    # lost with the piece, and with the caller's before it. ``default`` is
+    # what a process that has just loaded the module has; None means the
+    # caller's is not compared (it is each process's own).
+    import sys
+    loaded = sys.modules.get
+    found = {{("", "modules"): (frozenset(sys.modules), None)}}
+
+    def read(module, setting, getter, default):
+        try:
+            value = repr(getter())
+        except Exception as error:
+            value = "unreadable: " + {_P}cls(type(error), "__name__")
+        found[module, setting] = (value, None if default is None else repr(default))
+
+    calendar = loaded("calendar")
+    if calendar is not None:
+        read("calendar", "firstweekday", calendar.firstweekday, 0)
+    zoneinfo = loaded("zoneinfo")
+    if zoneinfo is not None:
+        read("zoneinfo", "TZPATH", lambda: zoneinfo.TZPATH, None)
+    socket = loaded("socket")
+    if socket is not None:
+        read("socket", "default timeout", socket.getdefaulttimeout, "None")
+        found["socket", "default timeout"] = (
+            found["socket", "default timeout"][0], "None"
+        )
+    numpy = loaded("numpy")
+    if numpy is not None:
+        read("numpy", "bufsize", numpy.getbufsize, 8192)
+        base = getattr(loaded("numpy.polynomial._polybase"), "ABCPolyBase", None)
+        if base is not None:
+            read("numpy.polynomial._polybase", "print style",
+                 lambda: base._use_unicode, sys.platform != "win32")
+    special = loaded("scipy.special")
+    if special is not None:
+        read("scipy.special", "errors",
+             lambda: [
+                 (name, action) for name, action in sorted(special.geterr().items())
+                 if action != ("raise" if name == "memory" else "ignore")
+             ], [])
+    matplotlib = loaded("matplotlib")
+    if matplotlib is not None and "matplotlib.rcsetup" in sys.modules:
+        read("matplotlib", "interactive", matplotlib.is_interactive, None)
+        read("matplotlib", "rcParams",
+             # Not the backend, which is found when it is first asked for.
+             lambda: hash(repr(sorted(
+                 item for item in dict.items(matplotlib.rcParams)
+                 if item[0] != "backend"
+             ))), None)
+    config = loaded("sklearn._config")
+    if config is not None:
+        plain = {{
+            "assume_finite": False, "enable_metadata_routing": False,
+            "transform_output": "default", "array_api_dispatch": False,
+            "skip_parameter_validation": False,
+        }}
+        read("sklearn._config", "configuration", lambda: [
+            (name, value) for name, value in sorted(config.get_config().items())
+            if name in plain and value != plain[name]
+        ], [])
+    torch = loaded("torch")
+    if torch is not None and hasattr(torch, "is_grad_enabled"):
+        read("torch", "gradients", torch.is_grad_enabled, True)
+        read("torch", "inference mode", torch.is_inference_mode_enabled, False)
+        read("torch", "deterministic algorithms",
+             torch.are_deterministic_algorithms_enabled, False)
+        read("torch", "default device", lambda: str(torch.get_default_device()), "cpu")
+        module = loaded("torch.nn.modules.module")
+        if module is not None:
+            read("torch.nn.modules.module", "hooks for every module", lambda: sum(
+                len(held) for name, held in vars(module).items()
+                if name.startswith("_global_") and isinstance(held, dict)
+            ), 0)
+        drawn = loaded("torch.distributions.distribution")
+        if drawn is not None:
+            read("torch.distributions.distribution", "argument checks",
+                 lambda: drawn.Distribution._validate_args, __debug__)
+    logging = loaded("logging")
+    if logging is not None:
+        # A process's own: a worker has none of the caller's handlers.
+        for name, held in list(logging.Logger.manager.loggerDict.items()):
+            if isinstance(held, logging.Logger):
+                found["logging", name] = (
+                    (held.level, held.propagate, held.disabled,
+                     len(held.handlers), len(held.filters)), None,
+                )
+        root = logging.getLogger()
+        found["logging", "root"] = (
+            (root.level, root.propagate, root.disabled, len(root.handlers),
+             len(root.filters), logging.root.manager.disable), None,
+        )
+    return found
+
+
+def {_P}unlike_caller({_P}sent):
+    # The settings of ``probes`` that are not the caller's here, before the
+    # loop: ``sent`` holds the caller's that are not their module's default.
+    # A module the caller set something of is loaded, to read its own.
+    import importlib
+    for module, _ in {_P}sent:
+        importlib.import_module(module)
+    here = {{
+        key: value for key, (value, default) in {_P}probes().items()
+        if default is not None and value != default
+    }}
+    return sorted(
+        "%s's %s" % key for key in set(here) | set({_P}sent)
+        if here.get(key) != {_P}sent.get(key)
+    )
+
+
+def {_P}probes_changed({_P}before):
+    # The settings a loop changed since ``before``, by name. One of a module
+    # it loaded is compared with that module's default, and a logger a
+    # library made when it was loaded is the library's own.
+    import sys
+    library = {_P}libraries()[0]
+    found = []
+    for key, (value, default) in {_P}probes().items():
+        module, setting = key
+        if not module:
+            continue
+        if key in {_P}before:
+            changed = value != {_P}before[key][0]
+        elif module == "logging":
+            home = setting.split(".")[0]
+            place = getattr(sys.modules.get(home), "__file__", None)
+            changed = value != (0, True, False, 0, 0) and not (
+                home not in {_P}before["", "modules"][0]
+                and type(place) is str
+                and library(place)
+            )
+        else:
+            changed = default is not None and value != default
+        if changed:
+            found.append(
+                "the logger %r" % setting if module == "logging"
+                else "%s's %s" % (module, setting)
+            )
+    return sorted(found)
 
 
 def {_P}apply_settings({_P}sent):
@@ -6464,7 +6646,10 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes, {_P}env, {_P}items, {_P}out
         for found in (kept, edges, stack, storages, reasons, met):
             found.clear()
         for record in {_P}log:
-            visit_all(record[1:])
+            # A call's keywords, last, are a dict the log made: with none
+            # given it is nothing collected. (No key is a dict.)
+            bare = len(record) > 2 and type(record[-1]) is dict and not record[-1]
+            visit_all(record[1:-1] if bare else record[1:])
         while stack:
             expand(kept[stack.pop()])
             if len(reasons) > 20:
@@ -6970,17 +7155,26 @@ def {_P}pure_key({_P}obj):
         return True
     if kind is tuple or kind is frozenset:
         return all(map({_P}pure_key, {_P}obj))
-    if {_P}isa({_P}obj, enum.Enum) or {_P}libraries()[1](kind):
+    if {_P}isa({_P}obj, enum.Enum):
+        return True
+    if not {_P}pure_key_class(kind):
+        return False
+    if {_P}isa({_P}obj, tuple) and not {_P}libraries()[1](kind):
+        return all(map({_P}pure_key, tuple.__iter__({_P}obj)))
+    return True
+
+
+def {_P}pure_key_class({_P}kind):
+    # Whether a class's ``__hash__`` and ``__eq__`` are listed code.
+    if {_P}libraries()[1]({_P}kind):
         return True
     for name in ("__hash__", "__eq__"):
-        for klass in {_P}cls(kind, "__mro__"):
+        for klass in {_P}cls({_P}kind, "__mro__"):
             member = {_P}cls(klass, "__dict__").get(name)
             if member is not None:
                 if not {_P}side_effect_free(member):
                     return False
                 break
-    if {_P}isa({_P}obj, tuple):
-        return all(map({_P}pure_key, tuple.__iter__({_P}obj)))
     return True
 
 
@@ -7347,6 +7541,7 @@ def _generate(
             {_P}here = {_P}env.pop({_HERE!r}, {{}})
             {_P}witness = {_P}env.pop({_WITNESS!r}, None)
             {_P}wanted = {_P}env.pop({_WANTED!r}, None)
+            {_P}probed = {_P}env.pop({_PROBED!r}, None)
             {_P}filters = {_P}env.pop({_WARNINGS!r}, None)
             {_P}settings = {_P}env.pop({_SETTINGS!r}, None)
             {_P}refs = {_P}env.pop({_REFS!r}, ())
@@ -7380,6 +7575,15 @@ def _generate(
             {_P}warnings_done = {_P}watch_warnings({_P}filters)
             try:
                 {_P}settings_done = {_P}apply_settings({_P}settings)
+                {_P}probes_before = {_P}probes()
+                if {_P}probed is not None:
+                    {_P}others = {_P}unlike_caller({_P}probed)
+                    if {_P}others:
+                        {_P}settings_done()
+                        raise RuntimeError(
+                            {_UNLOADABLE!r} + "%s is set to something else in "
+                            "the caller" % ", ".join({_P}others)
+                        )
             except BaseException:
                 {_P}warnings_done()
                 raise
@@ -7407,6 +7611,8 @@ def _generate(
                 if ({_P}rng_state(), {_P}torch_rng({loads_torch!r})) != {_P}rng_before:
                     {_P}changed.append({_RNG!r})
                 {_P}changed.extend({_P}warnings_done())
+                # Before the worker's own settings are put back.
+                {_P}changed.extend({_P}probes_changed({_P}probes_before))
                 {_P}changed.extend({_P}settings_done())
                 {_P}changed.extend({_P}late({_P}pending))
                 {_P}shared_after = {{}}
@@ -7487,7 +7693,11 @@ def _generate(
         body_statements.extend(_parse_statements(f"{name} = None\ndel {name}"))
     body_statements.extend(_parse_statements(f"""
             {_P}doubts, {_P}paths, {_P}by_name = {_P}uncertified(
-                {_P}log, {_P}known, {_P}classes, {_P}env, {_P}items, {_P}outer
+                {_P}log, {_P}known, {_P}classes, {_P}env, {_P}items,
+                # With the functions and classes the body names: what their
+                # code holds is found through them.
+                {{**{{n: globals()[n] for n in {outer_names!r} if n in globals()}},
+                  **{_P}outer}},
             )
             {_P}doubts += {_P}unlisted({_P}log, {_P}wanted)
             {_P}blob, {_P}used, {_P}problem = None, [], None
@@ -9895,10 +10105,19 @@ def run(
         undivided, wanted = _postponed_writes(
             parallel_plan.collector_writes, env, split.body.__globals__
         )
+        if undivided is None and calls.why_not_witnessed() is not None:
+            # A piece finds such a key in what it logged, once it has run:
+            # then what the loop does outside the process is done twice.
+            undivided = _impure_keys(calls.classes, wanted, split.body.__globals__)
         if undivided is not None:
             return undivided, {}, []
         body_env = {key: env[key] for key in parallel_plan.body_names if key in env}
         body_env[_WANTED] = wanted
+        body_env[_PROBED] = {
+            key: value
+            for key, (value, default) in split.body.__globals__[f"{_P}probes"]().items()
+            if default is not None and value != default
+        }
         chunks = chunk(items, jobs)
         unkept, caller_states, reached = split.keeps(body_env, chunks)
         if unkept is not None:

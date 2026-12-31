@@ -3040,20 +3040,38 @@ def test_a_loop_logging_through_a_module_logger_runs_in_order(kept_records, capl
     assert "hands a record to the handlers of the process it runs in" in caplog.text
 
 
-def test_a_loop_logging_through_a_logger_bound_before_it_is_divided(
-    kept_records, caplog
-):
+def test_a_loop_logging_through_a_logger_bound_before_it_is_divided(caplog):
     """``log`` is the function's own variable: its calls are logged, and
     made here after the loop, in order, so the records reach the handlers."""
+    values = list(range(8))
+    written = io.StringIO()
+    handler = logging.StreamHandler(written)
+    SHARED_LOGGER.addHandler(handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
+            result = cluster(cores=4)(logs_through_its_own_logger)(values, 0.05)
+    finally:
+        SHARED_LOGGER.removeHandler(handler)
+    print(caplog.text)
+
+    assert values_of(result) == values
+    assert os.getpid() not in pids_of(result)
+    assert written.getvalue().splitlines() == [f"value {v}" for v in values]
+    assert "not split" not in caplog.text
+
+
+def test_a_loop_logging_to_a_handler_of_the_user_s_runs_in_order(kept_records, caplog):
+    """Its ``emit`` is code of yours: made after the loop, what it changes
+    (``handler.messages``) would not be there for the loop to read."""
     values = list(range(8))
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
         result = cluster(cores=4)(logs_through_its_own_logger)(values, 0.05)
     print(caplog.text)
 
     assert values_of(result) == values
-    assert os.getpid() not in pids_of(result)
+    assert pids_of(result) == {os.getpid()}
     assert kept_records == [f"value {v}" for v in values]
-    assert "not split" not in caplog.text
+    assert "logs through a _KeepsRecords" in caplog.text
 
 
 # --------------------------------------------------------------------------

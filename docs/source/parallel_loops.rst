@@ -124,14 +124,36 @@ Every name the loop body uses must be one of three kinds.
      - Defined before the loop and only read in it.
    * - collected in order
      - Defined before the loop and only written in it, by ``acc.append(x)``
-       (or any method call whose result is discarded), ``acc[k] = v``,
-       ``acc.attr = v``, ``acc += v`` or ``acc = acc + v``.
+       (or another method call whose result is discarded), ``acc[k] = v``,
+       ``acc.attr = v``, ``acc += v`` or ``acc = acc + v`` -- and of a type
+       whose write is known to do nothing else (below).
 
 Writes to a collected name are not performed by the workers. Each write is
 recorded, and the records are replayed on the real object in the original
 iteration order after all pieces have finished. The result is therefore the
 one a sequential run produces, including the order of a list, the insertion
 order of a dict and the rounding of a floating-point sum.
+
+A write made later must do nothing the loop's other calls could have seen,
+so the loop is divided only when the object it writes to is exactly one of
+these, checked before any piece runs:
+
+* a built-in container: ``list``, ``dict``, ``set``, ``deque``,
+  ``defaultdict``, ``OrderedDict``, ``Counter`` (any method but ``sort``),
+* a NumPy array or torch tensor, for ``a[i] = v``; a pandas ``DataFrame``,
+  for ``df[column] = values`` with a plain label as ``column``,
+* a number, text, container, array, tensor or pandas object, for ``+=``,
+* a plain attribute of an object of yours (no property, no
+  ``__setattr__``), or a listed container it holds
+  (``run.losses.append(v)``),
+* a logger, when every handler, filter and formatter it reaches is a
+  library's.
+
+A method of a class of yours (``results.add(x)``), of a progress bar
+(``bar.update(1)``), a figure, a writer or a random generator keeps the loop
+in order, and so does a key whose ``__hash__`` or ``__eq__``, or a
+``default_factory``, does more than compute. Collect into a container and
+hand it to the object after the loop to have such a loop divided.
 
 What prevents a split
 ~~~~~~~~~~~~~~~~~~~~~
@@ -644,13 +666,37 @@ Identity
    An object that existed before the loop is not copied into what the loop
    collects: ``out.append(row)`` collects ``row`` itself, so a later
    ``row.append(1)`` shows in ``out`` exactly as in a sequential run. This
-   holds for objects found through lists, tuples, dict values and attributes;
-   it does not hold for the elements of a set or the keys of a dict.
-   Module-level objects the body names (a ``MISSING = object()`` sentinel)
-   are kept as themselves too. A value
-   that cannot be copied between processes (a generator, a lock), and a
-   function created in the loop that reads the loop's variables and is kept
-   afterwards, both abandon the split.
+   holds for objects found through containers and attributes, and through
+   your project's code: a global, default or closure of a function, an
+   attribute of a class (a ``MISSING = object()`` sentinel). One that has no
+   such path -- an element of a set, what ``lru_cache`` holds -- keeps the
+   loop in order.
+
+What comes back
+   What the loop collects is made in another process, so each piece checks,
+   after its loop, that a copy is as good as the original. Each object must
+   be one that existed before the loop (above), or be of a type whose copy
+   is known to be complete and be held by nothing but the results. Known
+   are numbers, text, dates, paths, containers, NumPy arrays (read-only and
+   masked ones and polynomials included), torch tensors, pandas objects,
+   random generators, objects of your own classes whose pickle keeps all of
+   them, and fitted scikit-learn models built from these. A NaN stays one
+   object wherever it was one, since ``in`` finds it by that. Kept in order:
+
+   * a tensor with a graph (``loss`` rather than ``loss.item()``), or with a
+     gradient,
+   * a view, or a ``detach()``, of memory something else still holds,
+   * an exception: its traceback and its cause do not survive a copy,
+   * a sympy expression: sympy keeps equal expressions as one object, and
+     some of what one means rests on that,
+   * an object whose class leaves part of it out of its pickle, a class or a
+     function made in the loop, a generator, a lock, an open file,
+   * an object of a compiled library that is not on the list.
+
+   The references to an object are counted to tell whether anything else
+   holds it. From Python 3.14, and on a build without the GIL, that count
+   cannot be relied on, and a loop that collects anything but plain values
+   runs in order there.
 
 When a check fails, the split is abandoned and the original loop runs once,
 in order. The code before the loop is not run a second time. A warning says
@@ -685,7 +731,7 @@ What the loop's calls decide
 
 Before anything is divided, clustrix reads every call the loop makes --
 into your project's functions, methods and classes, as below -- and looks
-each library call up in ``clustrix/library_calls.json``. Three kinds keep
+each library call up in ``clustrix/library_calls.json``. Four kinds keep
 the loop in order:
 
 * a call that changes state of the process no check reads:
@@ -703,8 +749,24 @@ the loop in order:
   it. That was measured: such a handler received nothing from a divided
   loop. A logger bound to a variable of the function before the loop
   (``log = logging.getLogger(__name__)``) is not called in the pieces: its
-  calls are made here after the loop, in order, and the loop is divided;
-* a library call the table does not list, whose effects cannot be told.
+  calls are made here after the loop, in order, and the loop is divided if
+  every handler it reaches is a library's (one you wrote runs your code);
+* a library call the table does not list, whose effects cannot be told;
+* a call that tells which object it is handed: ``id(x)``, ``hash(x)``,
+  ``sys.getrefcount(x)``. A piece has copies, for which the answer is
+  another. (``hash()`` inside a ``__hash__`` is not one.)
+
+A package in the table is listed for what its functions compute. One of them
+that sets something every caller shares is not covered by that: it is told by
+its name (``set...``, ``reset...``, ``register...``, ``enable...``,
+``use``) or because its own code assigns a global, in the version you have
+installed (``calendar.setfirstweekday``, ``np.setbufsize``,
+``matplotlib.style.use``, ``Sized.register``). What such a function calls in
+turn is not read. As a second check, the settings of the libraries loaded --
+those of ``calendar``, ``zoneinfo``, ``socket``, NumPy, SciPy, matplotlib,
+scikit-learn, torch and every logger -- are read before and after each
+piece's loop, and one that changed, or that you had set and the worker has
+not, runs the loop in order.
 
 The calls of the code *before* the loop are read too: it runs once, in the
 caller, so a setting it makes there (``pd.set_option(...)``,
@@ -714,14 +776,10 @@ before the loop, changes state of the process that the pieces would not
 have``). Seeding a process-wide generator there is the exception: what a
 piece draws from one is refused or caught whatever it was seeded with.
 
-A collector's method call whose result is unused (``rng.shuffle(deck)``,
-``model.fit(X)``) is made after the loop, in order, like
-``out.append(v)``. When it is handed a value the loop reads again
-somewhere else, that is right only if the call leaves the value as it
-was: a built-in container's methods and a logger's do, checked by the
-collector's type before dividing; for any other method each piece checks,
-as it logs the call, that what it was handed cannot change (a number, a
-string, a tuple of those), and the loop runs in order if not.
+A collector's method call whose result is unused is made after the loop, in
+order, like ``out.append(v)``: only a built-in container's or a logger's,
+which leave what they are handed as it was. ``rng.shuffle(deck)`` or
+``model.fit(X)`` on an object from before the loop keeps it in order.
 
 An operator counts as a call of its operand's class: ``a + b``, ``a < b``,
 ``x in c``, ``c[k] = v``, ``for _ in c``, ``with c:``, a property read, and
@@ -813,6 +871,14 @@ What no check can see
 The checks cover the values the loop was handed. They do not cover state that
 lives anywhere else:
 
+* which object a number, a string, or a tuple or frozenset of those is:
+  ``1.5 is x`` can be true in a direct call and false in a divided one.
+  (NaN is kept: above.) For the same reason ``repr()`` of an object without
+  one of its own shows another address,
+* the memory layout of an array: one that is not contiguous comes back
+  contiguous, with the same values,
+* state a compiled object of a listed type keeps where neither its pickle
+  nor its attributes show it,
 * a global reached through ``sys.modules[name]`` or a frame
   (``inspect.currentframe()``, ``sys._getframe()``), and the part of a
   library object its pickle leaves out (a ``logging.Logger`` travels as its
