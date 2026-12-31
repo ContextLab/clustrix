@@ -268,7 +268,9 @@ Other API:
   `clustrix.notebook_magic_widget` and `clustrix.notebook_magic_config`.
   *Migration:* `ModernClustrixWidget` (or `%%remote`) for the form,
   `clustrix.config.load_config(path)` to read a file.
-- **`display_modern_widget()` and `show_widget()` return `None`.** They used
+- **`display_modern_widget()` is now `clustrix.configurator()`.** The old name
+  is removed. *Migration:* call `clustrix.configurator()`.
+- **`configurator()` and `show_widget()` return `None`.** They used
   to return the container, which showed the widget twice when the call ended
   a cell. *Migration:* construct `ModernClustrixWidget()` to keep a handle.
 - **`%clustrix status` returns `None`.** It used to return the configuration,
@@ -665,6 +667,11 @@ Remote jobs:
 
 ### Fixed
 
+- The HuggingFace token is found where `huggingface_hub` finds it: `HF_TOKEN_PATH`
+  and `XDG_CACHE_HOME` were ignored, and `~` in `HF_HOME` was not expanded.
+- The error for a HuggingFace job canceled with no reason says that clustrix did
+  not cancel it and, for a job billed to a resource group, that the group's
+  spending limit may be why.
 - On Python 3.10, a job with `replicate_local_environment=False` was sent
   without NumPy, pandas, SciPy, scikit-learn and any other package that ships
   no `top_level.txt`.

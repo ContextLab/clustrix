@@ -356,18 +356,16 @@ and the profile is then trusted as ``configure()`` is; the tutorials load
 their configurations this way. ``apply()`` raises
 ``RuntimeError`` when the form is not applied, and the Result box says why.
 
-``display_modern_widget()`` and its alias ``show_widget()`` display a new
-widget and return ``None``. ``create_modern_cluster_widget()`` returns the
-container without displaying it.
+``clustrix.configurator()`` displays a new widget and returns ``None``.
+``show_widget()`` is another name for it. ``create_modern_cluster_widget()``
+returns the container without displaying it.
 
 .. autoclass:: clustrix.ModernClustrixWidget
    :members: get_widget, display, set_status, load_url, apply
    :no-undoc-members:
    :no-special-members:
 
-.. autofunction:: clustrix.display_modern_widget
-
-.. autofunction:: clustrix.show_widget
+.. autofunction:: clustrix.configurator
 
 .. autofunction:: clustrix.create_modern_cluster_widget
 

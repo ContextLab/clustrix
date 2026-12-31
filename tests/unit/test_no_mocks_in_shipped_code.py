@@ -131,6 +131,7 @@ ALLOWED_ENV = frozenset(
         "GITHUB_ACTIONS",
         "HF_HOME",
         "HF_TOKEN",
+        "HF_TOKEN_PATH",
         "HF_USERNAME",
         "HUGGINGFACE_TOKEN",
         "HUGGINGFACE_USERNAME",
@@ -143,6 +144,8 @@ ALLOWED_ENV = frozenset(
         "SSH_PRIVATE_KEY_PATH",
         "SSH_USERNAME",
         "USER",
+        # Where a user keeps caches; huggingface_hub puts its token below it.
+        "XDG_CACHE_HOME",
     }
 )
 

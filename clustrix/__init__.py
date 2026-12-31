@@ -36,7 +36,7 @@ from .profile_manager import ProfileManager, adopt_profile_store
 from .modern_notebook_widget import (
     ModernClustrixWidget,
     create_modern_cluster_widget,
-    display_modern_widget,
+    configurator,
     show_widget,
 )
 
@@ -102,7 +102,7 @@ __all__ = [
     "adopt_profile_store",
     "ModernClustrixWidget",
     "create_modern_cluster_widget",
-    "display_modern_widget",
+    "configurator",
     "show_widget",
     "load_ipython_extension",
 ]

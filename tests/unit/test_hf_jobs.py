@@ -349,6 +349,30 @@ class TestAuthenticationErrors:
 
         assert _manager().api is not None
 
+    @pytest.mark.parametrize(
+        "variable, value, token_file",
+        [
+            ("HF_TOKEN_PATH", "{0}/secrets/hf.txt", "secrets/hf.txt"),
+            ("HF_TOKEN_PATH", "~/hf.txt", "hf.txt"),
+            ("HF_HOME", "~/hf", "hf/token"),
+            ("XDG_CACHE_HOME", "{0}/cache", "cache/huggingface/token"),
+        ],
+    )
+    def test_the_token_is_where_huggingface_hub_looks(
+        self, monkeypatch, tmp_path, variable, value, token_file
+    ):
+        """clustrix read ``HF_HOME`` alone, unexpanded: a token that
+        ``huggingface_hub`` found was "No HuggingFace token configured"."""
+        for name in ("HF_TOKEN", "HF_TOKEN_PATH", "HF_HOME", "XDG_CACHE_HOME"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setenv(variable, value.format(tmp_path))
+        (tmp_path / token_file).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / token_file).write_text("hf_placeholder\n")
+
+        assert _manager().api.token == "hf_placeholder"
+
     def test_config_field_wins_over_the_environment(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HF_TOKEN", "hf_from_the_environment")
         monkeypatch.setenv("HOME", str(tmp_path))

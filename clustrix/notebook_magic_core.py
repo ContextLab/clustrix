@@ -28,9 +28,9 @@ except ImportError:
 
 def display_config_widget() -> None:
     """Display the configuration widget."""
-    from .modern_notebook_widget import display_modern_widget
+    from .modern_notebook_widget import configurator
 
-    display_modern_widget()
+    configurator()
 
 
 AUTO_WIDGET_ENV_VAR = "CLUSTRIX_AUTO_WIDGET"

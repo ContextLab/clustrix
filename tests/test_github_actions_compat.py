@@ -149,14 +149,14 @@ def test_the_cell_magic_says_what_is_missing_and_runs_nothing(tmp_path):
 def test_constructing_the_widget_names_the_missing_packages(tmp_path):
     out = _run_without_ipython(
         """
-        from clustrix import ModernClustrixWidget, display_modern_widget
+        from clustrix import ModernClustrixWidget, configurator
 
         try:
             ModernClustrixWidget()
         except ImportError as error:
             print("refused:", error)
 
-        print("display returned", display_modern_widget())
+        print("display returned", configurator())
         """,
         tmp_path,
     )

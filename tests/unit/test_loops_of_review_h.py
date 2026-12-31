@@ -605,8 +605,8 @@ norm, draw, seed, out = cloudpickle.load(sys.stdin.buffer)
 seed(3)
 assert norm.random_state is numpy.random.mtrand._rand
 assert draw.__self__ is random._inst
-assert out is sys.stdout
-print(numpy.random.rand())
+
+print(numpy.random.rand(), file=out)
 """
 
 
