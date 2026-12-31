@@ -30,6 +30,7 @@ from clustrix.hf_jobs import (
     RESULT_BEGIN,
     RESULT_END,
     HFJobsManager,
+    _sealed,
 )
 from clustrix.utils import ResultTooLargeError
 
@@ -108,6 +109,7 @@ def test_the_limit_is_a_setting_and_must_be_positive():
 
 
 def _block(payload: bytes, key: str, width: int = 76):
+    payload = _sealed(key, payload)
     encoded = base64.b64encode(payload).decode()
     tag = hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()
     return [
@@ -118,17 +120,18 @@ def _block(payload: bytes, key: str, width: int = 76):
     ]
 
 
-def test_a_huggingface_result_within_the_limit_is_decoded():
+@pytest.mark.parametrize("extra", [0, 1, 2])
+def test_a_huggingface_result_within_the_limit_is_decoded(extra):
+    """Exactly at the limit, whatever base64 pads the result's length with."""
     key = "k" * 64
-    payload = dill.dumps(list(range(1000)))
+    expected = [*range(1000), "x" * extra]
+    payload = dill.dumps(expected)
     manager = HFJobsManager(ClusterConfig(max_result_bytes=len(payload)))
 
     lines, tail = manager._bounded_logs(["hello", *_block(payload, key)], "job-1")
     assert tail == ["hello"]
 
-    assert manager._decode_between(lines, RESULT_BEGIN, RESULT_END, key) == list(
-        range(1000)
-    )
+    assert manager._decode_between(lines, RESULT_BEGIN, RESULT_END, key) == expected
 
 
 def test_a_huggingface_result_over_the_limit_is_refused_before_decoding():

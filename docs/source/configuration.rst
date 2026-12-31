@@ -629,7 +629,9 @@ these hand a credential to the authentication path; none of them writes to
 *Variables clustrix sets for its own remote code.* ``CLUSTRIX_PACKAGES``,
 ``CLUSTRIX_PAYLOAD``, ``CLUSTRIX_PAYLOAD_REPO``, ``CLUSTRIX_PAYLOAD_FILE`` and
 ``CLUSTRIX_HMAC_KEY`` are written into the HuggingFace container by the
-submitter and read back by the program running inside it. In other words,
+submitter and read back by the program running inside it. ``CLUSTRIX_PAYLOAD``
+and ``CLUSTRIX_HMAC_KEY`` are job secrets, which other members of an
+organization cannot read. In other words,
 these are an internal channel between the two halves of one
 submission, and you do not set them yourself.
 

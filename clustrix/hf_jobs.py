@@ -12,11 +12,16 @@ There is no shared filesystem between here and the container, so the function
 travels inside the job itself:
 
 1. The function, its arguments and its keyword arguments are serialized with
-   dill and base64-encoded into the ``CLUSTRIX_PAYLOAD`` environment variable.
+   dill and base64-encoded into the ``CLUSTRIX_PAYLOAD`` job secret. A job's
+   secrets are the one part of it that other members of an organization cannot
+   read: its environment and its log are open to them. A payload too large for
+   a secret is staged in a private dataset, encrypted.
 2. The container runs a small bootstrap that installs dill, decodes the
    payload, calls the function, and prints the base64 of the dill-serialized
-   result between two marker lines.
-3. This side reads the job's logs and decodes what is between the markers.
+   result, encrypted, between two marker lines.
+3. This side reads the job's logs and decrypts what is between the markers.
+   What the function itself prints, and the traceback of an exception it
+   raises, are in the log as plain text.
 
 Deserializing a dill payload executes arbitrary code, so the result is not
 trusted on sight. Each job is given a fresh random key as a *secret*; the
@@ -46,11 +51,14 @@ import time
 import uuid
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from .credential_release import HUGGINGFACE_ENDPOINT, huggingface_client_kwargs
 from .utils import (
     ResultTooLargeError,
     local_module_registration_lines,
     serializer_requirements,
+    shipped_code_in_pools_lines,
 )
 
 logger = logging.getLogger(__name__)
@@ -120,13 +128,20 @@ DEFAULT_TIMEOUT = "30m"
 LOG_FETCH_ATTEMPTS = 3
 LOG_FETCH_DELAY_SECONDS = 2.0
 
-#: HF rejects very large environment variables. Well under any documented
-#: limit, but large enough for a function plus modest arguments; anything
-#: bigger should be read from a dataset inside the job rather than shipped.
-MAX_PAYLOAD_BYTES = 256 * 1024
+#: The largest encoded payload sent as a job secret; a larger one is staged.
+#: A secret is an environment variable inside the container, and Linux takes
+#: none over 128 KiB: HuggingFace accepts such a job and then fails it with
+#: "Environment variable is over 128 KiB" (seen from 130 KiB up; 127 ran).
+MAX_PAYLOAD_BYTES = 120 * 1024
 
-#: Private dataset repo used to hand a job a payload too large to pass in the
-#: environment. Created on first use under the job's namespace.
+#: The largest serialized result a job prints. HuggingFace keeps nothing of a
+#: log that is too long: a job that returned 9 MB was read back, and one that
+#: returned 11 MB completed with an empty log. What the function prints is in
+#: the same log.
+MAX_RESULT_BYTES = 8 * 1000 * 1000
+
+#: Private dataset repo used to hand a job a payload too large for a secret.
+#: Created on first use under the job's namespace.
 PAYLOAD_REPO_NAME = "clustrix-payloads"
 
 
@@ -163,6 +178,32 @@ def _constant_time_equals(candidate: str, expected: str) -> bool:
         return False
 
 
+#: Keeps the encryption key apart from the signing key it is derived from.
+_SEAL_LABEL = b"clustrix-seal"
+#: What encryption adds to the bytes it covers: a 12-byte nonce, a 16-byte tag.
+_SEAL_OVERHEAD = 28
+
+
+def _cipher(key: str) -> AESGCM:
+    """The cipher of one job, from the job's key.
+
+    Derived, so a job record needs to keep one key to verify and read a
+    result. The bootstrap derives the same one.
+    """
+    return AESGCM(hashlib.sha256(_SEAL_LABEL + key.encode()).digest())
+
+
+def _sealed(key: str, data: bytes) -> bytes:
+    """``data`` encrypted under the job's key: a 12-byte nonce, then AES-GCM."""
+    nonce = os.urandom(12)
+    return nonce + _cipher(key).encrypt(nonce, data, None)
+
+
+def _opened(key: str, sealed: bytes) -> bytes:
+    """What :func:`_sealed`, or the bootstrap, encrypted."""
+    return _cipher(key).decrypt(sealed[:12], sealed[12:], None)
+
+
 def _function_runner_source() -> str:
     """The program that runs the user's function, in a process of its own.
 
@@ -195,6 +236,8 @@ def _function_runner_source() -> str:
         # __main__, which stdlib pickle can only store by qualified name.
         "    a=dill.loads(p['args'])\n"
         "    kw=dill.loads(p['kwargs'])\n"
+        + "\n".join(shipped_code_in_pools_lines("[f,a,kw]"))
+        + "\n"
         "    r=f(*a,**kw)\n"
         "    _out=b'r'+dill.dumps(r)\n"
         "except Exception as e:\n"
@@ -252,23 +295,31 @@ def _bootstrap_source() -> str:
         # imports has to be installed here, so CLUSTRIX_PACKAGES names what
         # config.cluster_packages asked for -- the same field the SSH and SLURM
         # backends honour, so a function is not tied to one backend.
-        "_pkgs=['dill','cloudpickle']+os.environ.get('CLUSTRIX_PACKAGES','').split()\n"
+        "_pkgs=['dill','cloudpickle','cryptography']+os.environ.get('CLUSTRIX_PACKAGES','').split()\n"
         "subprocess.run([sys.executable,'-m','pip','install','-q']+_pkgs,check=True)\n"
         "import dill\n"
+        "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n"
+        f"_aes=AESGCM(hashlib.sha256({_SEAL_LABEL!r}+k).digest())\n"
         # Takes the exact bytes to emit: this process never rebuilds the
-        # function's objects, it only signs what the function's process wrote.
+        # function's objects, it only encrypts and signs what the function's
+        # process wrote. Encrypted, because every member of an organization
+        # can read its jobs' logs.
         "def emit(begin,end,b):\n"
+        "    _n=os.urandom(12)\n"
+        "    b=_n+_aes.encrypt(_n,b,None)\n"
         "    print(begin)\n"
         "    print(hmac.new(k,b,hashlib.sha256).hexdigest())\n"
         # 76-character lines (encodebytes), never one line of the whole
         # result: the reader refuses what it cannot bound line by line.
         "    print(base64.encodebytes(b).decode(),end='')\n"
         "    print(end)\n"
-        # A payload too big for an environment variable is staged in a private
+        # A payload too big for a secret is staged, encrypted, in a private
         # dataset repo and named here instead. CLUSTRIX_HF_TOKEN is delivered
         # as a job secret, and is only sent when staging was actually needed.
-        "_enc=os.environ.get('CLUSTRIX_PAYLOAD','')\n"
-        "if not _enc:\n"
+        "_enc=os.environ.pop('CLUSTRIX_PAYLOAD','')\n"
+        "if _enc:\n"
+        "    _data=base64.b64decode(_enc)\n"
+        "else:\n"
         "    from huggingface_hub import hf_hub_download\n"
         "    _f=hf_hub_download(repo_id=os.environ['CLUSTRIX_PAYLOAD_REPO'],\n"
         "        filename=os.environ['CLUSTRIX_PAYLOAD_FILE'],repo_type='dataset',\n"
@@ -282,12 +333,14 @@ def _bootstrap_source() -> str:
         # Popped for the same reason: an account token must not still be in
         # the environment when third-party code starts running.
         "        token=os.environ.pop('CLUSTRIX_HF_TOKEN'))\n"
-        "    _enc=open(_f).read()\n"
+        "    with open(_f) as _fh:\n"
+        "        _data=base64.b64decode(_fh.read())\n"
+        "    _data=_aes.decrypt(_data[:12],_data[12:],None)\n"
         "_d=tempfile.mkdtemp()\n"
         "_in=os.path.join(_d,'payload')\n"
         "_out=os.path.join(_d,'outcome')\n"
         "with open(_in,'wb') as _fh:\n"
-        "    _fh.write(base64.b64decode(_enc))\n"
+        "    _fh.write(_data)\n"
         "sys.stdout.flush()\n"
         # Base64, because the bootstrap may hold no quote, backslash or dollar
         # sign (see test_bootstrap_survives_shell_embedding) and the runner's
@@ -307,6 +360,12 @@ def _bootstrap_source() -> str:
         "    _kind=b'e'\n"
         "    _b=dill.dumps({'error':'the function process ended with status '+"
         "str(_rc)+' before it reported a result','traceback':''})\n"
+        f"if _kind==b'r' and len(_b)>{MAX_RESULT_BYTES}:\n"
+        "    _kind=b'e'\n"
+        "    _b=dill.dumps({'error':'an error: the function finished, but its result '"
+        "+'is '+str(round(len(_b)/1e6,1))+' MB and a HuggingFace job can return '"
+        f"+'at most {MAX_RESULT_BYTES // 10**6} MB. Return less, or have the function write it '"
+        "+'to a dataset and return its name.','traceback':''})\n"
         "if _kind==b'r':\n"
         f"    emit('{RESULT_BEGIN}','{RESULT_END}',_b)\n"
         "else:\n"
@@ -526,11 +585,11 @@ class HFJobsManager:
     def _stage_payload(self, encoded: str) -> Dict[str, str]:
         """Put an oversized payload in a private dataset and describe where.
 
-        HuggingFace rejects very large environment variables, which capped a
-        job's arguments at a few hundred kilobytes -- fine for a function,
+        A job secret holds about a hundred kilobytes -- fine for a function,
         useless for data. Staging lifts that cap without asking the caller to
-        restructure their code, and the repo is private because the payload is
-        the user's function and their data.
+        restructure their code. ``encoded`` is encrypted by the caller: the
+        members of an organization can read its private datasets, and a file
+        deleted from one stays in its git history.
         """
         repo_id = self._payload_repo()
         path_in_repo = f"payloads/{uuid.uuid4().hex}.b64"
@@ -597,6 +656,8 @@ class HFJobsManager:
         # backend on exactly the same payload every other backend receives.
         payload = _job_payload(func_data)
         encoded = base64.b64encode(payload).decode()
+        # Fresh per job: the key only has to outlive this one result.
+        hmac_key = secrets.token_hex(32)
         staged: Optional[Dict[str, str]] = None
         if len(encoded) > MAX_PAYLOAD_BYTES:
             # Say which part is big. The old message blamed "closing over" the
@@ -609,13 +670,15 @@ class HFJobsManager:
                 if func_data.get(part)
             )
             logger.info(
-                "Payload is %d bytes (%s), over the %d-byte environment limit; "
+                "Payload is %d bytes (%s), over the %d-byte limit of a job secret; "
                 "staging it through a private dataset.",
                 len(encoded),
                 breakdown,
                 MAX_PAYLOAD_BYTES,
             )
-            staged = self._stage_payload(encoded)
+            staged = self._stage_payload(
+                base64.b64encode(_sealed(hmac_key, payload)).decode()
+            )
 
         flavor = self._flavor(job_config)
         timeout = (
@@ -636,9 +699,6 @@ class HFJobsManager:
             len(encoded),
         )
 
-        # Fresh per job: the key only has to outlive this one result.
-        hmac_key = secrets.token_hex(32)
-
         self.api  # resolve credentials before they are needed below
         env = {"CLUSTRIX_PACKAGES": packages}
         job_secrets = {"CLUSTRIX_HMAC_KEY": hmac_key}
@@ -656,7 +716,9 @@ class HFJobsManager:
                 )
             job_secrets["CLUSTRIX_HF_TOKEN"] = self._token
         else:
-            env["CLUSTRIX_PAYLOAD"] = encoded
+            # Never the environment, which every member of an organization
+            # can read back from the job, during and after it.
+            job_secrets["CLUSTRIX_PAYLOAD"] = encoded
 
         if record is not None:
             # Before the job exists, as on ssh/slurm: a client that dies
@@ -795,9 +857,11 @@ class HFJobsManager:
             # Refused before decoding: base64 is 4 characters for 3 bytes.
             # Recorded, not raised: log lines are not authenticated, so an
             # oversized decoy must not stand in for a block that verifies.
-            if len(encoded) // 4 * 3 > limit:
+            padding = encoded[-2:].count("=")
+            size = len(encoded) // 4 * 3 - padding - _SEAL_OVERHEAD
+            if size > limit:
                 too_large = ResultTooLargeError(
-                    "The HuggingFace Job's result", len(encoded) // 4 * 3, limit
+                    "The HuggingFace Job's result", size, limit
                 )
                 continue
             try:
@@ -811,7 +875,7 @@ class HFJobsManager:
 
         if verified is not None:
             # bandit B301: bytes whose HMAC verified just above.
-            return dill.loads(verified)  # nosec B301
+            return dill.loads(_opened(hmac_key, verified))  # nosec B301
         if too_large is not None:
             raise too_large
 

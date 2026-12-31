@@ -246,10 +246,51 @@ Payload size limits
 
 The object graph walk is capped at 2,000,000 nodes; beyond that
 ``WalkTooLargeError`` is raised and the job is refused rather than shipped with
-an unknown payload. On the HuggingFace backend, an encoded payload over 256 KB
-is automatically staged through a private dataset repo instead of an
-environment variable -- this is handled for you, but it does mean the payload
-briefly exists in a Hub repo under your namespace.
+an unknown payload. On the HuggingFace backend, an encoded payload over 120 KB
+is automatically staged through a private dataset repo instead of a job
+secret, which cannot hold more than 128 KB -- this is handled for you, but it
+does mean the payload exists, encrypted, in a Hub repo under your namespace.
+The file is deleted when the job's result is collected and stays in the
+repo's git history.
+
+A HuggingFace job returns at most 8 MB. The result comes back through the
+job's log, and HuggingFace keeps nothing of a log that is too long: a 9 MB
+result was read back, and an 11 MB one left an empty log. A larger result
+raises ``RemoteExecutionError`` naming its size; have the function write it to
+a dataset instead. What the function prints is in the same log, so one that
+prints megabytes can lose its result.
+
+
+What other members of a HuggingFace organization can see
+--------------------------------------------------------
+
+A job submitted with ``hf_namespace="some-org"`` belongs to the organization,
+and its page, environment and log are open to members who may view its jobs.
+Clustrix sends the function and its arguments as a job secret, whose value
+HuggingFace does not show; encrypts a payload it has to stage; and encrypts the
+result, or the exception, that comes back through the log. The key is made for
+each job and is itself a job secret.
+
+In plain sight are:
+
+* whatever the function prints, and the traceback of an exception it raises;
+* the names of the packages that are installed, the image, the hardware and
+  the time limit;
+* anything the function itself writes to a place the organization can read.
+
+
+.. _limitation-pools:
+
+Process pools inside a job
+--------------------------
+
+A function may run its own project's functions, and helpers defined in the
+notebook, in ``multiprocessing.Pool`` or ``ProcessPoolExecutor``, although the
+worker cannot import the modules they come from. This works for processes that
+are *forked*, which is how Python starts them on Linux up to 3.13. A process
+started by ``spawn`` or ``forkserver`` begins without the job's code, and
+sending it one of those functions raises a ``PicklingError`` that says so; use
+``multiprocessing.get_context("fork")``.
 
 
 Some results can only be collected by the process that submitted them

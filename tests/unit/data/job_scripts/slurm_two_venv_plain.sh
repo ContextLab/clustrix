@@ -130,6 +130,89 @@ try:
             ) from _second
     args = _ser.loads(exec_data['args_bytes'])
     kwargs = _ser.loads(exec_data['kwargs_bytes'])
+    def _number_shipped_code(roots):
+        import functools, multiprocessing.reduction, pickle, sys, types
+        code, numbers, seen, stack = [], {}, {}, list(roots)
+        def by_name(o):
+            found = sys.modules.get(o.__module__)
+            for part in o.__qualname__.split('.'):
+                named = issubclass(type(found), (types.ModuleType, type))
+                found = vars(found).get(part) if named else None
+            return found is o
+        while stack:
+            o = stack.pop()
+            if o is None or id(o) in seen or type(o) in (int, float, str, bytes, bool):
+                continue
+            seen[id(o)] = o
+            # type(o), never isinstance: a proxy may raise when asked its class.
+            kind = type(o)
+            if issubclass(kind, types.ModuleType):
+                if sys.modules.get(o.__name__) is not o:
+                    stack.extend(list(vars(o).values()))
+            elif kind is types.FunctionType:
+                if by_name(o):
+                    continue
+                numbers[id(o)] = len(code)
+                code.append(o)
+                stack += [o.__closure__, o.__defaults__, o.__kwdefaults__, vars(o)]
+                home = sys.modules.get(o.__module__)
+                if home is None or vars(home) is not o.__globals__:
+                    stack.append(o.__globals__)
+            elif issubclass(kind, type):
+                if by_name(o):
+                    continue
+                numbers[id(o)] = len(code)
+                code.append(o)
+                stack += list(vars(o).values()) + list(o.__bases__)
+            elif kind in (list, tuple, set, frozenset):
+                if len(o) <= 1000:
+                    stack += list(o)
+            elif kind in (dict, types.MappingProxyType):
+                if len(o) <= 1000:
+                    stack += list(o.values())
+            elif kind is types.CellType:
+                try:
+                    stack.append(o.cell_contents)
+                except ValueError:
+                    pass
+            elif kind is types.MethodType:
+                stack += [o.__func__, o.__self__]
+            elif kind in (staticmethod, classmethod):
+                stack.append(o.__func__)
+            elif kind is property:
+                stack += [o.fget, o.fset, o.fdel]
+            elif kind is functools.partial:
+                stack += [o.func, o.args, o.keywords]
+            elif not by_name(kind):
+                stack.append(kind)
+                try:
+                    stack.append(object.__getattribute__(o, '__dict__'))
+                except Exception:
+                    pass
+        def shipped_code(number):
+            return code[number]
+        shipped_code.__module__ = '_clustrix_shipped'
+        shipped_code.__qualname__ = 'shipped_code'
+        module = types.ModuleType('_clustrix_shipped')
+        module.shipped_code = shipped_code
+        sys.modules['_clustrix_shipped'] = module
+        def reducer_override(pickler, o):
+            number = numbers.get(id(o))
+            if number is None:
+                return NotImplemented
+            import multiprocessing.context, multiprocessing.process
+            started = [multiprocessing.context.get_spawning_popen()]
+            started += [c._popen for c in list(multiprocessing.process._children)]
+            for popen in started:
+                if popen is not None and popen.method != 'fork':
+                    raise pickle.PicklingError(
+                        repr(o) + ' was sent with the job, and a process started by '
+                        + popen.method + ' cannot load it. Use '
+                        + 'multiprocessing.get_context(' + repr('fork') + ').'
+                    )
+            return shipped_code, (number,)
+        multiprocessing.reduction.ForkingPickler.reducer_override = reducer_override
+    _number_shipped_code([func, args, kwargs])
     
     # Execute the function
     result = func(*args, **kwargs)

@@ -653,6 +653,19 @@ Remote jobs:
 
 ### Fixed
 
+- **A function that runs its own project's code in a process pool works in a
+  job.** `multiprocessing` pickles functions by name, and the worker has no
+  module of that name, so `pool.map` failed with `PicklingError: Can't pickle
+  <function ...>: import of module '...' failed`; helpers defined in a
+  notebook failed alike. On `ssh`, `slurm` and HuggingFace Jobs. Processes
+  must be forked, the default on Linux up to Python 3.13; `spawn` and
+  `forkserver` raise a `PicklingError` that says so.
+- **A HuggingFace result over 8 MB is reported.** The job completed and the
+  call failed with "produced no clustrix result marker", because HuggingFace
+  keeps nothing of a log that long.
+- **A HuggingFace payload between 128 KB and 256 KB is staged.** It was sent
+  as one environment variable, which cannot be over 128 KB, so the job was
+  refused.
 - **Dividing a loop no longer slows a hundredfold after a notebook
   traceback.** IPython's traceback display sets a ``parent`` attribute on
   every syntax node it reads, including the ``Load``/``Store`` objects that
@@ -946,6 +959,14 @@ The test suite and CI:
 
 ### Security
 
+- **A HuggingFace job no longer shows its function, arguments or result to
+  the rest of an organization.** The payload was an environment variable, and
+  the result was printed in the log as base64; members of an organization can
+  read both. The payload is now a job secret, a payload staged in a dataset is
+  encrypted (a deleted file stays in the dataset's git history), and so is the
+  result or exception in the log. What the function prints, and its traceback,
+  are still plain text there. `cryptography`, which `paramiko` already
+  required, is now a direct dependency and is installed in the job.
 - **A trusted configuration file is read from the directory it was judged
   in.** Trust was decided from the path, and the file then opened by the
   path again; renaming a listed directory (or the file, for a symlink)

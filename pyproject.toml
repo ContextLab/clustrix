@@ -41,6 +41,8 @@ classifiers = [
 ]
 keywords = ["distributed-computing", "cluster", "slurm", "ssh", "huggingface", "parallel"]
 dependencies = [
+    "cryptography>=3.3",  # encrypts what other members of a HuggingFace
+                         # organization could read; paramiko needs it too
     "paramiko>=2.7.0",
     "pyyaml>=5.4.0", 
     "cloudpickle>=3.0.0",  # 2.x cannot ship a by-value package that

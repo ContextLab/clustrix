@@ -468,7 +468,9 @@ class TestLogBlockSelectionIsNotSpoofable:
 
         import dill
 
-        raw = dill.dumps(obj)
+        from clustrix.hf_jobs import _sealed
+
+        raw = _sealed(key, dill.dumps(obj))
         tag = hmac.new(key.encode(), raw, hashlib.sha256).hexdigest()
         return [begin, tag, base64.b64encode(raw).decode(), end]
 

@@ -25,9 +25,12 @@ from clustrix.hf_jobs import (
     ERROR_END,
     RESULT_BEGIN,
     RESULT_END,
+    MAX_RESULT_BYTES,
     HFJobsManager,
     _MISSING,
     _bootstrap_source,
+    _opened,
+    _sealed,
     is_gpu_flavor,
 )
 
@@ -70,7 +73,7 @@ def _manager(**overrides) -> HFJobsManager:
 
 def _emit(obj, key: str, begin: str, end: str):
     """Reproduce exactly what the container bootstrap prints."""
-    raw = dill.dumps(obj)
+    raw = _sealed(key, dill.dumps(obj))
     return [
         begin,
         hmac.new(key.encode(), raw, hashlib.sha256).hexdigest(),
@@ -564,6 +567,67 @@ class TestTheFunctionCannotReachTheKey:
         assert error is not _MISSING, completed.stdout + completed.stderr
         assert "status 3" in error["error"]
         assert completed.returncode == 3
+
+
+class TestTheLogDoesNotShowTheResult:
+    """Every member of an organization can read its jobs' logs, and the
+    result was printed there as base64 of a pickle."""
+
+    def test_neither_a_result_nor_an_error_can_be_read_without_the_key(self):
+        from clustrix.utils import serialize_function
+
+        def answer():
+            return "the-private-answer"
+
+        def refuse():
+            raise ValueError("the-private-answer")
+
+        for function, begin, end in (
+            (answer, RESULT_BEGIN, RESULT_END),
+            (refuse, ERROR_BEGIN, ERROR_END),
+        ):
+            completed = _run_real_bootstrap(serialize_function(function, (), {}))
+            lines = completed.stdout.splitlines()
+            block = lines[lines.index(begin) + 2 : lines.index(end)]
+            raw = base64.b64decode("".join(block))
+            assert b"the-private-answer" not in raw
+            assert b"the-private-answer" in _opened(BOOTSTRAP_KEY, raw)
+            with pytest.raises(Exception):
+                dill.loads(raw)
+
+    def test_the_same_bytes_never_seal_alike(self):
+        """Equal results of two calls must not be recognizable as equal."""
+        assert _sealed("a" * 64, b"same") != _sealed("a" * 64, b"same")
+        assert _opened("a" * 64, _sealed("a" * 64, b"same")) == b"same"
+
+
+class TestAResultTheLogCannotHold:
+    """HuggingFace keeps no log at all for a job that wrote too much of it:
+    an 11 MB result came back as "produced no clustrix result marker" from a
+    job marked COMPLETED."""
+
+    @staticmethod
+    def _run(size):
+        from clustrix.utils import serialize_function
+
+        def make(count):
+            return b"x" * count
+
+        return _run_real_bootstrap(serialize_function(make, (size,), {}))
+
+    def test_it_is_reported_with_its_size_and_what_to_do(self):
+        completed = self._run(MAX_RESULT_BYTES + 1)
+        error = _manager()._decode_between(
+            completed.stdout.splitlines(), ERROR_BEGIN, ERROR_END, BOOTSTRAP_KEY
+        )
+        print(error["error"])
+        assert "8.0 MB" in error["error"]
+        assert "write it" in error["error"]
+        assert len(completed.stdout) < 10_000
+
+    def test_one_below_the_limit_is_returned(self):
+        size = MAX_RESULT_BYTES - 1000
+        assert len(_decoded_result(self._run(size))) == size
 
 
 def _imports_a_local_module_in_the_body(x):
