@@ -6247,7 +6247,8 @@ def _generate(
                 raise
             """)
     attempt = guarded_loop[2]
-    assert isinstance(attempt, ast.Try)
+    # bandit B101: invariant: the statement parsed above; not a check on input.
+    assert isinstance(attempt, ast.Try)  # nosec B101
     attempt.body = [
         ast.For(
             target=_clone(loop.target),
@@ -8289,7 +8290,9 @@ def _first_piece_iteration(
     item = first[at]
     try:
         error._clustrix_failed_item = item  # type: ignore[attr-defined]
-    except Exception:
+    # bandit B110: only for a debugger; an error that refuses attributes is
+    # raised without it.
+    except Exception:  # nosec B110
         pass
     total = sum(len(piece) for piece in chunks)
     return f"iteration {at + 1} of {total} ({_shown_item(item)})"

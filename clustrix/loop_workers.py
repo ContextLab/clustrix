@@ -277,7 +277,9 @@ def add_remote_traceback(error: BaseException, trace: str) -> None:
             # Past a ``__setattr__`` of its own that refuses attributes.
             object.__setattr__(error, "__notes__", notes)
         notes.append(text)
-    except Exception:  # noqa: BLE001 - one with no __dict__ at all
+    # bandit B110: an exception with no __dict__ takes no note; it is raised
+    # all the same.
+    except Exception:  # noqa: BLE001  # nosec B110
         pass
 
 

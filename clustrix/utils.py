@@ -3251,7 +3251,8 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
 
         tree = ast.parse(inspect.getsource(exception_links))
         function = tree.body[0]
-        assert isinstance(function, ast.FunctionDef)
+        # bandit B101: invariant: our own source; not a check on input.
+        assert isinstance(function, ast.FunctionDef)  # nosec B101
         function.body = function.body[1:]  # the docstring
         function.name = "_exception_links"
         source = ast.unparse(function)

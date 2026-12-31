@@ -1421,7 +1421,7 @@ def test_a_set_that_reaches_itself_still_digests():
     assert state(looped) != state(other)
 
 
-def test_a_namespace_s_builtins_are_the_process_s_own(monkeypatch):
+def test_a_namespace_s_builtins_are_the_process_s_own():
     """``exec(code, namespace)`` leaves the interpreter's builtins in the
     namespace. IPython adds ``get_ipython`` and ``display`` to them, so a
     module global that is such a namespace differed from every worker's and
@@ -1429,14 +1429,31 @@ def test_a_namespace_s_builtins_are_the_process_s_own(monkeypatch):
     module's globals; what a namespace holds in their place is not."""
     import builtins
 
+    program = (
+        "import builtins\n"
+        "from IPython.core.interactiveshell import InteractiveShell\n"
+        "ns, namespace = {}, {}\n"
+        f"exec(compile({parallelize._HELPERS_SOURCE!r}, '<h>', 'exec'), ns)\n"
+        f"state = ns[{parallelize._P!r} + 'state']\n"
+        "exec('x = 1', namespace)\n"
+        "before = state(namespace)\n"
+        "names = set(vars(builtins))\n"
+        "with InteractiveShell.instance().builtin_trap:\n"
+        "    print(sorted(set(vars(builtins)) - names))\n"
+        "    print(before is not None and state(namespace) == before)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, check=True
+    )
+    added, same = done.stdout.splitlines()
+    assert "get_ipython" in added
+    assert same == "True"
+
     namespace = {}
     exec("x = 1", namespace)  # nosec B102
     before = state(namespace)
-    copied = state({**namespace, "__builtins__": dict(vars(builtins))})
-    monkeypatch.setattr(builtins, "get_ipython", len, raising=False)
-
-    assert before is not None
-    assert state(namespace) == before == copied
+    copied = {**vars(builtins)}
+    assert state({**namespace, "__builtins__": copied}) == before
     changed = {**vars(builtins), "len": sum}
     assert state({**namespace, "__builtins__": changed}) != before
     assert state({**namespace, "__builtins__": {}}) != before
