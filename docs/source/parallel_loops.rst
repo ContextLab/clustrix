@@ -332,6 +332,11 @@ of its own pass. After an ordinary loop every one of them sees the last ``i``.
 function's own variables (``@limit``). It cannot use names at the top level of
 the module unless they are also written in the loop.
 
+*Classes of your script.* A pass can save an object of a class that is
+defined in your script or notebook. To read such a file, the loop must also
+name the class; otherwise ``pickle.load`` says it cannot find it. A class in a
+module of its own can always be read.
+
 *Names.* The loop variable and names given a value in the loop do not exist
 after it.
 

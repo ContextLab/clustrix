@@ -544,8 +544,11 @@ class _Reached:
         if isinstance(value, (list, tuple, dict)) and len(value) <= 100:
             held = value.values() if isinstance(value, dict) else value
             return [(f"a generator in {name}", v) for v in held]
-        if hasattr(value, "__dict__") and not _installed(kind.__module__):
+        if hasattr(value, "__dict__"):
             held = list(vars(value).items())
+            if _installed(kind.__module__):
+                # Given by the user: ``ShuffleSplit(random_state=generator)``.
+                return [(f"`{n}`", v) for n, v in held if _is_generator(v)]
             return [(f"`{n}`", v) for n, v in held] + [(name, kind)]
         return []
 
@@ -896,7 +899,8 @@ def run_piece(
         missing: The positions in ``inputs`` of variables that had no value
             when the loop began.
         items: This piece's share of what the loop goes over.
-        held: The positions in ``items`` of objects the caller also holds.
+        held: Where ``items`` has objects the caller also holds: the position
+            and, in a tuple, the position there, or None for the whole item.
         assigned: The names the body gives a value.
         sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
@@ -927,7 +931,13 @@ def run_piece(
             reached = _Reached(body, given)
             _define_in_main(reached.defined)
             watched = reached.generators + _values_to_watch(body, given)
-            watched += [("an item the loop goes over", items[i]) for i in held]
+            watched += [
+                (
+                    "an item the loop goes over",
+                    items[at] if part is None else items[at][part],
+                )
+                for at, part in held
+            ]
             before = [_state_of(value) for _, value in watched]
             generators = _GlobalGenerators(body, reached.spaces)
             # In the body, ``if name is __cx_log__: del name``.

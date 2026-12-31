@@ -546,6 +546,56 @@ def test_a_generator_behind_a_partial_or_a_method(function):
     refused(function, [1, 2, 3, 4], match="Generator|Random")
 
 
+def splits_with_a_generator(seeds):
+    from sklearn.model_selection import ShuffleSplit
+
+    splitter = ShuffleSplit(1, random_state=np.random.RandomState(0))
+    out = []
+    for _ in seeds:
+        out.append([test.tolist() for _, test in splitter.split(np.zeros(20))])
+    return out
+
+
+def test_a_generator_inside_an_object_of_a_library():
+    pytest.importorskip("sklearn")
+    refused(splits_with_a_generator, [1, 2, 3, 4], match="RandomState")
+
+
+HELPERS = """
+import random
+OWN = random.Random(31)
+def draw():
+    return OWN.randint(0, 999)
+def seeded(s):
+    random.seed(s)
+    return random.random()
+"""
+
+
+def draws_from_a_helper(xs):
+    out = []
+    for _ in xs:
+        out.append(review_h_helpers.draw())
+    return out
+
+
+def seeds_in_a_helper_module(xs):
+    out = []
+    for x in xs:
+        out.append(review_h_helpers.seeded(x))
+    return out
+
+
+def test_generators_of_a_helper_module(tmp_path, monkeypatch):
+    global review_h_helpers
+    (tmp_path / "review_h_helpers.py").write_text(HELPERS)
+    monkeypatch.syspath_prepend(tmp_path)
+    import review_h_helpers
+
+    same(seeds_in_a_helper_module, one_to_four)
+    refused(draws_from_a_helper, [1, 2, 3, 4], match="Random")
+
+
 def singletons(xs, missing=NotImplemented, rest=...):
     out = []
     for _ in xs:
@@ -728,6 +778,15 @@ def test_a_view_of_the_caller_s_array_is_checked_like_the_array(function):
     refused(function, np.arange(6.0).reshape(2, 3), match="an item the loop goes over")
 
 
+def changes_the_second_of_a_pair(table):
+    for _, row in zip(table.copy(), table):
+        row += 1
+
+
+def test_the_part_of_a_pair_that_the_caller_has_is_checked():
+    refused(changes_the_second_of_a_pair, np.ones((3, 2)), match="an item the loop")
+
+
 def fills_a_copy(table):
     out = []
     for i, row in enumerate(table.copy()):
@@ -741,6 +800,14 @@ def fills_a_zipped_copy(table):
     for row, k in zip(table.copy(), range(9)):
         row *= k
         out.append(float(row.sum()))
+    return out
+
+
+def centred(table):
+    out = []
+    for row, mean in zip(table.copy(), table[::-1]):
+        row -= mean
+        out.append(float(row[0]))
     return out
 
 
@@ -761,7 +828,7 @@ def fills_made_rows(n):
 
 
 @pytest.mark.parametrize(
-    "function", [fills_a_copy, fills_a_zipped_copy, fills_split_parts]
+    "function", [fills_a_copy, fills_a_zipped_copy, centred, fills_split_parts]
 )
 def test_a_pass_may_change_its_part_of_a_copy(function):
     same(function, lambda: (np.arange(8.0).reshape(4, 2),))

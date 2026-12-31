@@ -21,6 +21,7 @@ comes here.
 import ast
 import builtins
 import collections
+import contextlib
 import contextvars
 import dis
 import importlib.util
@@ -1336,7 +1337,8 @@ def _begin(iterable: Any) -> "_Run":
     if isinstance(iterable, range):
         run.items = iterable
     elif isinstance(iterable, Iterator):
-        run.items = _listed(iterable)
+        with run.placed():
+            run.items = _listed(iterable)
         run.held = _held_elsewhere(run.items, iterable, unheld)
     else:
         run.items = list(iterable)
@@ -1413,8 +1415,12 @@ def _references(value: Any) -> int:
 _UNHELD = _references([])
 
 
-def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[int]:
-    """The positions of items the caller can still reach after the loop.
+#: Which item, and which part of it if it is a tuple, or None for all of it.
+_HeldPlace = Tuple[int, Optional[int]]
+
+
+def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace]:
+    """The items, or parts of one, that the caller can reach after the loop.
 
     A pass may change an object that was made for it alone (a group of
     ``df.groupby``); a change to one the caller holds would be lost.
@@ -1425,7 +1431,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[int]:
     # A temporary container's own reference to each item does not count.
     outside = alone + (unheld and container)
     views: Dict[int, List[Any]] = {}  # id of an array -> it, and its views
-    held = []
+    held: List[_HeldPlace] = []
     for position in range(len(items)):
         kind = type(items[position])
         if issubclass(kind, _ATOMS):
@@ -1434,30 +1440,31 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[int]:
             row = items[position]
             if all(isinstance(value, _ATOMS) for value in row):
                 continue
-            inside = any(
-                sys.getrefcount(row[i]) > alone or _is_view(row[i], position, views)
-                for i in range(len(row))
-                if not isinstance(row[i], _ATOMS)
-            )
+            for i in range(len(row)):
+                if not isinstance(row[i], _ATOMS) and (
+                    sys.getrefcount(row[i]) > alone
+                    or _is_view(row[i], (position, i), views)
+                ):
+                    held.append((position, i))
             del row
             # ``enumerate`` and ``zip`` keep the tuple they made last.
-            if inside or container and sys.getrefcount(items[position]) > outside:
-                held.append(position)
+            if container and sys.getrefcount(items[position]) > outside:
+                held.append((position, None))
         elif sys.getrefcount(items[position]) > outside or _is_view(
-            items[position], position, views
+            items[position], (position, None), views
         ):
-            held.append(position)
+            held.append((position, None))
     # An array that only the items are views of was made for the loop.
-    for owner, seen, positions in views.values():
+    for owner, seen, places in views.values():
         others = sys.getrefcount(owner) - _VIEWED - seen
         if unheld and type(iterable).__name__ == "ndarray":
             others -= _UNHELD if iterable is owner else iterable.base is owner
         if others > 0:
-            held += positions
-    return sorted(set(held))
+            held += places
+    return held
 
 
-def _is_view(value: Any, position: int, views: Dict[int, List[Any]]) -> bool:
+def _is_view(value: Any, place: _HeldPlace, views: Dict[int, List[Any]]) -> bool:
     """Whether changing ``value`` changes something the caller has. For a view
     of an array that is not known yet: it is added to ``views``."""
     base = getattr(value, "base", None)
@@ -1466,7 +1473,7 @@ def _is_view(value: Any, position: int, views: Dict[int, List[Any]]) -> bool:
             return True
         entry = views.setdefault(id(base), [base, 0, []])
         entry[1] += 1
-        entry[2].append(position)
+        entry[2].append(place)
         return False
     return hasattr(value, "_is_view") and bool(value._is_view())
 
@@ -1492,7 +1499,7 @@ class _Run:
     stage: Optional[Callable]
     pack: bool
     items: Sequence[Any] = ()
-    held: List[int] = field(default_factory=list)
+    held: List[_HeldPlace] = field(default_factory=list)
     given: Dict[str, Any] = field(default_factory=dict)
     #: What is collected into, by name.
     collectors: Dict[str, Any] = field(default_factory=dict)
@@ -1555,7 +1562,7 @@ class _Run:
                     inputs,
                     missing,
                     items[low:high],
-                    [p - low for p in self.held if low <= p < high],
+                    [(at - low, part) for at, part in self.held if low <= at < high],
                     self.plan.assigned,
                     sites or (None,),  # a comprehension
                     filters,
@@ -1569,6 +1576,22 @@ class _Run:
     def events(self) -> Iterator[Tuple[int, Any]]:
         """``(site, values)`` in loop order; ``(-1, error)`` last if a pass
         raised. Text and warnings are shown on the way."""
+        with self.placed():
+            yield from self._events()
+
+    @contextlib.contextmanager
+    def placed(self) -> Iterator[None]:
+        """Say which loop a ``LoopError`` is about."""
+        try:
+            yield
+        except LoopError as error:
+            plan = self.plan
+            raise LoopError(
+                f"{plan.name} ({_file_of(plan.body)}), the loop at line "
+                f"{plan.line}: {error}"
+            ) from error.__cause__
+
+    def _events(self) -> Iterator[Tuple[int, Any]]:
         if not len(self.items):
             return
         told: Set[str] = set()
@@ -1577,10 +1600,7 @@ class _Run:
         self.outcomes = outcomes
         for (events, writes, failure), (first, _) in zip(outcomes, self._edges()):
             if failure is not None and failure[0] == "refused":
-                raise LoopError(
-                    f"{self.plan.name} ({_file_of(self.plan.body)}), "
-                    f"the loop at line {self.plan.line}: {failure[1]}"
-                )
+                raise LoopError(failure[1])
             if isinstance(events, bytes):
                 events = self._loaded(events)
             self.first, self.writes, self.written = first, writes, 0
@@ -1639,7 +1659,7 @@ class _Run:
             return cloudpickle.loads(events)  # nosec B301
         except Exception as error:  # noqa: BLE001 - whatever a class's own code raises
             raise LoopError(
-                f"{self.plan.name}: something the loop collected was sent back "
+                f"something the loop collected was sent back "
                 f"and could not be rebuilt ({type(error).__name__}: {error}). "
                 f"Collect plain values from it instead."
             ) from error

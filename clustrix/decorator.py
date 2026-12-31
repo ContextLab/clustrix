@@ -1485,7 +1485,7 @@ def _divide_locally(
                 raise calls[0].why_not_sent(error.__cause__ or error) from error
             except NotLoadable as error:
                 raise LoopError(
-                    f"{plan.name}: {error}. Something the loop uses is known "
+                    f"{error}. Something the loop uses is known "
                     "only to this process, such as a function wrapped by "
                     "functools.lru_cache in a script. Define it in a module, or "
                     "inside the loop."
