@@ -86,14 +86,21 @@ Moved here from `CLAUDE.md`, which keeps the rules and points at this section. E
 
 ### Loop division: the contract (invariants T and P)
 
-Review a divided loop against these two, not against the list of cases found so far. **Neither holds yet**: review F found eight classes that break them (`tests/property/review_f.py`; `tests/unit/test_review_f_loops.py` names the step of the plan each waits for).
+Review a divided loop against these two, not against the list of cases found so far. Review F found eight classes that broke them (`tests/property/review_f.py`; `tests/unit/test_review_f_loops.py` names the step of the plan each still waits for).
 
 - **T (transport).** Every object that crosses a process boundary, either way, is rebuilt with the same exact type, value and sharing, including sharing with objects that existed before the loop, and holds no state beyond what a closed, tested list of types carries. Anything else runs the loop in order.
 - **P (postponement, purity).** A write is postponed only onto an exact collector type through a listed operation, and every call goes to code shown, by source analysis or an enumerated audit, to change no process state and observe no address.
 
 A finding is a divided loop that collects a type or state not on the list, or postpones or calls something not on it.
 
-`__cx_uncertified` is the list for what a loop collects (T, worker to caller), with the tests in `tests/unit/test_loop_transport.py`. It is in **shadow mode**: a piece reports what it would refuse, the caller logs it at DEBUG (`uncertified: ...`), and nothing runs in order because of it. Ownership is counted, not guessed: an object that is not a plain value must have exactly the references the log itself holds (`sys.getrefcount`), and a tensor's storage exactly one owner (torch's storage use count; `Tensor._is_view()` is False for `detach()`). The body lets go of the loop's own variables first. From Python 3.14, and without the GIL, references are not counted and anything but a plain value is refused.
+**T, worker to caller.** `__cx_uncertified` is the list, enforced after a piece's loop and before its log is written; `tests/unit/test_loop_transport.py` tests every entry on real instances. Each object in the log is one of:
+
+1. An object that existed before the loop, written as a **path** (`__cx_index`): a variable or an item, then steps into containers and attributes and, last, this project's code (a function's globals, closure and defaults, a class's attributes, a module's globals). One with no path (a set's element, what `lru_cache` holds) puts the loop in order.
+2. A value a module's global holds (`np.nan`, `numpy.random.mtrand._rand`), written as its **name**, only when it *is* that object.
+3. A listed type, held by nothing but the log. Ownership is **counted**: `sys.getrefcount` must equal the references the log holds, and a tensor's storage must have one owner (torch's use count; `Tensor._is_view()` is False for `detach()`). The body lets go of the loop's own variables first. From Python 3.14, and without the GIL, references are not counted and only plain values are collected.
+4. A plain value. A **NaN is not one**: `in` and `==` find it by identity, so each is numbered, both ways.
+
+A type whose own pickle loses state is taken apart whole (`__cx_rebuilt`): read-only arrays, masked arrays, NumPy polynomials. Not on the list, on purpose: exceptions (traceback and cause are lost), sympy expressions (its cache makes identity part of what one means), tensors with a graph, views of memory something else holds. Known and documented: `is` between equal numbers or strings, and an array that is not contiguous comes back contiguous. A refusal here comes **after** the pieces ran, and the message says so.
 
 ### Loop division: design note (what a piece can reach)
 

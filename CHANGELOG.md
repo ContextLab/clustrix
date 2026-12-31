@@ -653,6 +653,12 @@ Remote jobs:
 
 ### Fixed
 
+- **What a divided loop collects is checked to be what comes back.** A
+  tensor's graph, a view's sharing, an object a cache or a class also holds,
+  an exception's traceback, a masked array's hard mask, a read-only array's
+  flag or a value a class's pickle leaves out could be lost on the way from a
+  worker. What cannot come back whole now makes the loop run in order, and the
+  message says so; a NaN stays one object wherever it was one.
 - **Code after a divided loop reads the module's globals, and the closure's
   variables, as they are when it runs.** It ran on copies taken when the
   call started, so it missed what a helper called after the loop had set.

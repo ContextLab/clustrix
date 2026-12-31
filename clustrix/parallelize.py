@@ -2545,6 +2545,31 @@ def {_P}libraries():
     return library, library_class
 
 
+def {_P}plain({_P}obj):
+    # Whether an object is a number, a string or the like: written as its
+    # value wherever it goes, since no code tells it from its copy. Not a
+    # NaN: ``in``, ``==`` between lists and a dict's lookup find one by
+    # which object it is, and pickle would make each reference another.
+    kind = type({_P}obj)
+    if any(
+        kind is t for t in (int, str, bytes, bool, type(None), range)
+    ):
+        return True
+    return (kind is float or kind is complex) and {_P}obj == {_P}obj
+
+
+def {_P}all_plain({_P}objects):
+    # ``plain`` of every one of a list, without a call for each.
+    import operator
+    kinds = set(map(id, map(type, {_P}objects)))
+    if not kinds.issubset(map(id, (int, float, complex, str, bytes, bool,
+                                   type(None), range))):
+        return False
+    if id(float) not in kinds and id(complex) not in kinds:
+        return True
+    return not any(map(operator.ne, {_P}objects, {_P}objects))
+
+
 def {_P}digest_pickler({_P}file, active=None):
     # A pickler for digests, never for sending: a torch tensor is written as
     # its contents. torch pickles a tensor's storage through torch.save,
@@ -3702,12 +3727,11 @@ def {_P}global_index():
     # and no code tells such values apart by identity).
     import sys
     import types
-    atomic = (int, float, complex, str, bytes, bool, type(None), range)
 
     def valued(value):
-        return any(type(value) is t for t in atomic) or (
+        return {_P}plain(value) or (
             (type(value) is tuple or type(value) is frozenset)
-            and all(any(type(e) is t for t in atomic) for e in value)
+            and {_P}all_plain(value)
         )
 
     named = (
@@ -4069,7 +4093,10 @@ def {_P}packing(
         from cloudpickle import Pickler as base
     except ImportError:
         base = pickle.Pickler
-    atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
+    plain = {_P}plain
+    # Each NaN met, by id: a piece makes one for each, so that two
+    # references to one here are to one there.
+    nans = {{}}
     index = {_P}global_index()
     state = {_P}global_state
     like = {_P}lax_state
@@ -4099,7 +4126,7 @@ def {_P}packing(
     def note(bindings, obj, required, digest=None):
         # The number of ``obj`` in the table, or None when its state cannot
         # be digested or its pickle does not keep it.
-        key = id(obj) if not any(type(obj) is t for t in atomic) else None
+        key = None if plain(obj) else id(obj)
         if key is not None and key in numbers:
             number = numbers[key]
             if number is not None and rank[required] > rank[found[number][3]]:
@@ -4115,7 +4142,9 @@ def {_P}packing(
             digest = state(obj)
         number = None
         if digest is not None:
-            if any(type(obj) is t for t in atomic) or any(type(obj) is t for t in by_name):
+            if type(obj) in (float, complex) or plain(obj) or any(
+                type(obj) is t for t in by_name
+            ):
                 # A value; or a function, or one a class wraps, which is
                 # digested by its code (``global_state``), not its pickle.
                 kept = True
@@ -4169,13 +4198,15 @@ def {_P}packing(
             return buffer.getvalue()
 
         def persistent_id(self, obj):
-            if any(type(obj) is t for t in atomic) or obj is self.skip:
+            if plain(obj) or obj is self.skip:
                 return None
             bindings = index.get(id(obj))
             if bindings:
                 number = note(tuple(bindings), obj, self.sent)
                 if number is not None:
                     return ("clustrix-ref", number)
+            elif type(obj) is float or type(obj) is complex:
+                nans.setdefault(id(obj), (len(nans), obj))
             elif self.sent and ndarray and is_a(obj, ndarray):
                 if not obj.dtype.hasobject:
                     return ("array",)
@@ -4191,7 +4222,7 @@ def {_P}packing(
         reached = any(name in {_P}reached for name, _ in bindings)
         if not {_P}local and not read(bindings):
             continue
-        if not any(type(obj) is t for t in atomic):
+        if not plain(obj):
             bindings = tuple(dict.fromkeys(bindings + tuple(index.get(id(obj), ()))))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -4214,7 +4245,7 @@ def {_P}packing(
                 Discover.dumps(chunk, chunk, "sent", ("chunk", position))
     except Exception:
         return {_P}env, {_P}chunks, None
-    if not found:
+    if not found and not nans:
         return {_P}env, {_P}chunks, None
     why = {_P}shared(parts, {_P}local)
     if why is not None:
@@ -4245,7 +4276,7 @@ def {_P}packing(
     # The objects a reference stands for, by id.
     numbered = {{
         id(obj): n for n, obj in enumerate(objects)
-        if not any(type(obj) is t for t in atomic) and not library_s_own(obj)
+        if not plain(obj) and not library_s_own(obj)
     }}
     made = []  # the table, made once, at the first pickling
 
@@ -4255,10 +4286,15 @@ def {_P}packing(
             self.skip = skip if type(skip) is tuple else (skip,)
 
         def persistent_id(self, obj):
-            if any(type(obj) is t for t in atomic) or any(obj is s for s in self.skip):
+            if plain(obj) or any(obj is s for s in self.skip):
                 return None
             number = numbered.get(id(obj))
-            return None if number is None else ("clustrix-ref", number)
+            if number is not None:
+                return ("clustrix-ref", number)
+            if type(obj) is float or type(obj) is complex:
+                number = nans.setdefault(id(obj), (len(nans), obj))[0]
+                return ("clustrix-nan", number, repr(obj), type(obj) is float)
+            return None
 
     def dumps(obj, skip):
         buffer = io.BytesIO()
@@ -4501,6 +4537,10 @@ def {_P}unpack({_P}blob, {_P}refs, {_P}loaded, {_P}slot=None):
 
     class Refs(pickle.Unpickler):
         def persistent_load(self, token):
+            if token[0] == "clustrix-nan":
+                if token[:2] not in loaded:
+                    loaded[token[:2]] = (float if token[3] else complex)(token[2])
+                return loaded[token[:2]]
             return load(token[1])
 
     def load(number):
@@ -4879,86 +4919,214 @@ def {_P}reaches_source({_P}source, {_P}env, {_P}read):
 
 
 def {_P}index({_P}env, {_P}items, {_P}outer=None):
-    # Where each object the chunk was handed lives: {{id: (parent, step,
-    # object)}}. Following parents gives a path -- a variable or an item,
-    # then steps into lists, tuples, dict values and attributes -- which is
-    # how an object that existed before the loop is named in the log
-    # instead of being copied into it.
+    # Where each object that existed before the loop lives: {{id: (parent,
+    # step, object)}}. Following parents gives a path -- a variable or an
+    # item, then steps into containers, attributes and, last, the code of
+    # this project the loop can call: a function's globals, closure and
+    # defaults, a class's attributes, a module's globals -- which is how
+    # such an object is named in the log instead of being copied into it.
+    # What has no path (an element of a set, what a cache holds) is not
+    # here. ``step_into`` follows one step of a path back.
+    import collections
+    import functools
+    import operator
+    import sys
     import types
-    atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
-    # By identity: a type's ``==`` and hash are its metaclass's to answer.
-    atomic_ids = frozenset(map(id, atomic))
-    opaque = (type, types.ModuleType, types.FunctionType)
+    plain, all_plain, isa, cls = {_P}plain, {_P}all_plain, {_P}isa, {_P}cls
+    library, library_class = {_P}libraries()
+    numpy = sys.modules.get("numpy")
+    ndarray = numpy.ndarray if numpy is not None else ()
     table = {{}}
     stack = []
+    later = []  # code: only for what nothing nearer names
+    wrappers = ((staticmethod, ("__func__",)), (classmethod, ("__func__",)),
+                (property, ("fget", "fset", "fdel")),
+                (functools.partial, ("func", "args", "keywords")),
+                (types.MethodType, ("__func__", "__self__")))
     if type({_P}items) is not range:
         stack.extend(
-            (None, ("i", position), item)
-            for position, item in enumerate({_P}items)
-            if not any(type(item) is t for t in atomic)
+            (None, ("i", number), item) for number, item in enumerate({_P}items)
         )
     stack.extend(
         (None, ("g", name), ({_P}outer or {{}})[name])
         for name in sorted({_P}outer or ())
     )
     stack.extend((None, ("e", name), {_P}env[name]) for name in sorted({_P}env))
-    while stack and len(table) < {_WALK_LIMIT}:
+
+    def names_of(code):
+        found, pending = set(), [code]
+        while pending:
+            one = pending.pop()
+            found.update(one.co_names)
+            pending.extend(c for c in one.co_consts if type(c) is types.CodeType)
+        return sorted(found)
+
+    def code_steps(entry):
+        obj = entry[2]
+        if type(obj) is types.FunctionType:
+            if library(obj.__code__.co_filename):
+                return
+            for number, cell in enumerate(obj.__closure__ or ()):
+                try:
+                    yield entry, ("c", number), cell.cell_contents
+                except ValueError:
+                    pass  # a cell not filled yet
+            for number, value in enumerate(obj.__defaults__ or ()):
+                yield entry, ("d", number), value
+            for name, value in (obj.__kwdefaults__ or {{}}).items():
+                yield entry, ("w", name), value
+            for name in names_of(obj.__code__):
+                if name in obj.__globals__:
+                    yield entry, ("G", name), obj.__globals__[name]
+        elif isa(obj, type):
+            if library_class(obj):
+                return
+            for name, value in list(cls(obj, "__dict__").items()):
+                if type(name) is str and name not in ("__dict__", "__weakref__"):
+                    yield entry, ("C", name), value
+            for number, base in enumerate(cls(obj, "__bases__")):
+                yield entry, ("b", number), base
+        elif isa(obj, types.ModuleType):
+            space = {_P}module_space(obj)
+            filename = space.get("__file__")
+            if type(filename) is str and not library(filename):
+                for name, value in list(space.items()):
+                    if type(name) is str and not name.startswith("__"):
+                        yield entry, ("M", name), value
+        elif not library_class(type(obj)):
+            yield entry, ("t", None), type(obj)
+
+    while (stack or later) and len(table) < {_WALK_LIMIT}:
+        if not stack:
+            stack.extend(
+                step for step in code_steps(later.pop(0)) if not plain(step[2])
+            )
+            continue
         entry = stack.pop()
         obj = entry[2]
-        if any(type(obj) is t for t in atomic) or id(obj) in table:
+        if plain(obj) or id(obj) in table:
             continue
         table[id(obj)] = entry
-        if {_P}isa(obj, list):
-            if not atomic_ids.issuperset(map(id, map(type, list.__iter__(obj)))):
-                for k, e in enumerate(list.__iter__(obj)):
-                    if not any(type(e) is t for t in atomic):
-                        stack.append((entry, ("s", k), e))
-        elif {_P}isa(obj, tuple):
-            if not atomic_ids.issuperset(map(id, map(type, tuple.__iter__(obj)))):
-                for k, e in enumerate(tuple.__iter__(obj)):
-                    if not any(type(e) is t for t in atomic):
-                        stack.append((entry, ("s", k), e))
-        elif {_P}isa(obj, dict):
-            if not atomic_ids.issuperset(map(id, map(type, dict.values(obj)))):
-                for k, e in enumerate(dict.values(obj)):
-                    if not any(type(e) is t for t in atomic):
-                        stack.append((entry, ("v", k), e))
-        if not {_P}isa(obj, opaque):
-            attributes = getattr(obj, "__dict__", None)
-            if type(attributes) is dict:
-                for name, e in attributes.items():
-                    if type(name) is str and not any(type(e) is t for t in atomic):
-                        stack.append((entry, ("a", name), e))
-            # ``__slots__`` attributes live in the object, not its __dict__.
-            for klass in {_P}cls(type(obj), "__mro__"):
-                if not {_P}cls(klass, "__flags__") & 512:
-                    continue  # a built-in type
-                for name, member in {_P}cls(klass, "__dict__").items():
-                    if type(member) is not types.MemberDescriptorType:
-                        continue
-                    try:
-                        e = member.__get__(obj, type(obj))
-                    except AttributeError:
-                        continue  # a slot never assigned
-                    if not any(type(e) is t for t in atomic):
-                        stack.append((entry, ("a", name), e))
+        if isa(obj, (type, types.ModuleType, types.FunctionType)):
+            later.append(entry)
+            continue
+        inside = ()
+        if isa(obj, list):
+            inside = (("s", list(list.__iter__(obj))),)
+        elif isa(obj, tuple):
+            inside = (("s", list(tuple.__iter__(obj))),)
+        elif isa(obj, collections.deque):
+            inside = (("s", list(collections.deque.__iter__(obj))),)
+        elif isa(obj, dict):
+            inside = (("k", list(dict.keys(obj))), ("v", list(dict.values(obj))))
+        elif ndarray and type(obj) is ndarray and obj.dtype == object:
+            inside = (("o", obj.ravel().tolist()),)
+        for step, parts in inside:
+            if not all_plain(parts):
+                stack.extend(
+                    (entry, (step, number), part)
+                    for number, part in enumerate(parts) if not plain(part)
+                )
+        for kind, names in wrappers:
+            if type(obj) is kind:
+                stack.extend((entry, ("A", name), getattr(obj, name)) for name in names)
+        attributes = getattr(obj, "__dict__", None)
+        if type(attributes) is dict:
+            for name, e in attributes.items():
+                if type(name) is str and not plain(e):
+                    stack.append((entry, ("a", name), e))
+        # ``__slots__`` attributes live in the object, not its __dict__.
+        for klass in cls(type(obj), "__mro__"):
+            if not cls(klass, "__flags__") & 512:
+                continue  # a built-in type
+            for name, member in cls(klass, "__dict__").items():
+                if type(member) is not types.MemberDescriptorType:
+                    continue
+                try:
+                    e = member.__get__(obj, type(obj))
+                except AttributeError:
+                    continue  # a slot never assigned
+                if not plain(e):
+                    stack.append((entry, ("a", name), e))
+        if not library_class(type(obj)):
+            later.append(entry)
     return table
 
 
-def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
-    # The log as bytes, a pre-existing object written as its path. Returns
-    # (bytes, the variables those paths start from, what went wrong).
-    # ``known`` holds every object the chunk was handed; where each one
-    # lives is only worked out if the log turns out to contain one.
+def {_P}step_into(obj, kind, key, listed):
+    # The object one step of a path (``index``) names here. ``listed`` keeps
+    # what a container's elements were, so each is listed once.
+    import collections
+    import types
+    isa, cls = {_P}isa, {_P}cls
+    if kind in ("s", "k", "v", "o"):
+        if (id(obj), kind) not in listed:
+            if kind == "k":
+                parts = list(dict.keys(obj))
+            elif kind == "v":
+                parts = list(dict.values(obj))
+            elif kind == "o":
+                parts = obj.ravel().tolist()
+            else:
+                base = next(b for b in (list, tuple, collections.deque) if isa(obj, b))
+                parts = list(cls(base, "__dict__")["__iter__"](obj))
+            listed[id(obj), kind] = (obj, parts)
+        return listed[id(obj), kind][1][key]
+    if kind == "c":
+        return obj.__closure__[key].cell_contents
+    if kind == "d":
+        return obj.__defaults__[key]
+    if kind == "w":
+        return obj.__kwdefaults__[key]
+    if kind == "G":
+        return obj.__globals__[key]
+    if kind == "C":
+        return cls(obj, "__dict__")[key]
+    if kind == "b":
+        return cls(obj, "__bases__")[key]
+    if kind == "M":
+        return {_P}module_space(obj)[key]
+    if kind == "t":
+        return type(obj)
+    if kind == "A":
+        return getattr(obj, key)
+    # Found in __dict__ or in a slot, wherever the chunk found it: a class
+    # defined in __main__ reaches a worker rebuilt by value, and may keep
+    # there in __dict__ what it keeps here in a slot.
+    attributes = getattr(obj, "__dict__", None)
+    if type(attributes) is dict and key in attributes:
+        return attributes[key]
+    for klass in cls(type(obj), "__mro__"):
+        member = cls(klass, "__dict__").get(key)
+        if type(member) is types.MemberDescriptorType:
+            return member.__get__(obj, type(obj))
+        if member is not None and not hasattr(type(member), "__get__"):
+            # The class's own here; the copy had it in its __dict__, where
+            # its unpickling put it (pandas 2's ``_metadata``).
+            return member
+    raise LookupError(
+        "clustrix could not find %r on a %s that existed before the loop"
+        % (key, cls(type(obj), "__name__"))
+    )
+
+
+def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer=None,
+              {_P}paths=None, {_P}names=()):
+    # The log as bytes. Returns (bytes, the variables the paths in it start
+    # from, what went wrong). What ``uncertified`` let through is written as
+    # one of: a path to the object that existed before the loop (``paths``,
+    # which ``index`` makes); the name of a module's global (``names``, from
+    # ``global_index``); a NaN, numbered, since pickle would make each
+    # reference to one another; the whole state of an object whose own
+    # pickle leaves some out (``rebuilt``); or its pickle.
     import io
     import pickle
     import sys
     import types
     try:
-        from cloudpickle import Pickler as base
+        from cloudpickle import Pickler as base, dumps as whole
     except ImportError:
-        base = pickle.Pickler
-    atomic = frozenset((int, float, complex, str, bytes, bool, type(None), range))
+        from pickle import Pickler as base, dumps as whole
     function = types.FunctionType
     # The functions the loop body defines are those whose code object is
     # one of the body's own constants (nested ones too). Not told by file
@@ -4976,11 +5144,13 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
                 defined.add(id(constant))
                 pending.append(constant)
     # Names starting __ are rewritten inside a class body; use plain ones.
-    known, env, items, index = {_P}known, {_P}env, {_P}items, {_P}index
-    outer = {_P}outer
+    known, paths, names, plain = {_P}known, {_P}paths, {_P}names, {_P}plain
+    if paths is None:
+        paths = {_P}index({_P}env, {_P}items, {_P}outer)
+    is_a, rebuilt = {_P}isa, {_P}rebuilt
     used = set()
     escaped = []
-    tables = []
+    numbers = {{}}  # id -> number, of what is written once and then named
     numpy = sys.modules.get("numpy")
     ndarray = numpy.ndarray if numpy is not None else ()
     arrays = {{}}
@@ -4998,53 +5168,52 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
         except ValueError:
             pass
 
-    try:
-        from cloudpickle import dumps as whole
-    except ImportError:
-        from pickle import dumps as whole
-
     def plain_frame(obj):
-        if not frames or not any(type(obj) is t for t in frames) or id(obj) in known:
+        if not frames or not any(type(obj) is t for t in frames) or obj.attrs:
             return False
-        dtypes = [obj.dtype] if {_P}isa(obj, pandas.Series) else list(obj.dtypes)
+        dtypes = [obj.dtype] if is_a(obj, pandas.Series) else list(obj.dtypes)
         return not any(dtype == object for dtype in dtypes) and (
             obj.index.dtype != object
         )
 
-    # Bound here: a name with two leading underscores is mangled inside a
-    # class body.
-    is_a = {_P}isa
     class Tokens(base):
         def persistent_id(self, obj):
-            kind = type(obj)
-            if any(kind is t for t in atomic):
+            if plain(obj):
                 return None
-            if plain_frame(obj):
-                return whole(obj)
+            key = id(obj)
+            entry = paths.get(key)
+            if entry is not None and entry[2] is obj:
+                steps = []
+                while entry is not None:
+                    steps.append(entry[1])
+                    entry = entry[0]
+                steps.reverse()
+                if steps[0][0] == "e":
+                    used.add(steps[0][1])
+                elif steps[0][0] == "i":
+                    used.add({_ITEMS!r})
+                return tuple(steps)
+            if key in names:
+                return (("N", tuple(names[key])),)
+            if key in numbers:
+                return (("again", numbers[key]),)
+            kind = type(obj)
+            token = None
+            if kind is float or kind is complex:
+                token = ("nan", len(numbers), repr(obj), kind is float)
+            elif plain_frame(obj):
+                token = ("whole", len(numbers), whole(obj))
+            else:
+                parts = rebuilt(obj)
+                if parts is not None:
+                    token = ("rebuilt", len(numbers), parts)
+            if token is not None:
+                numbers[key] = len(numbers)
+                return (token,)
             if is_a(obj, ndarray):
-                # Sent by value unless it turns out to be one of ``known``.
-                arrays[id(obj)] = obj
-            if id(obj) in known:
-                if not tables:
-                    tables.append(index(env, items, outer))
-                entry = tables[0].get(id(obj))
-                if entry is not None and entry[2] is obj:
-                    steps = []
-                    while entry is not None:
-                        steps.append(entry[1])
-                        entry = entry[0]
-                    steps.reverse()
-                    if steps[0][0] == "e":
-                        used.add(steps[0][1])
-                    elif steps[0][0] == "i":
-                        used.add({_ITEMS!r})
-                    arrays.pop(id(obj), None)
-                    return tuple(steps)
-            elif (
-                kind is function
-                and obj.__closure__
-                and id(obj.__code__) in defined
-            ):
+                # Sent by value unless it shares memory (``shared_view``).
+                arrays[key] = obj
+            elif kind is function and obj.__closure__ and id(obj.__code__) in defined:
                 escaped.append(obj.__name__)
             return None
 
@@ -5067,13 +5236,63 @@ def {_P}dump({_P}log, {_P}known, {_P}env, {_P}items, {_P}outer):
     return buffer.getvalue(), sorted(used), None
 
 
+def {_P}rebuilt({_P}obj):
+    # (how, data, state) of an object whose own pickle leaves some of its
+    # state out, or None: a read-only array, whose copy could be written to;
+    # a masked array, which comes back with a full mask for none and without
+    # its hard-mask flag; a NumPy polynomial, whose class's domain becomes
+    # its own. ``state`` is the whole ``__dict__``.
+    import sys
+    numpy = sys.modules.get("numpy")
+    if numpy is None:
+        return None
+    kind = type({_P}obj)
+    if kind is numpy.ndarray:
+        if {_P}obj.flags.writeable:
+            return None
+        return ("read-only", {_P}obj.copy(order="K"), None)
+    if kind is numpy.ma.MaskedArray:
+        return (
+            "masked" if {_P}obj.flags.writeable else "masked read-only",
+            numpy.array({_P}obj.view(numpy.ndarray), order="K"),
+            dict(vars({_P}obj)),
+        )
+    polynomials = numpy.polynomial
+    if any(kind is t for t in (
+        polynomials.Polynomial, polynomials.Chebyshev, polynomials.Legendre,
+        polynomials.Hermite, polynomials.HermiteE, polynomials.Laguerre,
+    )):
+        return ("polynomial", kind, dict(vars({_P}obj)))
+    return None
+
+
+def {_P}build({_P}parts):
+    # The object ``rebuilt`` took apart.
+    import sys
+    how, data, state = {_P}parts
+    if how == "polynomial":
+        made = object.__new__(data)
+        made.__dict__.update(state)
+        return made
+    made = data
+    if how != "read-only":
+        made = data.view(sys.modules["numpy"].ma.MaskedArray)
+        made.__dict__.update(state)
+    if how.endswith("read-only"):
+        made.flags.writeable = False
+    return made
+
+
 def {_P}load({_P}blobs, {_P}env, {_P}items):
     # The chunks' logs as one list, each path replaced by the object it
-    # names *here*.
+    # names *here*. Nothing has been replayed yet, so where a path leads
+    # nowhere the loop can still run in order.
     import io
     import pickle
-    import types
-    values = {{}}
+    # Bound here: a name with two leading underscores is mangled inside a
+    # class body.
+    is_a, step_into, by_name, build = {_P}isa, {_P}step_into, {_P}resolve, {_P}build
+    listed = {{}}
 
     def resolve(path, start):
         if path[0][0] == "e":
@@ -5083,56 +5302,52 @@ def {_P}load({_P}blobs, {_P}env, {_P}items):
         else:
             obj = {_P}items[start + path[0][1]]
         for kind, key in path[1:]:
-            if kind == "s":
-                obj = (list if {_P}isa(obj, list) else tuple).__getitem__(obj, key)
-            elif kind == "v":
-                if id(obj) not in values:
-                    values[id(obj)] = (obj, list(dict.values(obj)))
-                obj = values[id(obj)][1][key]
-            else:
-                obj = attribute(obj, key)
+            obj = step_into(obj, kind, key, listed)
         return obj
 
-    def attribute(obj, key):
-        # Found in __dict__ or in a slot, wherever the chunk found it: a
-        # class defined in __main__ reaches a worker rebuilt by value, and
-        # may keep there in __dict__ what it keeps here in a slot.
-        attributes = getattr(obj, "__dict__", None)
-        if type(attributes) is dict and key in attributes:
-            return attributes[key]
-        for klass in {_P}cls(type(obj), "__mro__"):
-            member = {_P}cls(klass, "__dict__").get(key)
-            if type(member) is types.MemberDescriptorType:
-                return member.__get__(obj, type(obj))
-            if member is not None and not hasattr(type(member), "__get__"):
-                # The class's own here; the copy had it in its __dict__,
-                # where its unpickling put it (pandas 2's ``_metadata``).
-                return member
-        raise LookupError(
-            "clustrix could not find %r on a %s that existed before the loop"
-            % (key, {_P}cls(type(obj), "__name__"))
-        )
-
-    # Bound here: a name with two leading underscores is mangled inside a
-    # class body.
-    is_a = {_P}isa
     class Tokens(pickle.Unpickler):
         start = 0
 
         def persistent_load(self, path):
-            if is_a(path, bytes):
-                # A pandas object pickled on its own (``dump``), inside the
-                # same blob as the rest of the log, which reached here only
-                # after its job's result passed HMAC verification.
-                return pickle.loads(path)
+            first = path[0]
+            if first[0] == "N":
+                return by_name(first[1])
+            if first[0] == "again":
+                return self.made[first[1]]
+            if first[0] in ("nan", "whole", "rebuilt"):
+                if first[0] == "nan":
+                    obj = (float if first[3] else complex)(first[2])
+                elif first[0] == "whole":
+                    # A pandas object pickled on its own (``dump``), inside
+                    # the same blob as the rest of the log, which reached
+                    # here only after its job's result passed HMAC
+                    # verification.
+                    obj = pickle.loads(first[2])
+                else:
+                    obj = build(first[2])
+                self.made[first[1]] = obj
+                return obj
             return resolve(path, self.start)
 
     log = []
     for blob, start in {_P}blobs:
         reader = Tokens(io.BytesIO(blob))
         reader.start = start
+        reader.made = {{}}
         log.extend(reader.load())
     return log
+
+
+def {_P}brought({_P}blobs, {_P}env, {_P}items):
+    # ``load``, saying of any error that it is the transport's, and not one
+    # the function's own code raised: the caller runs the loop in order.
+    try:
+        return {_P}load({_P}blobs, {_P}env, {_P}items)
+    except Exception as error:
+        raise RuntimeError(
+            {_UNLOADABLE!r} + "what a piece collected cannot be put "
+            "together here (%s: %s)" % ({_P}cls(type(error), "__name__"), error)
+        ) from error
 
 
 def {_P}shared_view({_P}arrays, {_P}known):
@@ -5683,15 +5898,17 @@ def {_P}sent_classes():
     return frozenset(id(kind) for kind in list(tracked))
 
 
-def {_P}uncertified({_P}log, {_P}known, {_P}classes):
-    # Why what the loop collected may not come back from another process as
-    # what it is here, or [] (invariant T, clustrix/AGENTS.md): each object
-    # in the log is one the loop was handed (written as its path), or of a
-    # type listed here whose pickle is known to keep all of it, and held by
-    # nothing but the log -- something else that holds it would go on
-    # holding the original while the caller got a copy. ``classes``: the
-    # ids of the classes sent by value that were here before the loop ran;
-    # one made since would be another class in the caller.
+def {_P}uncertified({_P}log, {_P}known, {_P}classes, {_P}env, {_P}items, {_P}outer):
+    # Whether what the loop collected comes back from another process as
+    # what it is here (invariant T, clustrix/AGENTS.md): (why not, paths,
+    # names), the last two for ``dump``. Each object in the log is one that
+    # existed before the loop (``paths``), a module's global (``names``), or
+    # of a type listed here whose pickle, or ``rebuilt``, is known to keep
+    # all of it, and held by nothing but the log -- something else that
+    # holds it would go on holding the original while the caller got a
+    # copy. ``classes``: the ids of the classes sent by value that were
+    # here before the loop ran; one made since would be another class in
+    # the caller.
     import collections
     import copyreg
     import datetime
@@ -5699,41 +5916,56 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
     import enum
     import functools
     import gc
+    import io
     import pathlib
     import random
     import re
     import sys
     import types
     known, classes = {_P}known, {_P}classes
+    plain, all_plain, rebuilt = {_P}plain, {_P}all_plain, {_P}rebuilt
     cls, isa, digest = {_P}cls, {_P}isa, {_P}state
     numpy = sys.modules.get("numpy")
     torch = sys.modules.get("torch")
     pandas = sys.modules.get("pandas")
-    tree = sys.modules.get("sklearn.tree._tree")
     ids = lambda kinds: frozenset(map(id, kinds))
     # Values: they cannot change, and only ``is`` tells one from its copy.
-    values = [int, float, complex, str, bytes, bool, type(None), range,
-              type(Ellipsis), type(NotImplemented), decimal.Decimal, re.Pattern,
-              datetime.date, datetime.time, datetime.datetime,
+    values = [int, str, bytes, bool, type(None), range, type(Ellipsis),
+              type(NotImplemented), re.Pattern, datetime.date,
               datetime.timedelta, datetime.timezone,
               # What a path keeps of its own text is worked out again.
               pathlib.PosixPath, pathlib.WindowsPath,
               pathlib.PurePosixPath, pathlib.PureWindowsPath]
-    frames, indexes, opaque = (), (), [random.Random]
+    dated = [datetime.datetime, datetime.time]
+    # Objects written in C whose pickle, tested on real ones, keeps all.
+    opaque = [random.Random, object]
+    frames, indexes, generators, trees, metrics, losses = (), (), (), (), (), ()
     if pandas is not None:
-        values += [pandas.Timestamp, pandas.Timedelta, pandas.Period,
-                   pandas.Interval, type(pandas.NaT), type(pandas.NA)]
+        values += [pandas.Timedelta, pandas.Period, type(pandas.NaT), type(pandas.NA)]
+        dated.append(pandas.Timestamp)
         frames, indexes = (pandas.DataFrame, pandas.Series), (pandas.Index,)
         # From pandas 3 a frame never writes through to another's memory.
         copies_on_write = int(pandas.__version__.split(".")[0]) >= 3
-    if tree is not None:
-        opaque.append(tree.Tree)
-    generators = ()
     if numpy is not None:
+        values.append(type(numpy.ma.masked))  # one object, pickled as itself
         generators = (numpy.random.Generator, numpy.random.RandomState)
-        opaque += [numpy.random.PCG64, numpy.random.PCG64DXSM, numpy.random.MT19937,
-                   numpy.random.Philox, numpy.random.SFC64]
-    values, opaque = ids(values), ids(opaque)
+        opaque += [numpy.random.SeedSequence]
+        generators += (numpy.random.PCG64, numpy.random.PCG64DXSM,
+                       numpy.random.MT19937, numpy.random.Philox,
+                       numpy.random.SFC64)
+    if "sklearn.tree._tree" in sys.modules:
+        opaque.append(sys.modules["sklearn.tree._tree"].Tree)
+    if "sklearn.neighbors._kd_tree" in sys.modules:
+        trees = (sys.modules["sklearn.neighbors._kd_tree"].KDTree,)
+    if "sklearn.metrics._dist_metrics" in sys.modules:
+        metrics = (sys.modules["sklearn.metrics._dist_metrics"].DistanceMetric,)
+    for name in ("sklearn._loss._loss", "_loss"):
+        space = vars(sys.modules[name]) if name in sys.modules else {{}}
+        losses += tuple(
+            kind for title, kind in space.items()
+            if title.startswith("Cy") and type(kind) is type
+        )
+    dated, values, opaque = ids(dated), ids(values), ids(opaque)
     sequences = (list, tuple, set, frozenset, collections.deque)
     mappings = (dict, collections.OrderedDict, collections.Counter,
                 collections.defaultdict)
@@ -5746,6 +5978,8 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
     def by_reference(obj):
         # Whether importing the name an object gives finds that object.
         name = getattr(obj, "__module__", None)
+        if name is None and type(obj) is types.BuiltinFunctionType:
+            name = "builtins"
         found = sys.modules.get(name) if type(name) is str else None
         if found is None or name == "__main__":
             return False
@@ -5763,17 +5997,38 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
 
     def is_value(obj):
         kind = type(obj)
-        if id(kind) in values:
+        if plain(obj) or id(kind) in values:
             return True
         if kind is tuple or kind is frozenset:
             return all(map(is_value, obj))
         if kind is slice:
             return all(map(is_value, (obj.start, obj.stop, obj.step)))
-        if numpy is not None and issubclass(kind, (numpy.generic, numpy.dtype)):
-            return cls(kind, "__module__").split(".")[0] == "numpy" and (
-                not issubclass(kind, numpy.void)
+        if kind is decimal.Decimal:
+            return not obj.is_nan()
+        if id(kind) in dated:
+            zone = obj.tzinfo
+            return zone is None or type(zone) is datetime.timezone or (
+                cls(type(zone), "__module__").split(".")[0]
+                in ("zoneinfo", "pytz", "dateutil")
+            )
+        if pandas is not None and kind is pandas.Interval:
+            return is_value(obj.left) and is_value(obj.right)
+        if numpy is not None and issubclass(kind, numpy.dtype):
+            return obj.metadata is None and obj.names is None
+        if numpy is not None and issubclass(kind, numpy.generic):
+            return cls(kind, "__module__").split(".")[0] == "numpy" and not (
+                issubclass(kind, numpy.void)
+                or issubclass(kind, numpy.inexact) and obj != obj
             )
         return False
+
+    def is_nan(obj):
+        kind = type(obj)
+        return (
+            any(kind is t for t in (float, complex, decimal.Decimal))
+            or numpy is not None
+            and issubclass(kind, numpy.inexact)
+        ) and obj != obj
 
     def slots(obj):
         for klass in cls(type(obj), "__mro__"):
@@ -5789,10 +6044,9 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
         # What an instance of a subclass of a container holds as one.
         for base in sequences + mappings[:2]:
             if isa(obj, base):
-                read = cls(base, "__dict__")
                 if base in mappings:
                     return [part for pair in dict.items(obj) for part in pair]
-                return list(read["__iter__"](obj))
+                return list(cls(base, "__dict__")["__iter__"](obj))
         return []
 
     def own_reduce(kind):
@@ -5816,7 +6070,7 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
                 continue
             if kind is not type(b):
                 return False
-            if is_value(a):
+            if is_value(a) or is_nan(a):
                 if repr(a) != repr(b):
                     return False
                 continue
@@ -5826,14 +6080,17 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
                 continue
             there[id(a)], back[id(b)] = (b, a), a
             if numpy is not None and kind is numpy.ndarray:
-                if (a.dtype, a.shape, a.flags.writeable) != (
-                    b.dtype, b.shape, b.flags.writeable
-                ):
+                if (a.dtype, a.shape) != (b.dtype, b.shape):
                     return False
                 if a.dtype.hasobject:
                     pairs.extend(zip(a.ravel().tolist(), b.ravel().tolist()))
                 elif a.tobytes() != b.tobytes():
                     return False
+            elif rebuilt(a) is not None:
+                # Written whole, whatever its own pickle keeps.
+                pairs.append((dict(vars(a)), {{
+                    name: value for name, value in vars(b).items() if name in vars(a)
+                }}))
             elif id(kind) in exact or not of_c(kind):
                 if isa(a, (set, frozenset)):
                     # In no order of its own: compared as a digest.
@@ -5859,10 +6116,10 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
                 return False
         return True
 
-    # Each object the log holds and how many of its references are the
-    # log's own: ``kept`` holds the only other one.
-    kept, edges, stack, checked, storages = {{}}, {{}}, [], set(), {{}}
-    reasons = []
+    # What one look at the log finds. ``edges``: how many references to
+    # each object are the log's own; ``kept`` holds the only other one.
+    paths, names, met = {{}}, {{}}, []
+    kept, edges, stack, storages, reasons = {{}}, {{}}, [], {{}}, []
 
     def refuse(obj, why):
         kind = type(obj)
@@ -5871,11 +6128,13 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
         ))
 
     def visit(child):
-        if id(type(child)) in values:
+        if plain(child):
             return
         key = id(child)
-        if key in known and known[key][1] is child:
+        if key in names or key in paths and paths[key][2] is child:
             return
+        if not met and key in known and known[key][1] is child and not is_value(child):
+            met.append(True)  # it needs its path: looked for next time
         if key in edges:
             edges[key] += 1
         elif not is_value(child):
@@ -5884,7 +6143,7 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
             stack.append(key)
 
     def visit_all(children):
-        if not values.issuperset(map(id, map(type, children))):
+        if not all_plain(children):
             for child in children:
                 visit(child)
 
@@ -5904,6 +6163,8 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
             del kept[id(obj)]
             if not class_travels(kind):
                 refuse(obj, "of a class made in the loop")
+        elif is_nan(obj) or id(kind) in opaque:
+            pass
         elif id(kind) in exact:
             visit_all(base_content(obj))
             if kind is collections.OrderedDict:
@@ -5915,60 +6176,68 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
         elif torch is not None and kind in (torch.Tensor, torch.nn.Parameter):
             expand_tensor(obj)
         elif kind in frames:
-            for name in vars(obj):
-                # Before pandas 3, two notes about where a frame was taken
-                # from, for a warning and for the other's cache.
-                if name not in ("_mgr", "_item_cache", "_attrs", "_flags", "_name",
-                                "_is_copy", "_cacher"):
-                    refuse(obj, "with an attribute (%s) its pickle leaves out" % name)
-            visit_all(list(obj.attrs.values()))
-            if not copies_on_write:
-                for block in obj._mgr.blocks:
-                    held = getattr(block.values, "_ndarray", block.values)
-                    if type(held) is numpy.ndarray:
-                        visit(held)
-                    else:
-                        refuse(obj, "whose memory's owners cannot be counted")
-                    held = None
-            columns = [obj] if kind is pandas.Series else [
-                obj.iloc[:, at] for at in range(obj.shape[1])
-            ]
-            for held in columns + list(obj.axes):
-                if held.dtype == object and not all(map(is_value, held)):
-                    refuse(obj, "holding objects")
-            if not copies_on_write and kind is pandas.DataFrame:
-                obj._clear_item_cache()  # columns looked up, over its memory
+            expand_frame(obj, kind)
         elif indexes and isa(obj, indexes) and (
             cls(kind, "__module__").split(".")[0] == "pandas"
         ):
-            if obj.dtype == object and not all(map(is_value, obj)):
-                refuse(obj, "holding objects")
+            expand_axis(obj, obj)
         elif kind in generators:
-            visit(getattr(obj, "bit_generator", None) or obj._bit_generator)
-        elif id(kind) in opaque:
-            pass
+            visit(
+                getattr(obj, "bit_generator", None)
+                or getattr(obj, "_bit_generator", None)
+                or getattr(obj, "seed_seq", None)
+                or getattr(obj, "_seed_seq", None)
+            )
+        elif kind in trees:
+            state = obj.__getstate__()
+            for array in state[:4]:
+                visit(array)  # the tree holds each twice: the array itself,
+                visit(array)  # and a memoryview of it
+            visit(state[11])
+            visit(state[12])
+        elif metrics and isa(obj, metrics):
+            state = obj.__getstate__()
+            if len(state) != 3:
+                refuse(obj, "with a function of its own")
+        elif any(kind is loss for loss in losses):
+            # Either its class called with all it holds, or what Cython
+            # writes for a class: (the class, its layout's checksum, all
+            # it holds).
+            made, arguments = obj.__reduce__()[:2]
+            if not (
+                all(map(is_value, arguments)) if made is kind
+                else len(arguments) == 3 and arguments[0] is kind
+                and arguments[2] == ()
+            ):
+                refuse(obj, "that is not on the list")
+        elif kind is io.StringIO or kind is io.BytesIO:
+            visit_all(list(vars(obj).values()))
         elif kind is functools.partial:
             visit_all([obj.func, obj.args, obj.keywords, *vars(obj).values()])
         elif kind is types.SimpleNamespace:
             visit_all(list(vars(obj).values()))
+        elif rebuilt(obj) is not None:
+            visit_all(list(vars(obj).values()))
+            if numpy is not None and isa(obj, numpy.ndarray):
+                expand_array(obj)
         else:
             expand_instance(obj, kind)
 
     def expand_array(obj):
-        if not obj.flags.writeable:
-            refuse(obj, "that is read-only")
+        if obj.dtype.metadata is not None:
+            refuse(obj, "whose dtype has metadata, which its pickle leaves out")
         if obj.dtype.hasobject:
             if obj.dtype != object:
-                refuse(obj, "with object fields")
+                return refuse(obj, "with object fields")
             visit_all(obj.ravel().tolist())
-        if obj.base is not None:
-            base = obj.base
+        base = obj.base
+        if base is not None:
             if type(base) is numpy.ndarray or (
                 torch is not None and type(base) is torch.Tensor
             ):
                 visit(base)
-                if id(base) in known:
-                    refuse(obj, "that is a view of one the loop was handed")
+                if id(base) in paths or id(base) in names:
+                    refuse(obj, "that is a view of an array the loop was handed")
             else:
                 refuse(obj, "whose memory belongs to a %s" % cls(type(base), "__name__"))
 
@@ -5982,8 +6251,36 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
         elif getattr(obj, "__dict__", None):
             refuse(obj, "with attributes of its own")
         else:
-            storage = obj.untyped_storage()
-            storages.setdefault(storage._cdata, []).append(obj)
+            storages.setdefault(obj.untyped_storage()._cdata, []).append(obj)
+
+    def expand_axis(obj, held):
+        if held.dtype == object and not all(map(is_value, held)):
+            refuse(obj, "holding objects")
+        if not all(map(is_value, getattr(held, "names", None) or [held.name])):
+            refuse(obj, "named by an object")
+
+    def expand_frame(obj, kind):
+        for name in vars(obj):
+            # Before pandas 3, two notes about where a frame was taken
+            # from, for a warning and for the other's cache.
+            if name not in ("_mgr", "_item_cache", "_attrs", "_flags", "_name",
+                            "_is_copy", "_cacher"):
+                refuse(obj, "with an attribute (%s) its pickle leaves out" % name)
+        visit_all(list(obj.attrs.values()))
+        if not copies_on_write:
+            for block in obj._mgr.blocks:
+                held = getattr(block.values, "_ndarray", block.values)
+                if type(held) is numpy.ndarray:
+                    visit(held)
+                else:
+                    refuse(obj, "whose memory's owners cannot be counted")
+        columns = [obj] if kind is pandas.Series else [
+            obj.iloc[:, at] for at in range(obj.shape[1])
+        ]
+        for held in columns + list(obj.axes):
+            expand_axis(obj, held)
+        if not copies_on_write and kind is pandas.DataFrame:
+            obj._clear_item_cache()  # columns looked up, over its memory
 
     def expand_instance(obj, kind):
         if issubclass(kind, BaseException):
@@ -5992,17 +6289,15 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
             return refuse(obj, "that is not on the list")
         for base in cls(kind, "__mro__"):
             if of_c(base) and base is not object and id(base) not in exact and (
-                id(base) not in values
+                id(base) not in values and base not in (float, complex)
             ):
                 return refuse(obj, "built on %s.%s" % (
                     cls(base, "__module__"), cls(base, "__qualname__")
                 ))
         if not class_travels(kind):
             return refuse(obj, "of a class made in the loop")
-        if own_reduce(kind) and id(obj) not in checked:
-            copy = pickled(obj)
-            if not alike(obj, copy):
-                return refuse(obj, "whose pickle does not keep all of it")
+        if own_reduce(kind) and not alike(obj, pickled(obj)):
+            return refuse(obj, "whose pickle does not keep all of it")
         space = getattr(obj, "__dict__", None)
         if type(space) is dict:
             visit_all(list(space.values()))
@@ -6010,11 +6305,29 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
         visit_all(base_content(obj))
 
     def pickled(obj):
+        # A copy, but for what ``dump`` will write as a path or a name.
+        import io
+        import pickle
         try:
-            from cloudpickle import dumps, loads
+            from cloudpickle import Pickler as writer
         except ImportError:
-            from pickle import dumps, loads
-        return loads(dumps(obj))
+            writer = pickle.Pickler
+        itself = []
+
+        class Out(writer):
+            def persistent_id(self, part):
+                if id(part) in paths or id(part) in names:
+                    itself.append(part)
+                    return len(itself) - 1
+                return None
+
+        class Back(pickle.Unpickler):
+            def persistent_load(self, number):
+                return itself[number]
+
+        buffer = io.BytesIO()
+        Out(buffer, protocol=4).dump(obj)
+        return Back(io.BytesIO(buffer.getvalue())).load()
 
     def held_elsewhere():
         # One entry of a dict and nothing else: what a reference count reads
@@ -6037,35 +6350,47 @@ def {_P}uncertified({_P}log, {_P}known, {_P}classes):
             elif count(key) != count(lone.untyped_storage()._cdata):
                 refuse(tensors[0], "whose memory something else holds")
 
-    try:
+    counted = sys.version_info < (3, 14) and (
+        getattr(sys, "_is_gil_enabled", lambda: True)()
+    )
+
+    def look():
+        # Fills ``reasons``. Nothing here outlives the call but ``kept``.
+        for found in (kept, edges, stack, storages, reasons, met):
+            found.clear()
         for record in {_P}log:
-            visit(record)
-        record = None
+            visit_all(record[1:])
         while stack:
             expand(kept[stack.pop()])
             if len(reasons) > 20:
-                break
-        else:
-            if not getattr(sys, "_is_gil_enabled", lambda: True)() or (
-                sys.version_info >= (3, 14)
-            ):
-                if kept:
-                    reasons.append("references cannot be counted on this Python")
-            else:
-                if storages:
-                    storages_elsewhere()
-                storages.clear()
-                held = held_elsewhere()
-                if held:
-                    gc.collect()  # a cycle nothing reaches may hold one
-                    held = held_elsewhere()
-                for key in held:
-                    refuse(kept[key], "that something besides the log holds")
+                return
+        if not counted:
+            if kept:
+                reasons.append("something on a Python whose references cannot be counted")
+            return
+        if storages:
+            storages_elsewhere()
+        storages.clear()
+        held = held_elsewhere()
+        if held:
+            gc.collect()  # a cycle nothing reaches may hold one
+            held = held_elsewhere()
+        for key in held:
+            refuse(kept[key], "that something besides the loop's results holds")
+
+    try:
+        look()
+        if reasons or met:
+            paths.update({_P}index({_P}env, {_P}items, {_P}outer))
+            look()
+        if reasons:
+            names.update({_P}global_index())
+            look()
     except Exception as error:
         reasons.append("something that could not be examined (%s: %s)" % (
             cls(type(error), "__name__"), error
         ))
-    return sorted(set(reasons))
+    return sorted(set(reasons)), paths, names
 
 
 def {_P}silence():
@@ -6675,11 +7000,6 @@ def _generate(
                 {_P}changed.append({_STALE!r})
             if {_HANDED_MARK!r} in {_P}marks:
                 {_P}changed.append({_HANDED!r})
-            {_P}blob, {_P}used, {_P}problem = {_P}dump(
-                {_P}log, {_P}known, {_P}env, {_P}items, {_P}outer
-            )
-            if {_P}problem is not None:
-                {_P}changed.append({_P}problem)
             """))
     # What the last iteration left in the loop's own variables is not the
     # log's: let go of, so that ``uncertified`` counts only who else holds
@@ -6688,7 +7008,18 @@ def _generate(
     for name in temporaries:
         body_statements.extend(_parse_statements(f"{name} = None\ndel {name}"))
     body_statements.extend(_parse_statements(f"""
-            {_P}doubts = {_P}uncertified({_P}log, {_P}known, {_P}classes)
+            {_P}doubts, {_P}paths, {_P}by_name = {_P}uncertified(
+                {_P}log, {_P}known, {_P}classes, {_P}env, {_P}items, {_P}outer
+            )
+            {_P}blob, {_P}used, {_P}problem = None, [], None
+            if not {_P}doubts:
+                {_P}blob, {_P}used, {_P}problem = {_P}dump(
+                    {_P}log, {_P}known, {_P}env, {_P}items, {_P}outer,
+                    {_P}paths, {_P}by_name
+                )
+            if {_P}problem is not None:
+                {_P}changed.append({_P}problem)
+            del {_P}paths, {_P}by_name
             {_P}witnessed = None
             {_P}again = {_P}witness_items(
                 {_P}witness, {_P}items, {_P}refs, {_P}caller_pid
@@ -6760,7 +7091,7 @@ def _generate(
     # -- post -----------------------------------------------------------------
     post_statements: List[ast.stmt] = _bind_from_env(post_names)
     post_statements.extend(
-        _parse_statements(f"{_P}log = {_P}load({_P}blobs, {_P}env, {_P}items)")
+        _parse_statements(f"{_P}log = {_P}brought({_P}blobs, {_P}env, {_P}items)")
     )
     if sites:
         branches: Optional[ast.stmt] = None
@@ -9326,8 +9657,6 @@ def run(
         )
     )
     doubts = {doubt for result in results for doubt in result[4]["uncertified"]}
-    if doubts:
-        logger.debug("%s: uncertified: %s", name, "; ".join(sorted(doubts)))
     witnessed = _witness_disagrees(chunks, [result[4] for result in results])
     if _HANDED in modified:
         return unsplit(_HANDED)
@@ -9348,6 +9677,14 @@ def run(
             "in pieces, so anything it does besides computing (writing a "
             "file, calling a service) happened in that attempt as well"
         )
+    if doubts:
+        return unsplit(
+            f"it collects {'; '.join(sorted(doubts))}, so what came back from "
+            "another process would not be what a direct call collects. That "
+            "was found after the loop had been run in pieces, so anything it "
+            "does besides computing (writing a file, calling a service) "
+            "happened in that attempt as well"
+        )
     if witnessed is not None:
         return unsplit(witnessed)
 
@@ -9356,4 +9693,11 @@ def run(
     post_env = {
         key: env[key] for key in set(parallel_plan.post_names) | named if key in env
     }
-    return around_post(split.post, post_env, blobs, items if _ITEMS in named else None)
+    try:
+        return around_post(
+            split.post, post_env, blobs, items if _ITEMS in named else None
+        )
+    except RuntimeError as raised:
+        if not str(raised).startswith(_UNLOADABLE):
+            raise
+        return unsplit(str(raised)[len(_UNLOADABLE) :])

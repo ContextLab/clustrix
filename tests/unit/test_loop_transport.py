@@ -34,9 +34,10 @@ def doubts(make, known=(), classes=()):
     """What is said of a log holding only what ``make`` returns."""
     log = [(0, make()), (0, make())]
     handed = {id(obj): (number, obj) for number, obj in enumerate(known)}
+    env = {f"v{number}": obj for number, obj in enumerate(known)}
     found = HELPERS[f"{parallelize._P}uncertified"](
-        log, handed, frozenset(map(id, classes))
-    )
+        log, handed, frozenset(map(id, classes)), env, range(0), {}
+    )[0]
     print(found)
     return found
 
@@ -139,6 +140,7 @@ LISTED = {
     "sharing inside the log": shared_inside,
     "a pickle of its own that keeps all": Kept,
     "a list subclass": lambda: Tags([1, [2]]),
+    "object()": object,
     "random.Random": lambda: random.Random(3),
     "path": lambda: pathlib.Path("a") / "b",
     "partial": lambda: functools.partial(int, base=2),
@@ -250,6 +252,22 @@ def test_an_object_the_loop_was_handed_is_its_path():
     assert doubts(lambda: [held], known=[held]) == [] or not COUNTED
 
 
+def test_an_object_only_a_path_through_code_reaches():
+    """A helper's global, a default, a closure cell and a class attribute."""
+
+    def outer():
+        cell = [1]
+
+        def helper(default=[2]):  # noqa: B006
+            return cell, default, HELD["config"], Plain.shared
+
+        return helper
+
+    Plain.shared = [3]
+    helper = outer()
+    assert doubts(helper, known=[helper, Plain]) == [] or not COUNTED
+
+
 UNLISTED = {
     "a pickle that drops state": Lossy,
     "a dict whose own method rebuilds it differently": lambda: Renumbering(a=1),
@@ -260,7 +278,6 @@ UNLISTED = {
     "bytearray export": lambda: memoryview(bytearray(3)),
     "bound method": lambda: [].append,
     "a function of its own": lambda: (lambda: 1),
-    "object()": object,
     "a class of its own": lambda: type("Made", (), {}),
     "an instance of a class of its own": lambda: type("Made", (), {})(),
 }
@@ -284,8 +301,6 @@ def test_arrays_a_copy_would_not_equal_are_refused():
         pass
 
     whole = np.arange(8.0)
-    frozen = lambda: np.broadcast_to(np.arange(3.0), (2, 3))  # noqa: E731
-    assert doubts(frozen)
     assert doubts(lambda: np.arange(3.0).view(Unit))
     assert doubts(lambda: whole[:2])
     assert doubts(lambda: whole[:2], known=[whole])
@@ -434,7 +449,7 @@ observe = lambda: None
     assert not found.differs
 
 
-@pytest.mark.parametrize("divides", [True])
+@pytest.mark.parametrize("divides", [True, False])
 def test_code_after_the_loop_reads_the_globals_of_that_moment(divides):
     """What follows the loop ran on a copy of the module's globals and of the
     closure's variables taken before it, so it missed what a helper had set."""
@@ -470,3 +485,291 @@ observe = lambda: K
     )
     assert found.fell_back is not divides
     assert not found.differs
+
+
+def carried(make):
+    """What ``make()`` lists, collected by a piece, and what the caller makes
+    of it. Made here, so that nothing but the log holds it."""
+    name = parallelize._P
+    log = [(0, thing) for thing in make()]
+    found, paths, names = HELPERS[f"{name}uncertified"](
+        log, {}, frozenset(), {}, range(0), {}
+    )
+    print("uncertified:", found)
+    if not COUNTED:
+        pytest.skip("references are not counted on this Python")
+    assert found == []
+    blob, used, problem = HELPERS[f"{name}dump"](
+        log, {}, {}, range(0), {}, paths, names
+    )
+    assert (used, problem) == ([], None)
+    back = HELPERS[f"{name}load"]([(blob, 0)], {}, range(0))
+    return [record[1] for record in log], [record[1] for record in back]
+
+
+def test_a_nan_is_one_object_wherever_it_was_one():
+    def make():
+        nan, other = float("nan"), float("nan")
+        return [nan, nan, other], (nan, complex("nan"), 1.5)
+
+    _, (row, pair) = carried(make)
+    assert row[0] is row[1] and row[0] is pair[0]
+    assert row[2] is not row[0]
+    assert row[:2] == [row[0]] * 2
+    assert pair[1] != pair[1] and pair[2] == 1.5
+
+
+def test_a_library_s_nan_comes_back_as_the_library_s():
+    np = pytest.importorskip("numpy")
+    import math
+
+    _, (row,) = carried(lambda: [[np.nan, math.nan, float("nan")]])
+    assert row[0] is np.nan and row[1] is math.nan
+    assert row[2] is not np.nan and row[2] is not math.nan
+
+
+def test_a_read_only_array_comes_back_read_only():
+    np = pytest.importorskip("numpy")
+
+    def make():
+        a = np.arange(6.0).reshape(2, 3).copy()
+        a.flags.writeable = False
+        return [[a, a]]
+
+    _, (back,) = carried(make)
+    assert back[0] is back[1]
+    assert not back[0].flags.writeable
+    assert back[0].tolist() == [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]
+    with pytest.raises(ValueError, match="read-only"):
+        back[0][0, 0] = 1
+
+
+def _masks():
+    import numpy as np
+
+    data = np.arange(6.0).reshape(2, 3)
+    hard = np.ma.masked_greater(data, 3)
+    hard.harden_mask()
+    filled = np.ma.masked_equal(data.copy(), 2)
+    filled.fill_value = -7
+    unshared = np.ma.masked_less(data.copy(), 1)
+    unshared.unshare_mask()
+    fixed = np.ma.masked_less(data.copy(), 1)
+    fixed.flags.writeable = False
+    return {
+        "no mask": np.ma.array(data.copy()),
+        "hard": hard,
+        "fill value": filled,
+        "unshared": unshared,
+        "read-only": fixed,
+        "integers": np.ma.masked_equal([1, 2, 3], 2),
+        "strings": np.ma.masked_equal(np.array(["a", "b"]), "b"),
+        "slice": np.ma.masked_greater(data, 3)[1:].copy(),
+    }
+
+
+@pytest.mark.parametrize(
+    "which",
+    ["no mask", "hard", "fill value", "unshared", "read-only", "integers"]
+    + ["strings", "slice"],
+)
+def test_a_masked_array_comes_back_with_all_its_state(which):
+    """Its own pickle gives a full mask for none, and a soft one for a hard."""
+    np = pytest.importorskip("numpy")
+    (before,), (after,) = carried(lambda: [_masks()[which]])
+    assert type(after) is np.ma.MaskedArray
+    assert (after.mask is np.ma.nomask) == (before.mask is np.ma.nomask)
+    assert np.array_equal(after.mask, before.mask)
+    assert np.array_equal(after.data, before.data)
+    assert after.dtype == before.dtype
+    assert after.fill_value == before.fill_value
+    for name in ("_hardmask", "_sharedmask", "_isfield", "_optinfo", "_basedict"):
+        assert getattr(after, name) == getattr(before, name), name
+    assert sorted(vars(after)) == sorted(vars(before))
+    assert after.flags.writeable == before.flags.writeable
+    if after.flags.writeable:
+        for one in (before, after):
+            one[...] = one.dtype.type(9)
+        assert np.array_equal(after.data, before.data)
+        assert np.array_equal(after.mask, before.mask)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["Polynomial", "Chebyshev", "Legendre", "Hermite", "HermiteE", "Laguerre"],
+)
+def test_a_polynomial_comes_back_with_all_its_state(kind):
+    np = pytest.importorskip("numpy")
+    made = getattr(np.polynomial, kind)
+    x = np.linspace(2.0, 5.0, 20)
+    (plain, fitted), (back, refitted) = carried(
+        lambda: [made([1.0, 2.0]), made.fit(x, x**2, 2, symbol="t")]
+    )
+    for before, after in ((plain, back), (fitted, refitted)):
+        assert type(after) is made
+        assert sorted(vars(after)) == sorted(vars(before))
+        assert np.array_equal(after.coef, before.coef)
+        assert np.array_equal(after.domain, before.domain)
+        assert np.array_equal(after.window, before.window)
+        assert after.symbol == before.symbol
+        assert after(3.0) == before(3.0)
+    # What the class holds is the class's, not a copy of it.
+    assert back.domain is plain.domain and back.window is plain.window
+
+
+def test_a_k_d_tree_comes_back_with_all_its_state():
+    np = pytest.importorskip("numpy")
+    neighbors = pytest.importorskip("sklearn.neighbors")
+    x = np.random.default_rng(0).normal(size=(60, 3))
+    before, after = carried(
+        lambda: [
+            neighbors.KDTree(x.copy(), leaf_size=5),
+            neighbors.KDTree(x.copy(), metric="minkowski", p=3),
+        ]
+    )
+    for one, other in zip(before, after):
+        assert type(one) is type(other)
+        left, right = one.__getstate__(), other.__getstate__()
+        assert len(left) == len(right) == 13
+        for a, b in zip(left[:4], right[:4]):
+            assert a.dtype == b.dtype and a.tobytes() == b.tobytes()
+        assert left[4:11] == right[4:11]
+        assert type(left[11]) is type(right[11])
+        assert left[12] is None and right[12] is None
+        for a, b in zip(one.query(x, k=4), other.query(x, k=4)):
+            assert np.array_equal(a, b)
+
+
+def test_a_k_d_tree_whose_data_something_else_holds_is_not_collected():
+    np = pytest.importorskip("numpy")
+    neighbors = pytest.importorskip("sklearn.neighbors")
+    x = np.random.default_rng(0).normal(size=(60, 3))
+    assert doubts(lambda: neighbors.KDTree(x))
+
+
+def test_every_loss_sklearn_has_comes_back_with_all_its_state():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("sklearn")
+    from sklearn._loss import loss as losses
+
+    make = lambda: [  # noqa: E731
+        losses.HalfSquaredError(),
+        losses.AbsoluteError(),
+        losses.PinballLoss(quantile=0.2),
+        losses.HuberLoss(quantile=0.7, delta=2.5),
+        losses.HalfPoissonLoss(),
+        losses.HalfGammaLoss(),
+        losses.HalfTweedieLoss(power=1.7),
+        losses.HalfTweedieLossIdentity(power=1.3),
+        losses.HalfBinomialLoss(),
+        losses.ExponentialLoss(),
+        losses.HalfMultinomialLoss(n_classes=3),
+    ]
+    before, after = carried(make)
+    y = np.array([0.0, 1.0, 1.0, 0.0])
+    raw = np.array([0.3, 0.6, 0.2, 0.9])
+    for one, other in zip(before, after):
+        assert type(one) is type(other) and type(one.closs) is type(other.closs)
+        assert one.closs.__reduce__()[1] == other.closs.__reduce__()[1]
+        assert sorted(vars(one)) == sorted(vars(other))
+        assert type(one.link) is type(other.link)
+        predicted = (
+            raw
+            if one.n_classes is None or one.n_classes < 3
+            else (np.stack([raw, raw / 2, raw / 3], axis=1))
+        )
+        a = one.loss(y_true=y, raw_prediction=predicted)
+        b = other.loss(y_true=y, raw_prediction=predicted)
+        assert np.array_equal(a, b)
+
+
+def test_numpy_s_global_generator_comes_back_as_itself():
+    np = pytest.importorskip("numpy")
+    _, (row,) = carried(lambda: [[np.random.mtrand._rand]])
+    assert row[0] is np.random.mtrand._rand
+    # Another of its type is sent as its state, not as the global one.
+    (before,), (after,) = carried(lambda: [np.random.RandomState(3)])
+    assert after is not np.random.mtrand._rand
+    assert after.normal() == before.normal()
+
+
+@pytest.mark.parametrize("draws", [True, False])
+def test_a_fit_that_draws_from_the_global_generator_runs_in_order(draws):
+    pytest.importorskip("sklearn")
+    found = divided(
+        "global_generator",
+        f"""
+import numpy as np
+from sklearn.svm import SVC
+
+X = np.random.RandomState(0).normal(size=(40, 3))
+y = (X[:, 0] > 0).astype(int)
+
+def f(cs):
+    models = []
+    for c in cs:
+        model = SVC(C=c, random_state=np.random.mtrand._rand)
+        {"model.gamma = np.random.uniform(0.1, 1)" if draws else "pass"}
+        models.append(model.fit(X, y))
+    same = [m.random_state is np.random.mtrand._rand for m in models]
+    return same, [m.decision_function(X).tolist() for m in models]
+
+ARGS = lambda: (np.random.seed(1), [0.1, 1.0, 10.0, 100.0])[1:]
+observe = lambda: float(np.random.uniform())
+""",
+    )
+    assert not found.differs
+    if draws:
+        assert found.fell_back
+
+
+def test_a_buffer_comes_back_with_its_text_place_and_newlines():
+    import io
+
+    def make():
+        text = io.StringIO("a\r\nb\n", newline=None)
+        text.readline()
+        raw = io.BytesIO(b"abcdef")
+        raw.seek(4)
+        raw.label = ["mine"]
+        return [text, raw, io.StringIO("x\n", newline="\r\n")]
+
+    before, after = carried(make)
+    for one, other in zip(before, after):
+        assert type(one) is type(other)
+        assert one.tell() == other.tell() and one.getvalue() == other.getvalue()
+        assert vars(one) == vars(other)
+        for held in (one, other):
+            held.write("z\n" if type(held) is io.StringIO else b"z")
+        assert one.getvalue() == other.getvalue()
+
+
+def test_what_cannot_be_put_together_here_runs_the_loop_in_order():
+    """Its pickle can be read in the worker and not in the caller: nothing
+    has been replayed by then, so the loop still can run in order."""
+    found = divided(
+        "unreadable_here",
+        """
+import sys
+
+class Picky:
+    def __init__(self, v):
+        self.v = v
+
+    def __setstate__(self, state):
+        if "worker_main()" not in " ".join(sys.orig_argv):
+            raise LookupError("not here")
+        self.__dict__.update(state)
+
+def f(xs):
+    out = [Picky(-1)]
+    for x in xs:
+        out.append(Picky(x))
+    return [p.v for p in out]
+
+ARGS = lambda: ([1, 2, 3, 4],)
+observe = lambda: None
+""",
+    )
+    assert not found.differs
+    assert "cannot be put together here (LookupError: not here)" in str(found.said)
