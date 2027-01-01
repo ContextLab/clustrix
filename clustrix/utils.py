@@ -405,11 +405,15 @@ def _is_local_module(module: Any) -> bool:
         or name.startswith("clustrix.")
     ):
         return False
-    resolved = os.path.realpath(path)
+    # Asked of the same few files for every object a walk meets.
+    resolved = _real_path(path) if os.path.isabs(path) else os.path.realpath(path)
     for root in _INSTALLED_ROOTS:
         if resolved.startswith(root):
             return False
     return True
+
+
+_real_path = functools.lru_cache(maxsize=None)(os.path.realpath)
 
 
 def _installed_roots() -> tuple:
@@ -1336,7 +1340,22 @@ def scheduler_job_name(func: Callable) -> str:
     return cleaned[:MAX_JOB_NAME_LENGTH].rstrip("_.-") or DEFAULT_JOB_NAME
 
 
-def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, Any]:
+class PackedFunction:
+    """A function serialized once, for :func:`serialize_function` to send with
+    the arguments of several calls, as the pieces of a divided loop are."""
+
+    def __init__(self, func: Callable) -> None:
+        self.imports: Set[str] = set()
+        self.lazy_local_modules: Dict[str, Any] = {}
+        self.payload = _dumps_by_value(func, self.imports, self.lazy_local_modules)
+
+
+def serialize_function(
+    func: Callable,
+    args: tuple,
+    kwargs: dict,
+    packed: Optional[PackedFunction] = None,
+) -> Dict[str, Any]:
     """
     Serialize function and all its dependencies.
 
@@ -1344,6 +1363,7 @@ def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, A
         func: Function to serialize
         args: Function arguments
         kwargs: Function keyword arguments
+        packed: ``PackedFunction(func)``, when the caller has made it already
 
     Returns:
         Dictionary containing serialized function and metadata
@@ -1378,9 +1398,9 @@ def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, A
     # `NameError: name '_helper' is not defined`. `recurse=True` walks the
     # globals the body actually names and bundles them. It can fail on objects
     # that refuse deep traversal, so the plain form remains the fallback.
-    imports: Set[str] = set()
-    lazy_local_modules: Dict[str, Any] = {}
-    func_bytes = _dumps_by_value(func, imports, lazy_local_modules)
+    packed = packed or PackedFunction(func)
+    imports = set(packed.imports)
+    lazy_local_modules = dict(packed.lazy_local_modules)
 
     # Arguments need the same treatment: stdlib pickle stores a class by
     # qualified name, so passing an instance of a class defined in the caller's
@@ -1424,7 +1444,7 @@ def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, A
         )
 
     return {
-        "function": func_bytes,
+        "function": packed.payload,
         "function_source": func_source,
         "args": args_bytes,
         "kwargs": kwargs_bytes,

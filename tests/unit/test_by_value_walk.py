@@ -20,6 +20,7 @@ from clustrix.utils import (
     WalkTooLargeError,
     _referenced_local_modules,
     _walk_referenced_modules,
+    PackedFunction,
     serialize_function,
 )
 
@@ -395,6 +396,33 @@ def test_bound_method_of_local_class(project, tmp_path):
 
     serialized = serialize_function(call, (methodpkg.Counter(10).bump,), {})
     assert run_in_fresh_interpreter(tmp_path, serialized, ["methodpkg"]) == "11"
+
+
+def test_a_function_packed_once_is_sent_with_several_calls(project, tmp_path):
+    """As the pieces of a divided loop are. What one call's arguments need is
+    not in the payload of the next."""
+    project.add_package("ofthefunction", "def double(x): return 2 * x")
+    project.add_package("ofanargument", "def triple(x): return 3 * x")
+    ofthefunction = project.load("ofthefunction")
+    ofanargument = project.load("ofanargument")
+
+    def call(how, value):
+        return ofthefunction.double(how(value))
+
+    def lazily(value):
+        import ofanargument
+
+        return ofanargument.triple(value)
+
+    packed = PackedFunction(call)
+    for how, expected in ((lazily, "42"), (ofanargument.triple, "42"), (abs, "14")):
+        together = serialize_function(call, (how, 7), {}, packed)
+        alone = serialize_function(call, (how, 7), {})
+        assert together == alone
+        assert (together["local_modules"] is not None) == (how is lazily)
+        if how is not lazily:  # the worker here does not open ``local_modules``
+            names = ["ofthefunction", "ofanargument"]
+            assert run_in_fresh_interpreter(tmp_path, together, names) == expected
 
 
 # --------------------------------------------------------------------------

@@ -42,6 +42,7 @@ from .utils import (
     local_gpu_devices,
     one_gpu_per_worker,
     remote_gpu_devices,
+    PackedFunction,
     serialize_function,
 )
 
@@ -1101,12 +1102,15 @@ def _divide_remotely(
         started = clock.perf_counter()
         logger.info("%s: running its loop as %d job(s).", name, len(calls))
         executor.progress.divided(len(calls))
-        # Every piece is known to pickle before any is submitted. A payload
-        # is made again when its job is submitted: all at once, a large
-        # array would be in memory once per piece.
+        # Every piece is known to pickle before any is submitted. Its arguments
+        # are pickled again when its job is submitted: all at once, a large
+        # array would be in memory once per piece. The function is the same for
+        # every piece, and is pickled once.
+        packed = None
         for call in calls:
             try:
-                serialize_function(function, call, {})
+                packed = packed or PackedFunction(function)
+                serialize_function(function, call, {}, packed)
             except Exception as error:  # noqa: BLE001 - whatever pickling raises
                 raise call.why_not_sent(error) from error
         # Keyed with the records secret, so only where records are kept.
@@ -1136,6 +1140,7 @@ def _divide_remotely(
                     piece_config,
                     piece=(position, len(calls)),
                     group=group,
+                    func_data=serialize_function(function, call, {}, packed),
                 )
                 executor.hold_delivery(job_id)
                 job_ids.append(job_id)
