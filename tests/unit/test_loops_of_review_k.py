@@ -1563,3 +1563,38 @@ def test_an_object_with_more_in_it_than_python_sees_is_not_sent():
         return out
 
     refused(use, 3, LookingLocal(), match="cannot be sent")
+
+
+def test_a_value_that_came_in_a_pair_and_is_changed():
+    def added_to(n):
+        out = {}
+        for i in range(n):
+            value = [i, 1]
+            pair = [i, value]
+            out |= [pair]
+            pair[1] = 5
+            out[i] += [i]
+            value.append(2)
+        return out
+
+    def written_into(n):
+        out = {}
+        for i in range(n):
+            value = [[i], i]
+            out |= ((i, value), ("last", value))
+            out[i][0] = -i
+            value.append(3)
+        return out
+
+    def replaced(n):
+        out = {}
+        for i in range(n):
+            value = [[i, 1.5], [2, i]]
+            out[i] = value
+            out |= value
+            out[i] += 1
+            value.pop()
+        return out
+
+    for function in (added_to, written_into, replaced):
+        same(function, lambda: (4,))

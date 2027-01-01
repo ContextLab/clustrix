@@ -2689,7 +2689,7 @@ class _Writes:
 
         def parts(pair):
             try:
-                return tuple(pair)
+                return list(pair)
             except TypeError:
                 return pair  # the dict says so, with an error of its own
 
@@ -2851,6 +2851,11 @@ class _Writes:
         if kind == "dict" and type(value) in _DICTS:
             for key in value:
                 own[path + (key,)] = value, key
+        elif kind == "dict" and type(value) is list:  # of _pairs
+            for pair in value:
+                if type(pair) is list and len(pair) == 2:
+                    with contextlib.suppress(TypeError):  # no key of a dict
+                        own[path + (pair[0],)] = pair, 1
         elif kind == "list":
             added = [(taken, place)]
             if how != "append":
