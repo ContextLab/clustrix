@@ -562,7 +562,7 @@ class _Digest(cloudpickle.Pickler):
                 self._seen.add(id(value))
                 self.generators.append(value)
             return "generator"
-        package = str(kind.__module__).partition(".")[0]
+        package = _package(kind)
         if package == "pandas" and not _FRAMES.isdisjoint(
             base.__name__ for base in kind.__mro__
         ):
@@ -660,7 +660,7 @@ def _is_generator(value):
 
 
 def _is_generator_type(kind):
-    package = str(kind.__module__).partition(".")[0]
+    package = _package(kind)
     if package == "scipy":  # a sequence of scipy.stats.qmc, as Sobol
         return any(base.__name__ == "QMCEngine" for base in kind.__mro__)
     return issubclass(kind, random.Random) or (
@@ -733,7 +733,7 @@ class _Reached:
             return [(f"a generator in {name}", v) for v in held]
         if hasattr(value, "__dict__"):
             held = list(vars(value).items())
-            if _installed(kind.__module__):
+            if _installed(str(kind.__module__)):
                 # Given by the user: ``ShuffleSplit(random_state=generator)``.
                 return [(f"`{n}`", v) for n, v in held if _is_generator(v)]
             return [(f"`{n}`", v) for n, v in held] + [(name, kind)]
@@ -1291,6 +1291,12 @@ def _sent_by_value(function):
     return found is not function
 
 
+def _package(kind):
+    """Where a class is from. In Cython a function's class has a descriptor
+    for ``__module__``, and not a name."""
+    return str(kind.__module__).partition(".")[0]
+
+
 _OWN_WAYS = ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__")
 
 
@@ -1306,8 +1312,9 @@ def _pickles_itself(kind):
 def _has_slots(kind):
     """Whether cloudpickle would lose where a value's attributes are: it makes
     a class of the user's script again without its ``__slots__``."""
-    made = _made_by_statement(kind)
-    return any("__slots__" in vars(c) for c in made) and not _pickles_itself(kind)
+    if _pickles_itself(kind) or hasattr(kind, "__setstate__"):
+        return False  # the second: a base class written in C, as pandas 2 has
+    return any("__slots__" in vars(c) for c in _made_by_statement(kind))
 
 
 class Sender(cloudpickle.Pickler):
@@ -1369,7 +1376,7 @@ class Sender(cloudpickle.Pickler):
             owner = self._ids.get(id(value.__self__))
             if owner is not None and owner[1] and owner[1][0] == "stream":
                 return getattr, (value.__self__, value.__name__)
-        if self._carried.in_caller and kind.__module__.startswith("tqdm."):
+        if self._carried.in_caller and _package(kind) == "tqdm":
             raise TypeError("processes cannot share a progress bar")
         if kind not in self._slots:
             self._slots[kind] = not isinstance(value, type) and _has_slots(kind)
@@ -1465,7 +1472,7 @@ def _copied(value):
         return made
     if kind in (set, frozenset, bytearray):
         return kind(value)
-    package = str(kind.__module__).partition(".")[0]
+    package = _package(kind)
     if package == "numpy" and hasattr(value, "dtype"):
         if value.dtype.hasobject:
             raise _Unknown

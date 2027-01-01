@@ -20,7 +20,7 @@ import pytest
 import tqdm
 
 import clustrix.loop_workers
-from clustrix import LoopError, cluster
+from clustrix import LoopError, cluster, parallelize
 from clustrix.config import configure
 from clustrix.parallelize import plan, run_here
 
@@ -1652,3 +1652,21 @@ def writes_into_rows_changed_later(n):
 
 def test_an_array_its_iterator_changes_later_is_still_watched():
     refused(writes_into_rows_changed_later, 4, match="changes an item the loop goes")
+
+
+def draws_through_a_method(n, draw):
+    out = []
+    for i in range(n):
+        out.append(float(draw()) + i)
+    return out
+
+
+def test_what_older_releases_of_numpy_and_pandas_are_made_of():
+    """A Cython function's class has no name for its module (NumPy 2.2), and
+    a pandas 2 block has slots and is pickled by its C base."""
+    frame = pd.DataFrame({"a": range(5), "b": list("vwxyz")})
+    for value in (frame, np.random.default_rng(0), np.random.default_rng(0).normal):
+        for careful in (False, True):
+            carried = parallelize._carried()
+            assert parallelize._PIECE.sent(value, carried, careful)
+    refused(draws_through_a_method, 4, np.random.default_rng(0).normal, match="draws")

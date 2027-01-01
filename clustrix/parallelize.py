@@ -791,7 +791,7 @@ class _Site:
 
 def _word(how: str, place: _Place, into: Any) -> str:
     """What becomes of a value that ``how`` writes to ``place`` of ``into``."""
-    package = type(into).__module__.partition(".")[0]
+    package = _PIECE._package(type(into))
     array = (package == "numpy" or hasattr(into, "__array_finalize__")) and not getattr(
         getattr(into, "dtype", None), "hasobject", True
     )
@@ -1360,7 +1360,7 @@ def _is_done_with(item: Any) -> bool:
         kind = type(part)
         if kind in _ATOMS:
             continue
-        if kind.__module__.partition(".")[0] not in ("numpy", "pandas"):
+        if _PIECE._package(kind) not in ("numpy", "pandas"):
             return False
         if sys.getrefcount(part) > _DONE_WITH:
             return False
@@ -2083,7 +2083,7 @@ class PieceArguments(tuple):
 
 
 def _not_sent(name: str, value: Any, reason: BaseException) -> LoopError:
-    if type(value).__module__.partition(".")[0] == "tqdm":
+    if _PIECE._package(type(value)) == "tqdm":
         return LoopError(
             f"the loop uses {name}, a progress bar made before the loop, which "
             f"the pieces of the loop cannot share. Put it around what the loop "
