@@ -8,6 +8,7 @@ import array
 import asyncio
 import collections
 import contextlib
+import dataclasses
 import datetime
 import importlib
 import inspect
@@ -1027,7 +1028,7 @@ def configured(n):
 
 if __name__ == "__main__":
     configure(cluster_type="local", cluster_host=None, default_memory="3GB")
-    configure(password="not-for-the-disk")
+    configure(password="example-not-for-the-disk")
     print(configured(4))
     configure(default_memory="2GB")
     print(configured(2))
@@ -1038,7 +1039,7 @@ if __name__ == "__main__":
 
 def test_a_pass_has_the_configuration_of_the_program(tmp_path):
     shown = same_script(tmp_path, CONFIGURED).splitlines()
-    assert "('local', None, '3GB'), ('not-for-the-disk', (0, None))" in shown[0]
+    assert "('local', None, '3GB'), ('example-not-for-the-disk', (0, None))" in shown[0]
     assert "('local', None, '2GB')" in shown[1]
     assert shown[2] == "['script.py']"  # where the program says it
 
@@ -1361,3 +1362,26 @@ def with_their_own_way(given):
 
 def test_a_container_that_is_gone_through_in_its_own_way():
     same(with_their_own_way, lambda: ((Twice([1, 2]), Upper(b=2)),))
+
+
+@dataclasses.dataclass
+class WithoutItsNumber:
+    value: object
+
+    def __index__(self):
+        return self.size
+
+
+def written_at_a_broken_index(n):
+    out = np.empty(n, dtype=object)
+    for i in range(n):
+        out[WithoutItsNumber(i)] = [1]
+        out[WithoutItsNumber(i)].extend([2])
+    return out
+
+
+def test_an_array_says_itself_what_is_wrong_with_an_index():
+    with pytest.raises(IndexError, match="only integers"):
+        written_at_a_broken_index(3)
+    with pytest.raises(IndexError, match="only integers"):
+        cluster(parallel=True, cores=2)(written_at_a_broken_index)(3)

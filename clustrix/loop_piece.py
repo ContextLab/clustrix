@@ -2442,7 +2442,14 @@ def _is_position(index, kind="objects"):
     """Whether ``index`` is a number. ``an_array[True]`` is all of the array."""
     if type(index) is bool:
         return kind == "list"
-    return hasattr(type(index), "__index__") and not getattr(index, "shape", ())
+    if not hasattr(type(index), "__index__") or getattr(index, "shape", ()):
+        return False
+    if kind == "objects" and type(index) not in _SIMPLE:
+        with contextlib.suppress(Exception):
+            operator.index(index)
+            return True
+        return False  # the array says so, with an error of its own
+    return True
 
 
 def _adds_itself(value):

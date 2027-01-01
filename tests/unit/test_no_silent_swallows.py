@@ -713,6 +713,10 @@ JUSTIFIED_SWALLOWS = {
         "__getattr__ that raises KeyError, as a dict with attributes has, says "
         "the same as AttributeError, that there is no such attribute."
     ),
+    ("loop_piece.py", "_is_position"): (
+        "Asks whether an index has a number. One whose __index__ raises has "
+        "none; the write then asks the array, which raises its own error."
+    ),
     ("loop_piece.py", "_Writes._index"): (
         "An index whose __index__ raises is kept as it is. The write then asks "
         "the array, which raises the error that an ordinary loop shows."

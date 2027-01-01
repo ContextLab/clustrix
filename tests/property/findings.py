@@ -4259,6 +4259,9 @@ EQUAL = """
 
 #: Refused, and words of the message.
 REFUSED = {
+    "singledisp": "an attribute of `h`",
+    "torch_leaf_in": "autograd graph",
+    "torch_back": "autograd graph",
     "colglob2": "`n` of the class `C`",
     "train_losses": "autograd graph",
     "train_losses_arg": "autograd graph",
@@ -4296,7 +4299,7 @@ DIFFERENT = {
         frame_nocopy ser_items_asarray ret_ma ma_items ma_invalid hard_edit
         hard_slice mask_hard record_alias overlap_shift custom_item
         custom_type pyshare df_raw series_raw axis_raw df_multi pandas_names
-        object_rng overlap_in tg_items torch_leaf_in torch_back
+        object_rng overlap_in tg_items
         torch_view_read tensor_numpy inp_event
     """.split(),
     "settings: made before the loop, not in force in a piece": """
@@ -4321,7 +4324,7 @@ DIFFERENT = {
     """.split(),
     "rule 2 broken: the pass changes something it was given, or its process": """
         calen npbuf polyprint scispecial abcreg loggerprop loggerhandlers
-        singledisp abcreg_class mpl_inter2 mpl_style2 tzreset torch_hook
+        abcreg_class mpl_inter2 mpl_style2 tzreset torch_hook
         torch_valargs logger_lvl logger_h rngread_sk nxdraw_net voron hull
         probplot
     """.split(),
