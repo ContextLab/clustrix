@@ -714,11 +714,6 @@ JUSTIFIED_SWALLOWS = {
         "out. It did not change by being unpicklable, and a loop that uses it "
         "is right; the documentation says that no check is a proof."
     ),
-    ("loop_piece.py", "_survives"): (
-        "The answer is the result: whether an exception or a warning category "
-        "can be rebuilt on the other side. What cannot is sent as its type's "
-        "name, message and traceback."
-    ),
     ("loop_piece.py", "run_piece"): (
         "What the caller's modules print and warn about when they are imported "
         "was shown when the caller imported them."

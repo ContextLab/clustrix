@@ -1028,8 +1028,8 @@ def numbered_sums(blocks):
 
 
 @pytest.mark.parametrize("function", [sums, numbered_sums])
-def test_an_iterator_that_reuses_its_buffer_is_refused(function):
-    refused(function, one_buffer(4), match="same ndarray again")
+def test_an_iterator_that_reuses_its_buffer(function):
+    same(function, lambda: (one_buffer(4),))
 
 
 def test_the_same_object_repeated_is_not_a_reused_buffer():
@@ -1153,9 +1153,9 @@ def prunes_by_removing(folder):
 
 
 @pytest.mark.parametrize("function", [prunes, prunes_by_removing])
-def test_pruning_os_walk_is_refused(function):
-    with pytest.raises(LoopError, match="os.walk where to go"):
-        cluster(parallel=True)(function)
+def test_pruning_os_walk_is_refused(function, tmp_path):
+    (tmp_path / ".git" / "objects").mkdir(parents=True)
+    refused(function, tmp_path, match="changes the folders that os.walk goes to next")
 
 
 def lists_folders(folder):

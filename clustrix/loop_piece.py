@@ -15,6 +15,7 @@ import array
 import collections
 import contextlib
 import copy
+import copyreg
 import functools
 import gc
 import hashlib
@@ -170,9 +171,7 @@ def _captured(events, filters):
     """Text and warnings become events; the caller's warning filters hold."""
 
     def record(message, category, filename, lineno, file=None, line=None):
-        if not _survives(category):
-            category = UserWarning
-        events.append(("warning", (str(message), category, filename, lineno)))
+        events.append(("warning", (message, filename, lineno)))
 
     default = warnings.defaultaction
     with (
@@ -812,6 +811,7 @@ class Carried:
       process has one of; ``piece``: of this file;
     * ``known``: by a number the caller gave it; ``new``: made in the piece;
     * ``collector``: what the loop collects into. A piece gets a stand-in;
+    * ``captured``: an item of the loop, as it was when it was yielded;
     * ``group``: a group of ``itertools.groupby``, which is empty as soon as
       the next is asked for; what it held is sent.
 
@@ -884,6 +884,8 @@ class Carried:
             return self._float
         if kind is _GROUP:
             return self._group
+        if kind is Captured:
+            return lambda item: ("captured", item.data, item.buffers, item.refs)
         if self.collectors and self.in_caller:
             if kind in (types.BuiltinFunctionType, types.MethodType):
                 return lambda value: self.collected(value.__self__)
@@ -948,12 +950,14 @@ class Carried:
             return self.collectors[what[0]]
         if word == "group":
             return iter(what[0])
+        if word == "captured":
+            return Captured(*what)
         if word == "piece":
             return globals()[what[0]]
         if word == "attribute":
             found = getattr(importlib.import_module(what[0]), what[1])
         elif word == "stream":
-            found = _Standard(what[0])
+            found = getattr(sys, what[0]) if self.in_caller else _Standard(what[0])
         elif word == "seeder":
             found = self.seeder(*what)
         else:
@@ -970,9 +974,11 @@ class Carried:
 
     def opened(self, data):
         """What :class:`Sender` wrote."""
-        return _Opener(io.BytesIO(data), self).load()
+        return _Opener(data, self).load()
 
 
+#: Types of most of what is pickled, that never have a persistent id.
+_PLAIN = frozenset({str, int, bool, type(None), tuple, bytes})
 _GROUP = type(next(itertools.groupby("a"))[1])
 _DICT_VIEWS = frozenset({"dict_keys", "dict_values", "dict_items"})
 
@@ -1000,26 +1006,96 @@ def _markers_of_modules():
 class _Opener(pickle.Unpickler):
     """Reads what :class:`Sender` wrote."""
 
-    def __init__(self, source, carried):
-        super().__init__(source)
+    def __init__(self, data, carried, buffers=(), refs=()):
+        super().__init__(io.BytesIO(data), buffers=buffers)
         self._carried = carried
+        self._refs = refs
         self._made = {}
 
     def persistent_load(self, pid):
+        if pid[0] == "ref":
+            return self._refs[pid[1]]
         return self._carried.find(pid, self._made)
 
 
-class Sender(cloudpickle.Pickler):
-    """Pickles what goes to a piece, and what it sends back."""
+class Captured:
+    """An item of the loop, pickled when the iterator yielded it."""
 
-    def __init__(self, sink, carried):
-        super().__init__(sink, protocol=5)
+    def __init__(self, data, buffers, refs):
+        self.data = data
+        #: The large buffers of arrays, and the classes and functions in it.
+        self.buffers = buffers
+        self.refs = refs
+        self.reaches = None
+
+    def __eq__(self, other):
+        return vars(self) == vars(other)
+
+    def opened(self, carried):
+        buffers = map(bytearray, self.buffers)  # a pass may write to its array
+        return _Opener(self.data, carried, buffers, self.refs).load()
+
+
+def _made_error(kind, builtin, given, arguments):
+    """An exception of class ``kind``, without calling its own ``__init__``:
+    that may take other arguments than ``error.args``, or format them again."""
+    try:
+        error = builtin.__new__(kind, *given)
+        builtin.__init__(error, *given)
+    except TypeError:  # not what the built-in class takes either
+        error = BaseException.__new__(kind)
+    object.__setattr__(error, "args", arguments)
+    return error
+
+
+def _with_attributes(value, attributes):
+    for name, attribute in attributes.items():
+        # Past a ``__setattr__`` of its own that refuses attributes.
+        object.__setattr__(value, name, attribute)
+
+
+_OWN_WAYS = ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__")
+
+
+def _made_by_statement(kind):
+    """The classes of ``kind`` that a class statement made."""
+    return [c for c in kind.__mro__ if c.__flags__ & 1 << 9]
+
+
+def _pickles_itself(kind):
+    return any(name in vars(c) for c in _made_by_statement(kind) for name in _OWN_WAYS)
+
+
+def _has_slots(kind):
+    """Whether cloudpickle would lose where a value's attributes are: it makes
+    a class of the user's script again without its ``__slots__``."""
+    made = _made_by_statement(kind)
+    return any("__slots__" in vars(c) for c in made) and not _pickles_itself(kind)
+
+
+class Sender(cloudpickle.Pickler):
+    """Pickles what goes to a piece, and what it sends back.
+
+    ``careful``: an attribute of an exception that cannot be sent is left out,
+    with a note. ``links``: an exception takes those it is chained to along.
+    """
+
+    def __init__(self, sink, carried, buffer_callback=None, careful=False, links=True):
+        super().__init__(sink, protocol=5, buffer_callback=buffer_callback)
         self._carried = carried
         self._ids = carried.ids
         self._kinds = carried.kinds
         self._handler = carried.handler
+        #: Whether each value is sent by itself, as an item or a result, and
+        #: not together with others that may share its memory.
+        self.copies = not carried.in_caller
+        self._careful = careful
+        self._links = links
+        self._slots = {}
 
     def persistent_id(self, value):
+        if type(value) in _PLAIN:
+            return None
         found = self._ids.get(id(value))
         if found is not None:
             return found[1]
@@ -1034,20 +1110,90 @@ class Sender(cloudpickle.Pickler):
             # Of a loop around this one.
             state = object.__getattribute__(value, "_state")
             return type(value), (state["name"],)
-        if _is_tensor(value) and not self._carried.in_caller:
-            if value.grad_fn is not None:
+        if _is_tensor(value) and self.copies:
+            if value.grad_fn is not None and not self._carried.in_caller:
                 raise _Refused(
                     "a collected tensor is part of an autograd graph, which cannot "
                     "leave the piece. Collect tensor.detach(), or tensor.item() "
                     "for a number."
                 )
+            if value.device.type == "cpu" and type(value).__name__ == "Tensor":
+                size = value.numel() * value.element_size()
+                if not value.is_sparse and value.untyped_storage().nbytes() > size:
+                    # As NumPy does; torch would pickle all that it is a view of.
+                    alone = value.detach().clone().requires_grad_(value.requires_grad)
+                    return alone.__reduce_ex__(5)
+        if isinstance(value, BaseException):
+            return self._reduced_error(value)
+        kind = type(value)
+        if kind not in self._slots:
+            self._slots[kind] = not isinstance(value, type) and _has_slots(kind)
+        if self._slots[kind]:
+            make, given, state, *rest = value.__reduce_ex__(4)
+            if isinstance(state, tuple):
+                state = {**(state[0] or {}), **state[1]}
+            return make, given, state or {}, *rest, _with_attributes
         return super().reducer_override(value)
 
+    def _reduced_error(self, value):
+        """An exception or a warning, rebuilt without calling its class.
 
-def sent(value, carried):
+        Pickle calls the class with ``error.args``. Many a class takes other
+        arguments, or formats them. What the class's own ``__reduce__`` says
+        is used, unless that did not work (``careful``)."""
+        kind = type(value)
+        made = _made_by_statement(kind)
+        builtin = next(c for c in kind.__mro__ if c not in made)
+        if builtin.__module__ != "builtins" or (
+            _pickles_itself(kind) and not self._careful
+        ):
+            return super().reducer_override(value)
+        # An OSError's file name is here and not in its ``args``.
+        _, given, *_ = builtin.__reduce__(value)
+        arguments = value.args
+        attributes = dict(vars(value))
+        for name in copyreg._slotnames(kind):
+            with contextlib.suppress(AttributeError):
+                attributes[name] = object.__getattribute__(value, name)
+        if self._links:
+            for name in ("__cause__", "__context__", "__suppress_context__"):
+                if getattr(value, name):
+                    attributes[name] = getattr(value, name)
+        if self._careful:
+            given = tuple(a if self._can_go(a) is None else str(a) for a in given)
+            arguments = tuple(
+                a if self._can_go(a) is None else str(a) for a in arguments
+            )
+            notes = []
+            for name in list(attributes):
+                why = self._can_go(attributes[name])
+                if why is not None:
+                    del attributes[name]
+                    notes.append(f"Its attribute `{name}` could not be sent: {why}")
+            if notes:
+                attributes["__notes__"] = attributes.get("__notes__", []) + notes
+        return (
+            _made_error,
+            (kind, builtin, given, arguments),
+            attributes,
+            None,
+            None,
+            _with_attributes,
+        )
+
+    def _can_go(self, value):
+        """None, or why ``value`` cannot be sent and read again."""
+        try:
+            self._carried.opened(sent(value, self._carried, True, self._links))
+            return None
+        except Exception as error:  # noqa: BLE001 - any failure is the answer
+            return f"{type(error).__name__}: {error}"
+
+
+def sent(value, carried, careful=False, links=True):
     """``value`` as the bytes that ``carried.opened`` reads there."""
     sink = io.BytesIO()
-    Sender(sink, carried).dump(value)
+    Sender(sink, carried, careful=careful, links=links).dump(value)
     return sink.getvalue()
 
 
@@ -1178,104 +1324,48 @@ class _Writes:
 # --------------------------------------------------------------------------
 
 
-def _survives(value):
-    """Whether ``value`` can be sent and rebuilt on the other side."""
-    try:
-        # bandit B301: bytes this process has just written itself.
-        cloudpickle.loads(cloudpickle.dumps(value))  # nosec B301
-        return True
-    except Exception:  # noqa: BLE001 - any failure means it cannot travel
-        return False
-
-
 def _packed(events, carried):
     """``events`` as bytes. Raises :class:`_Refused` naming what cannot go."""
-    try:
-        return sent(events, carried)
-    except _Refused:
-        raise
-    except Exception:  # noqa: BLE001 - found again below, with its name
-        for _, values in events:
-            for value in values if isinstance(values, tuple) else (values,):
-                try:
-                    sent(value, carried)
-                except Exception as error:  # noqa: BLE001
-                    raise _Refused(
-                        f"the loop collects a {type(value).__name__} that "
-                        f"cannot be pickled ({type(error).__name__}: {error}), "
-                        f"so it cannot be brought back. Collect what you need "
-                        f"from it instead."
-                    ) from None
-        raise
+    for careful in (False, True):
+        try:
+            return sent(events, carried, careful)
+        except _Refused:
+            raise
+        except Exception as error:  # noqa: BLE001 - told below, with its name
+            reason = error
+    for _, values in events:
+        for value in values if isinstance(values, tuple) else (values,):
+            try:
+                sent(value, carried, True)
+            except Exception as error:  # noqa: BLE001
+                raise _Refused(
+                    f"the loop collects a {type(value).__name__} that "
+                    f"cannot be pickled ({type(error).__name__}: {error}), "
+                    f"so it cannot be brought back. Collect what you need "
+                    f"from it instead."
+                ) from None
+    raise reason
 
 
-def _made_error(category, builtin, given, arguments):
-    """An exception of ``category``, without calling its own ``__init__``: that
-    one may take other arguments than ``error.args``, or format them again."""
-    try:
-        error = builtin.__new__(category, *given)
-        builtin.__init__(error, *given)
-    except TypeError:  # not what the built-in class takes either
-        error = BaseException.__new__(category)
-    error.args = arguments
-    return error
-
-
-def _with_attributes(error, attributes):
-    for name, value in attributes.items():
-        # Past a ``__setattr__`` of its own that refuses attributes.
-        object.__setattr__(error, name, value)
-
-
-class _Errors(cloudpickle.Pickler):
-    """Pickles exceptions so that they are rebuilt with :func:`_made_error`."""
-
-    def reducer_override(self, value):
-        kind = type(value)
-        if isinstance(value, BaseException):
-            # 1 << 9 marks a class made by a class statement.
-            made = [c for c in kind.__mro__ if c.__flags__ & 1 << 9]
-            own = {name for c in made for name in vars(c)}
-            if own & {"__init__", "__new__"} and not own & {
-                "__reduce__",
-                "__reduce_ex__",
-            }:
-                builtin = next(c for c in kind.__mro__ if c not in made)
-                # An OSError's file name is here and not in its ``args``.
-                _, given, *state = value.__reduce__()
-                return (
-                    _made_error,
-                    (kind, builtin, given, value.args),
-                    state[0] if state else {},
-                    None,
-                    None,
-                    _with_attributes,
-                )
-        return super().reducer_override(value)
-
-
-def failure_of(error):
+def failure_of(error, carried=None):
     """``error`` in a form that can be sent: ``("raised", bytes, traceback)``.
 
     The bytes hold what :func:`exception_links` returns, for
-    ``loop_workers.rebuilt_error``. If the chain cannot be sent the error is
-    sent alone, and if it cannot be sent it is described.
+    ``loop_workers.rebuilt_error``. What of it cannot be sent is left out.
     """
+    carried = carried or Carried(in_caller=False)
     # From the body's own frame on: the first is run_piece's.
     inner = error.__traceback__.tb_next if error.__traceback__ else None
     trace = "".join(traceback.format_exception(type(error), error, inner))
-    alone = [(None, None, False)]
-    described = RuntimeError(f"{type(error).__name__}: {error}")
-    for chain in (exception_links(error), ([error], alone)):
+    for careful in (False, True):
         try:
-            sink = io.BytesIO()
-            _Errors(sink).dump(chain)
-            # bandit B301: bytes this process has just written itself.
-            cloudpickle.loads(sink.getvalue())  # nosec B301
-            return ("raised", sink.getvalue(), trace)
+            data = sent(exception_links(error), carried, careful, links=False)
+            carried.opened(data)
+            return ("raised", data, trace)
         except Exception:  # noqa: BLE001  # nosec B112 - try with less of it
             continue
-    return ("raised", cloudpickle.dumps(([described], alone)), trace)
+    described = RuntimeError(f"{type(error).__name__}: {error}")
+    return ("raised", sent(exception_links(described), carried), trace)
 
 
 _UNSET = re.compile(r"variable '([^']+)'")
@@ -1347,16 +1437,16 @@ def _run(carried, body, names, inputs, missing, items, held, assigned, sites, fi
         missing: The positions in ``inputs`` of variables that had no value
             when the loop began.
         items: This piece's share of what the loop goes over.
-        held: Where ``items`` has objects the caller also holds: the position
-            and, in a tuple, the position there, or None for the whole item.
+        held: Where ``items`` has objects the caller also holds: the position,
+            the positions in the tuples there, and what to call it.
         assigned: The names the body gives a value.
         sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
 
     Returns:
         The events, as bytes, are ``(site, values)`` for a collecting statement,
-        ``("stdout" | "stderr", text)``, ``("warning", (message, category,
-        file, line))`` and ``("lost", message)``, in the order they happened.
+        ``("stdout" | "stderr", text)``, ``("warning", (the warning, file,
+        line))`` and ``("lost", message)``, in the order they happened.
         ``writes`` is how many ``(site, values)`` each pass made. ``failure``
         is None, ``("refused", why)`` or the exception of the pass that raised
         (:func:`failure_of`) and that pass's place in ``items``. ``seconds`` is
@@ -1382,13 +1472,11 @@ def _run(carried, body, names, inputs, missing, items, held, assigned, sites, fi
             # The message names the generator rather than what holds it.
             watched = [found for found in values if _is_generator(found[1])]
             watched += reached.generators + values
-            watched += [
-                (
-                    "an item the loop goes over",
-                    items[at] if part is None else items[at][part],
-                )
-                for at, part in held
-            ]
+            for at, path, name in held:
+                part = items[at]
+                for index in path:
+                    part = part[index]
+                watched.append((name, part))
             before = [_state_of(value) for _, value in watched]
             generators = _GlobalGenerators(body, reached.spaces, carried)
             undo.callback(generators.restore)
@@ -1398,6 +1486,8 @@ def _run(carried, body, names, inputs, missing, items, held, assigned, sites, fi
             _arm(stand_ins, True)
             started = time.perf_counter()
             for position, item in enumerate(items):
+                if type(item) is Captured:
+                    item = item.opened(carried)
                 try:
                     body(item, log, *arguments)
                 except BaseException as error:  # noqa: BLE001 - raised in the caller
@@ -1413,7 +1503,7 @@ def _run(carried, body, names, inputs, missing, items, held, assigned, sites, fi
                             f"assigns it, is not carried into the next one. "
                             f"Give it a value in every pass before it is read."
                         ) from None
-                    failure = (*failure_of(error), position)
+                    failure = (*failure_of(error, carried), position)
                     break
                 _check_not_used(stand_ins, body, given)
                 generators.check()

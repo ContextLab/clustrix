@@ -88,7 +88,7 @@ from typing import (
 
 import cloudpickle
 
-from .loop_piece import failure_of, unloadable_reason
+from .loop_piece import Carried, failure_of, unloadable_reason
 
 #: Each message on the pipe is this header (payload length) and the payload.
 _HEADER = struct.Struct("<Q")
@@ -181,12 +181,16 @@ def restore_chain(found: List[BaseException], links: List[Any]) -> BaseException
     return found[0]
 
 
-def rebuilt_error(failure: Tuple[str, bytes, str], where: str = "") -> BaseException:
+def rebuilt_error(
+    failure: Tuple[str, bytes, str], where: str = "", carried: Any = None
+) -> BaseException:
     """The exception ``loop_piece.failure_of`` described, with a note that
-    says ``where`` it was raised and carries its traceback."""
+    says ``where`` it was raised and carries its traceback. ``carried``: the
+    ``loop_piece.Carried`` of the call, if it is a divided loop's."""
     _, sent, trace = failure
-    # bandit B301: from this process's own worker, or a verified job result.
-    error = restore_chain(*cloudpickle.loads(sent))  # nosec B301
+    # From this process's own worker, or a verified job result.
+    carried = carried or Carried(in_caller=True)
+    error = restore_chain(*carried.opened(sent))
     add_remote_traceback(error, trace, where)
     return error
 

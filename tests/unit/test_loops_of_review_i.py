@@ -1,14 +1,21 @@
 """The loops that the third pair of reviews found wrong, by mechanism."""
 
 import collections
+import dataclasses
+import itertools
+import os
+import threading
+import warnings
 
 import numpy as np
 import pandas as pd
 import pytest
+import tqdm
 
 import clustrix.loop_workers
 from clustrix import LoopError, cluster
 from clustrix.config import configure
+from clustrix.parallelize import plan, run_here
 
 
 @pytest.fixture(autouse=True)
@@ -201,6 +208,418 @@ def test_an_object_that_gets_attributes_is_not_a_marker():
     with pytest.warns(UserWarning, match="the loop changed `empty`"):
         found = cluster(parallel=True, cores=1)(fills_in)(2, Empty())
     assert [value.value for value in found] == [1, 1]
+
+
+# --------------------------------------------------------------------------
+# A. An item is what the iterator yielded, when it yielded it
+# --------------------------------------------------------------------------
+
+
+class Reader:
+    """Reads into one buffer, as file readers and some loaders do."""
+
+    def __init__(self, n, wrap=lambda buffer, i: buffer):
+        self.n, self.wrap = n, wrap
+
+    def __iter__(self):
+        buffer = np.zeros(3)
+        for i in range(self.n):
+            buffer[:] = i // 2  # the first two are equal
+            yield self.wrap(buffer, i)
+
+
+@dataclasses.dataclass
+class Frame:
+    data: np.ndarray
+    place: int
+
+
+def frame_of(buffer, i):
+    return Frame(buffer, i)
+
+
+def total(item):
+    if isinstance(item, dict):
+        item = list(item.values())
+    if isinstance(item, Frame):
+        item = [item.data, item.place]
+    if isinstance(item, (list, tuple)):
+        return sum(total(part) for part in item)
+    return float(item.sum() if hasattr(item, "sum") else item)
+
+
+def totals(items):
+    return [total(item) for item in items]
+
+
+WRAPS = {
+    "itself": lambda buffer, i: buffer,
+    "part": lambda buffer, i: buffer[: i % 3 + 1],
+    "pair": lambda buffer, i: (i, buffer),
+    "in a list": lambda buffer, i: [buffer, i],
+    "in a dict": lambda buffer, i: {"data": buffer, "i": i},
+    "deep": lambda buffer, i: (i, (i, {"data": [buffer]})),
+    "in an object": frame_of,
+}
+
+
+@pytest.mark.parametrize("name", WRAPS)
+def test_an_iterator_that_fills_one_buffer(name):
+    wrap = WRAPS[name]
+    made = outcome(totals, lambda: (Reader(5, wrap),))[0]
+    assert len(set(made[1:])) > 1
+    for source in (
+        *(lambda: Reader(5, wrap), lambda: iter(Reader(5, wrap))),
+        lambda: enumerate(Reader(5, wrap)),
+        lambda: map(lambda item: item, Reader(5, wrap)),
+        lambda: zip(Reader(5, wrap), range(5)),
+        lambda: tqdm.tqdm(Reader(5, wrap), disable=True),
+    ):
+        same(totals, lambda: (source(),))
+
+
+def reused_late(n):
+    buffer = np.zeros(2)
+    for i in range(n):
+        yield np.full(2, i) if i < n - 2 else buffer
+        buffer += 1
+
+
+def grows(n):
+    seen = []
+    for i in range(n):
+        seen.append(i)
+        yield seen
+
+
+def test_other_ways_to_reuse():
+    same(totals, lambda: (reused_late(6),))
+    same(totals, lambda: (grows(4),))
+
+
+Group = collections.namedtuple("Group", "key members")
+
+
+def first_letters(groups):
+    found = []
+    for group in groups:
+        key, members = group[-2:] if isinstance(group, tuple) else group
+        found.append((key, [str(m) for m in members]))
+    return found
+
+
+WORDS = ["apple", "avocado", "bean", "beet", "corn"]
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda groups: groups,
+        lambda groups: tqdm.tqdm(groups, disable=True),
+        lambda groups: map(list, groups),
+        lambda groups: (Group(*pair) for pair in groups),
+        lambda groups: ([key, members] for key, members in groups),
+        lambda groups: ((0, (key, members))[1] for key, members in groups),
+    ],
+)
+def test_groups_of_itertools_at_any_depth(wrap):
+    def groups():
+        return (wrap(itertools.groupby(WORDS, lambda word: word[0])),)
+
+    found = same(first_letters, groups)
+    assert found[1] == ["tuple", "a", ["list", "apple", "avocado"]]
+
+
+def groups_in_a_dict(words):
+    counts = []
+    for item in ({"members": g} for _, g in itertools.groupby(words, len)):
+        counts.append(len(list(item["members"])))
+    return counts
+
+
+def test_a_group_in_a_dict():
+    assert same(groups_in_a_dict, lambda: (WORDS,)) == ["list", 1, 1, 3]
+
+
+def states(pairs, state):
+    return [state[p] * g for p, g in pairs]
+
+
+class Parameter:
+    def __init__(self, value):
+        self.value = value
+
+
+def test_an_item_that_is_a_key_elsewhere():
+    """``optimizer.state[p]``: an item that is not changed stays the object."""
+
+    def arguments():
+        parameters = [Parameter(i) for i in range(4)]
+        state = {p: p.value for p in parameters}
+        return ((p, 2) for p in parameters), state
+
+    for cores in (1, 3):
+        divided = cluster(parallel=True, cores=cores)(states)
+        assert divided(*arguments()) == [0, 2, 4, 6]
+
+
+def scaled(pairs):
+    return [float(table[0, 0] * row.sum()) for table, row in pairs]
+
+
+def test_a_large_array_in_every_item_is_not_sent_with_every_item():
+    """One that stays and one that changes, in a tuple that must be copied:
+    once to each of two pieces, and once more in the last item, which has not
+    changed."""
+    table, sizes = np.ones((400, 400)), []
+
+    def pairs(n):
+        row = np.zeros(8)
+        for i in range(n):
+            row += 1
+            yield table, row
+
+    def measured(function, calls):
+        calls = list(calls)
+        sizes.append(sum(len(call.dumps((function, tuple(call)))) for call in calls))
+        yield from run_here(function, calls)
+
+    expected = scaled(pairs(20))
+    assert plan(scaled).run((pairs(20),), {}, 2, measured) == expected
+    assert sizes[0] < 3.2 * table.nbytes
+
+
+def test_rows_of_a_tensor_from_an_iterator():
+    torch = pytest.importorskip("torch")
+    table, sizes = torch.ones((500, 500)), []
+
+    def rows(n):
+        for i in range(n):
+            yield table[i]
+            table[i] += 1
+
+    def measured(function, calls):
+        calls = list(calls)
+        sizes.append(sum(len(call.dumps((function, tuple(call)))) for call in calls))
+        yield from run_here(function, calls)
+
+    assert plan(totals).run((rows(20),), {}, 2, measured) == [500.0] * 20
+    assert sizes[0] < 500_000  # all of the table twenty times is 20,000,000
+
+
+def shares_the_list(n):
+    out = []
+
+    def pairs():
+        for i in range(n):
+            held = [out, i]
+            yield held
+            held.append(None)
+
+    for held in pairs():
+        out.append(len(held[0]))
+    return out
+
+
+def test_an_item_that_has_what_is_collected_into():
+    refused(shares_the_list, 4, match="collects into `out`.*an item the loop goes over")
+
+
+def prunes_numbered(folder):
+    found = []
+    for i, (_, folders, files) in enumerate(os.walk(folder)):
+        del folders[:]
+        found.append((i, files))
+    return found
+
+
+def sorts_folders(folder):
+    found = []
+    for _, folders, files in os.walk(folder):
+        folders.sort(key=str, reverse=True)
+        found.append(files)
+    return found
+
+
+@pytest.mark.parametrize("function", [prunes_numbered, sorts_folders])
+def test_changing_the_folders_of_os_walk(function, tmp_path):
+    for name in "ab":
+        (tmp_path / name / "inner").mkdir(parents=True)
+    refused(function, tmp_path, match="the folders that os.walk goes to next")
+
+
+# --------------------------------------------------------------------------
+# D. Exceptions and warnings, raised or collected
+# --------------------------------------------------------------------------
+
+
+class SiteError(Exception):
+    """Formats its message, so that calling it again formats it twice."""
+
+    def __init__(self, site, cause="none"):
+        super().__init__(f"site {site} failed ({cause})")
+        self.site = site
+
+
+class SlotError(ValueError):
+    __slots__ = ("code",)
+
+    def __init__(self, code, *, where):
+        super().__init__(where)
+        self.code = code
+
+
+@dataclasses.dataclass(frozen=True)
+class DataError(Exception):
+    at: int
+    why: str = "bad"
+
+    def __str__(self):
+        return f"{self.why} at {self.at}"
+
+
+class HasLock(Exception):
+    def __init__(self, at):
+        super().__init__("locked", at)
+        self.at, self.lock = at, threading.Lock()
+
+
+class NoisyWarning(UserWarning):
+    def __init__(self, *, estimator, version):
+        self.estimator, self.version = estimator, version
+
+    def __str__(self):
+        return f"{self.estimator} was made with version {self.version}"
+
+
+def axis_error(i):
+    try:
+        np.sum(np.ones(3), axis=i + 5)
+    except ValueError as error:
+        return error
+
+
+def file_error(i):
+    try:
+        open(f"/nowhere/{i}")
+    except OSError as error:
+        return error
+
+
+def unicode_error(i):
+    try:
+        b"\xff".decode("ascii")
+    except UnicodeDecodeError as error:
+        return error
+
+
+def chained(i):
+    try:
+        try:
+            {}[i]
+        except KeyError as first:
+            raise SiteError(i) from first
+    except SiteError as error:
+        return error
+
+
+ERRORS = {
+    "formats": lambda i: SiteError(i, cause="x"),
+    "slots": lambda i: SlotError(i, where="here"),
+    "frozen": DataError,
+    "numpy": axis_error,
+    "file": file_error,
+    "unicode": unicode_error,
+    "lock": HasLock,
+    "chained": chained,
+    "warning": lambda i: NoisyWarning(estimator="SVC", version=i),
+}
+
+
+def described(error):
+    if error is None:
+        return None
+    kept = {
+        name: getattr(error, name, None)
+        for name in ("site", "code", "at", "why", "axis", "ndim", "filename", "version")
+    }
+    return type(error), str(error), error.args, kept, described(error.__cause__)
+
+
+def collects_errors(n, make):
+    found = []
+    for i in range(n):
+        try:
+            raise make(i)
+        except Exception as error:
+            found.append(error)
+    return found
+
+
+def raises(n, make):
+    for i in range(n):
+        if i == n - 1:
+            raise make(i)
+
+
+@pytest.mark.parametrize("name", ERRORS)
+def test_an_error_arrives_as_it_was(name):
+    make = ERRORS[name]
+    plain_errors = [described(error) for error in collects_errors(3, make)]
+    for cores in (1, 3):
+        divided = cluster(parallel=True, cores=cores)
+        found = divided(collects_errors)(3, make)
+        assert [described(error) for error in found] == plain_errors
+        with pytest.raises(type(make(2))) as raised:
+            divided(raises)(3, make)
+        assert described(raised.value) == plain_errors[2]
+        for error in (*found, raised.value):
+            notes = "".join(getattr(error, "__notes__", []))
+            assert ("`lock` could not be sent" in notes) == (name == "lock")
+
+
+def warns(n, make):
+    for i in range(n):
+        warnings.warn(make(i), stacklevel=1)
+
+
+def test_a_warning_with_arguments_of_its_own(recwarn):
+    make = ERRORS["warning"]
+    for function in (warns, cluster(parallel=True, cores=2)(warns)):
+        recwarn.clear()
+        warnings.simplefilter("always")
+        function(3, make)
+        assert [described(w.message) for w in recwarn] == [
+            described(make(i)) for i in range(3)
+        ]
+
+
+class Point:
+    __slots__ = ("x", "__weight")
+
+    def __init__(self, x):
+        self.x, self.__weight = x, 2
+
+    def value(self):
+        return self.x * self.__weight
+
+
+class Named(Point):
+    def __init__(self, x):
+        super().__init__(x)
+        self.name = str(x)
+
+
+def points(n, kind):
+    found = []
+    for i in range(n):
+        found.append(kind(i))
+    return [(p.value(), getattr(p, "name", None), hasattr(p, "y")) for p in found]
+
+
+@pytest.mark.parametrize("kind", [Point, Named])
+def test_an_object_with_slots(kind):
+    same(points, lambda: (3, kind))
 
 
 # --------------------------------------------------------------------------

@@ -25,10 +25,14 @@ import collections
 import contextlib
 import contextvars
 import dis
+import gc
 import importlib.util
 import inspect
+import io
 import itertools
 import numbers
+import os
+import pickle
 import re
 import sys
 import types
@@ -54,6 +58,21 @@ import __future__
 import cloudpickle
 
 from .loop_workers import add_note, rebuilt_error
+
+
+def _load_piece_module() -> types.ModuleType:
+    """``loop_piece`` under a name no process can import, so that cloudpickle
+    and dill send its functions by value."""
+    path = Path(__file__).with_name("loop_piece.py")
+    spec = importlib.util.spec_from_file_location("__clustrix_piece__", path)
+    # bandit B101: type narrowing; the file is part of the package.
+    assert spec is not None and spec.loader is not None  # nosec B101
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_PIECE: Any = _load_piece_module()
 
 #: Names in the generated code. They end in underscores so that a class does
 #: not mangle them.
@@ -955,7 +974,6 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
     first = (definition.args.posonlyargs + definition.args.args)[:1]
     body = [_Super(first).visit(_copied(part)) for part in body]
     if is_statement:
-        _check_walk(iterable, target, body)
         body = [transformer.visit(part) for part in body]
     _check_reads(loop, iterable, body, transformer)
     _check_writes(body, transformer)
@@ -1081,32 +1099,6 @@ class _Super(ast.NodeTransformer):
             node.args = [ast.Name(name, ast.Load()) for name in names]
             ast.fix_missing_locations(node)
         return node
-
-
-def _check_walk(iterable: ast.expr, target: ast.expr, body: List[ast.stmt]) -> None:
-    """Refuse ``dirs[:] = ...`` in a loop over ``os.walk``."""
-    if (
-        not isinstance(iterable, ast.Call)
-        or ast.unparse(iterable.func).split(".")[-1] != "walk"
-        or not isinstance(target, ast.Tuple)
-        or len(target.elts) != 3
-        or not isinstance(target.elts[1], ast.Name)
-    ):
-        return
-    folders = target.elts[1].id
-    for node in (n for part in body for n in ast.walk(part)):
-        changed = isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load)
-        changed = changed or (
-            isinstance(node, ast.Attribute)
-            and node.attr in ("remove", "clear", "pop", "sort", "append", "extend")
-        )
-        if changed and ast.unparse(node.value) == folders:  # type: ignore[attr-defined]
-            raise LoopError(
-                f"line {node.lineno}: the loop changes `{folders}` to tell "  # type: ignore[attr-defined]
-                f"os.walk where to go. The folders are listed before the first "
-                f"pass, so this has no effect. List the folders in a function "
-                f"of your own, and go over its result."
-            )
 
 
 def _check_reads(
@@ -1330,79 +1322,168 @@ _CURRENT: "contextvars.ContextVar[_Run]" = contextvars.ContextVar("clustrix_loop
 
 def _begin(iterable: Any) -> "_Run":
     """What the caller's copy calls where its loop begins."""
-    unheld = sys.getrefcount(iterable) <= _UNHELD
     run = _CURRENT.get()
-    if isinstance(iterable, range):
-        run.items = iterable
-    elif isinstance(iterable, Iterator):
-        with run.placed():
-            run.items = _listed(iterable)
-        run.held = _held_elsewhere(run.items, iterable, unheld)
-    else:
-        run.items = list(iterable)
-        run.held = _held_elsewhere(run.items, iterable, unheld)
+    unheld = sys.getrefcount(iterable) <= _UNHELD
+    run.iterable = [iterable, unheld]
     return run
 
 
-def _listed(iterator: Iterator) -> List[Any]:
-    """What ``iterator`` yields, each item as it is when it is yielded.
+def _is_done_with(item: Any) -> bool:
+    """Whether nobody else has ``item``, or what is in it: an array or a data
+    frame, by itself or in a tuple, that an iterator made for this pass."""
+    for part in item if type(item) is tuple else (item,):
+        kind = type(part)
+        if kind in _ATOMS:
+            continue
+        if kind.__module__.partition(".")[0] not in ("numpy", "pandas"):
+            return False
+        if sys.getrefcount(part) > _DONE_WITH:
+            return False
+        if getattr(part, "base", None) is not None or getattr(part, "_is_view", False):
+            return False
+    return True
 
-    The groups of ``itertools.groupby`` are empty once the next one is asked
-    for, so they are read on the way. An iterator that fills one buffer again
-    and again yields the same object each time, and is refused.
+
+def _in_a_loop() -> int:
+    part: Any
+    for part in ([],):
+        return sys.getrefcount(part)
+    raise AssertionError
+
+
+_DONE_WITH = _in_a_loop()
+
+
+#: Where the types are from that have all their items before the loop begins.
+#: (A ``DataLoader`` is from ``torch.utils.data.dataloader``.)
+_IN_FULL = frozenset({"builtins", "collections", "numpy", "pandas", "torch"})
+
+
+def _as_yielded(iterable: Iterable[Any], carried: Any) -> List[Any]:
+    """What ``iterable`` yields, each item as it is when it is yielded.
+
+    An ordinary loop is done with an item when it asks for the next, and an
+    iterator may then fill the same buffer again. So each item is pickled
+    before the next is asked for, and the pickle is sent if nobody has the
+    item any more, or if it has changed at the end. An item that is still what
+    it was is sent itself: it then stays the object it also is elsewhere in
+    what the loop uses (``optimizer.state[p]``).
     """
     items: List[Any] = []
-    states: Dict[int, Any] = {}
-    for item in iterator:
-        kind = type(item)
-        if kind in _ATOMS:
-            items.append(item)
-            continue
-        if kind is _GROUP:
-            item = iter(list(item))
-        elif kind is tuple and _holds_a_group(item):
-            item = _with_groups_read(item)
-        for part in item if kind is tuple else (item,):
-            if type(part) in _ATOMS or states.get(id(part)) == "same":
-                continue
-            before = states.get(id(part))
-            if before is None and items:
-                states[id(part)] = before = "once"
-            else:
-                now = _PIECE._state_of(part)
-                if before not in (None, "once", now):
-                    raise LoopError(
-                        f"what the loop goes over yields the same "
-                        f"{type(part).__name__} again with other content. The "
-                        f"items are listed before the first pass, so every "
-                        f"pass would see the last content. Yield a copy each "
-                        f"time."
-                    )
-                # A large object that is only repeated is not looked at again.
-                states[id(part)] = "same" if before == now else now
+    captured: List[Tuple[int, Any]] = []
+    capture = _Capture(carried)
+    for item in iterable:
+        if captured and captured[-1][0] == len(items) - 1 and _is_done_with(items[-1]):
+            items[-1] = captured.pop()[1]
+        if not (
+            type(item) in _ATOMS
+            or (type(item) is tuple and all(type(part) in _ATOMS for part in item))
+        ):
+            captured.append((len(items), capture.of(item)))
         items.append(item)
+        del item
+    for place, before in captured:
+        if capture.of(items[place]) != before:
+            items[place] = before
+            if before.reaches is not None:
+                raise LoopError(_PIECE._reads_a_collector(before.reaches, _AN_ITEM))
     return items
 
 
-_GROUP = type(next(itertools.groupby("a"))[1])
+class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
+    """Pickles one item after the other, as ``loop_piece.Captured``."""
+
+    def __init__(self, carried: Any):
+        self._sink = io.BytesIO()
+        super().__init__(self._sink, carried, self._keep)
+        self.copies = True
+        self._refs: Dict[int, Tuple[Tuple[str, int], Any]] = {}
+        self._buffers: List[bytes] = []
+        #: The bytes of the nth buffer of the item before. ``zip(repeat(model),
+        #: xs)`` has the same ones in every item: they are kept once.
+        self._before: Dict[int, bytes] = {}
+        self._groups: Dict[int, Tuple[str, List[Any]]] = {}
+        #: The name of a collector that the item has.
+        self._reaches: Optional[str] = None
+
+    def of(self, item: Any) -> Any:
+        self._sink.seek(0)
+        self._sink.truncate()
+        self._refs, self._buffers, self._groups = {}, [], {}
+        self._reaches = None
+        try:
+            self.dump(item)
+        except Exception as error:  # noqa: BLE001 - whatever pickling raises
+            raise _not_sent(_AN_ITEM, item, error) from error
+        finally:
+            self.clear_memo()  # which holds the item
+        refs = tuple(value for _, value in self._refs.values())
+        made = _PIECE.Captured(self._sink.getvalue(), tuple(self._buffers), refs)
+        made.reaches = self._reaches
+        return made
+
+    def persistent_id(self, value: Any) -> Any:
+        if type(value) in _PIECE._PLAIN:
+            return None
+        if isinstance(value, (type, types.FunctionType)):
+            # Once for all items, in the pickle that these become part of.
+            ref = ("ref", len(self._refs))
+            return self._refs.setdefault(id(value), (ref, value))[0]
+        if type(value) is _PIECE._GROUP:
+            if id(value) not in self._groups:
+                self._groups[id(value)] = "group", list(value)
+            return self._groups[id(value)]
+        pid: Any = super().persistent_id(value)
+        if pid is not None and pid[0] == "collector":
+            self._reaches = pid[1]
+        return pid
+
+    def _keep(self, buffer: pickle.PickleBuffer) -> bool:
+        """Whether the buffer is to be written into the pickle itself."""
+        content = buffer.raw()
+        if content.nbytes < 4096:
+            return True
+        number, now = len(self._buffers), bytes(content)
+        before = self._before.get(number)
+        self._before[number] = now if before != now else before  # type: ignore[assignment]
+        self._buffers.append(self._before[number])
+        return False
 
 
-def _holds_a_group(item: tuple) -> bool:
-    return any(
-        type(part) is _GROUP or type(part) is tuple and _holds_a_group(part)
-        for part in item
+_WALKS = {
+    found.__code__
+    for module, name in (
+        *((os, name) for name in ("walk", "_walk", "fwalk", "_fwalk")),
+        (Path, "walk"),
+    )
+    if (found := getattr(module, name, None)) is not None
+}
+
+
+def _walks(iterable: Any, depth: int = 4) -> bool:
+    """Whether ``os.walk`` is what goes on under ``iterable``, whatever it was
+    called by and wrapped in (``enumerate``, ``tqdm``)."""
+    if getattr(iterable, "gi_code", None) in _WALKS:
+        return True
+    return depth > 0 and any(
+        _walks(inner, depth - 1)
+        for inner in gc.get_referents(iterable)
+        if isinstance(inner, (Iterator, tuple, dict))
     )
 
 
-def _with_groups_read(item: tuple) -> tuple:
-    return tuple(
-        (
-            iter(list(part))
-            if type(part) is _GROUP
-            else _with_groups_read(part) if type(part) is tuple else part
-        )
-        for part in item
-    )
+def _folders_to_walk(items: List[Any]) -> List["_Held"]:
+    """Where the lists are that tell ``os.walk`` where to go."""
+    found: List[_Held] = []
+    for place, item in enumerate(items):
+        path: Tuple[int, ...] = ()
+        while isinstance(item, tuple) and item:
+            if len(item) >= 3 and isinstance(item[1], list):
+                why = "the folders that os.walk goes to next"
+                found.append((place, (*path, 1), why))
+                break
+            path, item = (*path, len(item) - 1), item[-1]
+    return found
 
 
 def _references(value: Any) -> int:
@@ -1413,11 +1494,14 @@ def _references(value: Any) -> int:
 _UNHELD = _references([])
 
 
-#: Which item, and which part of it if it is a tuple, or None for all of it.
-_HeldPlace = Tuple[int, Optional[int]]
+#: Which item, which part of it (``(1, 0)``: ``item[1][0]``), and its name.
+_Held = Tuple[int, Tuple[int, ...], str]
 
 
-def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace]:
+_AN_ITEM = "an item the loop goes over"
+
+
+def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_Held]:
     """The items, or parts of one, that the caller can reach after the loop.
 
     A pass may change an object that was made for it alone (a group of
@@ -1430,10 +1514,10 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace
     outside = alone + (unheld and container)
     grouped = type(iterable).__module__.startswith("pandas.core.groupby")
     views: Dict[int, List[Any]] = {}  # id of an array -> it, and its views
-    held: List[_HeldPlace] = []
+    held: List[_Held] = []
     for position in range(len(items)):
         kind = type(items[position])
-        if issubclass(kind, _ATOMS):
+        if issubclass(kind, _ATOMS) or kind is _PIECE.Captured:
             continue
         if kind is tuple:
             row = items[position]
@@ -1442,17 +1526,17 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace
             for i in range(len(row)):
                 if not isinstance(row[i], _ATOMS) and (
                     sys.getrefcount(row[i]) > alone
-                    or _is_view(row[i], (position, i), views, grouped)
+                    or _is_view(row[i], (position, (i,), _AN_ITEM), views, grouped)
                 ):
-                    held.append((position, i))
+                    held.append((position, (i,), _AN_ITEM))
             del row
             # ``enumerate`` and ``zip`` keep the tuple they made last.
             if container and sys.getrefcount(items[position]) > outside:
-                held.append((position, None))
+                held.append((position, (), _AN_ITEM))
         elif sys.getrefcount(items[position]) > outside or _is_view(
-            items[position], (position, None), views, grouped
+            items[position], (position, (), _AN_ITEM), views, grouped
         ):
-            held.append((position, None))
+            held.append((position, (), _AN_ITEM))
     # An array that only the items are views of was made for the loop.
     for owner, seen, places in views.values():
         others = sys.getrefcount(owner) - _VIEWED - seen
@@ -1464,7 +1548,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_HeldPlace
 
 
 def _is_view(
-    value: Any, place: _HeldPlace, views: Dict[int, List[Any]], grouped: bool
+    value: Any, place: _Held, views: Dict[int, List[Any]], grouped: bool
 ) -> bool:
     """Whether changing ``value`` changes something the caller has. For a view
     of an array that is not known yet: it is added to ``views``. ``grouped``:
@@ -1501,8 +1585,10 @@ class _Run:
     pieces: int
     dispatch: "Dispatch"
     stage: Optional[Callable]
+    #: What the loop goes over, and whether it was made for the loop alone.
+    iterable: List[Any] = field(default_factory=list)
     items: Sequence[Any] = ()
-    held: List[_HeldPlace] = field(default_factory=list)
+    held: List[_Held] = field(default_factory=list)
     given: Dict[str, Any] = field(default_factory=dict)
     #: What is collected into, by name.
     collectors: Dict[str, Any] = field(default_factory=dict)
@@ -1556,10 +1642,6 @@ class _Run:
         names = self.plan.inputs
         inputs = tuple(given.get(name) for name in names)
         missing = [i for i, name in enumerate(names) if name not in given]
-        for name, into in self.collectors.items():
-            # ``total += v`` makes a new number: the old one is as it was.
-            if not isinstance(into, (numbers.Number, *_ATOMS, tuple, frozenset)):
-                self.carried.collect(name, into)
         if any(_PIECE._as_array(into) is not None for into in self.collectors.values()):
             self._share_rows(items)
         sites = tuple(site.uses(self.collectors) for site in self.plan.sites)
@@ -1572,7 +1654,7 @@ class _Run:
                     inputs,
                     missing,
                     items[low:high],
-                    [(at - low, part) for at, part in self.held if low <= at < high],
+                    [(at - low, *rest) for at, *rest in self.held if low <= at < high],
                     self.plan.assigned,
                     sites or (None,),  # a comprehension
                     filters,
@@ -1624,7 +1706,29 @@ class _Run:
                 f"{plan.line}: {error}"
             ) from error.__cause__
 
+    def _list_items(self) -> None:
+        for name, into in self.collectors.items():
+            # ``total += v`` makes a new number: the old one is as it was.
+            if not isinstance(into, (numbers.Number, *_ATOMS, tuple, frozenset)):
+                self.carried.collect(name, into)
+        unheld = self.iterable.pop()
+        iterable = self.iterable.pop()
+        kind = type(iterable)
+        if kind is range:
+            self.items = iterable
+            return
+        in_full = kind.__module__ in _IN_FULL or kind.__module__.startswith("pandas.")
+        if in_full and not isinstance(iterable, Iterator):
+            self.items = list(iterable)
+        else:
+            prunes = _walks(iterable)
+            self.items = _as_yielded(iterable, self.carried)
+            if prunes:
+                self.held = _folders_to_walk(self.items)
+        self.held += _held_elsewhere(self.items, iterable, unheld)
+
     def _events(self) -> Iterator[Tuple[int, Any]]:
+        self._list_items()
         if not len(self.items):
             return
         told: Set[str] = set()
@@ -1689,7 +1793,7 @@ class _Run:
             f"In pass {first + position + 1} of {len(self.items)} of the loop at "
             f"line {self.plan.line} of {name}."
         )
-        return rebuilt_error((kind, sent, trace), where)
+        return rebuilt_error((kind, sent, trace), where, self.carried)
 
     def _loaded(self, events: bytes) -> List[Tuple[Any, Any]]:
         try:
@@ -1717,8 +1821,7 @@ class _Run:
     def _warn(
         self,
         modules: Dict[str, Any],
-        message: str,
-        category: type,
+        message: Warning,
         filename: str,
         line: int,
     ) -> None:
@@ -1742,7 +1845,7 @@ class _Run:
         space = modules[filename]
         warnings.warn_explicit(
             message,
-            category,
+            type(message),
             filename,
             line,
             module=space.get("__name__"),
@@ -1781,21 +1884,6 @@ def _caller_filters() -> Tuple[tuple, str]:
     )
     default = warnings.defaultaction  # type: ignore[attr-defined]
     return filters, text(default) if isinstance(default, str) else "default"
-
-
-def _load_piece_module() -> types.ModuleType:
-    """``loop_piece`` under a name no process can import, so that cloudpickle
-    and dill send its functions by value."""
-    path = Path(__file__).with_name("loop_piece.py")
-    spec = importlib.util.spec_from_file_location("__clustrix_piece__", path)
-    # bandit B101: type narrowing; the file is part of the package.
-    assert spec is not None and spec.loader is not None  # nosec B101
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_PIECE: Any = _load_piece_module()
 
 
 def _carried() -> Any:
@@ -1846,17 +1934,20 @@ class PieceArguments(tuple):
             try:
                 _PIECE.sent(value, self.carried)
             except Exception as reason:  # noqa: BLE001 - any failure is the answer
-                return LoopError(
-                    f"the loop uses {name} (a {type(value).__name__}), which "
-                    f"cannot be sent to where a piece runs "
-                    f"({type(reason).__name__}: {reason}). Files open for "
-                    f"writing, locks and connections cannot be copied: open or "
-                    f"make them inside the loop."
-                )
+                return _not_sent(name, value, reason)
         return LoopError(
             f"what the loop needs cannot be sent to where a piece runs "
             f"({type(error).__name__}: {error})"
         )
+
+
+def _not_sent(name: str, value: Any, reason: BaseException) -> LoopError:
+    return LoopError(
+        f"the loop uses {name} (a {type(value).__name__}), which cannot be sent "
+        f"to where a piece runs ({type(reason).__name__}: {reason}). Files open "
+        f"for writing, locks and connections cannot be copied: open or make "
+        f"them inside the loop."
+    )
 
 
 #: Starts one piece per element of the list, and yields ``(events, writes,

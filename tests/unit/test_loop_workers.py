@@ -501,7 +501,7 @@ def test_an_exception_pickle_cannot_rebuild_still_arrives_as_itself(pool):
     assert [value for _, value in list(pool.imap(where_am_i, [(1,)]))] == [2]
 
 
-def test_an_exception_that_cannot_travel_at_all_arrives_described(pool):
+def test_an_exception_that_holds_a_lock_arrives_without_it(pool):
     def raises_held():
         import threading
 
@@ -512,10 +512,13 @@ def test_an_exception_that_cannot_travel_at_all_arrives_described(pool):
 
         raise Held("holding a lock", threading.Lock())
 
-    with pytest.raises(RuntimeError) as raised:
+    with pytest.raises(Exception, match="holding a lock") as raised:
         list(pool.imap(raises_held, [()]))
 
-    assert str(raised.value) == "Held: holding a lock"
+    assert str(raised.value) == "holding a lock"
+    assert type(raised.value).__name__ == "Held"
+    assert not hasattr(raised.value, "lock")
+    assert "`lock` could not be sent: TypeError" in raised.value.__notes__[0]
     # The worker's traceback is a note (review C5: it was ``__cause__``).
     assert "in raises_held" in raised.value.__notes__[-1]
 
