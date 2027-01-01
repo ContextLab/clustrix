@@ -728,10 +728,6 @@ JUSTIFIED_SWALLOWS = {
         "and one that cannot be sent at all is described by type and message. "
         "Its traceback goes with it as text each time."
     ),
-    ("loop_piece.py", "_Writes._taken"): (
-        "A log argument that cannot be copied is sent as it is. If it cannot "
-        "be sent either, the piece stops with a LoopError that names it."
-    ),
     ("loop_workers.py", "worker_main"): (
         "Warnings are off only while the task is unpickled, which imports the "
         "caller's modules: the caller was shown what they warn about when it "

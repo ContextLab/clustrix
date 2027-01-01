@@ -1,9 +1,14 @@
 """The loops that the third pair of reviews found wrong, by mechanism."""
 
+import array
 import collections
+import contextlib
 import dataclasses
 import itertools
+import logging
 import os
+import subprocess
+import sys
 import threading
 import warnings
 
@@ -446,6 +451,404 @@ def test_changing_the_folders_of_os_walk(function, tmp_path):
     for name in "ab":
         (tmp_path / name / "inner").mkdir(parents=True)
     refused(function, tmp_path, match="the folders that os.walk goes to next")
+
+
+# --------------------------------------------------------------------------
+# C. What a pass logs, the caller's handlers show
+# --------------------------------------------------------------------------
+
+LOG = logging.getLogger("tests.review_i")
+
+
+def helper_that_logs(i):
+    LOG.info("in a helper: %d", i)
+
+
+def logs_in_every_way(n):
+    for i in range(n):
+        values = [i]
+        LOG.info("plain %s", values)
+        values.append("changed later")
+        LOG.debug("not shown")
+        LOG.log(35, "a level of its own")
+        LOG.info(*("starred %s", i))
+        LOG.info("extra", extra={"run": i, "lock": threading.Lock()})
+        logging.getLogger("tests.review_i.child").warning("child %d", i)
+        logging.getLogger(f"made.in.pass{i}").error("new")
+        logging.error("root %d", i)
+        helper_that_logs(i)
+        LOG.warning("with a stack", stack_info=True)
+        try:
+            [][i]
+        except IndexError:
+            LOG.exception("failed %d", i)
+            LOG.warning("failed again", exc_info=True)
+        print("printed", i)
+
+
+class Formats(logging.Handler):
+    """What a handler of the caller's makes of each record."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+        self.setFormatter(
+            logging.Formatter(
+                "%(levelname)s %(name)s %(filename)s:%(lineno)d %(module)s "
+                "%(funcName)s %(process)d %(threadName)s %(message)s"
+            )
+        )
+
+    def emit(self, record):
+        text = self.format(record)
+        if "Traceback" in text:
+            text = text.replace("~", "").replace("^", "")
+            text = "\n".join(line.rstrip() for line in text.split("\n") if line.strip())
+        elif record.stack_info:
+            text = text.split("\n")[0]
+        self.seen.append((text, getattr(record, "run", None)))
+
+
+def test_every_way_of_logging(capsys):
+    root, seen = logging.getLogger(), []
+    LOG.setLevel(logging.INFO)
+    for cores in (None, 1, 3):
+        handler = Formats()
+        root.addHandler(handler)
+        try:
+            if cores is None:
+                logs_in_every_way(3)
+            else:
+                cluster(parallel=True, cores=cores)(logs_in_every_way)(3)
+        finally:
+            root.removeHandler(handler)
+        seen.append((handler.seen, capsys.readouterr().out))
+    assert len(seen[0][0]) == 3 * 11
+    for divided in seen[1:]:
+        for now, then in zip(divided[0], seen[0][0], strict=True):
+            assert now == then
+        assert divided == seen[0]
+
+
+WITHOUT_HANDLERS = """
+import logging, sys
+from clustrix import cluster
+
+def work(n):
+    for i in range(n):
+        logging.getLogger("lib").warning("last resort %d", i)
+        logging.warning("configures %d", i)
+        print("between", i, file=sys.stderr)
+        logging.getLogger("lib").warning("now formatted %d", i)
+
+if __name__ == "__main__":
+    (cluster(parallel=True, cores=2)(work) if sys.argv[1:] else work)(3)
+"""
+
+
+def test_a_program_that_has_configured_no_logging(tmp_path):
+    script = tmp_path / "script.py"
+    script.write_text(WITHOUT_HANDLERS)
+    shown = [
+        subprocess.run(
+            [sys.executable, str(script), *more], capture_output=True, text=True
+        ).stderr
+        for more in ([], ["divided"])
+    ]
+    assert "WARNING:root:configures 1\nbetween 1\n" in shown[0]
+    assert shown[1] == shown[0]
+
+
+def sets_a_level(n):
+    for i in range(n):
+        LOG.debug("before %d", i)
+        logging.disable(logging.CRITICAL)
+        LOG.error("disabled")
+        logging.disable(logging.NOTSET)
+
+
+def test_a_piece_leaves_logging_as_it_was(caplog):
+    """Pieces may run in the calling process, and inside one another."""
+    before = logging.root.handlers[:], LOG.level, logging.root.level
+    with caplog.at_level("DEBUG", "tests.review_i"):
+        plan(sets_a_level).run((2,), {}, 2, run_here)
+    assert [r.getMessage() for r in caplog.records] == ["before 0", "before 1"]
+    assert (logging.root.handlers[:], LOG.level, logging.root.level) == before
+
+
+# --------------------------------------------------------------------------
+# F, G, H. What a statement takes from a value is taken when it runs
+# --------------------------------------------------------------------------
+
+
+def missing_fields(rows):
+    out = []
+    for row in rows:
+        try:
+            out.extend(map(int, row))
+        except TypeError:
+            out.append("missing")
+    return out
+
+
+def adds_what_is_read(rows):
+    out = []
+    for row in rows:
+        try:
+            out += (int(text) for text in row)
+        except ValueError as error:
+            out.append(str(error))
+    return out
+
+
+def adds_by_key(rows):
+    found = collections.defaultdict(list)
+    for i, row in enumerate(rows):
+        try:
+            found[i % 2] += map(int, row)
+        except (TypeError, ValueError):
+            found["bad"].append(i)
+    return dict(found)
+
+
+def fills_an_array_of_numbers(rows):
+    out = array.array("d")
+    for row in rows:
+        with contextlib.suppress(TypeError, ValueError):
+            out.extend(float(text) for text in row)
+    return list(out)
+
+
+def replaces_slices(rows):
+    out = [-1] * 9
+    for i, row in enumerate(rows):
+        try:
+            out[i * 2 : i * 2 + 2] = map(int, row)
+        except (TypeError, ValueError):
+            out[i * 2] = "bad"
+    return out
+
+
+ROWS = [["1", "2"], ["3", None, "4"], [5, "x", 6], [7, 8]]
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        *(missing_fields, adds_what_is_read, adds_by_key),
+        *(fills_an_array_of_numbers, replaces_slices),
+    ],
+)
+def test_an_iterator_that_fails_part_way(function):
+    """What it gave before is added, and the loop's own ``except`` sees it."""
+    rows = [r for r in ROWS if function is not missing_fields or "x" not in r]
+    same(function, lambda: (rows,))
+
+
+def raises_part_way(rows, out):
+    for row in rows:
+        out.extend(map(int, row))
+
+
+def extends_by_a_number(rows, out):
+    for row in rows:
+        out.extend(len(row))
+
+
+@pytest.mark.parametrize("function", [raises_part_way, extends_by_a_number])
+def test_the_caller_has_what_was_added_before_the_error(function):
+    assert outcome(function, lambda: (ROWS, [0]))[0][0] is TypeError
+    same(function, lambda: (ROWS, [0]))
+
+
+class RaisesTypeError:
+    def __iter__(self):
+        yield 1
+        raise TypeError("of its own")
+
+
+def unpacks(n):
+    a, b = [0] * n, [0] * n
+    for i in range(n):
+        try:
+            a[i], b[i] = RaisesTypeError()
+        except TypeError as error:
+            a[i] = str(error)
+    return a, b
+
+
+def unpacks_too_many(n):
+    a, b = [0] * n, [0] * n
+    for i in range(n):
+        a[i], b[i] = itertools.count()
+    return a, b
+
+
+def unpacks_the_rest(n):
+    a, b = [0] * n, [0] * n
+    for i in range(n):
+        a[i], *b[i] = range(i, i + 3)
+    return a, b
+
+
+def test_unpacking():
+    same(unpacks)
+    same(unpacks_the_rest)
+    with pytest.raises(ValueError, match="too many values to unpack"):
+        cluster(parallel=True, cores=2)(unpacks_too_many)(2)
+
+
+def slice_made_first(n):
+    out = [0] * n
+    for i in range(n):
+        row = [i * 10]
+        where = slice(i, i + 1)
+        out[where] = row
+        row[0] = -1
+    return out
+
+
+def slice_from_an_iterator(n):
+    out = [0] * n
+    for i in range(n):
+        where = slice(i, i + 1)
+        out[where] = (x * 10 for x in [i])
+    return out
+
+
+def item_kept(n):
+    out = [None] * n
+    for i in range(n):
+        row = [i]
+        out[i] = row
+        row.append(-1)
+    return out
+
+
+def bounds_that_move(n):
+    out = np.zeros(n)
+    for i in range(n):
+        start = np.array(i)
+        out[start : start + 1] = i + 1
+        where = slice(start, None)
+        out[where] = i + 1
+        start += 100
+    return out
+
+
+@pytest.mark.parametrize(
+    "function",
+    [slice_made_first, slice_from_an_iterator, item_kept, bounds_that_move],
+)
+def test_a_slice_is_one_by_its_value(function):
+    same(function)
+
+
+def same_or_copy(function, *arguments):
+    """The ordinary result, or the error that says to write a copy."""
+    expected = outcome(function, lambda: arguments)
+    for cores in (1, 2):
+        divided = cluster(parallel=True, cores=cores)(function)
+        try:
+            assert plain(divided(*arguments)) == expected[0]
+        except LoopError as error:
+            assert "Write a copy" in str(error)
+            return "error"
+    return "same"
+
+
+def nested_in_a_frame(n):
+    out = pd.Series([0.0] * n)
+    for i in range(n):
+        held = [i]
+        out.at[i] = held
+        held.append(99)
+    return out
+
+
+def nested_in_an_object_column(n, series=True):
+    out = pd.Series([None] * n, dtype=object)
+    for i in range(n):
+        held = [i]
+        out[i] = held
+        held.append(99)
+    return out
+
+
+def nested_in_a_row(n):
+    out = pd.DataFrame({"a": [None] * n, "b": [None] * n}, dtype=object)
+    for i in range(n):
+        held = [i]
+        out.loc[i] = [held, None]
+        held.append(99)
+    return out
+
+
+def nested_in_an_object_array(n):
+    out = np.empty(n, dtype=object)
+    for i in range(n):
+        held = [i]
+        out[i] = [held, None]
+        held.append(99)
+    return out
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        *(nested_in_a_frame, nested_in_an_object_column),
+        *(nested_in_a_row, nested_in_an_object_array),
+    ],
+)
+def test_what_an_object_column_keeps_is_never_an_old_value(function):
+    assert same_or_copy(function, 3) == "error"
+
+
+def rows_of_a_frame(n):
+    out = pd.DataFrame(np.zeros((n, 2)), columns=["a", "b"])
+    for i in range(n):
+        row = np.array([i, 2.0 * i])
+        out.loc[i] = row
+        row[:] = -1
+        values = [i + 0.5, i + 1.5]
+        out.iloc[i] = values
+        values[0] = -1
+    return out
+
+
+def one_cell(n):
+    out = pd.DataFrame({"a": np.zeros(n)})
+    for i in range(n):
+        value = np.array(float(i))
+        out.at[i, "a"] = value
+        value += 100
+    return out
+
+
+def test_numbers_written_to_a_frame_may_be_reused():
+    same(rows_of_a_frame)
+    same(one_cell)
+
+
+def chained_targets(n):
+    a, b, c = np.zeros(n), {}, [None] * n
+    for i in range(n):
+        value = np.array([i])
+        last = a[i] = b[i] = c[i] = value[0] * 2
+        a[i] += last
+    return a, b, c
+
+
+def chained_same_object(n):
+    b, c = {}, [None] * n
+    for i in range(n):
+        b[i] = c[i] = [i]
+    return [b[i] is c[i] for i in range(n)], b
+
+
+def test_chained_targets():
+    same(chained_targets)
+    assert same(chained_same_object)[1] == ["list", True, True, True, True]
 
 
 # --------------------------------------------------------------------------

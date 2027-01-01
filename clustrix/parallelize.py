@@ -30,6 +30,8 @@ import importlib.util
 import inspect
 import io
 import itertools
+import linecache
+import logging
 import numbers
 import os
 import pickle
@@ -80,13 +82,13 @@ _LOOP = "__cx_loop__"
 _ITEM = "__cx_item__"
 _LOG = "__cx_log__"
 _BODY = "__cx_body__"
+_VALUE = "__cx_value__"
 _SCOPE = "__cx_scope__"
 #: Stands in the caller's copy for :func:`_begin`, which is put into the
 #: code's constants: the function's globals and locals stay as they were.
 _BEGIN = "__cx_begin__"
 
 _COLLECTING = frozenset({"append", "extend", "add"})
-_LOGGING = frozenset({"debug", "info", "warning", "error", "critical"})
 _INDEXERS = frozenset({"loc", "iloc", "at", "iat"})
 _EVALUATES = frozenset({"query", "eval", "evaluate"})  # of pandas, numexpr
 _SEES_EVERY_NAME = frozenset({"locals", "vars", "eval", "exec", "dir"})
@@ -560,11 +562,18 @@ class _Body(ast.NodeTransformer):
     def _refuse(self, node: ast.AST, why: str) -> None:
         raise LoopError(f"line {getattr(node, 'lineno', '?')}: {why}")
 
+    def visited(self, statements: List[ast.stmt]) -> List[ast.stmt]:
+        found: List[ast.stmt] = []
+        for statement in statements:
+            made = self.visit(statement)
+            found += made if isinstance(made, list) else [made]
+        return found
+
     def _inner_loop(self, node: Any) -> Any:
         self._inner_loops += 1
-        node.body = [self.visit(s) for s in node.body]
+        node.body = self.visited(node.body)
         self._inner_loops -= 1
-        node.orelse = [self.visit(s) for s in node.orelse]
+        node.orelse = self.visited(node.orelse)
         return node
 
     visit_For = visit_While = _inner_loop
@@ -626,7 +635,7 @@ class _Body(ast.NodeTransformer):
         values: List[ast.expr],
         indices: int,
         places: List["_Place"],
-        unpacked: bool = False,
+        unpacked: Optional[int] = None,
     ) -> ast.stmt:
         """``indices``: how many of ``values`` say where to write. They are in
         the order Python computes them: those come first, but for ``=``."""
@@ -647,15 +656,18 @@ class _Body(ast.NodeTransformer):
         plain = ast.Assign([node.target], node.value)
         return self.visit_Assign(ast.copy_location(plain, node))
 
-    def visit_Assign(self, node: ast.Assign) -> ast.stmt:
-        parts: List[ast.expr] = []
-        unpacked = [isinstance(t, (ast.Tuple, ast.List)) for t in node.targets]
-        for target, several in zip(node.targets, unpacked):
-            parts += target.elts if several else [target]  # type: ignore[attr-defined]
+    def visit_Assign(self, node: ast.Assign) -> Any:
+        if len(node.targets) > 1:
+            return self._chained(node)
+        target = node.targets[0]
+        unpacked = isinstance(target, (ast.Tuple, ast.List))
+        parts = target.elts if unpacked else [target]  # type: ignore[attr-defined]
+        parts = [p.value if isinstance(p, ast.Starred) else p for p in parts]
         places = [self._collection(part) for part in parts]
-        if not any(places):
+        found = [place for place in places if place is not None]
+        if not found:
             return node
-        if not all(places) or len(set(unpacked)) > 1:
+        if len(found) < len(places):
             self._refuse(
                 node,
                 f"{_text(node)} sets a variable and collects a value in one "
@@ -665,12 +677,27 @@ class _Body(ast.NodeTransformer):
         original = _copied(node)
         values: List[ast.expr] = []
         node.value = _hole(node.value, values)
-        before = len(values)
         for part in parts:
             _fill_index(part, values)
-        found = [place for place in places if place is not None]
-        indices = len(values) - before
-        return self._site(original, node, "assign", values, indices, found, unpacked[0])
+        count = None
+        if unpacked:
+            starred = any(isinstance(p, ast.Starred) for p in target.elts)  # type: ignore[attr-defined]
+            count = 0 if starred else len(parts)
+        indices = len(values) - (not isinstance(original.value, ast.Constant))
+        return self._site(original, node, "assign", values, indices, found, count)
+
+    def _chained(self, node: ast.Assign) -> Any:
+        """``a[i] = b[i] = v``: ``v`` is computed once, then each is written."""
+        text = f"line {node.lineno}: {_text(node)}"
+        whole = ast.Assign([ast.Name(_VALUE, ast.Store())], node.value)
+        made: List[ast.stmt] = [ast.copy_location(whole, node)]
+        for target in node.targets:
+            one = ast.Assign([target], ast.Name(_VALUE, ast.Load()))
+            sites = len(self.sites)
+            made.append(self.visit_Assign(ast.copy_location(one, node)))
+            for site in self.sites[sites:]:
+                site.text = text
+        return [ast.fix_missing_locations(statement) for statement in made]
 
     def visit_AugAssign(self, node: ast.AugAssign) -> ast.stmt:
         target = node.target
@@ -693,7 +720,6 @@ class _Body(ast.NodeTransformer):
             return node
         method, base = call.func.attr, call.func.value
         plain = not any(isinstance(a, ast.Starred) for a in call.args)
-        original = _copied(node)
         values: List[ast.expr] = []
         if (
             method in _COLLECTING
@@ -715,29 +741,13 @@ class _Body(ast.NodeTransformer):
                     f"Collect into a list made before the loop, and set the "
                     f"attribute after it.",
                 )
+            original = _copied(node)
             if isinstance(base, ast.Subscript):
                 _fill_index(base, values)
             indices = len(values)
             call.args = [_hole(call.args[0], values)]
             how = "items" if method == "extend" else "append"
             return self._site(original, node, how, values, indices, [place])
-        keywords = {keyword.arg for keyword in call.keywords}
-        if (
-            method in _LOGGING
-            and self._dotted(base)
-            and keywords.isdisjoint({None, "exc_info", "stack_info"})
-        ):
-            call.args = [
-                (
-                    ast.Starred(_hole(ast.List([a], ast.Load()), values), ast.Load())
-                    if isinstance(a, ast.Starred)
-                    else _hole(a, values)
-                )
-                for a in call.args
-            ]
-            for keyword in call.keywords:
-                keyword.value = _hole(keyword.value, values)
-            return self._site(original, node, "log", values, 0, [])
         return node
 
 
@@ -758,25 +768,25 @@ class _Site:
     #: With the logged values in place of the expressions that computed them.
     statement: ast.stmt
     text: str
-    how: str  # append, items (extend), assign, add (+=), log
+    how: str  # append, items (extend), assign, add (+=)
     places: List[_Place]
     #: How many values are written, and how many say where.
     values: int
     indices: int
-    unpacked: bool  # a[i], b[i] = v
+    #: ``a[i], b[i] = v``: how many there are; 0 if one is starred.
+    unpacked: Optional[int]
 
-    def uses(self, collectors: Dict[str, Any]) -> Optional[Tuple[List[str], str]]:
+    def uses(self, collectors: Dict[str, Any]) -> Optional[Tuple[List[str], str, bool]]:
         """How the statement uses its values, in the words of
         ``loop_piece._Writes``; None if it keeps every one."""
-        if self.how == "log":
-            return ["shown"] * self.values, self.text
         found = {_word(self.how, p, collectors.get(p.root)) for p in self.places}
         word = found.pop() if len(found) == 1 else "watch"
-        if self.unpacked:
-            word = f"unpack {word}"
+        if self.unpacked is not None:
+            word = f"unpack {self.unpacked} {word}"
         words, index = [word] * self.values, ["index"] * self.indices
         words = words + index if self.how == "assign" else index + words
-        return None if set(words) <= {"keep"} else (words, self.text)
+        extends = self.how in ("items", "add")
+        return None if set(words) <= {"keep"} else (words, self.text, extends)
 
 
 def _word(how: str, place: _Place, into: Any) -> str:
@@ -792,13 +802,19 @@ def _word(how: str, place: _Place, into: Any) -> str:
         if place.depth or listed or isinstance(into, set):
             return "keep" if how == "append" else "items"
         return "watch"
-    if array or (frame and place.indexer not in ("at", "iat") and place.depth < 2):
+    if array:
         return "copy"
+    if frame and place.depth < 2:
+        kinds = getattr(into, "dtypes", None)
+        kinds = [into.dtype] if kinds is None or hasattr(kinds, "kind") else kinds
+        if any(kind.kind == "O" for kind in kinds):
+            return "watch"  # it keeps what it is given
+        return "cell" if place.indexer in ("at", "iat") else "cells"
     if how == "assign":
         if place.depth == 1 and isinstance(into, dict):
             return "keep"
         if place.depth == 1 and listed:
-            return "items" if place.sliced else "keep"
+            return "items" if place.sliced else "slot"
         return "watch"
     if place.depth:
         return "copy" if isinstance(into, collections.Counter) else "inner"
@@ -974,7 +990,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
     first = (definition.args.posonlyargs + definition.args.args)[:1]
     body = [_Super(first).visit(_copied(part)) for part in body]
     if is_statement:
-        body = [transformer.visit(part) for part in body]
+        body = transformer.visited(body)
     _check_reads(loop, iterable, body, transformer)
     _check_writes(body, transformer)
     _check_names(own, target, body, before, after, is_statement, loop)
@@ -1645,7 +1661,7 @@ class _Run:
         if any(_PIECE._as_array(into) is not None for into in self.collectors.values()):
             self._share_rows(items)
         sites = tuple(site.uses(self.collectors) for site in self.plan.sites)
-        filters = _caller_filters()
+        filters, logs = _caller_filters(), _caller_levels()
         return [
             PieceArguments(
                 (
@@ -1658,6 +1674,7 @@ class _Run:
                     self.plan.assigned,
                     sites or (None,),  # a comprehension
                     filters,
+                    logs,
                 ),
                 self.carried,
             )
@@ -1757,6 +1774,8 @@ class _Run:
                     sys.stderr.write(value)
                 elif kind == "warning":
                     self._warn(modules, *value)
+                elif kind == "log":
+                    self._log(*value)
                 elif kind == "lost":
                     if value not in told:
                         told.add(value)
@@ -1782,16 +1801,10 @@ class _Run:
         self, first: int, kind: str, sent: bytes, trace: str, position: int
     ) -> BaseException:
         """A pass's exception, with a note of which pass and where."""
-        name, file = self.plan.name, self.plan.body.__code__.co_filename
-        # cloudpickle leaves out the file name of a function sent by value.
-        trace = re.sub(
-            r'File "[^"\n]*", line (\d+), in __cx_body__',
-            lambda found: f'File "{file}", line {found[1]}, in {name}',
-            trace,
-        )
+        trace = self._in_the_source(trace)
         where = (
             f"In pass {first + position + 1} of {len(self.items)} of the loop at "
-            f"line {self.plan.line} of {name}."
+            f"line {self.plan.line} of {self.plan.name}."
         )
         return rebuilt_error((kind, sent, trace), where, self.carried)
 
@@ -1818,6 +1831,45 @@ class _Run:
                 (result.append if kind == "list" else result.add)(values[0])
         return result
 
+    def _log(self, found: Dict[str, Any], configures: bool) -> None:
+        """Give a pass's log record to the caller's handlers."""
+        code = self.plan.caller.__code__
+        here: Any = logging.makeLogRecord({})  # this process, thread and clock
+        started = here.created * 1000 - here.relativeCreated
+        text = found["exc_text"]
+        found = {
+            **found,
+            **{name: getattr(here, name, None) for name in _WHO_LOGS},
+            "relativeCreated": found["created"] * 1000 - started,
+            "levelname": logging.getLevelName(found["levelno"]),
+            "exc_text": text and self._in_the_source(text),
+        }
+        if found["pathname"] == _SENT_CODE:
+            path = code.co_filename
+            found["pathname"], found["filename"] = path, os.path.basename(path)
+            found["module"] = os.path.splitext(found["filename"])[0]
+        if found["funcName"] == _BODY:
+            found["funcName"] = code.co_name
+        if configures and not logging.getLogger().handlers:
+            logging.basicConfig()
+        logging.getLogger(found["name"]).handle(logging.makeLogRecord(found))
+
+    def _in_the_source(self, trace: str) -> str:
+        """``trace`` with the loop's own file, function and source: cloudpickle
+        leaves out the file name of a function sent by value."""
+        file, name = self.plan.body.__code__.co_filename, self.plan.name
+
+        def place(found: Any) -> str:
+            text = linecache.getline(file, int(found[1])).strip()
+            where = f'File "{file}", line {found[1]}, in {name}'
+            return f"{where}\n    {text}" if text else where
+
+        return re.sub(
+            r'File "[^"\n]*", line (\d+), in __cx_body__',
+            place,
+            trace,
+        )
+
     def _warn(
         self,
         modules: Dict[str, Any],
@@ -1828,7 +1880,7 @@ class _Run:
         """Issue a pass's warning as from the module that raised it, so the
         filters and the once-per-line rule apply as in an ordinary call."""
         own = self.plan.caller.__code__.co_filename
-        if filename == "<dynamic-code>":  # cloudpickle's name for sent code
+        if filename == _SENT_CODE:
             filename = own
         if filename not in modules:
             space = self.plan.caller.__globals__
@@ -1851,6 +1903,25 @@ class _Run:
             module=space.get("__name__"),
             registry=space.setdefault("__warningregistry__", {}),
         )
+
+
+#: The name cloudpickle gives the file of a function it sends.
+_SENT_CODE = "<dynamic-code>"
+_WHO_LOGS = ("process", "processName", "thread", "threadName", "taskName")
+
+
+def _caller_levels() -> Tuple[Dict[str, int], int]:
+    """The levels of the loggers that have one of their own, and the level
+    that ``logging.disable`` was given."""
+    root = logging.getLogger()
+    levels = {"": root.level}
+    for name, found in list(root.manager.loggerDict.items()):
+        if isinstance(found, logging.Logger):
+            if found.disabled:
+                levels[name] = sys.maxsize
+            elif found.level:
+                levels[name] = found.level
+    return levels, root.manager.disable
 
 
 def _caller_filters() -> Tuple[tuple, str]:

@@ -14,7 +14,6 @@ cloudpickle only, and must not import clustrix.
 import array
 import collections
 import contextlib
-import copy
 import copyreg
 import functools
 import gc
@@ -22,6 +21,7 @@ import hashlib
 import importlib
 import io
 import itertools
+import logging
 import os
 import pickle
 import random
@@ -40,6 +40,7 @@ import cloudpickle
 #: so a change to one is a warning and not an error.
 _CONTAINERS = (list, dict, set, frozenset, tuple, collections.deque, bytearray)
 _ATOMS = frozenset({int, float, complex, bool, str, bytes, type(None), range, slice})
+_SIMPLE = _ATOMS - {slice}  # whose bounds may change
 _DICTS = (
     dict,
     collections.Counter,
@@ -164,6 +165,88 @@ class _Named(type):
 
     def __subclasscheck__(cls, other):
         return any((c.__module__, c.__qualname__) == cls.wanted for c in other.__mro__)
+
+
+class _Records(logging.Handler):
+    """The one log handler of a pass: each record becomes an event.
+
+    As in ``logging.handlers.QueueHandler``, a record is made ready to be sent:
+    the message is merged with its arguments, and a traceback is made text.
+    """
+
+    def __init__(self, events, carried):
+        super().__init__()
+        self._events = events
+        self._carried = carried
+
+    def emit(self, record):
+        try:
+            found = dict(vars(record))
+            found["msg"], found["args"] = record.getMessage(), None
+            if record.exc_info:
+                if record.exc_info[0] is not None:
+                    found["exc_text"] = logging.Formatter().formatException(
+                        record.exc_info
+                    )
+                found["exc_info"] = None
+            for name, value in found.items():
+                if type(value) not in _ATOMS:  # from ``extra``
+                    found[name] = self._as_it_is_now(value)
+            self._events.append(("log", (found, self._configures())))
+        except Exception:  # noqa: BLE001 - logging says so on stderr
+            self.handleError(record)
+
+    def _as_it_is_now(self, value):
+        try:
+            return self._carried.opened(sent(value, self._carried))
+        except Exception:  # noqa: BLE001 - it cannot be sent; its text can
+            return str(value)
+
+    def _configures(self):
+        """Whether it came from ``logging.info`` or the like, which gives the
+        root logger a handler if it has none."""
+        frame = sys._getframe(2)  # what called ``emit``
+        while frame is not None and frame.f_code.co_filename == logging.__file__:
+            code = frame.f_code
+            own = getattr(logging, code.co_name, None)
+            if getattr(own, "__code__", None) is code:
+                return True
+            frame = frame.f_back
+        return False
+
+
+@contextlib.contextmanager
+def _logs_to(handler, levels, disabled):
+    """Every logger has the level it has in the caller, and only ``handler``.
+
+    ``levels``: of the loggers that have one of their own, by name; the root
+    logger's is ``""``. The caller's handlers and filters see the records later.
+    """
+    root = logging.getLogger()
+    manager = root.manager
+    found = [v for v in manager.loggerDict.values() if isinstance(v, logging.Logger)]
+    before = [
+        (one, one.level, one.handlers, one.filters, one.propagate, one.disabled)
+        for one in (root, *found)
+    ]
+    was_disabled = manager.disable
+    for name in levels:
+        if name:
+            logging.getLogger(name)
+    for name, one in [("", root), *manager.loggerDict.items()]:
+        if isinstance(one, logging.Logger):
+            one.handlers, one.filters, one.propagate = [], [], True
+            one.disabled = False
+            one.setLevel(levels.get(name, logging.NOTSET))
+    root.handlers = [handler]
+    manager.disable = disabled
+    try:
+        yield
+    finally:
+        manager.disable = was_disabled
+        for one, level, *rest in before:
+            one.handlers, one.filters, one.propagate, one.disabled = rest
+            one.setLevel(level)
 
 
 @contextlib.contextmanager
@@ -1234,6 +1317,21 @@ def _copied(value):
     raise _Unknown
 
 
+def _is_numbers(value, single):
+    """Whether a data frame takes the content of ``value``, and keeps nothing
+    of it. ``single``: one cell is written."""
+    if hasattr(value, "dtype") or hasattr(value, "dtypes"):
+        kinds = getattr(value, "dtypes", None)
+        kinds = [value.dtype] if kinds is None or hasattr(kinds, "kind") else kinds
+        return not (single and value.ndim) and all(k.kind != "O" for k in kinds)
+    parts = value.values() if type(value) is dict else value
+    return (
+        not single
+        and type(value) in (list, tuple, dict)
+        and all(type(part) in _ATOMS or _is_numbers(part, True) for part in parts)
+    )
+
+
 class _Writes:
     """Turns the values of a collecting statement into what is sent back.
 
@@ -1241,62 +1339,82 @@ class _Writes:
     the piece has ended, so a value the statement would have *used up* by then
     is taken as it is now. ``sites`` says how each statement uses its values:
     None if it keeps the object itself (``append``), and otherwise one word
-    for each value:
+    for each value, the statement's text, and whether it makes longer what it
+    writes to (``extend``, ``+=``):
 
     * ``keep``: the object itself is kept;
     * ``copy``: its content is taken (``array[i] = v``, ``total += v``);
     * ``items``: it is gone through (``extend``);
     * ``index``: it says where to write;
-    * ``shown``: it is formatted (a log message);
+    * ``slot``: written to ``a_list[k]``: gone through if ``k`` is a slice, and
+      kept otherwise;
+    * ``cells``, ``cell``: written to a data frame without object columns,
+      which keeps what is not a number: to a selection, or with ``at``;
     * ``watch``: cannot be known. A later change in the same pass is an error.
 
-    ``unpack`` before a word: ``a[i], b[i] = v``.
+    ``unpack 2`` before a word: ``a[i], b[i] = v``; 0 if one is starred.
     """
 
     def __init__(self, events, sites):
         self._events = events
         self._sites = sites
         self._watched = []
+        #: What an iterator gave before it raised.
+        self._part = None
 
     def log(self, site, *values):
         words = self._sites[site]
-        if words is not None and not _ATOMS.issuperset(map(type, values)):
-            values = tuple(
-                self._taken(site, word, value)
-                for word, value in zip(words[0], values, strict=True)
-            )
+        if words is not None and not _SIMPLE.issuperset(map(type, values)):
+            sliced = any(type(value) is slice for value in values)
+            taken = []
+            try:
+                for word, value in zip(words[0], values, strict=True):
+                    taken.append(self._taken(site, word, value, sliced, words[2]))
+            except BaseException:
+                # ``extend`` has then added what came before.
+                if words[2] and self._part:
+                    self._events.append((site, (*taken, self._part)))
+                raise
+            finally:
+                self._part = None
+            values = tuple(taken)
         self._events.append((site, values))
 
-    def _taken(self, site, word, value):
-        if word == "keep" or type(value) in _ATOMS:
+    def _taken(self, site, word, value, sliced=False, extends=False):
+        kind = type(value)
+        if word == "keep" or kind in _SIMPLE:
             return value
         if word.startswith("unpack "):
+            _, count, word = word.split(" ", 2)
             try:
-                value = tuple(value)
+                parts = iter(value)
             except TypeError:
                 return value  # the statement will say so
-            return tuple(self._taken(site, word[7:], part) for part in value)
-        if word == "shown":
-            try:
-                return copy.deepcopy(value)
-            except Exception:  # noqa: BLE001 - _packed says what cannot be sent
+            if count != "0" and hasattr(kind, "__next__"):
+                parts = itertools.islice(parts, int(count) + 1)
+            return tuple([self._taken(site, word, part) for part in parts])
+        if word == "slot":
+            if not sliced:
                 return value
+            word = "items"
         if word == "items":
-            if isinstance(value, (str, bytes, range)):
-                return value
             numbers = not getattr(getattr(value, "dtype", None), "hasobject", True)
             if not numbers or value.ndim != 1:
-                try:
-                    return list(value)
-                except TypeError:
-                    return value
-        if word == "index" and type(value) is tuple:
-            return tuple(self._taken(site, word, part) for part in value)
-        if word == "inner" and type(value) in (list, set, collections.deque, *_DICTS):
+                return self._gone_through(value, extends)
+        if word == "index" and kind is tuple:
+            return tuple([self._taken(site, word, part) for part in value])
+        if word == "index" and kind is slice:
+            bounds = (value.start, value.stop, value.step)
+            return slice(*[self._taken(site, word, bound) for bound in bounds])
+        if extends and hasattr(kind, "__next__"):
+            return iter(self._gone_through(value, True))
+        if word == "inner" and kind in (list, set, collections.deque, *_DICTS):
             # ``C[k] += v``: a list keeps the parts of v, an array does not.
-            for part in value.values() if type(value) in _DICTS else value:
+            for part in value.values() if kind in _DICTS else value:
                 self._taken(site, "watch", part)
             return value.copy()
+        if word in ("cell", "cells"):
+            word = "copy" if _is_numbers(value, word == "cell") else "watch"
         if word != "watch":
             with contextlib.suppress(_Unknown):
                 return _copied(value)
@@ -1304,6 +1422,19 @@ class _Writes:
                 return value  # a dict keeps the key itself
         self._watched.append((site, value, _state_of(value)))
         return value
+
+    def _gone_through(self, value, extends):
+        """The elements of ``value``, as a list."""
+        try:
+            elements = iter(value)
+        except TypeError:
+            if extends:
+                raise
+            return value  # the statement will say so
+        self._part = part = []
+        part.extend(elements)
+        self._part = None
+        return part
 
     def check(self):
         """Called after each pass."""
@@ -1426,7 +1557,9 @@ def run_piece(data):
     return _run(carried, *arguments)
 
 
-def _run(carried, body, names, inputs, missing, items, held, assigned, sites, filters):
+def _run(
+    carried, body, names, inputs, missing, items, held, assigned, sites, filters, logs
+):
     """Run ``body`` over ``items``; return ``(events, writes, failure, seconds)``.
 
     Args:
@@ -1442,11 +1575,12 @@ def _run(carried, body, names, inputs, missing, items, held, assigned, sites, fi
         assigned: The names the body gives a value.
         sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
+        logs: The levels of the caller's loggers, for :func:`_logs_to`.
 
     Returns:
         The events, as bytes, are ``(site, values)`` for a collecting statement,
         ``("stdout" | "stderr", text)``, ``("warning", (the warning, file,
-        line))`` and ``("lost", message)``, in the order they happened.
+        line))``, ``("log", (the record's attributes, ...))`` and ``("lost", message)``, in the order they happened.
         ``writes`` is how many ``(site, values)`` each pass made. ``failure``
         is None, ``("refused", why)`` or the exception of the pass that raised
         (:func:`failure_of`) and that pass's place in ``items``. ``seconds`` is
@@ -1480,6 +1614,7 @@ def _run(carried, body, names, inputs, missing, items, held, assigned, sites, fi
             before = [_state_of(value) for _, value in watched]
             generators = _GlobalGenerators(body, reached.spaces, carried)
             undo.callback(generators.restore)
+            undo.enter_context(_logs_to(_Records(events, carried), *logs))
             # In the body, ``if name is __cx_log__: del name``.
             arguments = [log if i in missing else v for i, v in enumerate(inputs)]
             undo.callback(_arm, stand_ins, False)
