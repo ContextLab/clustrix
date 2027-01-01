@@ -14,8 +14,8 @@ Loops labelled divisible: 306
 Loops labelled dependent: 126
     38  refused, check 3 (a collection is read in the pass)
     26  refused, check 1 (a value carried between passes)
-    25  different
-    16  refused, check 5 and 6 (something made before the loop is changed)
+    23  different
+    18  refused, check 5 and 6 (something made before the loop is changed)
      9  one file written by passes that run at the same time
      8  refused, check 4 (the global random generator)
      2  equal
@@ -384,7 +384,7 @@ Each loop labelled dependent
   pandas_grow_category_mapping: refused, check 3 (a collection is read in the pass)
   sklearn_warm_start_logreg_path: different: rule 1 or 2 broken, not detectable
   sklearn_sgd_partial_fit_batches: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
-  sklearn_mlp_partial_fit_epochs: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  sklearn_mlp_partial_fit_epochs: refused, check 5 and 6 (something made before the loop is changed)
   sklearn_rf_random_state_none_global_seed: refused, check 4 (the global random generator)
   sklearn_shared_randomstate_forests: refused, check 5 and 6 (something made before the loop is changed)
   sklearn_kmeans_init_previous_window: refused, check 1 (a value carried between passes)
@@ -422,7 +422,7 @@ Each loop labelled dependent
   stdlib_state_machine_parser: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
   stdlib_first_fit_bin_packing: refused, check 3 (a collection is read in the pass)
   stdlib_sessionize_events: refused, check 3 (a collection is read in the pass)
-  stdlib_itertools_count_ticket: different: rule 1 or 2 broken, not detectable, with the warning that a change is lost
+  stdlib_itertools_count_ticket: refused, check 5 and 6 (something made before the loop is changed)
   stdlib_gradient_descent_steps: refused, check 3 (a collection is read in the pass)
   stdlib_markov_chain_walk: refused, check 1 (a value carried between passes)
   stdlib_memo_dict_filled_and_read: refused, check 3 (a collection is read in the pass)
