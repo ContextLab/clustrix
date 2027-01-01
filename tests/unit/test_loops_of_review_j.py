@@ -2030,3 +2030,248 @@ def test_what_a_generator_deep_in_something_is_called():
     refused(
         deep, 4, match=r"numbers from a generator in `held` \(a Random\), which was"
     )
+
+
+def _adding(draw, start, add):
+    """A loop that adds ``add`` to what ``start`` is, and reads the total in
+    each pass with the function that ``draw`` makes."""
+    space = {"collections": collections, "functools": functools, "np": np}
+    space.update({"Held": Held, "__name__": __name__})
+    reader, call = draw
+    source = (
+        f"def total(n):\n    out, kept = {start}, []\n    {reader}\n"
+        f"    for i in range(n):\n        kept.append(repr({call}))\n"
+        f"        {add}\n    return kept, out\n"
+    )
+    name = f"<total {reader} {add}>"
+    linecache.cache[name] = (len(source), None, source.splitlines(True), name)
+    exec(compile(source, name, "exec"), space)  # noqa: S102
+    return space["total"]
+
+
+class Held:
+    def __init__(self, call):
+        self.call = call
+
+    def ask(self):
+        return self.call()
+
+
+READS = {
+    "def": ("def full(): return out", "full()"),
+    "lambda": ("full = lambda: out", "full()"),
+    "nested": ("made = lambda: lambda: out", "made()()"),
+    "default": ("def full(f=lambda: out): return f()", "full()"),
+    "container": ("held = {'f': [lambda: out]}", "held['f'][0]()"),
+    "partial": ("full = functools.partial(lambda a: out, 1)", "full()"),
+    "method": ("ask = Held(lambda: out).ask", "ask()"),
+}
+TOTALS = {
+    "count": ("0", "out += 1"),
+    "product": ("1.5", "out *= 2"),
+    "text": ("''", "out += 'x'"),
+    "tuple": ("()", "out += (i,)"),
+    "flag": ("False", "out |= i == 2"),
+    "frozenset": ("frozenset()", "out |= {i}"),
+    "list": ("[]", "out.append(i)"),
+    "array": ("np.zeros(2)", "out += i"),
+    "counter": ("collections.Counter()", "out['a'] += i"),
+}
+
+
+@pytest.mark.parametrize("kind", TOTALS)
+@pytest.mark.parametrize("read", READS)
+def test_a_total_that_a_function_reads(read, kind):
+    """``if not full(): kept.append(i)``: each piece saw the total as it was
+    before the loop."""
+    loop = _adding(READS[read], *TOTALS[kind])
+    refused(loop, 6, match="the loop collects into `out`, and also reaches it through")
+
+
+def test_a_total_that_a_function_changes_or_may_read():
+    def changed(n):
+        total, out = 0, []
+
+        def jump():
+            nonlocal total
+            total += 10
+            return 1
+
+        for _ in range(n):
+            out.append(jump())
+            total += 1
+        return out, total
+
+    def hidden(n):
+        total, out = 0, []
+
+        def read():
+            try:
+                return total + 1
+            except Exception:
+                return 0
+
+        for _ in range(n):
+            out.append(read())
+            total += 1
+        return out, total
+
+    def not_read(n):
+        total, out = 0, []
+
+        def twice(x, more=False):
+            return total if more else 2 * x
+
+        for i in range(n):
+            out.append(twice(i))
+            total += i
+        return out, total, twice(0, True)
+
+    refused(changed, 4, match="also reaches it through `jump`")
+    refused(hidden, 4, match="also reaches it through `read`")
+    same(not_read, lambda: (4,))
+
+
+def test_a_total_that_what_gives_the_items_reads():
+    """All the items are listed before the first pass."""
+
+    def until(n):
+        found, out = 0, []
+
+        def numbers():
+            i = 0
+            while found < 3 and i < n:
+                yield i
+                i += 1
+
+        for i in numbers():
+            out.append(i)
+            found += 1
+        return out
+
+    def expression(n):
+        found, out = 0, []
+        open_ones = (i for i in range(n) if found < 3)
+        for i in open_ones:
+            out.append(i)
+            found += 1
+        return out
+
+    def argument(xs):
+        done, out = set(), []
+
+        def left(known):
+            for x in xs:
+                if x not in known:
+                    yield x
+
+        todo = left(done)
+        for x in todo:
+            out.append(x)
+            done.add(x)
+        return out
+
+    def grown(n):
+        out = list(range(n))
+        todo = iter(out)
+        for i in todo:
+            if i < n:
+                out.append(i + n)
+        return out
+
+    def own(n):
+        total = 0
+        for i in (2 * j for j in range(n)):
+            total += i
+        return total
+
+    def of_a_library(n):
+        table = pd.DataFrame({"a": range(n), "b": 0.0})
+        for i, row in table.iterrows():
+            table.at[i, "b"] = 2 * row["a"]
+        return table
+
+    same(of_a_library, lambda: (4,))
+    what = "through what the loop goes over"
+    refused(until, 9, match=what)
+    refused(expression, 9, match=what)
+    refused(argument, [1, 1, 2], match=what)
+    refused(grown, 3, match=what)
+    same(own, lambda: (4,))
+
+
+@pytest.mark.parametrize("where", ["a module", "the script"])
+def test_a_global_total_that_a_function_reads(tmp_path, where):
+    text = """
+from clustrix import cluster, LoopError
+
+count, seen = 0, []
+
+def full():
+    return count >= 3
+
+def length():
+    return len(seen)
+
+@cluster(parallel=True, cores=2)
+def counted(n):
+    global count
+    count = 0
+    out = []
+    for i in range(n):
+        if not full():
+            out.append(i)
+        count += 1
+    return out
+
+@cluster(parallel=True, cores=2)
+def listed(n):
+    global seen
+    seen = []
+    out = []
+    for i in range(n):
+        out.append(length())
+        seen.append(i)
+    return out
+
+@cluster(parallel=True, cores=2)
+def added(n):
+    global count
+    count = 0
+    for i in range(n):
+        count += i
+    return count, full()
+
+def check():
+    for loop, name in ((counted, "count"), (listed, "seen")):
+        try:
+            print("wrong", loop(6))
+        except LoopError as error:
+            assert f"collects into `{name}`, and also reaches it" in str(error), error
+            print("refused")
+    print(added(4), count)
+"""
+    (tmp_path / "totals.py").write_text(text)
+    script = tmp_path / "script.py"
+    script.write_text(
+        "import totals; totals.check()" if where == "a module" else text + "\ncheck()"
+    )
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+    assert done.stdout.split("\n")[:3] == ["refused", "refused", "(6, True) 6"], (
+        done.stdout + done.stderr
+    )
+
+
+def test_what_is_defined_in_a_pass_has_its_ordinary_name():
+    def names(n):
+        out = []
+        for i in range(n):
+
+            class Row:
+                def read(self):
+                    return (lambda v=i: v).__qualname__
+
+            out.append((Row.__qualname__, Row().read(), (lambda: i).__qualname__))
+        return out
+
+    same(names, lambda: (3,))

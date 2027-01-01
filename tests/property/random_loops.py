@@ -397,6 +397,12 @@ def program(seed, attempt=0):
     if draw.random() < 0.05:
         held, use = draw.choice(HOLDERS)
         lines += [use, write("v")]
+    reader = draw.choice(READERS)
+    if draw.random() < 0.06:
+        lines += [
+            draw.choice(["v = repr(PEEK())", "v = 1 if PEEK() else 2"]),
+            write("v"),
+        ]
     if draw.random() < 0.1:
         lines.insert(draw.randint(2, len(lines)), None)
         place = lines.index(None)
@@ -415,8 +421,12 @@ def program(seed, attempt=0):
     first = [f"    {name} = {COLLECTORS[name]}" for name in used]
     if held:
         first.append("    " + held)
-    if held:
-        first.append("    " + held)
+    if "PEEK" in text:
+        text = text.replace("PEEK()", reader[1])
+        made = reader[0].format(draw.choice(used or ["n"]))
+        first += [f"    {line}" for line in made.split("|")]
+        if draw.random() < 0.15:  # what gives the items reads it too
+            over = f"(p for p in {over} if {reader[1]} is not None)"
     if "twice()" in text:
         first.append("    def twice():\n        return [x, x]")
     return "\n".join(
@@ -424,7 +434,7 @@ def program(seed, attempt=0):
             "def f(n, NUMBERS, TABLE, SHARED, RECORDS, FRAME):",
             *first,
             f"    for {target} in {over}:",
-            *(f"        {line}" for line in lines),
+            *(f"        {line}" for line in text.split("\n")),
             f"    return ({''.join(name + ', ' for name in used)})",
             "",
         ]
@@ -464,6 +474,20 @@ HOLDERS = [
         ("{{1}}", "{0}.add(x + 5) or len({0})"),
     ]
     for first in [held.format(made.format())]
+]
+
+
+#: A function from before the loop that reads what the loop collects into (the
+#: empty braces), and how a pass calls it. A divided loop has to refuse it.
+READERS = [
+    ("def peek():|    return {}", "peek()"),
+    ("peek = lambda: {}", "peek()"),
+    ("def made():|    def peek():|        return {}|    return peek", "made()()"),
+    ("def peek(f=lambda: {}):|    return f()", "peek()"),
+    ("held = {{'f': [lambda: {}]}}", "held['f'][0]()"),
+    ("peek = functools.partial(lambda a: {}, 1)", "peek()"),
+    ("K = types.SimpleNamespace(f=lambda: {})", "K.f()"),
+    ("class K:|    def f(self):|        return {}|k = K().f", "k()"),
 ]
 
 

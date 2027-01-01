@@ -11,6 +11,7 @@ import os
 import random
 import subprocess
 import sys
+import types
 import threading
 import warnings
 
@@ -399,7 +400,28 @@ def shares_the_list(n):
 
 
 def test_an_item_that_has_what_is_collected_into():
-    refused(shares_the_list, 4, match="collects into `out`.*an item the loop goes over")
+    refused(shares_the_list, 4, match="collects into `out`.*what the loop goes over")
+
+
+def shares_an_object_with_the_list(n):
+    out = []
+    holder = types.SimpleNamespace()
+    holder.results = out
+
+    def pairs():
+        for i in range(n):
+            held = [holder, i]
+            yield held
+            held.append(None)
+
+    for held in pairs():
+        out.append(len(held[0].results))
+    return out
+
+
+def test_an_item_with_an_object_that_has_what_is_collected_into():
+    what = "collects into `out`.*an item the loop goes over"
+    refused(shares_an_object_with_the_list, 4, match=what)
 
 
 def prunes_numbered(folder):

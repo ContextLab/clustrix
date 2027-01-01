@@ -1204,7 +1204,15 @@ def _planned(
         *_kept(joint),
         *before,
         *hoisted,
-        *_replay(loop, statement, iterable, inputs, transformer, body_code),
+        *_replay(
+            loop,
+            statement,
+            iterable,
+            inputs,
+            transformer,
+            body_code,
+            {*func.__code__.co_cellvars, *func.__code__.co_freevars},
+        ),
         *after,
     ]
     caller_code = _compiled(func, definition)
@@ -1522,8 +1530,10 @@ def _replay(
     inputs: List[str],
     found: _Body,
     code: types.CodeType,
+    in_functions: Set[str],
 ) -> List[ast.stmt]:
-    """The statements that stand where the loop stood."""
+    """The statements that stand where the loop stood. ``in_functions``: the
+    variables that functions inside or around this one have too."""
     lines = [f"{_LOOP} = {_BEGIN!r}()"]
     if code.co_freevars:
         lines.append(f"{_LOOP}.share(lambda: ({', '.join(code.co_freevars)},))")
@@ -1531,6 +1541,9 @@ def _replay(
         lines.append(f"try: {_LOOP}.give({name!r}, {name})\nexcept: pass")
     for name in found.collectors:
         lines.append(f"try: {_LOOP}.collectors[{name!r}] = {name}\nexcept: pass")
+    read = [name for name in found.collectors if name in in_functions]
+    if read:
+        lines.append(f"{_LOOP}.watch(lambda: ({', '.join(read)},))")
     if isinstance(loop, ast.For):
         lines.append(
             f"for {_LOOP} in {_LOOP}.events():\n"
@@ -1793,7 +1806,8 @@ def _folders_to_walk(walk: Any) -> List[Any]:
     return [names[n] for n in ("dirs", "dirnames") if down and n in names]
 
 
-_AN_ITEM = "an item the loop goes over"
+_AN_ITEM = _PIECE._AN_ITEM
+_THE_ITERATOR = "what the loop goes over, which gives every item before the first pass,"
 #: An object, what to call it, and the places of the items that have it.
 _Held = Tuple[Any, str, List[int]]
 
@@ -2058,6 +2072,33 @@ def _only_lists(iterator: Any) -> bool:
     return True
 
 
+def _held_by_iterator(iterable: Any, wanted: Any) -> Any:
+    """What has ``wanted``, of ``iterable`` and the iterators and generators
+    that it takes its items from: one that goes over it, or one of
+    ``_FRAMES``, a generator of the user's with a variable for it."""
+    pending = [iterable]
+    seen = set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen or not isinstance(value, (Iterator, *_FRAMES)):
+            continue
+        seen.add(id(value))
+        if isinstance(value, types.GeneratorType) and (
+            value.gi_frame is None
+            or _PIECE._installed(value.gi_frame.f_globals.get("__name__", ""))
+        ):
+            continue  # ``for i, row in df.iterrows(): df.at[i, "b"] = ...``
+        for part in gc.get_referents(value):
+            if part is wanted:
+                return value
+            pending.append(part)
+    return None
+
+
+#: Where a generator keeps its variables.
+_FRAMES = (types.GeneratorType, types.FrameType, types.CellType)
+
+
 class _BySeveral:
     def __getitem__(self, index: int) -> Any:
         raise IndexError
@@ -2127,6 +2168,20 @@ class _Run:
         body = self.plan.body
         self.sharing = _with_cells(body.__code__, body.__globals__, like)
 
+    def watch(self, like: Callable) -> None:
+        """``like``: a function with the variables that are collected into and
+        that another function reads."""
+        code, cells = like.__code__, like.__closure__ or ()
+        for name, cell in zip(code.co_freevars, cells):
+            self.carried.collect_variable(name, cell)
+
+    @property
+    def shared_names(self) -> List[str]:
+        """The collectors that are global variables."""
+        code = self.plan.caller.__code__
+        own = {*code.co_varnames, *code.co_cellvars, *code.co_freevars}
+        return sorted(set(self.collectors) - own)
+
     def close(self) -> None:
         """Stop the pieces nobody will read."""
         if self.outcomes is not None:
@@ -2177,7 +2232,12 @@ class _Run:
             for site in plan.sites
         )
         filters, logs = _caller_filters(), _caller_loggers()
-        written = (plan.name, plan.body.__code__.co_filename, *plan.source)
+        written = (
+            plan.caller.__qualname__,
+            plan.caller.__globals__.get("__name__"),
+            plan.body.__code__.co_filename,
+            *plan.source,
+        )
         return [
             PieceArguments(
                 (
@@ -2198,6 +2258,7 @@ class _Run:
                     sites or (None,),  # a comprehension
                     filters,
                     logs,
+                    self.shared_names,
                 ),
                 self.carried,
             )
@@ -2244,6 +2305,38 @@ class _Run:
                 f"{plan.line}: {error}"
             ) from error.__cause__
 
+    def _step_through(
+        self, iterable: Any
+    ) -> Tuple[List[Any], List[Tuple[int, Any]], List[Any]]:
+        """:func:`_as_yielded`. What gives the items may not read what is
+        collected: in an ordinary loop it runs between the passes."""
+        stand_ins = {name: _PIECE._Collector(name) for name in self.collectors}
+        space = self.plan.caller.__globals__
+        before = {name: space[name] for name in self.shared_names if name in space}
+        cells = {
+            name: (cell, cell.cell_contents)
+            for name, cell in self.carried.variables.items()
+            if name in self.collectors
+        }
+        try:
+            for name, (cell, _) in cells.items():
+                cell.cell_contents = stand_ins[name]
+            space.update({name: stand_ins[name] for name in before})
+            _PIECE._arm(stand_ins.values(), True)
+            return _as_yielded(iterable, self.carried)
+        except _PIECE._Refused:
+            return [], [], []  # told below
+        finally:
+            _PIECE._arm(stand_ins.values(), False)
+            for cell, value in cells.values():
+                cell.cell_contents = value
+            space.update(before)
+            for name, stand_in in stand_ins.items():
+                if object.__getattribute__(stand_in, "_state")["used"]:
+                    raise LoopError(
+                        _PIECE._reads_a_collector(name, _THE_ITERATOR)
+                    ) from None
+
     def _list_items(self) -> None:
         for name, into in self.collectors.items():
             # ``total += v`` makes a new number: the old one is as it was.
@@ -2259,6 +2352,10 @@ class _Run:
         if kind is range:
             self.items = iterable
             return
+        for name, into in self.collectors.items():
+            by = _held_by_iterator(iterable, into)
+            if isinstance(by, _FRAMES) or by is not None and name in self.plan.grown:
+                raise LoopError(_PIECE._reads_a_collector(name, _THE_ITERATOR))
         # ``for line in lines: value = next(lines)``
         iterators = {n: v for n, v in self.given.items() if isinstance(v, Iterator)}
         before = {name: _advance(value) for name, value in iterators.items()}
@@ -2268,7 +2365,7 @@ class _Run:
         if in_full and not isinstance(iterable, Iterator) or _only_lists(iterable):
             self.items = list(iterable)
         else:
-            self.items, changed, folders = _as_yielded(iterable, self.carried)
+            self.items, changed, folders = self._step_through(iterable)
         for name, value in iterators.items():
             if _advance(value) != before[name]:
                 raise LoopError(

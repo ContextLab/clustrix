@@ -232,7 +232,9 @@ Clustrix does not fall back to running the loop in order.
   ``for name in lines: value = next(lines)``, go over ``zip(lines, lines)``;
 * a function made before the loop reads no variable that the loop sets, except
   the loop variable itself;
-* the loop does not read what it collects into;
+* the loop does not read what it collects into. A function from before the loop
+  that reads it is checked while the loop runs, and so is a generator that
+  gives the items;
 * the loop variable, and names given a value in the loop, are not used after
   the loop.
 

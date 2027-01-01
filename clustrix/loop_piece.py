@@ -984,6 +984,9 @@ def _check_unchanged(watched, before, events):
 # --------------------------------------------------------------------------
 
 
+_AN_ITEM = "an item the loop goes over"
+
+
 def _reads_a_collector(name, route="another object"):
     return (
         f"the loop collects into `{name}`, and also reaches it through {route} "
@@ -1012,7 +1015,7 @@ class _Collector:
     __slots__ = ("_state",)
 
     def __init__(self, name):
-        state = {"name": name, "armed": False, "used": False}
+        state = {"name": name, "armed": False, "used": False, "route": _AN_ITEM}
         object.__setattr__(self, "_state", state)
 
     def __getattribute__(self, attribute):
@@ -1056,6 +1059,23 @@ def _is_collector(value):
     return (kind.__module__, kind.__name__) == (__name__, "_Collector")
 
 
+@contextlib.contextmanager
+def _in_the_place_of(names, module, spaces, carried):
+    """The stand-ins of the global variables ``names`` of ``module``, which the
+    loop collects into, are in the namespaces ``spaces`` that are its own."""
+    spaces = [space for space in spaces if space.get("__name__") == module]
+    if module != "__main__" and module in sys.modules:
+        spaces.append(vars(sys.modules.get(module)))
+    before = [(s, name, s[name]) for s in spaces for name in names if name in s]
+    try:
+        for space, name, _ in before:
+            space[name] = carried.find(("collector", name), {})
+        yield
+    finally:
+        for space, name, value in reversed(before):
+            space[name] = value
+
+
 def _arm(stand_ins, armed):
     for value in stand_ins:
         object.__getattribute__(value, "_state")["armed"] = armed
@@ -1092,7 +1112,7 @@ def _check_not_used(stand_ins, body, given):
                 meets.dump(value)
             if meets.met:
                 raise _Refused(_reads_a_collector(state["name"], route))
-        raise _Refused(_reads_a_collector(state["name"], "an item the loop goes over"))
+        raise _Refused(_reads_a_collector(state["name"], state["route"]))
 
 
 # --------------------------------------------------------------------------
@@ -1271,6 +1291,8 @@ class Carried:
       process has one of; ``piece``: of this file;
     * ``known``: by a number the caller gave it; ``new``: made in the piece;
     * ``collector``: what the loop collects into. A piece gets a stand-in;
+    * ``variable``: the cell of a variable the loop collects into, which a
+      function reads. A piece gets one that holds the stand-in;
     * ``captured``: an item of the loop, as it was when it was yielded;
     * ``group``: a group of ``itertools.groupby``, which is empty as soon as
       the next is asked for; what it held is sent.
@@ -1287,6 +1309,8 @@ class Carried:
         self._numbers = itertools.count() if in_caller else itertools.count(-1, -1)
         #: What is collected into, by name; in a piece, the stand-ins.
         self.collectors = {}
+        #: The cells of the variables they are in, by name.
+        self.variables = {}
         #: type -> what to do with a value of it, or None.
         self.kinds = {}
         #: The attributes of modules that have no state, and how many modules
@@ -1345,6 +1369,11 @@ class Carried:
                 elif level < depth:
                     held += _elements(one)
             inside = held
+
+    def collect_variable(self, name, cell):
+        """Say that the loop collects into the variable of this cell."""
+        self.variables[name] = cell
+        self._name(cell, "variable", name)
 
     def collected(self, value):
         """The persistent id of the collector that ``value`` is, or whose
@@ -1453,6 +1482,11 @@ class Carried:
             if not self.in_caller and what[0] not in self.collectors:
                 self.collectors[what[0]] = _Collector(what[0])
             return self.collectors[what[0]]
+        if word == "variable":
+            if what[0] not in self.variables:
+                stand_in = self.find(("collector", *what), made)
+                self.collect_variable(*what, types.CellType(stand_in))
+            return self.variables[what[0]]
         if word == "group":
             return iter(what[0])
         if word == "captured":
@@ -2482,25 +2516,34 @@ def _opened_and_run(carried, data, events):
     return _run(carried, events, *arguments)
 
 
-def _named_as_written(body, name, file, first, lines):
+def _named_as_written(body, name, module, file, first, lines):
     """``body`` as its frames are to look in a traceback and a log record: with
-    the function's own name and file. Where that file does not exist (a
+    the function's own name (in full) and file. Where that file does not exist (a
     notebook cell, or another machine), its ``lines`` from ``first`` on."""
     if not os.path.exists(file) and file not in linecache.cache:
         text = ["\n"] * (first - 1) + lines
         linecache.cache[file] = (len(text), None, text, file)
-    names = {"co_name": name}
-    if sys.version_info >= (3, 11):
-        names["co_qualname"] = name
+    own = body.__name__
+
+    def full(known):
+        """The qualified name of what is defined in the body."""
+        return name + known[len(own) :] if f"{known}.".startswith(f"{own}.") else known
 
     def renamed(code, **more):
-        inner = [
-            renamed(c) if isinstance(c, types.CodeType) else c for c in code.co_consts
-        ]
+        inner = []
+        for one in code.co_consts:
+            if isinstance(one, types.CodeType):
+                one = renamed(one)
+            elif type(one) is str and one.startswith(f"{own}.<locals>"):
+                one = full(one)  # of a class, and of a function on Python 3.10
+            inner.append(one)
+        if sys.version_info >= (3, 11):
+            more["co_qualname"] = full(code.co_qualname)
         return code.replace(co_filename=file, co_consts=tuple(inner), **more)
 
-    code = renamed(body.__code__, **names)
-    return types.FunctionType(code, body.__globals__, name, None, body.__closure__)
+    called = name.rpartition(".")[2]
+    code = renamed(body.__code__, co_name=called)
+    return types.FunctionType(code, body.__globals__, called, None, body.__closure__)
 
 
 def _run(
@@ -2518,6 +2561,7 @@ def _run(
     sites,
     filters,
     logs,
+    shared,
 ):
     """Run ``body`` over ``items``; return ``(events, writes, failure, seconds)``.
 
@@ -2539,6 +2583,7 @@ def _run(
         sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
         logs: The caller's loggers, for :func:`_logs_to`.
+        shared: The names of the global variables that are collected into.
 
     Returns:
         The events, as bytes, are ``(site, values)`` for a collecting statement,
@@ -2558,6 +2603,9 @@ def _run(
     unset = functools.partial(carried_name, body=body, assigned=assigned)
     writes = _Writes(events, sites, unset)
     log = writes.log
+    for name in shared:
+        stand_in = carried.find(("collector", name), {})
+        object.__getattribute__(stand_in, "_state")["route"] = "a global variable"
     stand_ins = list(carried.collectors.values())
     try:
         with _captured(events, filters, carried), contextlib.ExitStack() as undo:
@@ -2568,6 +2616,9 @@ def _run(
             ]
             reached = _Reached(body, given)
             _define_in_main(reached.defined)
+            undo.enter_context(
+                _in_the_place_of(shared, written[1], reached.spaces, carried)
+            )
             values = _values_to_watch(body, given, reached)
             # The message names the generator rather than what holds it.
             watched = [found for found in values if _is_generator(found[1]())]
@@ -2589,7 +2640,7 @@ def _run(
                 own = []
                 if position in whole:
                     item_is = functools.partial(_itself, item)
-                    own = [("an item the loop goes over", item_is)]
+                    own = [(_AN_ITEM, item_is)]
                 item_before = _states(own)
                 try:
                     body(item, log, *arguments)
