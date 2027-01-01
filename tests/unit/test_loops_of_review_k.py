@@ -5,10 +5,12 @@ and has to be refused.
 """
 
 import array
+import asyncio
 import collections
 import contextlib
 import datetime
 import importlib
+import inspect
 import io
 import itertools
 import logging
@@ -1259,3 +1261,75 @@ def test_a_place_in_a_text_file(tmp_path, newline):
     for cores in (1, 2):
         divided = cluster(parallel=True, cores=cores)(lines_at)
         assert divided(path, places, newline) == expected
+
+
+# --------------------------------------------------------------------------
+# 10. A function that is only marked ``@cluster()``
+# --------------------------------------------------------------------------
+
+
+def with_defaults(n=3, *, k=2):
+    return n + k
+
+
+def answering(n, step=1):
+    try:
+        sent = yield n
+        while sent:
+            sent = yield sent * 2
+    except KeyError:
+        yield "told"
+    return n + step
+
+
+async def answering_later(n, step=1):
+    try:
+        sent = yield n
+        while sent:
+            sent = yield sent * 2
+    except KeyError:
+        yield "told"
+
+
+async def later(n=1):
+    return n
+
+
+def spoken_to(function):
+    made = function(5)
+    found = [next(made), made.send(4), made.throw(KeyError())]
+    with pytest.raises(StopIteration) as ended:
+        next(made)
+    return found + [ended.value.value]
+
+
+async def spoken_to_later(function):
+    made = function(5)
+    found = [await made.asend(None), await made.asend(4)]
+    found.append(await made.athrow(KeyError()))
+    await made.aclose()
+    return found + [item async for item in function(9)]
+
+
+@pytest.mark.parametrize("function", [with_defaults, answering, answering_later, later])
+def test_inspect_says_the_same_of_a_marked_function(function):
+    marked = cluster()(function)
+    for look in (
+        inspect.signature,
+        inspect.getfullargspec,
+        inspect.isgeneratorfunction,
+        inspect.isasyncgenfunction,
+        inspect.iscoroutinefunction,
+        lambda of: (of.__defaults__, of.__kwdefaults__, of.__name__, of.__doc__),
+    ):
+        assert look(marked) == look(function)
+    assert marked.__wrapped__ is function
+
+
+def test_a_marked_generator_function_is_one():
+    assert spoken_to(cluster()(answering)) == spoken_to(answering) == [5, 8, "told", 6]
+    plain, marked = [
+        asyncio.run(spoken_to_later(function))
+        for function in (answering_later, cluster()(answering_later))
+    ]
+    assert plain == marked == [5, 8, "told", 9]

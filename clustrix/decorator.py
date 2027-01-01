@@ -527,9 +527,7 @@ def cluster(
         }
         cluster_config.update(kwargs)
         setattr(wrapper, "_cluster_config", cluster_config)
-        if inspect.iscoroutinefunction(func):
-            return _marked_as_coroutine_function(wrapper)
-        return wrapper
+        return _described_as(func, wrapper, bool(async_submit))
 
     # Handle both @cluster and @cluster() usage
     if _func is None:
@@ -538,6 +536,51 @@ def cluster(
     else:
         # Called as @cluster (without parentheses)
         return decorator(_func)
+
+
+def _described_as(func: Callable, wrapper: Any, async_submit: bool) -> Callable:
+    """``wrapper`` such that ``inspect`` says of it what it says of ``func``."""
+    for name in ("__defaults__", "__kwdefaults__"):
+        setattr(wrapper, name, getattr(func, name, None))
+    with contextlib.suppress(TypeError, ValueError):  # not every callable has one
+        wrapper.__signature__ = inspect.signature(func)
+    if inspect.iscoroutinefunction(func):
+        return _marked_as_coroutine_function(wrapper)
+    if async_submit:  # a call gives a future
+        return wrapper
+    if inspect.isgeneratorfunction(func):
+
+        @functools.wraps(wrapper)
+        def call(*args, **kwargs):
+            return (yield from wrapper(*args, **kwargs))
+
+    elif inspect.isasyncgenfunction(func):
+
+        @functools.wraps(wrapper)
+        async def call(*args, **kwargs):
+            inner = wrapper(*args, **kwargs)
+            try:
+                item = await inner.asend(None)
+                while True:
+                    try:
+                        sent = yield item
+                    except GeneratorExit:
+                        raise
+                    except BaseException as error:  # noqa: BLE001 - it is thrown on
+                        item = await inner.athrow(error)
+                    else:
+                        item = await inner.asend(sent)
+            except StopAsyncIteration:
+                return
+            finally:
+                await inner.aclose()
+
+    else:
+        return wrapper
+    for name in ("__defaults__", "__kwdefaults__"):
+        setattr(call, name, getattr(func, name, None))
+    setattr(call, "__wrapped__", func)
+    return call
 
 
 def _marked_as_coroutine_function(wrapper: Any) -> Callable:
