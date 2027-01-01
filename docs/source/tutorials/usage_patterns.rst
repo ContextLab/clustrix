@@ -23,7 +23,7 @@ script.
 
     configure(cluster_type="local", cluster_host=None)
 
-    @cluster(cores=4)
+    @cluster(parallel=True, cores=4)
     def simulate(seeds, steps):
         import random
 
@@ -39,10 +39,9 @@ script.
     result = simulate([1, 2, 3, 4], 1000)
     assert sorted(result) == [1, 2, 3, 4]
 
-The loop over ``seeds`` is divided among workers because its iterations share
-nothing: each has its own generator, and ``finals`` is only written to.
-``clustrix.explain(simulate)`` reports that decision.
-:doc:`02_parallel_loops` covers which loops qualify.
+``parallel=True`` divides the loop over ``seeds`` among workers. It is right
+here because the passes share nothing: each has its own generator, and
+``finals`` is only written to. :doc:`02_parallel_loops` covers the rules.
 
 Imports may be at the top of the file or inside the function; both work. The
 function travels as code, together with the project modules it uses.
@@ -56,9 +55,8 @@ A decorated function can be defined in a module, in a notebook cell, or at
 the interactive prompt. All three are serialized and run correctly, because
 serialization works from the function's code object, not its source text.
 
-What does need the source is loop division, which reads it to analyse the
-loop. A function whose source cannot be found (one created with ``exec``, for
-example) runs as one piece:
+Only ``parallel=True`` needs the source, to find the loop. A function whose
+source cannot be found (one created with ``exec``, for example) runs whole:
 
 .. code-block:: python
 

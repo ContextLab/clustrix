@@ -543,11 +543,11 @@ def test_a_job_reads_a_file_it_only_named_in_its_code(backend):
 
 
 def test_a_loop_over_the_files_in_a_directory_is_divided_among_jobs(backend, project):
-    """File-per-subject processing: the directory is an argument, the list
-    of files is only known on the cluster, and each chunk of the loop is its
-    own job with the data linked into its working directory."""
+    """File-per-subject processing: the list of files is read here, before
+    the loop, and each piece of the loop is its own job with the directory
+    linked into its working directory."""
 
-    @cluster(**RESOURCES)
+    @cluster(parallel=True, **RESOURCES)
     def lengths(folder):
         import os
 

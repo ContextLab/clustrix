@@ -204,12 +204,28 @@ Backends and configuration:
 
 Loop division and local execution:
 
+- **A loop is divided only where you write `@cluster(parallel=True)`.** In 0.1
+  every decorated function's loop was a candidate. A function without the mark
+  now runs whole, on every backend. *Migration:* add `parallel=True` to
+  functions whose loop passes do not depend on one another, after reading the
+  rules in the parallel-loops guide.
+- **`parallel=True` divides the loop or raises.** A loop that cannot be
+  divided raises `clustrix.LoopError` (a `ValueError`) when the function is
+  decorated, and a check that fails while it runs raises the same error. It
+  is never run in order instead. *Migration:* the message names the line and
+  what to change; or leave out `parallel=True`.
+- **The `auto_parallel` setting is removed.** `configure(auto_parallel=...)`
+  and `ClusterConfig(auto_parallel=...)` raise an error that names
+  `parallel=True`. A saved file that holds the setting still loads, and the
+  setting is ignored.
 - **A divided loop returns the function's own return value.** The old
   protocol is gone: `@cluster` no longer passes `_chunk_range_<var>`,
   `_chunk_index` or `_parallel_<var>` keywords, and never returns a list of
   per-chunk results. *Migration:* delete those parameters and the code that
-  merged chunk results; write the loop plainly. Check the decision with
-  `print(clustrix.explain(function))`.
+  merged chunk results; write the loop plainly.
+- **`async_submit=True` with `parallel=True` raises on `ssh`, `slurm` and
+  `huggingface`.** *Migration:* leave out one of the two. On `local` the two
+  work together.
 - **`clustrix.loop_analysis` is deleted**, with `detect_loops`,
   `detect_loops_in_function`, `find_parallelizable_loops`, `LoopAnalyzer` and
   `analyze_function_loops`. *Migration:* `clustrix.explain(function)`.
@@ -293,8 +309,8 @@ Remote jobs:
   back silently to an environment containing only the serializers.
 - **`replicate_local_environment=False` installs the packages the job was
   detected to need.** It used to install nothing.
-- **A SLURM job is named after its function**, not `clustrix`; a chunk of a
-  divided loop is `<function>.body`. *Migration:* anything that selects jobs
+- **A SLURM job is named after its function**, not `clustrix`; a piece of a
+  divided loop is `<function>.loop`. *Migration:* anything that selects jobs
   with `squeue --name=clustrix` needs another selector, such as `--user`.
 - **A result larger than `max_result_bytes` (default 1,000,000,000) is
   refused, not read.** On `ssh` and `slurm` the size of `result.pkl` or
@@ -408,41 +424,39 @@ Remote jobs:
   configuration is then trusted as `configure()` is. At most five redirects,
   followed by clustrix, https only. Tested against a real HTTPS server on
   127.0.0.1.
-- **Automatic loop parallelisation** (`clustrix.parallelize`). A top-level
-  `for` loop, or a single-`for` comprehension statement, whose iterations are
-  independent is divided: among `cores` worker processes locally (`cores=-1`
-  uses every CPU available to the process), or into one job per piece, at
-  most `max_parallel_jobs`, on `ssh` and `slurm`. Writes to collected values
-  are replayed in iteration order, so the result is the sequential one.
-  Objects that existed before the loop are collected as themselves, not as
-  copies. Limits: only a top-level loop of the decorated function. No split
-  when a value is carried between iterations, on `break`, on `return` in the
-  loop, when a value assigned in the loop is used or deleted after it, when
-  the loop changes anything the function did not create, on any direct use of
-  the global random generators (seeding included), or when a function defined
-  before the loop reads a variable assigned later. Not analysed at all: a
-  function with a `global` or `nonlocal` statement, one wrapped by another
-  decorator, a method using `super()` or a class-private name, a function
-  whose file changed after import. Run-time checks catch a value the loop
-  reads that can reach what it collects into, a modified shared value, moved
-  global random state (`random`, NumPy, and torch's CPU generator), a collected value that cannot be copied, and a
-  function created in the loop that outlives its iteration; each falls back
-  to the sequential loop. A loop over a generator, `map`, a file or another
-  one-shot iterator runs in order (wrap it in `list(...)` to have it
-  divided). Inside the loop's own `try`/`with`, only `acc.append(v)`,
-  `acc.appendleft(v)` and `acc[k] = v` are postponed, and only on an exact
-  `list`/`deque` or `dict`; any other write there (`counts[k] += 1` under
-  `except KeyError`, `extend`, `add`, `total += v`) is refused. No check sees module
-  caches, files, databases, GPU random state, process-wide settings such as
-  the `decimal` context, or an object whose pickle omits its state. The
-  checks cost time proportional to the data the loop reads (about 2 s per
-  million small objects). There are no SLURM job arrays. One job per piece on
-  HuggingFace Jobs follows from the same code path and was **not run**.
-- **`clustrix.explain(function)`** returns the decision and, for a loop that
-  is not divided, the line and the reason.
-- **Local timing.** A function's first local call divides its loop and
-  measures it; later calls divide only when the loop is long enough to be
-  worth it (about 0.2 s of work, `decorator.MIN_SECONDS_WORTH_DIVIDING`).
+- **`@cluster(parallel=True)` divides a loop.** With it you say that no pass
+  of the function's loop depends on another pass. The first top-level `for`
+  loop, or else the first comprehension, is divided among `cores` worker
+  processes locally (`cores=-1`, or no `cores` and no `default_cores`, uses
+  every CPU available to the process), or into one job per piece, at most
+  `max_parallel_jobs`, on the other backends. What the passes collect
+  (`out.append(v)`, `out[k] = v`, `total += v` and similar) is brought back
+  and applied in loop order, by the function's own statements on the caller's
+  own objects. The code before and after the loop runs in the caller.
+  - *What stops with a `LoopError`:* a name that carries a value from one pass
+    to the next; `break`, `return` and `yield`; reading what
+    the loop collects, also through another name, a function or a view; an unseeded global random generator (`random`, NumPy,
+    torch on the CPU); a random generator made outside the loop, also when a
+    helper function uses it; a changed array, data frame, tensor, container or
+    iterator that was made before the loop; something that cannot be pickled;
+    a loop variable used after the loop.
+  - *What gives a warning:* another object, made before the loop, that a pass
+    changed. The change is lost.
+  - *What is not noticed:* passes that share a file, a database, state kept by
+    an imported module or on a class, or a GPU's random state. The result can
+    then be wrong without an error.
+  - A pass may change a value after it has written it: the result is what an
+    ordinary loop gives. The writes are carried out after the passes, outside
+    any `try` in the loop.
+  - An exception from a pass arrives as its own type, with a note that says
+    which pass it was and the worker's traceback.
+  - Comparing the inputs before and after costs time proportional to their
+    size (about 0.12 s for 80 MB per piece on the development Mac).
+  - Over HuggingFace Jobs each piece is one job, by the same code. That was
+    **not run**.
+- **`clustrix.explain(function)`** says what `parallel=True` would do with a
+  function's loop: the lines that are brought back and what each pass is given
+  a copy of, or why the loop cannot be divided.
 - **`@cluster(gpus=N)`**: GPUs per job. `--gres=gpu:N` on SLURM; on `ssh`
   and locally, each piece of a divided loop is given its own devices through
   `CUDA_VISIBLE_DEVICES` and no more pieces run at once than there are
@@ -641,8 +655,6 @@ Remote jobs:
   error, warnings reach the caller's warning filters, and an exception
   arrives as its own type even when its class cannot be rebuilt from its
   arguments.
-- **A loop that reads something which cannot be pickled runs in order
-  locally** instead of failing.
 - Notebook widget: environment variables are two fields. **Environment
   variables** (`plain_environment_variables`) is shown exactly as typed,
   saved with the profile on Apply, exported and imported with it, and copied
@@ -776,17 +788,6 @@ Remote jobs:
   nothing set `CUDA_VISIBLE_DEVICES` for a job run whole. It is now given
   the first `N` devices the host lists (two such calls at once are both
   given them; there is no scheduler on a plain host).
-- **A loop that imported NumPy for the first time was never divided.** The
-  run-time check on the global random state hashed NumPy's generator only
-  when NumPy was already loaded, so a loop whose iterations ran
-  `import torch` (which imports NumPy) had no NumPy state before the piece
-  and one after, and was run in order for "changing the global random
-  number generator". NumPy is now imported, when installed, before the
-  state is taken; a helper that seeds it is still caught. torch, now part of
-  the check, is imported the same way.
-- **On Python 3.10 a nested function containing a comprehension, lambda or
-  inner `def` was never divided**: its source check compared qualified-name
-  constants that differ before 3.11, and refused it as "not its source".
 - **A shadowed copy of a package set the remote pin.** When one distribution
   was installed twice on `sys.path` (Colab ships numpy 2.4.6 and a Debian
   numpy 1.26.4), the last copy found was pinned, and uv compiled the older one
@@ -824,7 +825,7 @@ Execution returned a wrong or fabricated answer:
   so a loop over `range(n)` silently did a tenth of the work; and the
   analyser reported `total += i` as parallelizable and returned `[]` for any
   method or closure. All of it — `clustrix.loop_analysis` and the chunk
-  protocol — is replaced by `clustrix.parallelize` (see "Breaking changes").
+  protocol — is replaced by `@cluster(parallel=True)` (see "Breaking changes").
 - **Environment replication silently dropped a third of the environment.**
   Every freeze line containing `@` was skipped; with `uv` on `PATH`, every
   conda-built package is rendered `name @ file:///...`, so 187 of 563
@@ -856,24 +857,6 @@ Execution returned a wrong or fabricated answer:
   job, and its result, are no longer held for the life of the process.
 - A local worker pool could exceed its size, and a decorated function called
   from inside a divided loop divided again in every worker.
-- **A divided loop could return something a direct call does not.** Each
-  of these passed every check: `out.extend(row)` followed by
-  `row.append(99)` collected the changed row (each logged write is now
-  fingerprinted, and a change runs the loop in order); `out[row.pop()] =
-  row.pop()` evaluated the key before the value; `out[i] = i` under
-  `except IndexError` raised after the loop (see the `try`/`with` rule in
-  "Added"); torch's CPU generator was not checked (it is now, and
-  `torch.rand`/`randn`/`manual_seed`/... without `generator=` in the body
-  are refused); identity was lost through `__slots__`; a NumPy view of an
-  array the loop was handed came back as a copy (such a loop now runs in
-  order); an iterable with its own Python `__iter__` was listed before the
-  loop (it is asked for its iterator once, and a generator runs in order);
-  on `ssh`/`slurm` a postponed write that raised gave a different exception
-  from a direct call; and `del big` or `scale += 1` after the loop raised
-  `UnboundLocalError`.
-- When an iteration of a divided local loop raised and the loop was run
-  again in order, the workers' printed output was shown as well as the
-  rerun's.
 - **Kept local workers used stale code.** A worker now adopts the caller's
   `sys.path` with each task, and one whose imported project module changed
   on disk hands the task to a fresh worker, so a module edited and reloaded
@@ -1035,6 +1018,9 @@ The test suite and CI:
 
 ### Security
 
+- **What a divided loop's job is sent of the caller's settings** is the
+  warning filters, as text. A warning category of your own goes by name, never
+  as a class.
 - **A HuggingFace job no longer shows its function, arguments or result to
   the rest of an organization.** The payload was an environment variable, and
   the result was printed in the log as base64; members of an organization can
@@ -1350,10 +1336,9 @@ The test suite and CI:
 - **GPU paths not run:** more than two GPUs per job (`gpus=3` or more), a
   divided loop with `gpus=2` on SLURM, and any HuggingFace GPU flavor other
   than `t4-small`. What was run is under `@cluster(gpus=N)` in "Added".
-- Only a `for` loop at the top level of the decorated function is divided,
-  and only when it can be read from source. The run-time checks behind the
-  analysis do not see state outside the values the loop was handed; see
-  "What no check sees" in the parallel-loops guide.
+- Only a loop at the top level of a function marked `parallel=True` is
+  divided. Not every dependence between passes is noticed; see "What is not
+  checked" in the parallel-loops guide.
 - On `ssh` and `slurm` each piece of a divided loop is its own job; there
   are no SLURM job arrays.
 - Output files a job writes are not brought back, only the return value.

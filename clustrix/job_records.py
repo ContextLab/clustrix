@@ -71,6 +71,7 @@ inputs are named by content). A run whose result was never delivered is
 resumed on the strength of the key alone, so such a change is not noticed.
 """
 
+import copyreg
 import hashlib
 import json
 import logging
@@ -197,8 +198,7 @@ KEY_SETTINGS = (
 #: limits, cleanup and the widget's GPU preferences do not change what a
 #: job computes; resources reach the key through ``job_config``
 #: (:data:`RESOURCE_FIELDS`), which the ``default_*`` settings fill;
-#: ``auto_stage`` and ``auto_parallel`` through what they produce
-#: (``data_links``, the piece).
+#: ``auto_stage`` through what it produces (``data_links``).
 NOT_KEY_SETTINGS = (
     "username",
     "password",
@@ -226,7 +226,6 @@ NOT_KEY_SETTINGS = (
     "remote_work_dir",
     "local_work_dir",
     "local_cache_dir",
-    "auto_parallel",
     "auto_gpu_parallel",
     "max_parallel_jobs",
     "max_gpu_parallel_jobs",
@@ -358,8 +357,17 @@ class _Digester:
         elif isinstance(obj, (list, tuple)):
             yield from (self.digest(item) for item in obj)
         elif isinstance(obj, (set, frozenset)):
-            yield from sorted(self.digest(item) for item in obj)
-        elif isinstance(obj, dict):
+            # A set of classes has another order in every process. So what one
+            # item's digest noted as seen is not in the next one's.
+            digests, known = [], len(self.seen)
+            for item in obj:
+                digests.append(self.digest(item))
+                while len(self.seen) > known:
+                    self.seen.popitem()
+            yield from sorted(digests)
+        elif isinstance(obj, (dict, types.MappingProxyType)):
+            # A mappingproxy (a dataclass field's ``metadata``) as the
+            # mapping it shows; its type is already part of the digest.
             for k, v in obj.items():
                 yield self.digest(k)
                 yield self.digest(v)
@@ -370,6 +378,10 @@ class _Digester:
                 yield f"{obj.__module__}.{obj.__qualname__}".encode()
             else:
                 yield from self._function_parts(obj)
+        elif isinstance(obj, (staticmethod, classmethod)):
+            yield self.digest(obj.__func__)
+        elif isinstance(obj, property):
+            yield from (self.digest(f) for f in (obj.fget, obj.fset, obj.fdel))
         elif isinstance(obj, types.MethodType):
             yield self.digest(obj.__func__)
             yield self.digest(obj.__self__)
@@ -390,7 +402,10 @@ class _Digester:
         else:
             # Whatever pickle would record for it: the reconstructor, its
             # arguments and its state, digested canonically.
-            reduced = obj.__reduce_ex__(4)
+            # A type registered with ``copyreg`` (``re.Pattern``: its
+            # pattern and flags) is reduced as pickle reduces it.
+            reducer = copyreg.dispatch_table.get(kind)
+            reduced = reducer(obj) if reducer is not None else obj.__reduce_ex__(4)
             if isinstance(reduced, str):  # a global, named
                 yield reduced.encode()
             else:

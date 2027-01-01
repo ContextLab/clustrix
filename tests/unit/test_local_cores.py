@@ -3,10 +3,9 @@
 
 Issue #152. ``cores=8`` used to be accepted on every local route and dropped on
 almost all of them -- the work ran in the caller's own process, one core, no
-message. One local route can use the number: a function with a loop that
-``clustrix.parallelize`` can divide has that loop run by ``cores`` worker
-processes. That route is exercised, with real workers, in
-``test_cluster_splits_loops.py``. Everywhere else a local call is one unit of
+message. One local route can use the number: the loop of a function marked
+``parallel=True`` is divided among ``cores`` worker processes. That route is
+exercised, with real workers, in ``test_divided_loops.py``. Everywhere else a local call is one unit of
 work and there is nothing to hand a second worker.
 
 This module is about "everywhere else":
@@ -25,7 +24,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from clustrix import cluster, configure, explain
+from clustrix import LoopError, cluster, configure
 from clustrix.config import get_config
 from clustrix.decorator import UNCONFIRMED_REPEAT_LIMIT
 
@@ -44,7 +43,7 @@ def pid_of_whole_call(n):
 
 
 def has_no_loop_to_split(n):
-    """No loop at all, so the auto-parallel route has nothing to work with."""
+    """No loop at all."""
     return n * n
 
 
@@ -55,16 +54,14 @@ def local_config():
     saved = (
         config.cluster_type,
         config.cluster_host,
-        config.auto_parallel,
         config.default_cores,
     )
-    configure(cluster_type="local", cluster_host=None, auto_parallel=False)
+    configure(cluster_type="local", cluster_host=None)
     yield
     configure(
         cluster_type=saved[0],
         cluster_host=saved[1],
-        auto_parallel=saved[2],
-        default_cores=saved[3],
+        default_cores=saved[2],
     )
 
 
@@ -84,45 +81,23 @@ def test_the_sequential_local_path_says_it_is_ignoring_cores(caplog):
     ), messages
 
 
-def test_the_auto_parallel_route_reports_a_function_with_no_loop(caplog):
-    """``auto_parallel`` is on by default, so this is the ordinary user's route.
-
-    Nothing else covers it: with ``parallel`` unset and the shipped config, a
-    function with no loop at all reaches ``_run_split_locally``, is run whole,
-    and used to discard ``cores=8`` on the way past.
-    """
-    configure(auto_parallel=True)
-
+def test_a_function_with_no_loop_is_reported_too_and_told_about_the_mark(caplog):
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
         assert cluster(cores=8)(has_no_loop_to_split)(N) == N * N
 
     messages = warnings_from(caplog)
     assert any(
-        "cores=8" in message
-        and "has_no_loop_to_split has no loop that can be split" in message
-        for message in messages
+        "cores=8" in message and "parallel=True" in message for message in messages
     ), messages
 
 
-def test_parallel_true_that_cannot_split_still_reports_the_request(caplog):
-    """``pid_of_whole_call`` has a loop, and the engine refuses it.
-
-    The warning says where to look for the reason, and the reason is there.
-    """
-    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
-        result = cluster(parallel=True, cores=8)(pid_of_whole_call)(N)
-
-    assert result == {"marker": TOP_MARKER, "pid": os.getpid()}
-    messages = warnings_from(caplog)
-    assert any(
-        "cores=8" in message
-        and "pid_of_whole_call has no loop that can be split" in message
-        and "clustrix.explain(function)" in message
-        for message in messages
-    ), messages
-    assert "marker is assigned in the loop and used after it" in explain(
-        pid_of_whole_call
-    )
+def test_parallel_true_on_a_loop_that_cannot_be_divided_is_an_error():
+    """It used to run in one process with a warning. Eight cores were asked
+    for and the loop was said to be divisible, so it is refused instead."""
+    with pytest.raises(LoopError, match="`marker` is set inside the loop"):
+        cluster(parallel=True, cores=8)(pid_of_whole_call)
+    with pytest.raises(LoopError, match="there is no loop to divide"):
+        cluster(parallel=True, cores=8)(has_no_loop_to_split)
 
 
 def test_a_default_cores_the_user_set_is_reported_too(caplog):
@@ -145,20 +120,10 @@ def test_a_default_cores_the_user_set_is_reported_too(caplog):
 
 
 def test_nothing_is_reported_when_nothing_was_requested(caplog):
-    """The shipped ``default_cores`` is not a per-call instruction, and 1 is no ask.
-
-    ``cores=1`` is checked on the parallel path as well as the plain one: that
-    is where the request reaches the warning itself rather than being filtered
-    out by the caller, so a warning that stopped distinguishing "one worker"
-    from "several" would fire here and nowhere else.
-    """
+    """The shipped ``default_cores`` is not a per-call instruction, and 1 is no ask."""
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
         assert cluster(pid_of_whole_call)(N)["pid"] == os.getpid()
         assert cluster(cores=1)(pid_of_whole_call)(N)["pid"] == os.getpid()
-        assert cluster(parallel=True, cores=1)(has_no_loop_to_split)(N) == N * N
-        assert (
-            cluster(parallel=True, cores=1)(pid_of_whole_call)(N)["pid"] == os.getpid()
-        )
 
     assert get_config().default_cores > 1, "default_cores is what would go unnoticed"
     assert not any(
@@ -217,38 +182,6 @@ def test_a_changed_request_is_reported_again(caplog):
     assert len(said) == 2, f"expected one warning per distinct request: {said}"
     assert sum("default_cores=8" in m for m in said) == 1, said
     assert sum("default_cores=16" in m for m in said) == 1, said
-
-
-def test_a_different_decline_reason_is_reported_again(caplog):
-    """One request, two reasons to drop it: the caller hears about both.
-
-    ``_warn_cores_unused`` keys its record on ``(where, because)``, and
-    ``test_a_changed_request_is_reported_again`` only ever varies ``where``.
-    Drop ``because`` from the key -- it looks redundant, the message already
-    names the request -- and the same decorated function that has been told
-    "the local backend runs this once" goes quiet when it later declines for a
-    completely different reason. The two facts are not interchangeable: the
-    first says *this route* cannot use eight workers, the second says the
-    splitting route looked and found no loop to divide.
-
-    Both halves are asserted, because a throttle that has stopped throttling
-    would pass a bare count of two.
-    """
-    once = cluster(cores=8)(has_no_loop_to_split)
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
-        configure(auto_parallel=False)
-        assert once(N) == N * N  # plain local path: run here, once
-        assert once(N) == N * N  # ... and throttled
-
-        configure(auto_parallel=True)
-        assert once(N) == N * N  # the splitting path: no loop to split
-        assert once(N) == N * N  # ... and throttled
-
-    said = [m for m in warnings_from(caplog) if "cores=8" in m]
-    assert len(said) == 2, f"expected one warning per distinct reason: {said}"
-    assert sum("runs the decorated function once" in m for m in said) == 1, said
-    assert sum("has no loop that can be split" in m for m in said) == 1, said
 
 
 @pytest.mark.parametrize("silenced_at", [logging.ERROR, logging.CRITICAL])
@@ -764,7 +697,7 @@ def test_every_cpu_is_an_answer_locally_and_says_nothing_when_there_is_no_loop(c
     """
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
         assert cluster(cores=-1)(pid_of_whole_call)(N)["pid"] == os.getpid()
-        assert cluster(parallel=True, cores=-1)(has_no_loop_to_split)(N) == N * N
+        assert cluster(cores=-1)(has_no_loop_to_split)(N) == N * N
 
     assert not any(
         "has no effect here" in message for message in warnings_from(caplog)

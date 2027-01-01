@@ -137,7 +137,7 @@ def tutorial_data_workflow():
     workflow_code = '''
 from clustrix import cluster
 
-@cluster(cores=8, memory="16GB")
+@cluster(parallel=True, cores=8, memory="16GB")
 def process_dataset(config):
     """Process dataset files on remote cluster."""
     import pandas as pd
@@ -152,8 +152,8 @@ def process_dataset(config):
     print(f"Dataset size: {usage.total_gb:.2f} GB")
     
     results = []
-    # This loop is divided among workers or jobs when its iterations are
-    # independent; print(clustrix.explain(process_dataset)) says whether.
+    # parallel=True: the files do not depend on each other, so the loop is
+    # divided, among worker processes here or jobs on a cluster.
     for filename in data_files:
         # 3. Check file size before processing
         file_info = cluster_stat(filename, config)

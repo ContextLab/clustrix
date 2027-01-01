@@ -22,6 +22,7 @@ import importlib.util
 import io
 import json
 import functools
+import types
 import itertools
 import operator
 import subprocess
@@ -46,20 +47,19 @@ import paramiko
 import cloudpickle  # type: ignore
 
 from .config import ClusterConfig, mirrors_local_environment
-from .parallelize import NotFromAnIteration
 
 logger = logging.getLogger(__name__)
 
 
-class EnvironmentBuildError(NotFromAnIteration, RuntimeError):
+class EnvironmentBuildError(RuntimeError):
     """The job's Python environment could not be built on the cluster."""
 
 
-class EnvironmentBuildTimeout(NotFromAnIteration, TimeoutError):
+class EnvironmentBuildTimeout(TimeoutError):
     """The environment build outlasted ``venv_setup_timeout`` and was stopped."""
 
 
-class EnvironmentBuildConnectionLost(NotFromAnIteration, ConnectionError):
+class EnvironmentBuildConnectionLost(ConnectionError):
     """The connection ended while the environment was being built."""
 
 
@@ -343,6 +343,30 @@ def make_portable_function(source: str, name: str) -> Callable:
 _CLUSTRIX_MODULES_SENT_WITH_JOBS = frozenset({"clustrix.staging"})
 
 
+#: ``ModuleType``'s own ``__dict__`` slot. Reading it runs none of the
+#: module's code, which an attribute lookup can: ``torch.classes.<name>`` is
+#: a module whose ``__getattr__`` raises RuntimeError for ``__file__``.
+_MODULE_DICT = vars(types.ModuleType)["__dict__"]
+
+
+def _module_namespace(module: Any) -> Dict[str, Any]:
+    """What ``module`` holds, read without running any of its code: a real
+    module's ``__dict__``, or -- for whatever else ``sys.modules`` or a
+    namespace holds in a module's place -- its attributes as far as a
+    lookup that raises nothing gives them."""
+    if issubclass(type(module), types.ModuleType):
+        namespace = _MODULE_DICT.__get__(module)
+        return namespace if isinstance(namespace, dict) else {}
+    try:
+        namespace = vars(module)
+    except Exception:
+        # Not a module, and it gives no plain ``__dict__`` (``vars`` ran its
+        # own lookup and that raised): it holds nothing the walk can name,
+        # so it is neither a project module nor a source of one.
+        return {}
+    return namespace if isinstance(namespace, dict) else {}
+
+
 def _is_local_module(module: Any) -> bool:
     """True when `module` lives in the user's project rather than an install.
 
@@ -356,12 +380,20 @@ def _is_local_module(module: Any) -> bool:
     as installed, so ``nspkg`` was left out of the payload and its children
     were never even looked at -- the worker died on ``import nspkg``.
     """
-    name = getattr(module, "__name__", "")
+    namespace = _module_namespace(module)
+    name = namespace.get("__name__")
+    if not isinstance(name, str):
+        name = ""
     if name in _CLUSTRIX_MODULES_SENT_WITH_JOBS:
         return True
-    path = getattr(module, "__file__", None)
+    path = namespace.get("__file__")
+    if not isinstance(path, str):
+        path = None
     if not path:
-        entries = list(getattr(module, "__path__", None) or [])
+        try:
+            entries = [e for e in namespace.get("__path__") or [] if isinstance(e, str)]
+        except TypeError:
+            entries = []  # a __path__ that is not a list of directories
         path = entries[0] if entries else None
     # __main__ is already serialized by value. clustrix is the machinery
     # running the job, not part of the user's function; embedding a checkout of
@@ -446,6 +478,54 @@ def _non_scalars(values: Iterable[Any]) -> Iterator[Any]:
     )
 
 
+#: ``type``'s own slots for a class's namespace, MRO, name and module.
+#: Reading a class's attributes through them runs no metaclass code, which
+#: ``getattr(cls, ...)`` does (a metaclass ``__getattribute__``).
+_TYPE_DICT = vars(type)["__dict__"]
+_TYPE_MRO = vars(type)["__mro__"]
+_TYPE_NAME = vars(type)["__name__"]
+_TYPE_MODULE = vars(type)["__module__"]
+
+
+def _class_namespace(cls: type) -> Mapping[str, Any]:
+    """``vars(cls)``, read without running its metaclass's code."""
+    return _TYPE_DICT.__get__(cls)
+
+
+def _class_mro(cls: type) -> Tuple[type, ...]:
+    """``cls.__mro__``, read without running its metaclass's code."""
+    return _TYPE_MRO.__get__(cls)
+
+
+def _class_module(cls: type) -> Optional[str]:
+    """``cls.__module__``, read without running its metaclass's code, or
+    None when the class keeps none that is a string."""
+    try:
+        name = _TYPE_MODULE.__get__(cls)
+    except AttributeError:
+        return None  # a heap type whose namespace holds no __module__
+    return name if type(name) is str else None
+
+
+_TYPE_QUALNAME = vars(type)["__qualname__"]
+
+
+def _class_qualname(cls: type) -> str:
+    """``cls.__qualname__``, read without running its metaclass's code."""
+    name = _TYPE_QUALNAME.__get__(cls)
+    return name if type(name) is str else "?"
+
+
+def _stored_slot_name(slot: str, cls: type) -> str:
+    """The name ``__slots__`` entry ``slot`` is stored under in ``cls``: a
+    private one (``__x``) is mangled to ``_Cls__x``, as for any attribute."""
+    if slot.startswith("__") and not slot.endswith("__"):
+        stripped = _TYPE_NAME.__get__(cls).lstrip("_")
+        if stripped:
+            return f"_{stripped}{slot}"
+    return slot
+
+
 def _attribute_values(current: Any) -> List[Any]:
     """Values held on an instance, through ``__dict__`` and through ``__slots__``.
 
@@ -453,20 +533,41 @@ def _attribute_values(current: Any) -> List[Any]:
     the payload -- a config or wrapper object holding a project-local instance.
     Following only ``type(current)`` missed every one of them, and the worker
     failed on ``import`` of a package the user never passed directly.
+
+    Both are read through the descriptors Python stores them with -- the
+    ``__dict__`` slot of the first class that has one, each slot's member
+    descriptor -- so no ``__getattribute__``, ``__getattr__`` or property of
+    the user's runs. One that raised something other than AttributeError
+    stopped the job from being sent; a property over a slot was read instead
+    of the slot.
     """
     values: List[Any] = []
-    instance_dict = getattr(current, "__dict__", None)
-    if isinstance(instance_dict, dict):
-        values.extend(instance_dict.values())
-    for klass in type(current).__mro__:
-        slots = klass.__dict__.get("__slots__")
-        if isinstance(slots, str):
+    kind = type(current)
+    mro = _class_mro(kind)
+    for klass in mro:
+        descriptor = _class_namespace(klass).get("__dict__")
+        if type(descriptor) is types.GetSetDescriptorType:
+            instance_dict = descriptor.__get__(current, kind)
+            if type(instance_dict) is dict:
+                values.extend(instance_dict.values())
+            break
+    for klass in mro:
+        namespace = _class_namespace(klass)
+        slots: Any = namespace.get("__slots__")
+        if type(slots) is str:
             slots = (slots,)
-        for slot in slots or ():
+        if type(slots) not in (tuple, list, dict):
+            continue  # none, or an iterator the class statement used up
+        for slot in slots:
+            if type(slot) is not str:
+                continue
+            member = namespace.get(_stored_slot_name(slot, klass))
+            if type(member) is not types.MemberDescriptorType:
+                continue
             try:
-                values.append(getattr(current, slot))
+                values.append(member.__get__(current, kind))
             except AttributeError:
-                pass
+                pass  # a slot that was never assigned holds nothing
     return values
 
 
@@ -515,8 +616,12 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
         # Only functions carry a real __globals__ dict. Reading the attribute
         # off a class yields the member descriptor from `types.FunctionType`,
         # which is not a mapping.
+        # Every decision is made on ``type(current)``: ``isinstance`` and the
+        # ``inspect.is*`` tests fall back to ``current.__class__``, which runs
+        # the object's own ``__getattribute__``.
+        kind = type(current)
         namespace = None
-        if inspect.isfunction(current):
+        if kind is types.FunctionType:
             namespace = current.__globals__
             # Names bound in an enclosing scope live in closure cells, not in
             # globals. `from mypkg.util import helper` inside a function makes
@@ -526,27 +631,29 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
                     queue.append(cell.cell_contents)
                 except ValueError:
                     pass  # an empty cell in a recursive definition
-        elif inspect.ismodule(current):
-            namespace = vars(current)
-        elif inspect.isclass(current):
-            namespace = dict(vars(current))
+        elif issubclass(kind, types.ModuleType):
+            namespace = _module_namespace(current)
+        elif issubclass(kind, type):
+            namespace = dict(_class_namespace(current))
 
-        module_name = None
-        if inspect.ismodule(current):
-            module_name = getattr(current, "__name__", None)
-        elif inspect.isfunction(current) or inspect.isclass(current):
-            module_name = getattr(current, "__module__", None)
-        elif type(current) not in _BUILTIN_CONTAINERS:
+        module_name: Any = None
+        if issubclass(kind, types.ModuleType):
+            module_name = _module_namespace(current).get("__name__")
+        elif kind is types.FunctionType:
+            module_name = current.__module__
+        elif issubclass(kind, type):
+            module_name = _class_module(current)
+        elif kind not in _BUILTIN_CONTAINERS:
             # An argument is usually an instance, not a class. Its class is
             # what has to travel, so follow the type. `isinstance` was wrong
             # here: a project-local class subclassing dict, list or tuple is a
             # container AND needs embedding, and testing isinstance skipped it.
             # For a local NamedTuple that failure was silent -- the instance
             # arrived as a plain tuple-alike with none of its methods.
-            module_name = getattr(type(current), "__module__", None)
-            queue.append(type(current))
+            module_name = _class_module(kind)
+            queue.append(kind)
             queue.extend(v for v in _attribute_values(current) if not _is_scalar(v))
-            if isinstance(current, functools.partial):
+            if issubclass(kind, functools.partial):
                 # partial keeps its target in a slot of the C type, invisible
                 # to both __dict__ and __mro__ __slots__.
                 queue.append(current.func)
@@ -554,11 +661,11 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
                 queue.extend(
                     v for v in (current.keywords or {}).values() if not _is_scalar(v)
                 )
-            elif inspect.ismethod(current):
+            elif kind is types.MethodType:
                 queue.append(current.__func__)
                 queue.append(current.__self__)
 
-        if module_name:
+        if type(module_name) is str and module_name:
             module = sys.modules.get(module_name)
             if module is not None:
                 if _is_local_module(module):
@@ -574,7 +681,7 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
                         ):
                             found[name] = parent
                     if namespace is None:
-                        namespace = vars(module)
+                        namespace = _module_namespace(module)
                 else:
                     installed.add(module_name.split(".")[0])
 
@@ -582,17 +689,28 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
         # instances that matter are one or more containers deep. Scalars are
         # never enqueued: a million-element list of ints would otherwise cost a
         # million entries in `seen`, on every submission, for nothing.
-        if isinstance(current, (tuple, list, set, frozenset)):
-            queue.extend(_non_scalars(current))
-        elif isinstance(current, dict):
-            queue.extend(_non_scalars(current.keys()))
-            queue.extend(_non_scalars(current.values()))
+        # A subclass is read through its base type's own iteration, so an
+        # ``__iter__`` of the user's does not run here.
+        for base in (tuple, list, set, frozenset):
+            if issubclass(kind, base):
+                held = (
+                    current if kind is base else list(vars(base)["__iter__"](current))
+                )
+                queue.extend(_non_scalars(held))
+                break
+        else:
+            if issubclass(kind, dict):
+                queue.extend(_non_scalars(list(dict.keys(current))))
+                queue.extend(_non_scalars(list(dict.values(current))))
 
         if namespace:
             for value in list(namespace.values()):
-                if inspect.isfunction(value) or inspect.isclass(value):
+                value_kind = type(value)
+                if value_kind is types.FunctionType or issubclass(value_kind, type):
                     queue.append(value)
-                elif inspect.ismodule(value) and _is_local_module(value):
+                elif issubclass(value_kind, types.ModuleType) and _is_local_module(
+                    value
+                ):
                     queue.append(value)
 
     return found, installed
@@ -614,21 +732,24 @@ def _body_imports(obj: Any) -> Set[str]:
     """
     imports: Set[str] = set()
     seen: Set[int] = set()
+    arguments = {id(value) for value in obj} if isinstance(obj, tuple) else set()
     stack = [obj]
     while stack:
         current = stack.pop()
         if id(current) in seen or _is_scalar(current):
             continue
         seen.add(id(current))
-        if isinstance(current, (staticmethod, classmethod)):
+        # Decided on ``type(current)``, as in ``_walk_referenced_modules``.
+        kind = type(current)
+        if issubclass(kind, (staticmethod, classmethod)):
             stack.append(current.__func__)
-        elif isinstance(current, property):
+        elif issubclass(kind, property):
             stack.extend(f for f in (current.fget, current.fset, current.fdel) if f)
-        elif isinstance(current, functools.partial):
+        elif issubclass(kind, functools.partial):
             stack.append(current.func)
-        elif inspect.ismethod(current):
+        elif kind is types.MethodType:
             stack.append(current.__func__)
-        elif inspect.isfunction(current):
+        elif kind is types.FunctionType:
             if not _travels_by_value(current):
                 continue
             imports |= _imported_names(current.__code__)
@@ -640,28 +761,33 @@ def _body_imports(obj: Any) -> Set[str]:
                     stack.append(cell.cell_contents)
                 except ValueError:
                     pass  # an empty cell in a recursive definition
-        elif inspect.isclass(current):
+        elif issubclass(kind, type):
             if _travels_by_value(current):
-                stack.extend(vars(current).values())
-        elif inspect.ismodule(current):
+                stack.extend(_class_namespace(current).values())
+        elif issubclass(kind, types.ModuleType):
             if _is_local_module(current):
+                held = _module_namespace(current)
                 stack.extend(
                     value
-                    for value in vars(current).values()
-                    if (inspect.isfunction(value) or inspect.isclass(value))
-                    and getattr(value, "__module__", None) == current.__name__
+                    for value in held.values()
+                    if _defined_in(value, held.get("__name__"))
                 )
-        elif isinstance(current, (tuple, list, set, frozenset)):
+        elif issubclass(kind, (tuple, list, set, frozenset)):
             # One level: the args tuple and what it holds. Arguments are
             # data, and walking a million-element list to look for import
-            # statements would cost more than every other step combined.
-            if current is obj:
-                stack.extend(current)
-        elif isinstance(current, dict):
-            if current is obj:
-                stack.extend(current.values())
+            # statements would cost more than every other step combined. A
+            # tuple among them is looked into as well: a piece of a divided
+            # loop is handed the variables of its passes as one.
+            if current is obj or kind is tuple and id(current) in arguments:
+                for base in (tuple, list, set, frozenset):
+                    if issubclass(kind, base):
+                        stack.extend(vars(base)["__iter__"](current))
+                        break
+        elif issubclass(kind, dict):
+            if current is obj:  # the keyword arguments
+                stack.extend(dict.values(current))
         else:
-            stack.append(type(current))
+            stack.append(kind)
     return imports
 
 
@@ -674,10 +800,24 @@ def _names_used(code: Any) -> Set[str]:
     return names
 
 
+def _defined_in(value: Any, module_name: Any) -> bool:
+    """Whether ``value`` is a function or class whose module is
+    ``module_name``, read without running a metaclass's code."""
+    kind = type(value)
+    if kind is types.FunctionType:
+        return bool(value.__module__ == module_name)
+    if issubclass(kind, type):
+        return _class_module(value) == module_name
+    return False
+
+
 def _travels_by_value(func: Any) -> bool:
     """Whether ``func`` is sent as code rather than as a name to import."""
-    name = getattr(func, "__module__", None)
-    if not name or name == "__main__":
+    if issubclass(type(func), type):
+        name = _class_module(func)
+    else:
+        name = getattr(func, "__module__", None)
+    if type(name) is not str or not name or name == "__main__":
         return True
     module = sys.modules.get(name)
     return module is None or _is_local_module(module)
@@ -919,7 +1059,8 @@ def _payload_import_names(payload: bytes) -> Set[str]:
     went into it, so it is exactly what the worker will be asked for: every
     object stored by reference names its module in a ``GLOBAL`` or
     ``STACK_GLOBAL`` opcode, and a module stored as a value is the argument
-    of one of ``_MODULE_IMPORT_REDUCERS``. Nothing is executed.
+    of one of ``_MODULE_IMPORT_REDUCERS``. Nothing is executed. A bytes
+    value that is itself a whole pickle is read the same way.
     """
     names: Set[str] = set()
     memo: Dict[int, Any] = {}
@@ -944,6 +1085,16 @@ def _payload_import_names(payload: bytes) -> Set[str]:
             continue
         elif op in ("MARK", "FRAME", "PROTO"):
             continue
+        elif (
+            op in ("SHORT_BINBYTES", "BINBYTES", "BINBYTES8")
+            and isinstance(arg, bytes)
+            and arg[:1] == b"\x80"
+        ):
+            # Bytes that only begin like a pickle hold no imports.
+            try:
+                names |= _payload_import_names(arg)
+            except Exception:  # nosec B110
+                pass
         elif op == "STACK_GLOBAL":
             module, attribute = (recent[-2:] + [None, None])[:2]
             if isinstance(module, str):
@@ -1030,6 +1181,8 @@ def _dumps_by_value(
 
 def _encode_by_value(obj: Any, local_modules: List[Any]) -> bytes:
     """The bytes for ``obj``, with ``local_modules`` embedded rather than named."""
+    # A piece of a divided loop pickles its arguments itself.
+    dumps = getattr(obj, "dumps", None) if isinstance(obj, tuple) else None
     if local_modules:
         # No silent degradation here. Falling back to a by-reference payload
         # would produce exactly the ModuleNotFoundError this branch exists to
@@ -1038,9 +1191,9 @@ def _encode_by_value(obj: Any, local_modules: List[Any]) -> bytes:
         try:
             with _pickled_by_value(local_modules):
                 try:
-                    return cloudpickle.dumps(obj, protocol=4)
+                    return (dumps or cloudpickle.dumps)(obj, protocol=4)
                 except Exception as exc:
-                    where = _unpicklable_location(obj, "the submitted payload")
+                    where = _unpicklable_location(obj, "submitted payload")
                     raise RuntimeError(
                         "Cannot serialize this job: "
                         + (
@@ -1066,11 +1219,13 @@ def _encode_by_value(obj: Any, local_modules: List[Any]) -> bytes:
     # Richest serializer first, degrading to the next on failure. Each step
     # that fails says why: three silent `except Exception: pass` blocks meant
     # that when the whole cascade misbehaved there was nothing at all to read.
-    strategies = (
+    strategies: Tuple[Tuple[str, Callable[[], bytes]], ...] = (
         ("dill(recurse=True)", lambda: dill.dumps(obj, protocol=4, recurse=True)),
         ("dill", lambda: dill.dumps(obj, protocol=4)),
         ("cloudpickle", lambda: cloudpickle.dumps(obj, protocol=4)),
     )
+    if dumps is not None:
+        strategies = (("its own", lambda: dumps(obj, protocol=4)),)
     failures = []
     for label, dump in strategies:
         try:
@@ -1163,22 +1318,13 @@ def is_reserved_job_directory_name(name: str) -> bool:
 #: nobody is reading it.
 MAX_JOB_NAME_LENGTH = 48
 
-#: The file name ``clustrix.parallelize`` compiles a split loop under. It is
-#: the only place a piece of a split function still says which function it
-#: came from; ``tests/unit/test_job_names.py`` builds a real split and fails
-#: if the two ever stop agreeing.
-_SPLIT_ORIGIN = re.compile(r"<clustrix split of (?P<name>.+)>")
-
 
 def scheduler_job_name(func: Callable) -> str:
     """What ``squeue`` should call a job running ``func``.
 
     Every SLURM job used to be named ``clustrix``, so a queue of forty jobs
     from three analyses was forty identical rows. The name is the
-    function's, and for a piece of a divided loop it is the name of the
-    function the loop is in, then which piece: ``simulate.body`` is a chunk
-    of iterations, ``simulate.pre`` and ``simulate.post`` the code around
-    the loop, ``simulate.rest`` the loop run whole.
+    function's; a piece of the loop of ``simulate`` is ``simulate.loop``.
 
     Only letters, digits and ``_ . -`` survive, because the name is written
     into an ``#SBATCH`` line, and it is cut to
@@ -1186,10 +1332,6 @@ def scheduler_job_name(func: Callable) -> str:
     :data:`DEFAULT_JOB_NAME`.
     """
     name = str(getattr(func, "__name__", "") or "")
-    code = getattr(func, "__code__", None)
-    split = _SPLIT_ORIGIN.fullmatch(str(getattr(code, "co_filename", "")))
-    if split:
-        name = f"{split.group('name')}.{name.rsplit('_', 1)[-1]}"
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_.-")
     return cleaned[:MAX_JOB_NAME_LENGTH].rstrip("_.-") or DEFAULT_JOB_NAME
 
@@ -1219,7 +1361,7 @@ def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, A
         # call below. A function built by exec(), typed at a REPL or defined
         # in a C extension genuinely has no retrievable source, and that is
         # not an error: dill and cloudpickle work from the code object, so the
-        # payload is complete without it. Only AST loop parallelization needs
+        # payload is complete without it. Only dividing a marked loop needs
         # the text, and it already handles the absence.
         logger.debug(
             "No source available for %s (%s); serializing from the code "
@@ -1272,7 +1414,7 @@ def serialize_function(func: Callable, args: tuple, kwargs: dict) -> Dict[str, A
         # Narrowed from `except Exception`. These are what getsource() raises
         # for a function defined in a REPL, an exec() string or a C extension.
         # Leaving `source` as None is a correct answer for the caller: the
-        # payload travels as bytecode and only AST loop parallelization needs
+        # payload travels as bytecode and only dividing a marked loop needs
         # the text, and that step already handles its absence by shipping the
         # function as-is.
         logger.debug(
@@ -3140,7 +3282,33 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "            're-submit.')",
         ]
 
-    def _error_handler(stage: str, message: str, signed: bool = False) -> list:
+    def _exception_links_lines() -> list:
+        """``loop_piece.exception_links`` as lines for a ``python -c "..."``.
+
+        Its docstring is dropped and the rest unparsed, so the code holds
+        nothing the shell would read inside double quotes.
+        """
+        import ast
+        import inspect
+
+        from .loop_piece import exception_links
+
+        tree = ast.parse(inspect.getsource(exception_links))
+        function = tree.body[0]
+        # bandit B101: invariant: our own source; not a check on input.
+        assert isinstance(function, ast.FunctionDef)  # nosec B101
+        function.body = function.body[1:]  # the docstring
+        function.name = "_exception_links"
+        source = ast.unparse(function)
+        if any(character in source for character in '"`$\\'):
+            raise RuntimeError(
+                "exception_links cannot be put inside a shell double-quoted string"
+            )
+        return ["    " + line for line in source.splitlines()]
+
+    def _error_handler(
+        stage: str, message: str, signed: bool = False, user_code: bool = False
+    ) -> list:
         """Lines recording a stage failure without masking an earlier one.
 
         Each stage writes its own ``error_<stage>.pkl`` unconditionally, but
@@ -3153,10 +3321,26 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         job fail" a way to hand the submitting machine arbitrary code. Only
         stage 3 holds the key (``signed``); an earlier stage's report is
         signed by stage 3 once that stage has exited.
+
+        ``user_code``: the stage runs the user's function, and every
+        exception it raises is reported -- a ``class Stop(BaseException)``,
+        KeyboardInterrupt -- as a direct call would raise it; such a stage
+        then ends with status 1. ``sys.exit()`` is not reported: it ends the
+        job with the function's status, as it ends a direct call's process.
+        SIGTERM, which cancels a job, raises nothing and reports nothing.
         """
+        caught = "BaseException" if user_code else "Exception"
         return (
-            [
-                "except Exception as e:",
+            [f"except {caught} as e:"]
+            + (
+                [
+                    "    if isinstance(e, SystemExit):",
+                    "        raise",
+                ]
+                if user_code
+                else []
+            )
+            + [
                 f"    print('{message}', str(e))",
                 "    traceback.print_exc()",
                 "    import os as _os",
@@ -3165,14 +3349,34 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
                 "'traceback': traceback.format_exc(), "
                 f"'stage': '{stage}'"
                 "}",
+            ]
+            + [
                 # Ship the exception OBJECT too, so the caller can catch the type
                 # the function actually raised instead of a generic RuntimeError.
                 # _ser (dill) handles exception classes defined in the caller's
                 # __main__; an exception that refuses to serialize at all must not
                 # take the error report down with it.
+            ]
+            + (
+                # How the exception's chain links (``__cause__``,
+                # ``__context__``, the members of a group): pickle drops
+                # those links, and the caller puts them back.
+                _exception_links_lines()
+                + [
+                    "    _payload['exception_chain'] = _exception_links(e)",
+                    "    try:",
+                    "        _ser.dumps(_payload['exception_chain'], protocol=4)",
+                    "    except Exception:",
+                    "        _payload['exception_chain'] = None",
+                ]
+                if user_code
+                else []
+            )
+            + [
                 "    try:",
                 "        _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)",
                 "    except Exception:",
+                "        _payload.pop('exception_chain', None)",
                 "        _blob = pickle.dumps(_payload, protocol=4)",
                 f"    with open('error_{stage}.pkl', 'wb') as f:",
                 "        f.write(_blob)",
@@ -3183,6 +3387,14 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             + (
                 payload_signing_lines("_blob", "error.pkl", indent="        ")
                 if signed
+                else []
+            )
+            + (
+                [
+                    "    if not isinstance(e, Exception):",
+                    "        sys.exit(1)",
+                ]
+                if user_code
                 else []
             )
             + [
@@ -3251,6 +3463,10 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "print('VENV2 - Executing function')",
             "print('Python version:', sys.version)",
             "",
+            "# A SIGINT the job receives (scancel --signal=INT, an administrator)",
+            "# is not the user's error: a function that swallowed it still fails.",
+            "_interrupted = []",
+            "",
             "try:",
             "    import os",
             "    if not os.path.exists('function_deserialized.pkl'):",
@@ -3284,7 +3500,15 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
         + [
             "    ",
             "    # Execute the function",
+            "    import signal as _signal",
+            "    def _on_sigint(_signum, _frame):",
+            "        _interrupted.append(_signum)",
+            "        raise KeyboardInterrupt",
+            "    if _signal.getsignal(_signal.SIGINT) is not _signal.SIG_IGN:",
+            "        _signal.signal(_signal.SIGINT, _on_sigint)",
             "    result = func(*args, **kwargs)",
+            "    if _interrupted:",
+            "        raise KeyboardInterrupt",
             "    print('Function execution completed successfully')",
             "    ",
             "    # Save result for VENV1 to serialize",
@@ -3292,7 +3516,9 @@ def generate_two_venv_execution_commands(venv1_path: str, venv2_path: str) -> li
             "        _ser.dump(result, f, protocol=4)",
             "    ",
         ]
-        + _error_handler("venv2_execute", "VENV2 - Error during execution:")
+        + _error_handler(
+            "venv2_execute", "VENV2 - Error during execution:", user_code=True
+        )
         + [
             '"',
             record_status,

@@ -29,7 +29,7 @@ clustrix/
 |-|-|-|
 | Add a backend | `config.SUPPORTED_CLUSTER_TYPES` + `executor_core.py` dispatch + `executor_schedulers.py` | Gate: real job on real hardware, evidence committed |
 | Change execution flow | `executor_core.py` (ClusterExecutor), split across `executor_connections/_schedulers/_scheduler_status` | `executor.py` is a shim. Result polling starts at 1 s and backs off to `job_poll_interval` |
-| Loop division | `parallelize.py` (`plan`, `explain`, `run`), `loop_workers.py` (local worker subprocesses), `decorator._run_split_locally/_run_split_remotely` | The only analyser. Static rules plus run-time checks (`clustrix/AGENTS.md`); cannot see state outside the loop's values. No SLURM arrays. GPU run/not-run list: CLAUDE.md |
+| Loop division | `parallelize.py` (`plan`, `explain`), `loop_piece.py` (what runs where a piece runs), `loop_workers.py` (local worker subprocesses), `decorator._divide_locally/_divide_remotely` | Only with `@cluster(parallel=True)`; the user says the passes are independent. Checks and what they do not see: `clustrix/AGENTS.md`. No SLURM arrays. GPU run/not-run list: CLAUDE.md |
 | Input staging | `auto_stage.py` (`prepare`), `@cluster(data=, no_data=)`, `ClusterConfig.auto_stage`, `auto_stage_max_bytes` | ssh/slurm only; not async, not HF; outputs are not brought back; nothing auto-deleted |
 | Touch serialization | `utils.py` `serialize_function`/`deserialize_function`, `generate_two_venv_execution_commands` | Keep each serialize/deserialize pair symmetric; never stdlib `pickle` |
 | Config change | `config.py` (ClusterConfig, configure, load_config) | No env-var overlay exists; only `CLUSTRIX_CONFIG_DIR` + `password_env_var`. `configure()` validates types and ranges. `ssh_port` is only a deprecated alias for `cluster_port`. `clustrix config`/`clustrix load` persist to `<config dir>/config.yml` |
@@ -46,7 +46,7 @@ clustrix/
 | Symbol | Type | Location | Role |
 |-|-|-|-|
 | `cluster` | decorator | `clustrix/decorator.py` | `@cluster`; extras limited to `hf_flavor`, `hf_timeout`, `data`, `no_data` — `cluster_type=` is NOT accepted |
-| `explain` | function | `clustrix/parallelize.py` | Says whether a function's loop would be divided, and why not |
+| `explain` | function | `clustrix/parallelize.py` | Says what `parallel=True` would do with a function's loop, or the error |
 | `configure` | function | `clustrix/config.py` | Singleton config entry point; validates all keys and values before applying any |
 | `ClusterConfig` | dataclass | `clustrix/config.py` | Plain-`str` `cluster_type`; no ClusterType enum |
 | `ClusterExecutor` | class | `clustrix/executor_core.py` | Dispatch, submission, HMAC-verified result retrieval |

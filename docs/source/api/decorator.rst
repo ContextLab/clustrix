@@ -13,8 +13,8 @@ Parameters
    * - Parameter
      - Meaning
    * - ``cores``
-     - CPUs per job. Locally, the number of worker processes a loop is
-       divided among; ``-1`` means every CPU available to the process.
+     - CPUs per job. Locally, the number of worker processes the loop of a
+       function marked ``parallel=True`` is divided among; ``-1`` means every CPU available to the process.
        ``-1`` is refused for a SLURM job. Default: ``default_cores``, and
        locally, when that was not set either, every CPU available to the
        process.
@@ -34,14 +34,15 @@ Parameters
        warning. See :ref:`parallel-loops-gpus`, including what has not been
        run.
    * - ``parallel``
-     - ``False`` runs the function as one unit; ``True`` or unset divides a
-       loop when one qualifies. Default: ``auto_parallel`` (on). See
-       :doc:`../parallel_loops`.
+     - ``True`` divides the function's loop among worker processes or jobs.
+       You say with it that no pass depends on another. A loop that cannot be
+       divided raises ``clustrix.LoopError``. Unset or ``False``, the
+       function runs whole. See :doc:`../parallel_loops`.
    * - ``async_submit``
      - ``True`` returns an ``AsyncJobResult`` (see :ref:`async-calls`) at once; call ``.get_result()``
-       on it. Locally the loop is divided as in a direct call; on a cluster,
-       loop division and automatic input staging do not apply to an
-       asynchronous call.
+       on it. Locally a loop marked ``parallel=True`` is divided as in a
+       direct call. On a cluster the two together raise ``ValueError``, and
+       automatic input staging does not apply to an asynchronous call.
    * - ``data``
      - A list of local paths to stage for calls of this function, in addition
        to the ones found automatically. See :doc:`../input_files`.
@@ -78,8 +79,9 @@ keyword is ignored, with a warning that names it. In particular
 
 .. code-block:: text
 
-   WARNING clustrix.decorator: @cluster received unrecognised option(s) cluster_type; they have no effect. Recognised extras: data, hf_flavor, hf_timeout, no_data
-   WARNING clustrix.decorator: @cluster(cores=2) has no effect here: double has no loop that can be split. Locally, cores is the number of worker processes a loop in the function is divided among; with no loop that can be divided, the function runs once, in this process. clustrix.explain(function) says why a loop was not divided.
+   WARNING clustrix.decorator: @cluster received unrecognised option(s) cluster_type; they have no effect. Recognised extras: data, hf_flavor, hf_timeout, inputs, no_data, reuse_results
+   WARNING clustrix.decorator: @cluster(cluster_type='local') does not choose a backend: the backend is set with clustrix.configure(cluster_type=...); this call ran on this machine (cluster_type='local').
+   WARNING clustrix.decorator: @cluster(cores=2) has no effect here: the local backend runs the decorated function once, in this process. Locally, cores is the number of worker processes the loop of a function marked parallel=True is divided among.
    42
 
 Where a call runs
@@ -98,7 +100,7 @@ Decided on every call from the live configuration:
    * - ``cluster_type="ssh"`` or ``"slurm"``, no ``cluster_host``
      - Nowhere: the call raises ``ValueError``.
    * - ``cluster_type="local"`` (the default)
-     - On this machine. A loop that qualifies is divided among ``cores``
+     - On this machine. A loop marked ``parallel=True`` is divided among ``cores``
        worker processes (every CPU when neither ``cores`` nor
        ``default_cores`` was given), each given one GPU in turn when
        ``gpus`` was not given and ``nvidia-smi`` lists GPUs.
@@ -137,3 +139,8 @@ Both spellings of the decorator work:
 .. autofunction:: clustrix.explain
 
 See :doc:`../parallel_loops` for how to read its output.
+
+``clustrix.LoopError``
+----------------------
+
+.. autoexception:: clustrix.LoopError

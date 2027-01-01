@@ -64,12 +64,12 @@ def test_the_default_nobody_set_is_not_a_choice():
 @needs_cpus
 def test_a_loop_nobody_gave_a_count_uses_every_cpu():
     print("available_cpus:", available_cpus())
-    assert distinct_workers(cluster()(processes_used)) == available_cpus()
+    assert distinct_workers(cluster(parallel=True)(processes_used)) == available_cpus()
 
 
 @needs_cpus
 def test_an_explicit_count_caps_it():
-    assert distinct_workers(cluster(cores=2)(processes_used)) == 2
+    assert distinct_workers(cluster(parallel=True, cores=2)(processes_used)) == 2
 
 
 @needs_cpus
@@ -78,7 +78,7 @@ def test_a_default_cores_set_with_configure_caps_it(given):
     if available_cpus() <= given:
         pytest.skip(f"Needs more than {given} CPUs to tell {given} from all.")
     configure(default_cores=given)
-    assert distinct_workers(cluster()(processes_used)) == given
+    assert distinct_workers(cluster(parallel=True)(processes_used)) == given
 
 
 @needs_cpus
@@ -92,7 +92,7 @@ def test_a_saved_default_cores_caps_it(tmp_path):
     load_config(str(path))
 
     assert default_cores_were_given(get_config())
-    assert distinct_workers(cluster()(processes_used)) == 4
+    assert distinct_workers(cluster(parallel=True)(processes_used)) == 4
 
 
 #: What clustrix 0.1.1's ``save_config`` wrote for a configuration nobody
@@ -102,7 +102,6 @@ def test_a_saved_default_cores_caps_it(tmp_path):
 #: ``cluster_type`` differs, set to ``local`` as a user must to run here.
 SAVED_BY_0_1_1 = """\
 api_key: null
-auto_parallel: true
 cleanup_on_success: true
 cluster_host: null
 cluster_port: 22
@@ -147,7 +146,7 @@ def test_a_file_saved_by_0_1_does_not_cap_a_local_loop_at_its_old_default(tmp_pa
 
     assert not default_cores_were_given(get_config())
     assert get_config().default_cores == 4, "ssh/slurm jobs still ask for 4"
-    assert distinct_workers(cluster()(processes_used)) == available_cpus()
+    assert distinct_workers(cluster(parallel=True)(processes_used)) == available_cpus()
 
 
 def test_a_file_saved_by_0_1_does_not_send_jobs_to_its_shared_tmp_directory(
@@ -215,7 +214,7 @@ def test_a_file_saved_by_0_1_with_another_count_caps_it(tmp_path):
     load_config(str(path))
 
     assert default_cores_were_given(get_config())
-    assert distinct_workers(cluster()(processes_used)) == 2
+    assert distinct_workers(cluster(parallel=True)(processes_used)) == 2
 
 
 @needs_cpus
@@ -229,7 +228,7 @@ def test_saving_a_default_nobody_set_keeps_it_unset(tmp_path):
     load_config(str(path))
 
     assert not default_cores_were_given(get_config())
-    assert distinct_workers(cluster()(processes_used)) == available_cpus()
+    assert distinct_workers(cluster(parallel=True)(processes_used)) == available_cpus()
 
 
 def test_saving_a_default_somebody_set_keeps_it(tmp_path):
@@ -242,7 +241,7 @@ def test_the_scheduler_allocation_is_every_cpu(monkeypatch):
     """Inside a SLURM job granted two CPUs, "every CPU" is two."""
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "2")
     assert available_cpus() == 2
-    assert distinct_workers(cluster()(processes_used)) == 2
+    assert distinct_workers(cluster(parallel=True)(processes_used)) == 2
 
 
 def test_a_job_elsewhere_still_asks_for_the_shipped_default():
@@ -267,8 +266,8 @@ def test_async_is_the_same_divided_run_as_a_direct_call():
         pytest.skip("With one CPU the loop is not divided.")
     n = 4 * available_cpus()
 
-    direct = cluster()(squares_and_where)(n)
-    handle = cluster(async_submit=True)(squares_and_where)(n)
+    direct = cluster(parallel=True)(squares_and_where)(n)
+    handle = cluster(parallel=True, async_submit=True)(squares_and_where)(n)
     later = handle.get_result(timeout=120)
 
     assert [value for value, _ in later] == [value for value, _ in direct]

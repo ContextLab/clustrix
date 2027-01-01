@@ -329,7 +329,7 @@ def _all_pieces(values, error_name):
 
 
 @pytest.mark.parametrize("error_name", ["TimeoutError", "ValueError"])
-def test_a_failing_piece_cancels_the_loop_s_other_jobs(error_name, host_facts):
+def test_a_failing_piece_cancels_the_loop_s_other_jobs(error_name, host_facts, caplog):
     """One piece fails; the loop's other pieces must leave the queue.
 
     Any ``TimeoutError`` -- the environment build's ``venv_setup_timeout``,
@@ -342,12 +342,11 @@ def test_a_failing_piece_cancels_the_loop_s_other_jobs(error_name, host_facts):
         pytest.skip(f"The test host {HOST} has no sbatch, so SLURM cannot be tested.")
     work = f"clustrix-loopfail-{uuid.uuid4().hex[:10]}"
     configure(**_target("slurm", work), max_parallel_jobs=4)
-    run = cluster(cores=1, memory="200MB", time="00:10:00")(_all_pieces)
+    run = cluster(parallel=True, cores=1, memory="200MB", time="00:10:00")(_all_pieces)
     try:
         with pytest.raises(ERRORS[error_name]) as raised:
             run([0, 1, 2, 3], error_name)
-        notes = getattr(raised.value, "__notes__", [])
-        print(type(raised.value).__name__, raised.value, notes)
+        print(type(raised.value).__name__, raised.value)
         pieces = [e for e in clustrix.jobs() if e.get("group")]
         print([(e["job_id"], e["piece"], e["state"]) for e in pieces])
         assert len(pieces) == 4, pieces
@@ -355,8 +354,15 @@ def test_a_failing_piece_cancels_the_loop_s_other_jobs(error_name, host_facts):
         assert [e["state"] for e in others] == ["cancelled"] * 3
         for entry in others:
             assert _gone_soon("slurm", entry), f"squeue still lists {entry['job_id']}"
-        if sys.version_info >= (3, 11):
-            assert any("were cancelled for this" in note for note in notes)
+        said = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        ids = ", ".join(
+            str(e["job_id"]) for e in sorted(others, key=lambda e: e["piece"])
+        )
+        assert any(
+            f"_all_pieces: the loop's job(s) {ids}, still queued or running, "
+            "were cancelled, because the loop has ended early" in text
+            for text in said
+        ), said
     finally:
         listed = _remote("squeue -h -u $(id -un) -o '%i %Z'").stdout
         mine = [

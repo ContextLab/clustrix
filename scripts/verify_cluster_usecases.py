@@ -999,9 +999,7 @@ def _configure_remote(
         remote_work_dir=remote_work_dir,
         job_poll_interval=5,
         venv_setup_timeout=1800,
-        # The older cases are about one job each; the loop cases ask for
-        # division themselves with parallel=True.
-        auto_parallel=False,
+        # One CPU a job; the loop cases ask for division with parallel=True.
         default_cores=1,
         default_memory="4GB",
         default_time="00:15:00",
@@ -1061,7 +1059,6 @@ def _configure_hf(flavor: str, rents_gpu: bool = False) -> str:
         # Naming CLUSTRIX_TEST_HF_GPU_FLAVOR is that statement here.
         hf_allow_gpu_flavors=rents_gpu,
         hf_job_timeout="20m",
-        auto_parallel=False,
     )
     return f"HF Jobs ({namespace or 'the token owner'}, {flavor})"
 
@@ -1090,7 +1087,7 @@ def configure_local() -> str:
     Run it *on* the GPU host: what is being shown is how clustrix divides
     that machine's devices among its own worker processes.
     """
-    configure(cluster_type="local", auto_parallel=False)
+    configure(cluster_type="local")
     TARGET.update(label="local")
     TARGET.update(
         kind="local", gpus=int(os.environ.get("CLUSTRIX_TEST_LOCAL_GPUS", "0"))

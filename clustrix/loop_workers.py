@@ -35,35 +35,36 @@ before running it. The variables a pool gives its own workers
 (``environments``, ``PYTHONPATH``, ``CLUSTRIX_LOOP_WORKER``) are the
 exception -- see :meth:`_Worker.environment_for`. A variable read once at
 import (a thread count, ``CUDA_VISIBLE_DEVICES``) is not re-read by a
-library a worker has already imported. The caller's ``sys.path`` travels
-with every task too. And a worker whose imported modules have changed on
+library a worker has already imported. The caller's ``sys.path`` and its
+clustrix configuration travel with every task too. And a worker whose imported modules have changed on
 disk since it imported them (the caller edited and reloaded one) hands the
 task back and ends, and the task runs on a worker started then; modules of
 the standard library and of installed packages are not watched.
+In the same way a worker ends, instead of serving another call, when a pass
+changed a setting of the whole process: ``clustrix.worker_state`` says which
+are seen.
 
-Output
-------
+How a worker ends
+-----------------
 
-Whatever a task prints is captured in the worker and returned with its
-result, and :meth:`WorkerPool.map` replays it in task order once the tasks
-are done. Printing from a loop body therefore still appears where the user
-is looking -- a notebook cell included -- and in the order a sequential run
-would have produced it, though not until the chunk it belongs to finishes.
+When its pipe closes, a worker leaves as any Python program does, so the
+exit handlers of what the passes imported run (loky's, which ends its own
+workers, is one). It has :data:`ENDING_SECONDS` for that. Everything a pass
+started belongs to the worker's process group (on Windows, to its job
+object), and what is left of the group is ended after it: see
+:func:`_lead_a_group` and :func:`_close_all`.
 
-Standard output and standard error are captured separately and each is
-replayed on the caller's stream of the same name. The order *between* the
-two within one task is not kept: a task's standard output is replayed
-first, then its standard error, then its warnings. Warnings are recorded in
-the worker and issued again in the caller with ``warnings.warn_explicit``,
-so the caller's filters -- ``catch_warnings(record=True)``, ``-W error`` --
-apply to them. The same warning from the same line is reported once per
-task however many iterations raised it.
+What the passes of a loop print, warn about and raise is part of the result
+of the piece (``clustrix.loop_piece``); this module does not look at it.
 """
 
 import atexit
 import contextlib
+import contextvars
+import copy
 import importlib
 import io
+import itertools
 import os
 import pickle
 import select
@@ -74,13 +75,27 @@ import sysconfig
 import sys
 import threading
 import time
-import traceback
+import types
 import warnings
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from typing import IO, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import (
+    IO,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import cloudpickle
+
+from .config import ClusterConfig, adopt_config, get_config
+from .loop_piece import Carried, failure_of, unloadable_reason
 
 #: Each message on the pipe is this header (payload length) and the payload.
 _HEADER = struct.Struct("<Q")
@@ -116,46 +131,103 @@ class NotPicklable(TypeError):
     """A task could not be pickled, so it cannot be sent to a worker."""
 
 
-#: Dedupes re-issued warnings the way a module's ``__warningregistry__``
-#: does for warnings raised in this process: under the default filter a
-#: warning from one line is shown once, not once per chunk.
-_WARNING_REGISTRY: Dict[Any, Any] = {}
+class NotLoadable(RuntimeError):
+    """A worker could not unpickle a task it was sent.
 
-
-@dataclass
-class TaskOutput:
-    """What one task wrote and warned about, to be shown where it was called."""
-
-    stdout: str = ""
-    stderr: str = ""
-    #: ``(message, category, filename, lineno)``, in the order first raised.
-    warnings: List[Tuple[str, type, str, int]] = field(default_factory=list)
-
-    def __bool__(self) -> bool:
-        return bool(self.stdout or self.stderr or self.warnings)
-
-    def replay(self) -> None:
-        """Write to this process's streams and issue the warnings here."""
-        if self.stdout:
-            sys.stdout.write(self.stdout)
-        if self.stderr:
-            sys.stderr.write(self.stderr)
-        for message, category, filename, lineno in self.warnings:
-            warnings.warn_explicit(
-                message, category, filename, lineno, registry=_WARNING_REGISTRY
-            )
-
-
-class RemoteTraceback(Exception):
-    """The traceback of an exception raised in a worker, as text.
-
-    Attached as ``__cause__`` to the exception re-raised in the parent, so
-    the lines the user needs -- the ones inside their loop body -- are shown
-    above the parent-side frames.
+    Something in it pickled as a reference that only this process can
+    resolve: a function of the script that pickles by name (an
+    ``functools.lru_cache`` one), or an object whose ``__reduce__`` returns
+    the name of one of the script's globals. A worker's ``__main__`` is
+    not the script. Only the error's type is said, since its text can hold
+    a value; the error is the cause.
     """
 
-    def __str__(self) -> str:
-        return "\n" + str(self.args[0])
+
+#: The first line of the note that carries a worker's or a job's traceback.
+REMOTE_TRACEBACK_NOTE = "Raised in another process; its traceback:"
+
+
+def add_remote_traceback(error: BaseException, trace: str, where: str = "") -> None:
+    """Add ``trace`` to ``error`` as a note, leaving its chain as it is.
+
+    On Python 3.11 and later the note is shown with the error; on 3.10,
+    which has no notes, it is kept in ``error.__notes__`` all the same.
+    """
+    text = f"{REMOTE_TRACEBACK_NOTE}\n{trace.rstrip()}"
+    add_note(error, f"{where}\n{text}" if where else text)
+
+
+def add_note(error: BaseException, text: str) -> None:
+    """``error.add_note(text)``, on Python 3.10 too."""
+    try:
+        notes = getattr(error, "__notes__", None)
+        if not isinstance(notes, list):
+            notes = []
+            # Past a ``__setattr__`` of its own that refuses attributes.
+            object.__setattr__(error, "__notes__", notes)
+        notes.append(text)
+    # bandit B110: an exception with no __dict__ takes no note; it is raised
+    # all the same.
+    except Exception:  # noqa: BLE001  # nosec B110
+        pass
+
+
+def restore_chain(found: List[BaseException], links: List[Any]) -> BaseException:
+    """Put back the chain ``loop_piece.exception_links`` described; return its
+    head."""
+    for current, (cause, context, suppress) in zip(found, links):
+        # ``object.__setattr__``: past a ``__setattr__`` of the exception's
+        # own that refuses attributes, as ``raise ... from`` gets past it.
+        object.__setattr__(
+            current, "__cause__", None if cause is None else found[cause]
+        )
+        object.__setattr__(
+            current, "__context__", None if context is None else found[context]
+        )
+        object.__setattr__(current, "__suppress_context__", suppress)
+    return found[0]
+
+
+def rebuilt_error(
+    failure: Tuple[str, bytes, str], where: str = "", carried: Any = None
+) -> BaseException:
+    """The exception ``loop_piece.failure_of`` described, with a note that
+    says ``where`` it was raised and carries its traceback. ``carried``: the
+    ``loop_piece.Carried`` of the call, if it is a divided loop's."""
+    _, sent, trace = failure
+    # From this process's own worker, or a verified job result.
+    carried = carried or Carried(in_caller=True)
+    error = restore_chain(*carried.opened(sent))
+    add_remote_traceback(error, trace, where)
+    return error
+
+
+def _defined_in_main(name: str, code: bytes) -> Any:
+    """A function or class of the user's script, in a process started by a
+    pass (``multiprocessing``), whose ``__main__`` is not the script."""
+    import __main__
+
+    # bandit B301: from the worker that started this process.
+    made = cloudpickle.loads(code)  # nosec B301
+    setattr(__main__, name, made)
+    # What this process sends back may be of such a class too.
+    _send_script_code_to_child_processes()
+    return made
+
+
+def _send_script_code_to_child_processes() -> None:
+    """Let ``multiprocessing`` in a pass send what the user's script defines:
+    it sends a function by name, and there is no script to find it in."""
+    from multiprocessing.reduction import ForkingPickler
+
+    def reducer_override(pickler: Any, value: Any) -> Any:
+        if isinstance(value, (type, types.FunctionType)) and (
+            value.__module__ == "__main__" and "." not in value.__qualname__
+        ):
+            return _defined_in_main, (value.__qualname__, cloudpickle.dumps(value))
+        return NotImplemented
+
+    setattr(ForkingPickler, "reducer_override", reducer_override)
 
 
 def _send(stream: IO[bytes], payload: bytes) -> None:
@@ -212,29 +284,9 @@ def in_worker() -> bool:
     return bool(os.environ.get(IN_WORKER_VARIABLE))
 
 
-def timed_call(function: Callable, *arguments: Any) -> Tuple[float, Any]:
-    """Run ``function`` and report how long it took, measured where it ran.
-
-    Timing a task from the parent would include starting the worker and
-    shipping the arguments, which says nothing about the work itself.
-    """
-    started = time.perf_counter()
-    result = function(*arguments)
-    return time.perf_counter() - started, result
-
-
 # --------------------------------------------------------------------------
 # The worker side
 # --------------------------------------------------------------------------
-
-
-def _survives_pickling(value: Any) -> bool:
-    """Whether ``value`` can be sent *and* rebuilt on the other side."""
-    try:
-        cloudpickle.loads(cloudpickle.dumps(value))
-        return True
-    except Exception:  # noqa: BLE001 - any failure means it cannot travel
-        return False
 
 
 def _adopt(directory: Optional[str], environment: Optional[Dict[str, str]]) -> None:
@@ -249,25 +301,152 @@ def _adopt(directory: Optional[str], environment: Optional[Dict[str, str]]) -> N
         os.chdir(directory)
 
 
-def _output(
-    out: io.StringIO, err: io.StringIO, caught: List[warnings.WarningMessage]
-) -> TaskOutput:
-    recorded: Dict[Tuple[str, type, str, int], None] = {}
-    for warning in caught:
-        category = warning.category
-        if not _survives_pickling(category):
-            category = UserWarning
-        key = (str(warning.message), category, warning.filename, warning.lineno)
-        recorded.setdefault(key)
-    return TaskOutput(out.getvalue(), err.getvalue(), list(recorded))
-
-
 #: How often a worker that cannot be told of a hang-up looks for itself.
 _PARENT_CHECK_SECONDS = 1.0
 
+#: How long a worker may take to leave (its exit handlers included), and an
+#: interrupted task to stop, before the process is killed.
+ENDING_SECONDS = 3.0
 
-def _exit_when_parent_is_gone(request_fd: int) -> None:
-    """Start a thread that ends this worker as soon as its parent is gone.
+#: How long what is left of a worker's group has between SIGTERM and SIGKILL.
+#: ``multiprocessing``'s resource tracker ignores the first: it removes
+#: shared memory and temporary folders once the others are gone, then ends.
+_LEFTOVER_SECONDS = 1.0
+
+#: The same from outside the group, for a worker nobody waits for. It stops
+#: as soon as the group is empty, so the number cannot have been reused.
+_END_GROUP_SCRIPT = """
+kill -TERM "-$1"
+for pause in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.1
+    kill -0 "-$1" || exit 0
+done
+kill -KILL "-$1"
+"""
+
+
+def _signal_group(group: int, signum: int) -> bool:
+    """Send ``signum`` (0: nothing) to a process group; whether it exists."""
+    try:
+        os.killpg(group, signum)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS: only processes that have ended and are not yet reaped.
+        return True
+    return True
+
+
+def _end_own_group() -> None:
+    """End this worker and everything in its group, now."""
+    try:
+        # bandit B603: a fixed script; the argument is a process id.
+        subprocess.Popen(  # nosec B603
+            ["/bin/sh", "-c", _END_GROUP_SCRIPT, "sh", str(os.getpid())],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    finally:
+        os._exit(1)
+
+
+def _lead_a_group(at_exit: List[Callable[[], None]], pipes: Sequence[int]) -> None:
+    """Make what this worker starts from now on end with it.
+
+    ``at_exit`` is run after every other exit handler: the ones that end
+    their processes in an orderly way (loky, ``multiprocessing``) go first.
+    A process that a pass gave a session of its own is not in the group.
+
+    A child made by ``fork`` lets go of ``pipes``: while it held them, the
+    caller could not see that this worker had been killed.
+    """
+    if os.name == "nt":
+        _enter_a_job_object()
+        return
+    worker = os.getpid()
+    os.setpgid(0, 0)
+
+    def end_the_rest() -> None:
+        if os.getpid() == worker:  # not a child made by ``fork``
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            _signal_group(worker, signal.SIGTERM)
+
+    def let_go() -> None:
+        null = os.open(os.devnull, os.O_RDWR)
+        for pipe in pipes:
+            os.dup2(null, pipe, inheritable=False)
+        os.close(null)
+
+    at_exit.append(end_the_rest)
+    os.register_at_fork(after_in_child=let_go)
+
+
+def _enter_a_job_object() -> None:
+    """Windows: put this process in a job object that ends with it.
+
+    The only handle to the job is this process's, so the system closes it
+    however this process ends, and then ends every process in the job.
+    """
+    import ctypes
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(f"count_{n}", ctypes.c_uint64) for n in range(6)]
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [
+            ("per_process_user_time_limit", ctypes.c_int64),
+            ("per_job_user_time_limit", ctypes.c_int64),
+            ("limit_flags", ctypes.c_uint32),
+            ("minimum_working_set_size", ctypes.c_size_t),
+            ("maximum_working_set_size", ctypes.c_size_t),
+            ("active_process_limit", ctypes.c_uint32),
+            ("affinity", ctypes.c_size_t),
+            ("priority_class", ctypes.c_uint32),
+            ("scheduling_class", ctypes.c_uint32),
+            ("io_info", IoCounters),
+            ("process_memory_limit", ctypes.c_size_t),
+            ("job_memory_limit", ctypes.c_size_t),
+            ("peak_process_memory_used", ctypes.c_size_t),
+            ("peak_job_memory_used", ctypes.c_size_t),
+        ]
+
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p
+    kernel32.CreateJobObjectW.restype = handle
+    kernel32.CreateJobObjectW.argtypes = [handle, ctypes.c_wchar_p]
+    kernel32.GetCurrentProcess.restype = handle
+    kernel32.SetInformationJobObject.argtypes = [
+        handle,
+        ctypes.c_int,
+        handle,
+        ctypes.c_uint32,
+    ]
+    kernel32.AssignProcessToJobObject.argtypes = [handle, handle]
+
+    limits = Limits(limit_flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    job = kernel32.CreateJobObjectW(None, None)
+    if not (
+        job
+        # 9: JobObjectExtendedLimitInformation
+        and kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        )
+        and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+    ):
+        warnings.warn(
+            "processes that a pass of a divided loop starts may outlive this "
+            "program: Windows refused a job object (error "
+            f"{getattr(ctypes, 'get_last_error')()})",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
+def _exit_when_parent_is_gone(request_fd: int, busy: threading.Event) -> None:
+    """Start a thread that sees to it that this worker ends once the parent
+    has closed the pipe, or is gone.
 
     A worker only reads the pipe between tasks. One in the middle of a
     chunk when its parent was killed -- SIGTERM, SIGKILL, a restarted
@@ -286,9 +465,11 @@ def _exit_when_parent_is_gone(request_fd: int) -> None:
     short-lived pool threads, so every worker would be killed at the end of
     the call that started it.
 
-    The exit is ``os._exit``: the task is in the middle of user code that
-    cannot be interrupted from here. Nothing it was writing is finished or
-    removed, and processes it started itself are not stopped.
+    A worker with no task (``busy`` is clear) leaves by itself, and is ended
+    from here only if that takes too long. One in the middle of a task whose
+    parent is gone is ended at once, with ``os._exit``: the user code cannot
+    be interrupted from here, and nothing it was writing is finished or
+    removed.
     """
     parent = os.getppid()
 
@@ -297,41 +478,73 @@ def _exit_when_parent_is_gone(request_fd: int) -> None:
         if hasattr(select, "poll"):
             hung_up = select.poll()
             hung_up.register(request_fd, 0)
-        while True:
+        gone = False
+        while not gone:
             if hung_up is not None:
                 gone = bool(hung_up.poll(_PARENT_CHECK_SECONDS * 1000))
             else:
                 time.sleep(_PARENT_CHECK_SECONDS)
-                gone = False
-            if gone or os.getppid() != parent:
-                os._exit(1)
+            gone = gone or os.getppid() != parent
+        deadline = time.monotonic() + ENDING_SECONDS
+        while time.monotonic() < deadline:
+            if busy.is_set() and os.getppid() != parent:
+                break
+            time.sleep(0.02)
+        _end_own_group()
 
     threading.Thread(target=watch, name="clustrix-parent-watch", daemon=True).start()
 
 
-def worker_main() -> None:
+def worker_main(at_exit: List[Callable[[], None]]) -> None:
     """Serve tasks from the parent until its end of the pipe closes.
+
+    What is put in ``at_exit`` is called by the first exit handler this
+    process registered, which is the last to run.
 
     Between tasks that is noticed by the read below, which returns. During
     one it is noticed by :func:`_exit_when_parent_is_gone`.
     """
     requests = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
-    _exit_when_parent_is_gone(requests.fileno())
     replies = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+    _lead_a_group(at_exit, (requests.fileno(), replies.fileno()))
+    #: Set while a task is running.
+    busy = threading.Event()
+    _exit_when_parent_is_gone(requests.fileno(), busy)
     # The protocol owns the real stdin and stdout from here on. Anything
     # that writes to file descriptor 1 directly -- a C library, a child
     # process -- goes to stderr instead of corrupting a reply.
     os.dup2(os.open(os.devnull, os.O_RDONLY), sys.stdin.fileno())
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    _send_script_code_to_child_processes()
 
     #: The environment the parent last sent. Enforced before every task, so
     #: a variable one task set is not still there for the next.
     environment: Optional[Dict[str, str]] = None
-    loaded: Dict[str, Tuple[int, int]] = {}
+    loaded: Dict[str, Optional[Tuple[int, int]]] = {}
     _note_loaded_modules(loaded)
+    from .worker_state import ProcessState
+
+    state = ProcessState(_INSTALLED)
+    #: The call the last task belonged to.
+    last_call: Optional[int] = None
+    #: Set when SIGINT arrived during the task: the interrupt it raises is
+    #: the signal's, not the loop's, whatever iteration it lands in.
+    interrupted: List[int] = []
+
+    def interrupt(signum: int, frame: Any) -> None:
+        interrupted.append(signum)
+        raise KeyboardInterrupt
+
+    if os.name != "nt":
+        # Blocked since before this process started (see ``_Worker``).
+        if signal.SIGINT in signal.sigpending():
+            return  # stopped before it was given anything to do
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGINT])
+
     while True:
-        # Ctrl-C in a terminal, and a notebook kernel shutting down, signal
-        # every process of the group. An interrupt belongs to the task that
+        # A notebook kernel shutting down signals every process it started,
+        # and the pool interrupts a task. An interrupt belongs to the task that
         # is running; a worker with none has nothing to stop, and raising
         # in the middle of a read would lose part of the next request and
         # print a traceback for every idle worker.
@@ -339,48 +552,57 @@ def worker_main() -> None:
         request = _receive(requests)
         if request is None:
             return
-        out, err = io.StringIO(), io.StringIO()
-        caught: List[warnings.WarningMessage] = []
+        interrupted.clear()
+        busy.set()
+        reply: Tuple[str, Any]
         try:
-            signal.signal(signal.SIGINT, signal.default_int_handler)
-            with (
-                contextlib.redirect_stdout(out),
-                contextlib.redirect_stderr(err),
-                warnings.catch_warnings(record=True) as recording,
-            ):
-                # bandit B101: type narrowing for mypy; set two lines above.
-                assert recording is not None  # nosec B101
-                caught = recording
-                warnings.simplefilter("always")
-                # bandit B301: the parent process's request, over this worker's own pipe.
-                directory, sent_environment, path, task = pickle.loads(
-                    request
-                )  # nosec B301
-                if sent_environment is not None:
-                    environment = sent_environment
-                if _out_of_date(loaded):
-                    # A module this worker imported has changed on disk
-                    # since: the caller may have reloaded it, and a fresh
-                    # worker would import the new one. This one cannot
-                    # unload the old, so it hands the task back and ends.
-                    _send(replies, cloudpickle.dumps(("out of date", None, None)))
-                    return
-                _adopt(directory, environment)
-                _adopt_path(path)
-                function, arguments = cloudpickle.loads(task)
-                outcome: Tuple[str, Any] = ("ok", function(*arguments))
-            reply = cloudpickle.dumps((*outcome, _output(out, err, caught)))
-        except BaseException as error:  # noqa: BLE001 - shipped to the parent
-            # BaseException on purpose: SystemExit and KeyboardInterrupt
-            # raised by the task are the task's outcome, to be re-raised
-            # where the user called it, not a reason to drop the connection.
+            signal.signal(signal.SIGINT, interrupt)
+            # bandit B301: the parent process's request, over this worker's own pipe.
+            call, directory, sent_environment, path, config, task = pickle.loads(
+                request
+            )  # nosec B301
+            if sent_environment is not None:
+                environment = sent_environment
+            another = last_call is not None and call != last_call
+            last_call = call
+            if _out_of_date(loaded) or (another and state.changed()):
+                # A module this worker imported has changed on disk since:
+                # the caller may have reloaded it, and a fresh worker would
+                # import the new one. Or an earlier call changed a setting of
+                # this process, which is not this call's. This worker cannot
+                # unload a module, so it hands the task back and ends.
+                _send(replies, cloudpickle.dumps(("out of date", None)))
+                busy.clear()
+                return
+            _adopt(directory, environment)
+            _adopt_path(path)
+            adopt_config(config)
+            try:
+                # What the caller's modules print and warn about when they
+                # are imported was shown when the caller imported them.
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    warnings.catch_warnings(),
+                ):
+                    warnings.simplefilter("ignore")
+                    function, arguments = cloudpickle.loads(task)
+            except Exception as unloadable:  # noqa: BLE001 - reported
+                reply = ("unloadable", unloadable_reason(unloadable))
+            else:
+                # In a context of its own: see ``worker_state``.
+                context = contextvars.copy_context()
+                reply = ("ok", context.run(function, *arguments))
+            if interrupted:
+                raise KeyboardInterrupt  # the task caught the first one
+            packed = cloudpickle.dumps(reply)
+            # Here, because an interrupt can still arrive until it is done.
             signal.signal(signal.SIGINT, signal.SIG_IGN)
-            reply = _failure_reply(
-                error, traceback.format_exc(), _output(out, err, caught)
-            )
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except BaseException as error:  # noqa: BLE001 - shipped to the parent
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            packed = cloudpickle.dumps(("error", failure_of(error)))
         _note_loaded_modules(loaded)
-        _send(replies, reply)
+        _send(replies, packed)
+        busy.clear()
 
 
 #: Where installed packages and the standard library live: modules from
@@ -404,23 +626,31 @@ def _file_stamp(path: str) -> Optional[Tuple[int, int]]:
     return status.st_mtime_ns, status.st_size
 
 
-def _note_loaded_modules(loaded: Dict[str, Tuple[int, int]]) -> None:
+def _note_loaded_modules(loaded: Dict[str, Optional[Tuple[int, int]]]) -> None:
     """Record the source file of each module imported since the last call,
-    as it is now: what this worker has loaded."""
+    as it is now: what this worker has loaded. An installed module's file is
+    recorded as not watched (``None``), so that it is not resolved again
+    after every task: that cost a ``realpath`` per module of a scientific
+    stack, some 20 ms a task with NumPy alone."""
     for module in list(sys.modules.values()):
         path = getattr(module, "__file__", None)
         if not isinstance(path, str) or path in loaded:
             continue
         if os.path.realpath(path).startswith(_INSTALLED):
+            loaded[path] = None
             continue
         stamp = _file_stamp(path)
         if stamp is not None:
             loaded[path] = stamp
 
 
-def _out_of_date(loaded: Dict[str, Tuple[int, int]]) -> bool:
+def _out_of_date(loaded: Dict[str, Optional[Tuple[int, int]]]) -> bool:
     """Whether a module this worker loaded has been changed on disk since."""
-    return any(_file_stamp(path) != stamp for path, stamp in loaded.items())
+    return any(
+        _file_stamp(path) != stamp
+        for path, stamp in loaded.items()
+        if stamp is not None
+    )
 
 
 def _adopt_path(path: List[str]) -> None:
@@ -430,39 +660,34 @@ def _adopt_path(path: List[str]) -> None:
         importlib.invalidate_caches()
 
 
-def _failure_reply(error: BaseException, trace: str, output: TaskOutput) -> bytes:
-    """The reply for a task that raised (or whose result would not pickle).
-
-    An exception whose ``__init__`` takes more than the message pickles
-    here and then fails to *un*pickle in the parent -- pickle rebuilds it
-    by calling its class with ``args`` -- which would report a ``TypeError``
-    about a missing argument in place of the real failure. So the round
-    trip is tried here. An exception that does not survive it is sent in
-    parts (class, ``args``, attributes) and put together in the parent
-    without calling ``__init__``, so it still arrives as its own type. Only
-    if the parts cannot travel either is it described in words. The
-    traceback that says where it came from goes with all three.
-    """
-    if _survives_pickling(error):
-        return cloudpickle.dumps(("error", (error, trace), output))
-    parts = (type(error), error.args, dict(vars(error)))
-    if _survives_pickling(parts):
-        return cloudpickle.dumps(("error in parts", (parts, trace), output))
-    described = RuntimeError(f"{type(error).__name__}: {error}")
-    return cloudpickle.dumps(("error", (described, trace), output))
-
-
-def _rebuilt(kind: type, arguments: tuple, attributes: Dict[str, Any]) -> BaseException:
-    """An exception from its parts, without calling its ``__init__``."""
-    error: BaseException = BaseException.__new__(kind)
-    error.args = arguments
-    vars(error).update(attributes)
-    return error
-
-
 # --------------------------------------------------------------------------
 # The parent side
 # --------------------------------------------------------------------------
+
+
+#: What a worker runs. Its first exit handler is registered before anything
+#: is imported, so it runs after every other.
+_WORKER_PROGRAM = """
+import atexit
+last = []
+atexit.register(lambda: [act() for act in last])
+from clustrix.loop_workers import worker_main
+worker_main(last)
+"""
+
+
+@contextlib.contextmanager
+def _interrupts_held() -> Generator[None, None, None]:
+    """Block SIGINT in this thread, and so in a process it starts: one that
+    is still importing would print a traceback. The worker unblocks it."""
+    if os.name == "nt":
+        yield
+        return
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 class _Worker:
@@ -481,17 +706,19 @@ class _Worker:
         }
         #: The environment last sent with a task; resent only when it changes.
         self._sent_environment: Optional[Dict[str, str]] = None
-        # bandit B603: argv list, no shell; this interpreter, running clustrix's worker.
-        self.process = subprocess.Popen(  # nosec B603
-            [
-                sys.executable,
-                "-c",
-                "from clustrix.loop_workers import worker_main; worker_main()",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            env={**os.environ, **self._owned},
-        )
+        #: Set once this worker is told to stop: it is given nothing more.
+        self._stopped = False
+        #: The process that started this one, and may end it.
+        self.owner = os.getpid()
+        with _interrupts_held():
+            # bandit B603: argv list, no shell; this interpreter, running
+            # clustrix's worker.
+            self.process = subprocess.Popen(  # nosec B603
+                [sys.executable, *_interpreter_flags(), "-c", _WORKER_PROGRAM],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                env={**os.environ, **self._owned},
+            )
 
     def environment_for(self, callers: Dict[str, str]) -> Dict[str, str]:
         """The environment a task from a caller with ``callers`` runs in.
@@ -509,13 +736,16 @@ class _Worker:
 
     def run(
         self,
+        call: int,
         payload: bytes,
         directory: Optional[str],
         callers: Dict[str, str],
         path: List[str],
-    ) -> Tuple[str, Any, TaskOutput]:
-        """Run one task. Raises :class:`_OutOfDate`, and the process ends,
-        when a module the worker imported has changed on disk since."""
+        config: ClusterConfig,
+    ) -> Tuple[str, Any]:
+        """Run one task. Raises :class:`_OutOfDate`, and the worker is not
+        used again, when a module it imported has changed on disk since, or
+        when a call other than ``call`` changed a setting of its process."""
         # bandit B101: type narrowing for mypy; Popen was given PIPE for both.
         assert (
             self.process.stdin is not None and self.process.stdout is not None
@@ -523,7 +753,14 @@ class _Worker:
         environment = self.environment_for(callers)
         changed = environment != self._sent_environment
         request = pickle.dumps(
-            (directory, environment if changed else None, path, payload)
+            (
+                call,
+                directory,
+                environment if changed else None,
+                path,
+                config,
+                payload,
+            )
         )
         try:
             _send(self.process.stdin, request)
@@ -540,35 +777,79 @@ class _Worker:
             )
         outcome = cloudpickle.loads(reply)
         if outcome[0] == "out of date":
-            self.process.wait()
+            self._stopped = True
             raise _OutOfDate
+        if outcome[0] == "error" and self._stopped:
+            raise WorkerDied("a worker process was stopped during its task")
         return outcome
 
     def alive(self) -> bool:
-        return self.process.poll() is None
+        # For a moment after it is killed, ``poll`` says it is still running.
+        return not self._stopped and self.process.poll() is None
+
+    def interrupt(self) -> None:
+        """Stop the task this worker is running, as Ctrl-C would. Windows
+        cannot send that to one process: there the worker is killed."""
+        self._stopped = True
+        with contextlib.suppress(OSError):
+            if os.name == "nt":
+                self.process.kill()
+            else:
+                self.process.send_signal(signal.SIGINT)
 
     def kill(self) -> None:
+        self._stopped = True
         with contextlib.suppress(OSError):
             self.process.kill()
 
-    def close(self) -> None:
-        for stream in (self.process.stdin, self.process.stdout):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
+
+def _close_all(workers: Sequence[_Worker]) -> None:
+    """End these workers, together, and what their tasks left running.
+
+    Each is told by the end of its pipe and leaves by the interpreter's
+    normal exit. One that takes longer than :data:`ENDING_SECONDS` is
+    killed. Then what is left of its process group is sent SIGTERM, and
+    after a moment SIGKILL. (On Windows its job object does this.)
+    """
+    # A process forked from this one runs this at its exit too.
+    workers = [worker for worker in workers if worker.owner == os.getpid()]
+    for worker in workers:
+        if worker.process.stdin is not None:
+            with contextlib.suppress(OSError):
+                worker.process.stdin.close()
+    deadline = time.monotonic() + ENDING_SECONDS
+    for worker in workers:
         try:
-            self.process.wait(timeout=5)
+            worker.process.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            worker.process.kill()
+            worker.process.wait()
+    if os.name != "nt":
+        groups = [worker.process.pid for worker in workers]
+        groups = [group for group in groups if _signal_group(group, signal.SIGTERM)]
+        deadline = time.monotonic() + _LEFTOVER_SECONDS
+        while groups and time.monotonic() < deadline:
+            time.sleep(0.01)
+            groups = [group for group in groups if _signal_group(group, 0)]
+        for group in groups:
+            _signal_group(group, signal.SIGKILL)
+    for worker in workers:
+        # Last: another thread may be reading it until the process is gone.
+        if worker.process.stdout is not None:
+            with contextlib.suppress(OSError):
+                worker.process.stdout.close()
 
 
 @dataclass
 class _Batch:
     """The tasks of one :meth:`WorkerPool.map` call, while they run."""
 
+    #: The number of the call, for :meth:`_Worker.run`.
+    call: int
     directory: Optional[str]
     environment: Dict[str, str]
+    #: The caller's, for a function with ``@cluster`` that a pass calls.
+    config: ClusterConfig
     #: The caller's ``sys.path``: a worker started earlier adopts it, so a
     #: directory added since is searched there too.
     path: List[str] = field(default_factory=list)
@@ -578,19 +859,17 @@ class _Batch:
     abandoned: bool = False
 
 
-def _what_cannot_be_pickled(function: Callable, arguments: Sequence[Any]) -> str:
-    """Name the part of a task that pickling fails on."""
-    if not _survives_pickling(function):
-        return f"the function {getattr(function, '__name__', function)!r}"
-    for position, argument in enumerate(arguments):
-        if _survives_pickling(argument):
-            continue
-        if isinstance(argument, dict):
-            for key, value in argument.items():
-                if not _survives_pickling(value):
-                    return f"{key!r} (a {type(value).__name__})"
-        return f"argument {position} (a {type(argument).__name__})"
-    return "the task"
+_CALLS = itertools.count(1)
+
+
+def _interpreter_flags() -> List[str]:
+    """This interpreter's flags (``-O``, ``-X dev``, ``-W ...``, ``-b``...),
+    for a worker: a piece runs as the caller's code does here (``assert``
+    and ``__debug__`` under ``-O``). Not ``-E``, ``-I`` or ``-P``, which
+    would make the worker ignore the ``PYTHONPATH`` it is given to find the
+    caller's modules."""
+    flags = subprocess._args_from_interpreter_flags()  # type: ignore[attr-defined]
+    return [flag for flag in flags if flag not in ("-E", "-I", "-P")]
 
 
 class WorkerPool:
@@ -658,7 +937,7 @@ class WorkerPool:
                     if self._usable(worker):
                         return worker
                     self._all.remove(worker)
-                    worker.close()
+                    _close_all([worker])
                 if len(self._all) < self.size:
                     return self._start_worker()
                 # Every worker is busy with another caller's task.
@@ -697,7 +976,7 @@ class WorkerPool:
                 retired, self._idle = self._idle, []
                 for worker in retired:
                     self._all.remove(worker)
-                    worker.close()
+                _close_all(retired)
             if workers > self.size:
                 self.size = workers
             self._available.notify_all()
@@ -709,11 +988,11 @@ class WorkerPool:
             else:
                 if worker in self._all:
                     self._all.remove(worker)
-                worker.close()
+                _close_all([worker])
             # Either a worker is idle, or there is room to start one.
             self._available.notify()
 
-    def _run_one(self, payload: bytes, batch: _Batch) -> Tuple[str, Any, TaskOutput]:
+    def _run_one(self, payload: bytes, batch: _Batch) -> Tuple[str, Any]:
         while True:
             worker = self._acquire()
             try:
@@ -724,11 +1003,17 @@ class WorkerPool:
                         )
                     batch.busy.add(worker)
                 return worker.run(
-                    payload, batch.directory, batch.environment, batch.path
+                    batch.call,
+                    payload,
+                    batch.directory,
+                    batch.environment,
+                    batch.path,
+                    batch.config,
                 )
             except _OutOfDate:
                 # It has ended; the task goes to a worker started now, which
-                # imports what is on disk, as the caller's reload did.
+                # imports what is on disk, as the caller's reload did, and
+                # has no setting of another call.
                 continue
             finally:
                 with self._lock:
@@ -738,61 +1023,69 @@ class WorkerPool:
     def _abandon(self, batch: _Batch, futures: Sequence[Future]) -> None:
         """Stop the tasks of a call nobody is waiting for any more.
 
-        A task cannot be interrupted from outside, so the workers running
-        this call's tasks are killed; the pool starts others when it next
-        needs them. Tasks not yet started are never started.
+        The workers running this call's tasks are interrupted, so that what
+        the tasks started is cleaned up, and killed if that takes longer
+        than :data:`ENDING_SECONDS`. They are not used again; the pool
+        starts others when it next needs them. Tasks not yet started are
+        never started.
         """
         for future in futures:
             future.cancel()
         with self._lock:
             batch.abandoned = True
+            # Under the lock: a worker whose task has just ended is either
+            # still in ``busy``, and is not kept, or already another call's.
             busy = list(batch.busy)
-        for worker in busy:
-            worker.kill()
+            for worker in busy:
+                worker.interrupt()
+        try:
+            wait(futures, timeout=ENDING_SECONDS)
+        finally:  # a second Ctrl-C included
+            for worker in busy:
+                worker.kill()
 
-    def map(
+    def imap(
         self,
         function: Callable,
         argument_lists: Sequence[Sequence[Any]],
-        emit: Optional[Callable[[TaskOutput], object]] = None,
         limit: Optional[int] = None,
-    ) -> List[Any]:
-        """Call ``function(*arguments)`` for each list, in parallel.
+        dumps: Callable[[Any], bytes] = cloudpickle.dumps,
+        config: Optional[ClusterConfig] = None,
+    ) -> Generator[Any, None, None]:
+        """Call ``function(*arguments)`` for each list, in parallel, and yield
+        the results in the order of ``argument_lists``, each as soon as it
+        and those before it are there.
 
         At most ``limit`` run at once (the pool's size when omitted): the
-        shared pool may be larger than one caller asked for.
+        shared pool may be larger than one caller asked for. Each task runs
+        in the working directory and environment this process has when the
+        first result is asked for (see the module docstring), and with
+        ``config``, or the configuration that is in force then.
 
-        Each task runs in the working directory and environment this
-        process has when ``map`` is called (see the module docstring).
+        If the iterator is closed, or the caller is interrupted while it
+        waits, the workers running the remaining tasks are stopped.
 
-        Results come back in the order of ``argument_lists``. What each task
-        printed and warned about is passed to ``emit`` as a
-        :class:`TaskOutput`, in that same order (:meth:`TaskOutput.replay`,
-        which shows it here, if not given). If a task raised, the exception
-        of the *earliest* such task is re-raised here once every task has
-        finished -- the one a sequential run would have hit.
-
-        If this call is itself interrupted -- ``KeyboardInterrupt`` in the
-        waiting thread -- it does not wait for the tasks: the workers
-        running them are killed and the interrupt is raised at once.
-
-        Raises :class:`NotPicklable` if a task cannot be sent at all.
+        Raises :class:`NotPicklable` if a task cannot be sent,
+        :class:`NotLoadable` if a worker could not unpickle one,
+        :class:`WorkerDied` if a worker ended, and what ``function`` raised.
         """
         payloads = []
-        for arguments in argument_lists:
+        for position, arguments in enumerate(argument_lists):
             try:
-                payloads.append(cloudpickle.dumps((function, tuple(arguments))))
+                payloads.append(dumps((function, tuple(arguments))))
             except Exception as error:  # noqa: BLE001 - whatever pickling raises
+                # The type only: a pickling error's text can name the value
+                # it failed on. The error is the cause.
                 raise NotPicklable(
-                    f"{_what_cannot_be_pickled(function, arguments)} cannot be "
-                    f"pickled, so it cannot be sent to a worker process: {error}"
+                    f"task {position} cannot be pickled, so it cannot be sent to "
+                    f"a worker process ({type(error).__name__})"
                 ) from error
         if not payloads:
-            return []
+            return
         with self._lock:
             self._active += 1
         try:
-            return self._map(payloads, emit, limit)
+            yield from self._imap(payloads, limit, config)
         finally:
             with self._lock:
                 self._active -= 1
@@ -800,49 +1093,40 @@ class WorkerPool:
             if done:
                 self.close()
 
-    def _map(
+    def _imap(
         self,
         payloads: List[bytes],
-        emit: Optional[Callable[[TaskOutput], object]],
         limit: Optional[int],
-    ) -> List[Any]:
+        config: Optional[ClusterConfig],
+    ) -> Generator[Any, None, None]:
         try:
             directory: Optional[str] = os.getcwd()
         except OSError:  # the working directory has been removed
             directory = None
-        batch = _Batch(directory, dict(os.environ), list(sys.path))
+        call = next(_CALLS)
+        config = config or copy.deepcopy(get_config())
+        batch = _Batch(call, directory, dict(os.environ), config, list(sys.path))
         width = max(1, min(limit or self.size, self.size, len(payloads)))
         with ThreadPoolExecutor(max_workers=width) as threads:
             futures: List[Future] = []
-            outcomes: List[Tuple[str, Any, TaskOutput]] = []
             try:
                 for payload in payloads:
                     futures.append(threads.submit(self._run_one, payload, batch))
                 for future in futures:
-                    try:
-                        outcomes.append(future.result())
-                    except WorkerDied as died:
-                        outcomes.append(("died", died, TaskOutput()))
+                    status, value = future.result()
+                    if status == "unloadable":
+                        raise NotLoadable(
+                            "what the loop needs could not be loaded in a worker "
+                            f"process ({value})"
+                        )
+                    if status == "error":
+                        raise rebuilt_error(value)
+                    yield value
             except BaseException:
                 # Leaving the ``with`` waits for the threads, and they are
                 # waiting for the workers.
                 self._abandon(batch, futures)
                 raise
-
-        results = []
-        for status, value, output in outcomes:
-            if output:
-                (emit or TaskOutput.replay)(output)
-            if status == "ok":
-                results.append(value)
-            elif status == "died":
-                raise value
-            else:
-                raised, trace = value
-                if status == "error in parts":
-                    raised = _rebuilt(*raised)
-                raise raised from RemoteTraceback(trace)
-        return results
 
     def retire(self) -> None:
         """Close the pool once no call is using it: now, if none is.
@@ -859,10 +1143,12 @@ class WorkerPool:
     def close(self) -> None:
         with self._available:
             self._closed = True
+            for worker in self._all:
+                if worker not in self._idle and worker.owner == os.getpid():
+                    worker.interrupt()
             workers, self._all, self._idle = self._all, [], []
             self._available.notify_all()
-        for worker in workers:
-            worker.close()
+        _close_all(workers)
 
     def __enter__(self) -> "WorkerPool":
         return self

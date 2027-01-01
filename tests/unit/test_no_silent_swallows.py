@@ -701,12 +701,78 @@ GLOBAL_SILENCERS = frozenset(
 #: that happened to be called ``__del__`` was auto-allowed by the entry below,
 #: and renaming a function to ``__del__`` was a one-line way past the guard.
 JUSTIFIED_SWALLOWS = {
-    ("loop_workers.py", "_survives_pickling"): (
-        "A predicate: its whole answer is whether pickling and unpickling "
-        "the value raises, and False is that answer. Both callers act on it "
-        "-- a warning category that cannot travel is reported as "
-        "UserWarning, an exception that cannot travel is sent as its class, "
-        "arguments and attributes -- so nothing is lost by not saying why."
+    ("utils.py", "_module_namespace"): (
+        "Only for an object that stands in a module's place and is not a "
+        "ModuleType, whose vars() lookup raised: it holds no namespace the "
+        "walk could name, so it is neither a project module nor a source of "
+        "one, and the walk goes on. A real module's namespace is read from "
+        "its __dict__ slot and never reaches the handler."
+    ),
+    ("loop_piece.py", "attribute_of"): (
+        "getattr() with a default for an object of any class of the user's: a "
+        "__getattr__ that raises KeyError, as a dict with attributes has, says "
+        "the same as AttributeError, that there is no such attribute."
+    ),
+    ("loop_piece.py", "_adds_itself"): (
+        "Asks a value's own __radd__ whether it adds itself to a list. One that "
+        "raises does; the statement calls it again in the caller, which raises."
+    ),
+    ("loop_piece.py", "_is_position"): (
+        "Asks whether an index has a number. One whose __index__ raises has "
+        "none; the write then asks the array, which raises its own error."
+    ),
+    ("loop_piece.py", "_Writes._index"): (
+        "An index whose __index__ raises is kept as it is. The write then asks "
+        "the array, which raises the error that an ordinary loop shows."
+    ),
+    ("loop_piece.py", "_without_warnings"): (
+        "Python 3.12 and 3.13 warn whenever an itertools object is pickled or "
+        "read back. Only that DeprecationWarning is off, for that one call."
+    ),
+    ("loop_piece.py", "_opened_and_run"): (
+        "What the caller's modules print and warn about when they are imported "
+        "was shown when the caller imported them."
+    ),
+    ("loop_piece.py", "_check_not_used"): (
+        "The loop is refused either way. Pickling an input only finds by which "
+        "name the pass reached the collector; one that cannot be pickled is "
+        "searched as far as it goes."
+    ),
+    ("loop_piece.py", "failure_of"): (
+        "An exception whose chain cannot be sent is sent without its chain, "
+        "and one that cannot be sent at all is described by type and message. "
+        "Its traceback goes with it as text each time."
+    ),
+    ("loop_workers.py", "worker_main"): (
+        "Warnings are off only while the task is unpickled, which imports the "
+        "caller's modules: the caller was shown what they warn about when it "
+        "imported them itself."
+    ),
+    ("parallelize.py", "_can_be_sent"): (
+        "The answer is the result: a variable that only a word in a string "
+        "names, and that cannot be pickled, is not sent. A pass that does use "
+        "it raises NameError with its name."
+    ),
+    ("parallelize.py", "_compiled"): (
+        "Warnings are off only while the user's own source is compiled again; "
+        "Python showed them when it compiled it first."
+    ),
+    ("parallelize.py", "_replay"): (
+        "Warnings are off only while clustrix's own few generated lines are "
+        "parsed; they hold a call Python warns about, and nothing of the user's."
+    ),
+    ("loop_workers.py", "add_note"): (
+        "Adding a note to an exception that has no __dict__ and refuses "
+        "__notes__: the note is the remote traceback or the pass, an aid to "
+        "reading the error, and the error itself is raised unchanged either way. Nothing "
+        "the caller acts on is lost."
+    ),
+    ("utils.py", "_payload_import_names"): (
+        "Bytes inside a pickle that begin with a pickle's protocol byte are "
+        "read as a nested pickle for the imports it names; bytes that only "
+        "begin like one (any user bytes value may) hold no imports, and the "
+        "outer pickle's own names are still all read. Nothing is missed "
+        "that a real nested pickle would have named."
     ),
     ("executor_core.py", "ClusterExecutor.__del__"): (
         "A finaliser runs at an interpreter-defined time or never, possibly "

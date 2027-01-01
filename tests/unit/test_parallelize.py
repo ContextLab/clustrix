@@ -1,2260 +1,641 @@
-"""Splitting a loop must never change what a function returns.
+"""What ``parallelize.plan`` accepts, and what the function it makes returns.
 
-Every function here is run twice -- directly, and through
-``clustrix.parallelize`` with its loop cut into chunks -- and the two results
-are compared. Nothing is mocked: the split functions are real compiled code,
-and the process-pool tests ship them to real worker processes with
-cloudpickle, the way a backend would.
-
-The second half is the other side of the contract: loops whose iterations
-are *not* independent must be refused, with a reason that names the line.
+Every accepted loop runs here in one process (``run_here``, which copies what
+each piece is given) in one, two and three pieces, and has to return and print
+what the function itself does. Every refused shape has a test of its message.
+The pieces' own processes are in ``test_divided_loops.py``.
 """
 
+import collections
+import contextlib
 import copy
-import math
-import multiprocessing
-import sys
-from concurrent.futures import ProcessPoolExecutor
+import io
+import logging
+import re
+import types
 
-import cloudpickle
+import numpy as np
+import pandas as pd
 import pytest
 
-from clustrix import parallelize
+from clustrix import LoopError, cluster, explain
+from clustrix.parallelize import plan, run_here
 
-LEDGER = []
-
-
-def in_process(body, env, chunks):
-    """Run every chunk here, each on its own copy of the environment.
-
-    The copy is what makes this an honest stand-in for separate jobs: a chunk
-    that mutates shared state must not be able to pass it to the next one.
-    It is made the way a backend makes it, by serializing.
-    """
-    shipped = cloudpickle.dumps(env)
-    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
+log = logging.getLogger("tests.parallelize")
+TABLE = {"a": 1}
+THRESHOLD = 2
 
 
-def _run_pickled(payload):
-    body, env, chunk = cloudpickle.loads(payload)
-    return body(env, chunk)
+def outcome(call, arguments):
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        try:
+            answer = call(*arguments)
+        except Exception as error:  # noqa: BLE001 - the outcome of the case
+            answer = type(error), str(error)
+    return repr(answer), printed.getvalue(), repr(arguments)
 
 
-def in_worker_processes(body, env, chunks):
-    """Ship each chunk to a separate, freshly spawned Python process."""
-    payloads = [cloudpickle.dumps((body, env, chunk)) for chunk in chunks]
-    context = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=2, mp_context=context) as pool:
-        return list(pool.map(_run_pickled, payloads))
+def divided(function, pieces):
+    found = plan(function)
+    return lambda *arguments: found.run(arguments, {}, pieces, run_here)
 
 
-def split_run(func, *args, jobs=3, backend=in_process, **kwargs):
-    plan = parallelize.plan(func)
-    assert plan.parallelizable, plan.explain()
-    return parallelize.run(plan, func, args, kwargs, backend, jobs=jobs)
+def same_as_direct(function, *arguments):
+    direct = outcome(function, copy.deepcopy(arguments))
+    for pieces in (1, 2, 3):
+        here = outcome(divided(function, pieces), copy.deepcopy(arguments))
+        assert here == direct, f"{pieces} piece(s)"
+    return direct
 
 
-# -- functions whose loops are independent -----------------------------------
+# -- the collection patterns -------------------------------------------------
 
 
-def squares(n):
+def appends(xs):
     out = []
-    for i in range(n):
-        out.append(i * i)
-    return out
-
-
-def filtered_comprehension(xs, k):
-    return [x * k for x in xs if x % 2]
-
-
-def dict_comprehension(xs):
-    table = {x: x**2 for x in xs}
-    return table
-
-
-def set_comprehension(words):
-    return {w.lower() for w in words}
-
-
-def float_sum(xs):
-    total = 0.0
-    for x in xs:
-        total += math.sqrt(x) / 7
-    return total
-
-
-def several_accumulators(pairs):
-    kept = {}
-    count = 0
-    names = []
-    for i, (key, value) in enumerate(pairs):
-        doubled = value * 2
-        if doubled > 4:
+    for i, x in enumerate(xs):
+        if x == 3:
             continue
-        kept[i] = (key, doubled)
-        names.append(key)
-        count += 1
-    return kept, count, names
+        out.append((i, x * 2))
+    return out
 
 
-def writes_into_a_grid(n):
-    grid = [[0] * 3 for _ in range(n)]
-    for i in range(n):
-        for j in range(3):
-            grid[i][j] = i * j
-    return grid
-
-
-def returns_before_the_loop(xs):
-    if not xs:
-        return "empty"
-    out = []
+def extends(xs):
+    out = [0]
     for x in xs:
-        out.append(-x)
+        out.extend([x, -x])
+        out += [x]
     return out
 
 
-def non_commutative_concatenation(words):
-    text = ""
-    for word in words:
-        text = text + word.upper()
-    return text
-
-
-def prepends(words):
-    text = ""
-    for word in words:
-        text = word + text
-    return text
-
-
-def code_after_the_loop(xs, scale):
-    values = []
+def adds_to_a_set(xs):
+    seen = set()
     for x in xs:
-        values.append(x * scale)
-    best = max(values)
-    return {"best": best, "n": len(values), "scale": scale}
-
-
-def uses_helpers_and_closures(xs):
-    offset = 10
-
-    def shift(value):
-        return value + offset
-
-    out = []
-    for x in xs:
-        out.append(shift(x))
-    return out
-
-
-def reuses_a_name_as_a_temporary(xs):
-    tmp = "set before the loop"
-    out = [tmp]
-    for x in xs:
-        tmp = x * 3
-        out.append(tmp)
-    return out
-
-
-def try_inside_the_body(xs):
-    out, failures = [], []
-    for x in xs:
-        try:
-            value = 10 // x
-        except ZeroDivisionError as error:
-            failures.append(str(error))
-            continue
-        out.append(value)
-    return out, failures
-
-
-def slice_assignment(n):
-    flat = [0] * (2 * n)
-    for i in range(n):
-        flat[2 * i : 2 * i + 2] = [i, -i]
-    return flat
-
-
-def nested_accumulator(keys):
-    buckets = {"even": [], "odd": []}
-    for k in keys:
-        buckets["even" if k % 2 == 0 else "odd"].append(k)
-    return buckets
-
-
-def method_with_keywords(rows):
-    table = []
-    for row in rows:
-        table.insert(0, row)
-    table.sort(key=len)
-    return table
-
-
-def keyword_and_default_arguments(xs, *, power=2, **extra):
-    out = []
-    for x in xs:
-        out.append((x**power, sorted(extra)))
-    return out
-
-
-def seeds_its_own_generator(n):
-    import random
-
-    out = []
-    for i in range(n):
-        generator = random.Random(i)
-        out.append(generator.random())
-    return out
-
-
-def seeds_the_global_generator_each_iteration(n):
-    import random
-
-    out = []
-    for i in range(n):
-        random.seed(i)
-        out.append(random.random())
-    return out
-
-
-def imports_inside_and_calls_into_the_module(n):
-    import math as m
-
-    out = []
-    for i in range(n):
-        m.floor(i)
-        out.append(m.sqrt(i))
-    return out
-
-
-INDEPENDENT = [
-    (squares, (10,), {}),
-    (squares, (0,), {}),
-    (squares, (1,), {}),
-    (filtered_comprehension, ([1, 2, 3, 4, 5], 3), {}),
-    (dict_comprehension, ([3, 1, 2],), {}),
-    (set_comprehension, (["A", "b", "B"],), {}),
-    (float_sum, (list(range(1, 200)),), {}),
-    (several_accumulators, ([("a", 1), ("b", 2), ("c", 5), ("d", 0)],), {}),
-    (writes_into_a_grid, (5,), {}),
-    (returns_before_the_loop, ([],), {}),
-    (returns_before_the_loop, ([1, 2, 3],), {}),
-    (non_commutative_concatenation, (["a", "b", "c", "d"],), {}),
-    (prepends, (["a", "b", "c", "d"],), {}),
-    (code_after_the_loop, ([4, 9, 2], 1.5), {}),
-    (uses_helpers_and_closures, ([1, 2, 3],), {}),
-    (reuses_a_name_as_a_temporary, ([1, 2, 3],), {}),
-    (try_inside_the_body, ([1, 0, 5, 0, 2],), {}),
-    (slice_assignment, (4,), {}),
-    (nested_accumulator, (list(range(9)),), {}),
-    (method_with_keywords, (["ccc", "a", "bb", "dddd"],), {}),
-    (keyword_and_default_arguments, ([1, 2, 3],), {"power": 3, "tag": 1, "b": 2}),
-    (seeds_its_own_generator, (6,), {}),
-    (imports_inside_and_calls_into_the_module, (6,), {}),
-]
-
-
-@pytest.mark.parametrize(
-    "func,args,kwargs", INDEPENDENT, ids=lambda value: getattr(value, "__name__", None)
-)
-@pytest.mark.parametrize("jobs", [1, 2, 3, 50])
-def test_a_split_run_returns_exactly_what_a_direct_call_does(func, args, kwargs, jobs):
-    expected = func(*copy.deepcopy(args), **copy.deepcopy(kwargs))
-
-    got = split_run(func, *copy.deepcopy(args), jobs=jobs, **copy.deepcopy(kwargs))
-
-    assert got == expected
-    assert type(got) is type(expected)
-
-
-def test_a_float_sum_is_bit_identical_not_merely_close():
-    """Partial sums merged per chunk would reorder the additions. The log is
-    replayed in iteration order instead, so not one bit differs."""
-    values = [0.1 * i for i in range(1, 2000)]
-
-    assert split_run(float_sum, values, jobs=7).hex() == float_sum(values).hex()
-
-
-@pytest.mark.parametrize(
-    "func,args",
-    [
-        (squares, (23,)),
-        (several_accumulators, ([("a", 1), ("b", 2), ("c", 5), ("d", 0)],)),
-        (uses_helpers_and_closures, ([1, 2, 3, 4, 5],)),
-        (code_after_the_loop, ([4, 9, 2, 7], 2)),
-        (seeds_its_own_generator, (8,)),
-    ],
-    ids=lambda value: getattr(value, "__name__", None),
-)
-def test_the_split_survives_real_worker_processes(func, args):
-    """The chunks cross a process boundary, pickled, as a backend sends them."""
-    expected = func(*copy.deepcopy(args))
-
-    assert split_run(func, *args, jobs=4, backend=in_worker_processes) == expected
-
-
-def test_chunks_cover_every_item_once_in_order():
-    for total in range(0, 25):
-        for jobs in range(1, 9):
-            chunks = parallelize.chunk(list(range(total)), jobs)
-            assert [x for c in chunks for x in c] == list(range(total))
-            assert len(chunks) <= max(1, jobs)
-            if total:
-                sizes = [len(c) for c in chunks]
-                assert max(sizes) - min(sizes) <= 1 and min(sizes) >= 1
-
-
-def test_a_range_is_chunked_without_being_materialised():
-    chunks = parallelize.chunk(range(10**12), 4)
-
-    assert all(isinstance(c, range) for c in chunks)
-    assert sum(len(c) for c in chunks) == 10**12
-
-
-def test_an_exception_in_an_iteration_propagates_with_its_type():
-    def divides(xs):
-        out = []
-        for x in xs:
-            out.append(1 // x)
-        return out
-
-    with pytest.raises(ZeroDivisionError):
-        split_run(divides, [1, 2, 0, 4], jobs=2)
-
-
-# -- what only real values can show ------------------------------------------
-#
-# Each of these loops *looks* independent: nothing in the source proves
-# otherwise. The split is attempted, a run-time check catches the problem,
-# and the original loop runs instead -- in order, once, on the real objects.
-
-
-def run_with_fallback(func, *args, jobs=2, backend=in_process):
-    plan = parallelize.plan(func)
-    assert plan.parallelizable, plan.explain()
-    reasons = []
-    result = parallelize.run(
-        plan, func, args, {}, backend, jobs, on_fallback=reasons.append
-    )
-    return result, reasons
-
-
-def mutates_what_it_reads(xs, state):
-    out = []
-    for x in xs:
-        out.append(state.setdefault("first", x))
-    return out
-
-
-def test_a_loop_that_mutates_shared_state_falls_back_to_the_true_answer():
-    expected_state = {}
-    expected = mutates_what_it_reads([1, 2, 3, 4], expected_state)
-
-    state = {}
-    result, reasons = run_with_fallback(mutates_what_it_reads, [1, 2, 3, 4], state)
-
-    assert result == expected == [1, 1, 1, 1]
-    assert (
-        state == expected_state
-    ), "the caller's object ends as a direct call leaves it"
-    assert len(reasons) == 1 and "state" in reasons[0]
-
-
-def remember(seen, value):
-    """A helper that reads -- and so depends on -- what was collected so far."""
-    return value + 10 * len(seen)
-
-
-def collects_into_an_aliased_list(xs):
-    out = []
-    seen = out  # the same list under another name
-    for x in xs:
-        out.append(remember(seen, x))
-    return out
-
-
-def test_a_collector_reachable_through_another_name_is_caught_before_any_chunk():
-    """The research prototype of this design returned [11, 22, 31, 42] here
-    where a direct call gives [1, 12, 23, 34]: the helper sees the list grow
-    in a sequential run and sees a stale copy in a split one."""
-    chunks_run = []
-
-    def counting_backend(body, env, chunks):
-        chunks_run.append(len(chunks))
-        return in_process(body, env, chunks)
-
-    plan = parallelize.plan(collects_into_an_aliased_list)
-    assert plan.parallelizable, plan.explain()
-    reasons = []
-
-    result = parallelize.run(
-        plan,
-        collects_into_an_aliased_list,
-        ([1, 2, 3, 4],),
-        {},
-        counting_backend,
-        2,
-        on_fallback=reasons.append,
-    )
-
-    assert result == collects_into_an_aliased_list([1, 2, 3, 4]) == [1, 12, 23, 34]
-    assert chunks_run == [], "refused before a single chunk was sent anywhere"
-    assert "seen" in reasons[0] and "out" in reasons[0]
-
-
-def collects_inside_a_container_that_is_read(xs):
-    out = []
-    box = {"results": out}
-    for x in xs:
-        out.append(x + len(box["results"]))
-    return out
-
-
-def test_an_alias_buried_in_a_container_is_found_too():
-    result, reasons = run_with_fallback(
-        collects_inside_a_container_that_is_read, [5, 5, 5]
-    )
-
-    assert result == collects_inside_a_container_that_is_read([5, 5, 5]) == [5, 6, 7]
-    assert "box" in reasons[0]
-
-
-def marks_each_item(records):
-    done = []
-    for record in records:
-        record["seen"] = True
-        done.append(record["id"])
-    return done
-
-
-def test_items_modified_in_place_are_modified_for_the_caller_too():
-    """A worker would mark its own copies and the caller's would stay as
-    they were. The chunk reports that its items changed."""
-    records = [{"id": i} for i in range(4)]
-
-    result, reasons = run_with_fallback(marks_each_item, records)
-
-    assert result == [0, 1, 2, 3]
-    assert all(record.get("seen") for record in records)
-    assert "items being looped over" in reasons[0]
-
-
-def draw():
-    import random
-
-    return random.random()
-
-
-def draws_through_a_helper(n):
-    out = []
-    for _ in range(n):
-        out.append(draw())
-    return out
-
-
-def test_a_helper_that_uses_the_global_generator_is_caught_at_run_time():
-    """The loop body never mentions ``random``; only running it shows that
-    the shared generator moved. The chunks run in other processes, as they do
-    under a real backend, so this process's generator is where a direct call
-    would find it when the original loop takes over."""
-    import random
-
-    random.seed(1234)
-    expected = draws_through_a_helper(6)
-
-    random.seed(1234)
-    result, reasons = run_with_fallback(
-        draws_through_a_helper, 6, jobs=3, backend=in_worker_processes
-    )
-
-    assert result == expected
-    assert "random number generator" in reasons[0]
-
-
-_FIRST_IMPORT_MODULE = """
-def imports_numpy_in_the_loop(n):
-    out = []
-    for i in range(n):
-        import numpy
-
-        out.append(int(numpy.int64(i) * 2))
-    return out
-
-
-def seed_numpy():
-    import numpy
-
-    numpy.random.seed(0)
-    return float(numpy.random.rand())
-
-
-def seeds_numpy_through_a_helper(n):
-    out = []
-    for _ in range(n):
-        out.append(seed_numpy())
-    return out
-"""
-
-_FIRST_IMPORT_RUNNER = """
-import json, sys
-import cloudpickle
-from clustrix import parallelize
-import first_import
-
-def in_process(body, env, chunks):
-    shipped = cloudpickle.dumps(env)
-    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
-
-loaded_at_start = "numpy" in sys.modules
-report = {"numpy_loaded_at_start": loaded_at_start}
-for name in ("imports_numpy_in_the_loop", "seeds_numpy_through_a_helper"):
-    func = getattr(first_import, name)
-    plan = parallelize.plan(func)
-    reasons = []
-    result = parallelize.run(
-        plan, func, (6,), {}, in_process, 3, on_fallback=reasons.append
-    )
-    report[name] = {"split": plan.parallelizable, "reasons": reasons,
-                    "result": result}
-print(json.dumps(report))
-"""
-
-
-def test_a_loop_that_first_imports_numpy_is_divided_and_a_seed_still_caught(
-    tmp_path,
-):
-    """A loop whose iterations ``import torch`` (which imports NumPy) was
-    refused on a real GPU host for "changing the global random number
-    generator": NumPy was not loaded before the first chunk and was after,
-    so the state looked moved when nothing had drawn from it. Run in a fresh
-    interpreter, where NumPy really is imported for the first time inside
-    the loop. The check must still see a helper that seeds NumPy's global
-    generator, which the loop body never names."""
-    import json
-    import os
-    import subprocess
-    import sys
-
-    (tmp_path / "first_import.py").write_text(_FIRST_IMPORT_MODULE)
-    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-    finished = subprocess.run(
-        [sys.executable, "-c", _FIRST_IMPORT_RUNNER],
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), root])},
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert finished.returncode == 0, finished.stderr
-    report = json.loads(finished.stdout.strip().splitlines()[-1])
-    print(json.dumps(report, indent=2))
-
-    assert report["numpy_loaded_at_start"] is False, "the test proves nothing"
-    imports = report["imports_numpy_in_the_loop"]
-    assert imports["split"] and imports["reasons"] == []
-    assert imports["result"] == [0, 2, 4, 6, 8, 10]
-    seeds = report["seeds_numpy_through_a_helper"]
-    assert seeds["split"]
-    assert len(seeds["reasons"]) == 1
-    assert "random number generator" in seeds["reasons"][0]
-
-
-_FIRST_TORCH_IMPORT_MODULE = """
-def imports_torch_in_the_loop(n):
-    out = []
-    for i in range(n):
-        import torch
-
-        out.append(int(torch.tensor(i) * 2))
-    return out
-
-
-def seed_torch():
-    import torch
-
-    torch.manual_seed(0)
-    return float(torch.rand(1))
-
-
-def seeds_torch_through_a_helper(n):
-    out = []
-    for _ in range(n):
-        out.append(seed_torch())
-    return out
-"""
-
-
-def test_a_loop_that_first_imports_torch_is_divided_and_a_seed_still_caught(
-    tmp_path,
-):
-    """The NumPy case above, for torch's own CPU generator, which the
-    run-time check reads too. torch was not loaded before the first chunk
-    and was after, so its state looked moved when nothing had drawn from
-    it. Run in a fresh interpreter, where torch really is imported for the
-    first time inside the loop; a helper that seeds torch's global generator
-    must still be caught."""
-    pytest.importorskip("torch")
-    import json
-    import os
-    import subprocess
-    import sys
-
-    (tmp_path / "first_import.py").write_text(_FIRST_TORCH_IMPORT_MODULE)
-    runner = (
-        _FIRST_IMPORT_RUNNER.replace('"numpy" in sys.modules', '"torch" in sys.modules')
-        .replace("numpy_loaded_at_start", "torch_loaded_at_start")
-        .replace("imports_numpy_in_the_loop", "imports_torch_in_the_loop")
-        .replace("seeds_numpy_through_a_helper", "seeds_torch_through_a_helper")
-    )
-    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-    path = [str(tmp_path), root] + os.environ.get("PYTHONPATH", "").split(os.pathsep)
-    finished = subprocess.run(
-        [sys.executable, "-c", runner],
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in path if p)},
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    assert finished.returncode == 0, finished.stderr
-    report = json.loads(finished.stdout.strip().splitlines()[-1])
-    print(json.dumps(report, indent=2))
-
-    assert report["torch_loaded_at_start"] is False, "the test proves nothing"
-    imports = report["imports_torch_in_the_loop"]
-    assert imports["split"] and imports["reasons"] == []
-    assert imports["result"] == [0, 2, 4, 6, 8, 10]
-    seeds = report["seeds_torch_through_a_helper"]
-    assert seeds["split"]
-    assert len(seeds["reasons"]) == 1
-    assert "random number generator" in seeds["reasons"][0]
-
-
-def _pandas_free_loop(n):
-    """A loop that uses neither NumPy nor torch."""
-    import statistics
-
-    out = {}
-    for s in range(n):
-        out[s] = statistics.mean([s, s + 1, s + 2])
-    return out
-
-
-def test_a_divided_loop_that_uses_no_torch_does_not_require_torch():
-    """A pandas-only loop sent to SLURM as a divided loop asked the cluster
-    for torch and its nine dependencies, even with
-    ``replicate_local_environment=False``: the run-time RNG check generated
-    into every chunk held ``import torch`` (and ``import numpy``), and
-    dependency detection reads import statements from the code that travels
-    (``utils._body_imports``). The build then outlasted venv_setup_timeout.
-    The check's imports are optional and must not become the job's
-    requirements; only the loop's own imports may."""
-    from clustrix import utils
-
-    split = parallelize.bind(parallelize.plan(_pandas_free_loop), _pandas_free_loop)
-    imports = utils._body_imports(split.body)
-    print("the chunk's code imports:", sorted(imports))
-    assert "torch" not in imports
-    assert "numpy" not in imports
-    required = utils.serialize_function(split.body, ({}, [0, 1]), {})
-    print("required on the cluster:", sorted(required["required_packages"]))
-    assert "torch" not in required["required_packages"]
-    assert "numpy" not in required["required_packages"]
-
-
-def test_a_loop_that_imports_torch_itself_still_requires_it():
-    from clustrix import utils
-
-    def uses_torch(n):
-        out = []
-        for i in range(n):
-            import torch
-
-            out.append(int(torch.tensor(i)))
-        return out
-
-    split = parallelize.bind(parallelize.plan(uses_torch), uses_torch)
-    assert "torch" in utils._body_imports(split.body)
-
-
-_NO_TORCH_MODULE = """
-def pure(n):
-    out = []
-    for i in range(n):
-        out.append(i * 2)
-    return out
-"""
-
-_NO_TORCH_RUNNER = """
-import json, sys
-import cloudpickle
-from clustrix import parallelize
-from no_torch import pure
-
-def in_process(body, env, chunks):
-    shipped = cloudpickle.dumps(env)
-    return [body(cloudpickle.loads(shipped), chunk) for chunk in chunks]
-
-plan = parallelize.plan(pure)
-result = parallelize.run(plan, pure, (6,), {}, in_process, 3)
-print(json.dumps({"split": plan.parallelizable, "result": result,
-                  "torch_loaded": "torch" in sys.modules}))
-"""
-
-
-def test_a_divided_loop_that_uses_no_torch_never_imports_it(tmp_path):
-    """Every local worker of a pure-Python divided loop imported torch for
-    the RNG check (227 MB resident each, 2.7 GB for 12 workers). torch is
-    read only when it is already loaded or the loop imports it."""
-    pytest.importorskip("torch")
-    import json
-    import os
-    import subprocess
-    import sys
-
-    (tmp_path / "no_torch.py").write_text(_NO_TORCH_MODULE)
-    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-    finished = subprocess.run(
-        [sys.executable, "-c", _NO_TORCH_RUNNER],
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), root])},
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert finished.returncode == 0, finished.stderr
-    report = json.loads(finished.stdout.strip().splitlines()[-1])
-    print(report)
-    assert report["split"] and report["result"] == [0, 2, 4, 6, 8, 10]
-    assert report["torch_loaded"] is False
-
-
-def test_the_code_before_the_loop_runs_once_even_when_the_split_is_abandoned():
-    calls = []
-
-    def expensive_setup():
-        calls.append("setup")
-        return {}
-
-    def setup_then_mutate(xs):
-        state = expensive_setup()
-        out = []
-        for x in xs:
-            out.append(state.setdefault("first", x))
-        return out
-
-    result, reasons = run_with_fallback(setup_then_mutate, [7, 8, 9])
-
-    assert result == [7, 7, 7]
-    assert reasons and calls == ["setup"]
-
-
-def test_no_fallback_is_reported_when_the_split_goes_through():
-    result, reasons = run_with_fallback(squares, 9, jobs=4)
-
-    assert result == squares(9) and reasons == []
-
-
-def test_the_code_around_the_loop_goes_through_invoke_unless_it_is_cheap():
-    """``invoke`` is how a backend runs ``pre`` and ``post`` as jobs."""
-
-    def work_around(n):
-        base = sum(k for k in range(n))
-        out = []
-        for i in range(n):
-            out.append(base + i)
-        return squares(len(out)) + out
-
-    invoked = []
-
-    def recording_invoke(function, *arguments):
-        invoked.append(function.__name__)
-        return function(*arguments)
-
-    for func, expected_calls in (
-        (work_around, ["__cx_pre", "__cx_post"]),
-        (squares, []),
-    ):
-        invoked.clear()
-        plan = parallelize.plan(func)
-        got = parallelize.run(
-            plan, func, (5,), {}, in_process, 2, invoke=recording_invoke
-        )
-        assert got == func(5)
-        assert invoked == expected_calls
-
-
-# -- loops that must be refused ----------------------------------------------
-
-
-def running_total(xs):
-    out, previous = [], 0
-    for x in xs:
-        previous = previous + x
-        out.append(previous)
-    return out
-
-
-def stops_early(xs):
-    out = []
-    for x in xs:
-        if x > 3:
-            break
-        out.append(x)
-    return out
-
-
-def reads_what_it_collects(xs):
-    out = []
-    for x in xs:
-        out.append(x + len(out))
-    return out
-
-
-def writes_a_global(xs):
-    for x in xs:
-        LEDGER.append(x)
-    return len(LEDGER)
-
-
-def uses_the_last_value(xs):
-    for x in xs:
-        doubled = x * 2
-    return doubled
-
-
-def unseeded_global_random(n):
-    import random
-
-    out = []
-    for _ in range(n):
-        out.append(random.random())
-    return out
-
-
-def returns_from_the_loop(xs):
-    for x in xs:
-        if x < 0:
-            return x
-    return None
-
-
-def conditional_carry(xs):
-    out = []
-    for x in xs:
-        if x > 0:
-            last_positive = x
-        out.append(last_positive)
-    return out
-
-
-def loop_with_else(xs):
-    out = []
-    for x in xs:
-        out.append(x)
-    else:
-        out.append("done")
-    return out
-
-
-def augmented_and_tested(xs):
-    total = 0
-    out = []
-    for x in xs:
-        total += x
-        if total > 5:
-            out.append(x)
-    return out
-
-
-def assigns_a_declared_global(xs):
-    global LEDGER
-    for x in xs:
-        LEDGER = [x]
-    return LEDGER
-
-
-def yields(xs):
-    for x in xs:
-        yield x
-
-
-REFUSED = [
-    (running_total, "previous", "previous iteration"),
-    (stops_early, "break", "break"),
-    (reads_what_it_collects, "out", "also read"),
-    (writes_a_global, "LEDGER", "not created in this function"),
-    (uses_the_last_value, "doubled", "after it"),
-    (unseeded_global_random, "random.random", "random generator"),
-    (seeds_the_global_generator_each_iteration, "random.seed", "random generator"),
-    (returns_from_the_loop, "returns", "returns"),
-    (conditional_carry, "last_positive", "previous iteration"),
-    (loop_with_else, "else", "else"),
-    (augmented_and_tested, "total", "previous iteration"),
-]
-
-
-@pytest.mark.parametrize(
-    "func,names,because", REFUSED, ids=lambda value: getattr(value, "__name__", None)
-)
-def test_a_dependent_loop_is_refused_and_the_reason_names_the_cause(
-    func, names, because
-):
-    plan = parallelize.plan(func)
-
-    assert not plan.parallelizable
-    reasons = " | ".join(b.reason for loop in plan.loops for b in loop.blockers)
-    assert names in reasons and because in reasons, reasons
-    with pytest.raises(ValueError):
-        parallelize.bind(plan, func)
-
-
-def test_a_generator_is_not_analysed_at_all():
-    plan = parallelize.plan(yields)
-
-    assert not plan.parallelizable
-    assert "generators" in plan.unavailable
-
-
-def test_a_function_without_source_is_declined_not_crashed_on():
-    namespace = {}
-    exec("def made_up(xs):\n    return [x for x in xs]\n", namespace)
-
-    plan = parallelize.plan(namespace["made_up"])
-
-    assert not plan.parallelizable
-    assert "source is not available" in plan.unavailable
-
-
-def test_blockers_report_the_line_in_the_file_not_in_the_function():
-    import inspect
-
-    plan = parallelize.plan(stops_early)
-    first_line = inspect.getsourcelines(stops_early)[1]
-
-    (blocker,) = plan.loops[0].blockers
-    assert blocker.line == first_line + 4  # the `break` statement itself
-
-
-def test_explain_says_what_was_decided_in_words():
-    split = parallelize.explain(several_accumulators)
-    refused = parallelize.explain(running_total)
-
-    assert "SPLIT" in split
-    assert "collected in order: count, kept, names" in split
-    assert "private to each iteration: doubled" in split
-    assert "not split" in refused and "previous" in refused
-
-
-def test_the_first_splittable_loop_is_chosen_and_the_rest_still_run():
-    def two_loops(xs):
-        firsts = []
-        for x in xs:
-            firsts.append(x + 1)
-        seconds = []
-        for y in firsts:
-            seconds.append(y * 2)
-        return seconds
-
-    plan = parallelize.plan(two_loops)
-
-    assert [loop.parallelizable for loop in plan.loops] == [True, True]
-    assert plan.chosen is plan.loops[0]
-    assert split_run(two_loops, [1, 2, 3]) == two_loops([1, 2, 3])
-
-
-def test_a_later_loop_is_split_when_an_earlier_one_cannot_be():
-    def carried_then_free(xs):
-        running, previous = [], 0
-        for x in xs:
-            previous = previous + x
-            running.append(previous)
-        out = []
-        for r in running:
-            out.append(r * r)
-        return out
-
-    plan = parallelize.plan(carried_then_free)
-
-    assert [loop.parallelizable for loop in plan.loops] == [False, True]
-    assert split_run(carried_then_free, [1, 2, 3, 4]) == carried_then_free([1, 2, 3, 4])
-
-
-def test_where_the_surrounding_code_may_run_is_decided_from_what_it_does():
-    """Unpacking arguments can happen in the caller; real work is a job."""
-
-    def trivial_around(xs):
-        out = []
-        for x in xs:
-            out.append(x)
-        return out
-
-    def work_before(path):
-        rows = open(path).read().split()
-        out = []
-        for row in rows:
-            out.append(row)
-        return out
-
-    cheap, costly = parallelize.plan(trivial_around), parallelize.plan(work_before)
-
-    assert cheap.pre_is_cheap and cheap.post_is_cheap
-    assert not costly.pre_is_cheap and costly.post_is_cheap
-
-
-def test_a_global_rebound_after_planning_is_seen_by_the_split():
-    """The plan is compiled once; what the function reads is looked up per call."""
-    namespace = {"FACTOR": 2}
-    source = "def scaled(xs):\n    return [x * FACTOR for x in xs]\n"
-    import linecache
-
-    filename = "<scaled-for-test>"
-    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
-    exec(compile(source, filename, "exec"), namespace)
-    scaled = namespace["scaled"]
-    plan = parallelize.plan(scaled)
-    assert plan.parallelizable, plan.explain()
-
-    assert parallelize.run(plan, scaled, ([1, 2],), {}, in_process, 2) == [2, 4]
-    namespace["FACTOR"] = 10
-    assert parallelize.run(plan, scaled, ([1, 2],), {}, in_process, 2) == [10, 20]
-
-
-# -- declining a split that is safe but not worth making ---------------------
-
-
-def tally_into(xs, seen):
-    """Mutates an argument through an accumulator: a direct call leaves
-    ``seen`` extended, and so must any way of running this."""
-    for x in xs:
-        seen.append(x * 2)
-    return len(seen)
-
-
-def run_recording(func, *args, should_split, jobs=3):
-    """Run through the engine and report everything the hooks were told."""
-    told = {"chunks": 0, "asked": [], "unsplit": [], "fallback": []}
-
-    def counting_backend(body, env, chunks):
-        told["chunks"] += len(chunks)
-        return in_process(body, env, chunks)
-
-    def ask(count):
-        told["asked"].append(count)
-        return should_split
-
-    result = parallelize.run(
-        parallelize.plan(func),
-        func,
-        args,
-        {},
-        counting_backend,
-        jobs,
-        on_fallback=told["fallback"].append,
-        should_split=ask,
-        on_unsplit=lambda count, seconds: told["unsplit"].append((count, seconds)),
-    )
-    return result, told
-
-
-def test_a_declined_split_runs_the_original_loop_on_the_real_objects():
-    mine, reference = [0], [0]
-    expected = tally_into([1, 2, 3, 4, 5], reference)
-
-    result, told = run_recording(tally_into, [1, 2, 3, 4, 5], mine, should_split=False)
-
-    assert result == expected
-    assert mine == reference == [0, 2, 4, 6, 8, 10]
-    assert told["asked"] == [5]
-    assert told["chunks"] == 0, "the backend was used for a split nobody wanted"
-    assert told["fallback"] == [], "declining is a choice, not a failed check"
-    ((count, seconds),) = told["unsplit"]
-    assert count == 5 and seconds > 0
-
-
-def test_an_accepted_split_is_the_split_it_always_was():
-    result, told = run_recording(squares, 9, should_split=True)
-
-    assert result == squares(9)
-    assert told["asked"] == [9] and told["chunks"] == 3
-    assert told["unsplit"] == [] and told["fallback"] == []
-
-
-def returns_before_its_loop(xs):
-    if not xs:
-        return "nothing to do"
-    out = []
-    for x in xs:
-        out.append(x)
-    return out
-
-
-def test_nobody_is_asked_about_a_loop_that_has_nothing_to_run():
-    result, told = run_recording(squares, 0, should_split=False)
-    assert result == [] and told["asked"] == [] and told["unsplit"] == []
-
-    result, told = run_recording(returns_before_its_loop, [], should_split=False)
-    assert result == "nothing to do" and told["asked"] == []
-
-
-def test_a_split_abandoned_for_aliasing_is_not_asked_about_either():
-    """The aliasing check comes first: there is no split left to decline."""
-
-    def collect(xs, out, seen):
-        for x in xs:
-            out.append(x + len(seen))
-        return list(out)
-
-    shared, reference = [1], [1]
-    expected = collect([1, 2], reference, reference)
-
-    result, told = run_recording(collect, [1, 2], shared, shared, should_split=False)
-
-    assert result == expected == [1, 2, 4]
-    assert told["asked"] == [] and len(told["fallback"]) == 1
-
-
-# -- what may run in the caller ----------------------------------------------
-
-
-def test_imports_and_empty_containers_before_a_loop_do_not_cost_a_job():
-    def only_imports(xs):
-        import os
-        from math import sqrt
-
-        out = []
-        for x in xs:
-            out.append(sqrt(x) + len(os.sep))
-        return out
-
-    def unpacked_containers(xs):
-        finals, pids = {}, set()
-        [first, second] = (0, [])
-        for x in xs:
-            finals[x] = x
-            pids.add(x)
-        return finals, pids, first, second
-
-    def loads_first(xs):
-        table = load_table()  # noqa: F821 - never run, only analysed
-        out = []
-        for x in xs:
-            out.append(table[x])
-        return out
-
-    def imports_then_reads(path):
-        import os
-
-        rows = open(os.path.expanduser(path)).read().split()
-        out = []
-        for row in rows:
-            out.append(row)
-        return out
-
-    def assigns_into_an_object(xs, holder):
-        holder.started = True
-        out = []
-        for x in xs:
-            out.append(x)
-        return out
-
-    cheap = {
-        f.__name__: parallelize.plan(f).pre_is_cheap
-        for f in (
-            only_imports,
-            unpacked_containers,
-            loads_first,
-            imports_then_reads,
-            assigns_into_an_object,
-        )
-    }
-
-    assert cheap == {
-        "only_imports": True,
-        "unpacked_containers": True,
-        "loads_first": False,
-        "imports_then_reads": False,
-        "assigns_into_an_object": False,
-    }
-    assert split_run(only_imports, [1, 4, 9]) == only_imports([1, 4, 9])
-    assert split_run(unpacked_containers, [3, 1]) == unpacked_containers([3, 1])
-
-
-def test_an_import_that_fails_in_the_caller_is_retried_where_the_work_runs():
-    """``pre`` runs in the caller when it only imports -- but the module may
-    be installed on the cluster and not here. That must not become an
-    ImportError the user would never have seen from a single remote job."""
-    import sys
-    import types
-
-    def needs_a_remote_library(xs):
-        import only_on_the_cluster
-
-        out = []
-        for x in xs:
-            out.append(only_on_the_cluster.double(x))
-        return out
-
-    plan = parallelize.plan(needs_a_remote_library)
-    assert plan.pre_is_cheap
-    invoked = []
-
-    def on_the_cluster(function, *arguments):
-        invoked.append(function.__name__)
-        library = types.ModuleType("only_on_the_cluster")
-        library.double = lambda x: 2 * x
-        sys.modules["only_on_the_cluster"] = library
-        try:
-            return function(*arguments)
-        finally:
-            del sys.modules["only_on_the_cluster"]
-
-    def chunks_on_the_cluster(body, env, chunks):
-        return [on_the_cluster(body, dict(env), chunk) for chunk in chunks]
-
-    result = parallelize.run(
-        plan,
-        needs_a_remote_library,
-        ([1, 2, 3],),
-        {},
-        chunks_on_the_cluster,
-        2,
-        invoke=on_the_cluster,
-    )
-
-    assert result == [2, 4, 6]
-    assert invoked[0] == "__cx_pre", invoked
-
-    # With nowhere else to run it, the ImportError is the user's to see.
-    with pytest.raises(ImportError):
-        parallelize.run(plan, needs_a_remote_library, ([1],), {}, in_process, 2)
-
-
-# -- defects found while writing the documentation ----------------------------
-
-
-def test_a_loop_variable_reused_by_a_later_loop_does_not_block_the_first():
-    """``i`` after the first loop is not the value it left: the second loop
-    assigns it before anything reads it."""
-
-    def two_passes(xs, ys):
-        firsts = []
-        for i in xs:
-            firsts.append(i * 2)
-        seconds = []
-        for i in ys:
-            seconds.append(i + 1)
-        return firsts, seconds
-
-    plan = parallelize.plan(two_passes)
-
-    assert plan.loops[0].parallelizable, plan.explain()
-    assert split_run(two_passes, [1, 2, 3], [7, 8]) == two_passes([1, 2, 3], [7, 8])
-
-
-def test_a_value_genuinely_used_after_the_loop_still_blocks_it():
-    def reads_the_last(xs):
-        for x in xs:
-            last = x
-        print(last)
-        for x in xs:
-            pass
-        return last
-
-    plan = parallelize.plan(reads_the_last)
-
-    assert not plan.loops[0].parallelizable
-    assert "last" in plan.loops[0].blockers[0].reason
-
-
-def test_source_that_belongs_to_another_function_is_not_used():
-    """A function compiled from a string keeps a file name and line number
-    that ``inspect`` may resolve to unrelated text. ``plan`` must decline --
-    not raise (``tokenize.TokenError`` escaped here), and not split one
-    function by another's source."""
-    namespace = {}
-    code = compile(
-        "def squares(different, names):\n    return [n for n in names]\n",
-        __file__,  # a real file: inspect will happily read *this* module
-        "exec",
-    )
-    exec(code, namespace)
-
-    plan = parallelize.plan(namespace["squares"])
-
-    assert not plan.parallelizable
-    assert plan.unavailable and "source" in plan.unavailable
-
-
-def test_explain_names_a_comprehension_s_variables_as_the_source_does():
-    report = parallelize.explain(filtered_comprehension)
-
-    assert "__cx_" not in report
-    assert "for x in xs" in report
-
-
-# -- found by an adversarial review: every one of these once returned a wrong
-# -- answer, silently, or crashed -----------------------------------------------
-
-
-def outcome_of(func, *args, jobs=3, **run_options):
-    """``(how, result)``: how the engine dealt with ``func`` and what came back.
-
-    ``how`` is "unavailable" (never analysed), "refused" (a blocker),
-    "fallback" (split, then abandoned at run time) or "split".
-    """
-    plan = parallelize.plan(func)
-    if plan.unavailable:
-        return "unavailable", plan.unavailable
-    if not plan.parallelizable:
-        return "refused", plan.explain()
-    reasons = []
-    result = parallelize.run(
-        plan,
-        func,
-        args,
-        {},
-        in_process,
-        jobs,
-        on_fallback=reasons.append,
-        **run_options,
-    )
-    return ("fallback" if reasons else "split"), result
-
-
-def collects_one_shared_row(n):
-    row = []
-    out = []
-    for i in range(n):
-        out.append(row)
-    row.append(1)
-    return out
-
-
-def collects_its_items_then_marks_them(nodes):
-    by_value = {}
-    for node in nodes:
-        by_value[node["v"]] = node
-    for node in nodes:
-        node["seen"] = True
-    return by_value
-
-
-def collects_its_items(xs):
-    kept = []
-    for x in xs:
-        kept.append(x)
-    return [a is b for a, b in zip(kept, xs)]
-
-
-def collects_part_of_a_value(table, n):
-    out = []
-    for i in range(n):
-        out.append(table["rows"][i % 2])
-    table["rows"][0].append("changed afterwards")
-    return out
-
-
-def unpacks_with_a_star(pairs):
-    out = []
-    for first, *others in pairs:
-        out.append((first, len(others)))
-    return out
-
-
-@pytest.mark.parametrize(
-    "func,make_args",
-    [
-        (collects_one_shared_row, lambda: (5,)),
-        (collects_its_items_then_marks_them, lambda: ([{"v": i} for i in range(5)],)),
-        (collects_its_items, lambda: ([[1], [2], [3], [4], [5]],)),
-        (collects_part_of_a_value, lambda: ({"rows": [["a"], ["b"]]}, 5)),
-        (unpacks_with_a_star, lambda: ([(1, 2, 3), (4,), (5, 6)],)),
-    ],
-    ids=lambda value: getattr(value, "__name__", None),
-)
-def test_an_object_that_existed_before_the_loop_is_collected_as_itself(func, make_args):
-    """A copy would not see what the code after the loop does to the original."""
-    expected = func(*make_args())
-
-    how, result = outcome_of(func, *make_args())
-
-    assert how == "split"
-    assert result == expected
-
-
-def keeps_functions_that_read_the_loop_variable(n):
-    made = []
-    for i in range(n):
-        made.append(lambda: i)
-    return [f() for f in made]
-
-
-def reads_the_collector_through_the_items(n):
-    out = []
-    pairs = list(zip(range(n), [out] * n))
-    for i, seen in pairs:
-        out.append(len(seen))
-    return out
-
-
-def reads_part_of_the_collector(xs):
-    box = {"seen": []}
-    seen = box["seen"]
-    out = []
-    for x in xs:
-        out.append(len(seen))
-        box["seen"].append(x)
-    return out
-
-
-def reads_the_collector_from_far_inside(n):
-    out = []
-    data = [out] + [object() for _ in range(250_000)]
-    result = []
-    for i in range(n):
-        result.append(len(data[0]))
-        out.append(i)
-    return result
-
-
-def reads_the_collector_through_a_class(n):
-    out = []
-
-    class Context:
-        seen = out
-
-    context = Context()
-    result = []
-    for i in range(n):
-        result.append(len(context.seen))
-        out.append(i)
-    return result
-
-
-def reads_the_collector_through_an_object_array(n):
-    import numpy as np
-
-    out = []
-    holder = np.empty(1, dtype=object)
-    holder[0] = out
-    result = []
-    for i in range(n):
-        result.append(len(holder[0]))
-        out.append(i)
-    return result
-
-
-def reads_the_collector_through_a_bound_method(n):
-    out = []
-    size = out.__len__
-    result = []
-    for i in range(n):
-        result.append(size())
-        out.append(i)
-    return result
-
-
-def loops_over_a_generator_fed_by_the_loop():
-    todo = [3]
-
-    def pending():
-        while todo:
-            yield todo.pop()
-
-    done = []
-    for x in pending():
-        done.append(x)
-        todo.extend([x - 1] if x > 0 else [])
-    return done
-
-
-def collects_generators(n):
-    out = []
-    for i in range(n):
-        out.extend(j for j in range(i))
-    return out
-
-
-@pytest.mark.parametrize(
-    "func,args",
-    [
-        (keeps_functions_that_read_the_loop_variable, (5,)),
-        (reads_the_collector_through_the_items, (5,)),
-        (reads_part_of_the_collector, ([5, 6, 7, 8],)),
-        (reads_the_collector_from_far_inside, (5,)),
-        (reads_the_collector_through_a_class, (5,)),
-        (reads_the_collector_through_an_object_array, (5,)),
-        (reads_the_collector_through_a_bound_method, (5,)),
-        (loops_over_a_generator_fed_by_the_loop, ()),
-        (collects_generators, (5,)),
-    ],
-    ids=lambda value: getattr(value, "__name__", None),
-)
-def test_what_only_real_values_reveal_ends_in_the_sequential_answer(func, args):
-    expected = func(*args)
-
-    how, result = outcome_of(func, *args)
-
-    assert how == "fallback"
-    assert result == expected
-
-
-RESULTS_ARRAY = __import__("numpy").zeros(4)
-QUEUE = __import__("collections").deque()
-
-
-def seeds_only_sometimes(n):
-    import random
-
-    out = []
-    for i in range(n):
-        if i % 2 == 0:
-            random.seed(i)
-        out.append(random.random())
-    return out
-
-
-def leaves_the_generator_for_later(n):
-    import random
-
-    out = []
-    for i in range(n):
-        random.seed(i)
-        out.append(random.random())
-    return random.random()
-
-
-def fills_a_global_array(n):
-    for i in range(n):
-        RESULTS_ARRAY[i] = i + 1
-    return RESULTS_ARRAY.tolist()
-
-
-def fills_a_global_queue(n):
-    for i in range(n):
-        QUEUE.append(i)
-    return list(QUEUE)
-
-
-def deletes_a_loop_variable_afterwards(n):
-    out = []
-    for i in range(n):
-        doubled = i * 2
-        out.append(doubled)
-    del doubled
-    return out
-
-
-def loops_into_an_attribute(box, xs):
-    out = []
-    for box.last in xs:
-        out.append(1)
-    return box.last
-
-
-def defines_a_reader_before_the_loop(xs):
-    total = 0
-
-    def report():
-        return f"total={total}"
-
-    for x in xs:
-        total += x
-    return report()
-
-
-def rebinds_after_the_loop_what_a_lambda_reads(xs):
-    scale = 1
-    scaled = lambda value: value * scale  # noqa: E731
-    out = []
-    for x in xs:
-        out.append(x)
-    scale = 10
-    return scaled(out[0])
-
-
-@pytest.mark.parametrize(
-    "func,because",
-    [
-        (seeds_only_sometimes, "random generator shared by the whole process"),
-        (
-            leaves_the_generator_for_later,
-            "random generator shared by the whole process",
-        ),
-        (fills_a_global_array, "RESULTS_ARRAY is not created in this function"),
-        (fills_a_global_queue, "QUEUE is not created in this function"),
-        (
-            deletes_a_loop_variable_afterwards,
-            "doubled is assigned in the loop and used after",
-        ),
-        (loops_into_an_attribute, "box.last, which is not a plain variable"),
-        (
-            defines_a_reader_before_the_loop,
-            "a function defined before the loop reads total",
-        ),
-        (
-            rebinds_after_the_loop_what_a_lambda_reads,
-            "a function defined before the loop reads scale",
-        ),
-    ],
-    ids=lambda value: getattr(value, "__name__", None),
-)
-def test_more_loops_that_are_refused_with_the_reason(func, because):
-    how, explanation = outcome_of(func)
-
-    assert how == "refused"
-    assert because in explanation
-
-
-CALLS = 0
-
-
-def counts_its_calls_in_a_global(xs):
-    global CALLS
-    CALLS += 1
-    out = []
-    for x in xs:
-        out.append(x * 2)
-    return CALLS
-
-
-def counts_in_the_enclosing_function(n):
-    count = 0
-
-    def bump():
-        nonlocal count
-        count += 1
-        return count
-
-    out = []
-    for i in range(n):
-        out.append(bump())
-    return out, count
-
-
-def doubled(function):
-    import functools
-
-    @functools.wraps(function)
-    def wrapper(*args, **kwargs):
-        return 2 * function(*args, **kwargs)
-
-    return wrapper
-
-
-@doubled
-def summed_then_doubled(xs):
-    out = []
-    for x in xs:
-        out.append(x)
-    return sum(out)
-
-
-class Scaler:
-    def __init__(self):
-        self.__scale = 3
-
-    def score(self, x):
-        return x + 1
-
-    def with_a_private_name(self, xs):
-        out = []
-        for x in xs:
-            out.append(x * self.__scale)
-        return out
-
-
-class ChildScaler(Scaler):
-    def with_super(self, xs):
-        out = []
-        for x in xs:
-            out.append(super().score(x))
-        return out
-
-    def plainly(self, xs):
-        out = []
-        for x in xs:
-            out.append(self.score(x))
-        return out
-
-
-@pytest.mark.parametrize(
-    "func,because",
-    [
-        (counts_its_calls_in_a_global, "declares CALLS global"),
-        (counts_in_the_enclosing_function, "declares count nonlocal"),
-        (summed_then_doubled, "wrapped by another decorator"),
-        (Scaler.with_a_private_name, "not what the function runs"),
-        (ChildScaler.with_super, "not what the function runs"),
-        (
-            __import__("functools").partial(collects_its_items, [1]),
-            "not a Python function",
-        ),
-    ],
-    ids=lambda value: getattr(value, "__name__", None),
-)
-def test_functions_that_are_not_analysed_at_all(func, because):
-    plan = parallelize.plan(func)
-
-    assert not plan.parallelizable
-    assert because in (plan.unavailable or ""), plan.explain()
-
-
-def test_an_ordinary_method_is_still_split():
-    how, result = outcome_of(ChildScaler.plainly, ChildScaler(), [1, 2, 3, 4])
-
-    assert (how, result) == ("split", [2, 3, 4, 5])
-
-
-def test_source_edited_after_import_is_not_what_gets_split(tmp_path, monkeypatch):
-    """The split is compiled from the file; the function is what was loaded."""
-    import importlib
-    import linecache
-
-    source = "def f(xs):\n    out = []\n    for x in xs:\n        out.append(x + 1)\n    return out\n"
-    module_file = tmp_path / "edited_after_import.py"
-    module_file.write_text(source)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    module = importlib.import_module("edited_after_import")
-    assert parallelize.plan(module.f).parallelizable
-
-    module_file.write_text(source.replace("x + 1", "x - 1"))
-    linecache.checkcache(str(module_file))
-
-    plan = parallelize.plan(module.f)
-    assert not plan.parallelizable
-    assert "not what the function runs" in plan.unavailable
-    assert module.f([1, 2]) == [2, 3]
-
-
-def test_explain_reads_through_cluster_but_through_nothing_else():
-    from clustrix import cluster
-
-    assert "SPLIT" in parallelize.explain(cluster(cores=2)(squares))
-    assert "wrapped by another decorator" in parallelize.explain(
-        cluster(cores=2)(summed_then_doubled)
-    )
-
-
-def writer_into(store):
-    def collect(xs):
-        for x in xs:
-            store.append(x)
-        return len(store)
-
-    return collect
-
-
-class CountsAppends:
-    seen = []
-
-    @classmethod
-    def append(cls, value):
-        cls.seen.append(value)
-
-    @classmethod
-    def __len__(cls):
-        return len(cls.seen)
-
-
-def test_a_plan_made_when_a_name_was_code_is_not_used_once_it_is_data():
-    """Two closures of one source share a plan; what they close over differs."""
-    plan = parallelize.plan(writer_into(CountsAppends))
-    assert plan.parallelizable and plan.assumed_code == ("store",)
-
-    store = []
-    reasons = []
-    count = parallelize.run(
-        plan,
-        writer_into(store),
-        ([1, 2, 3, 4],),
-        {},
-        in_process,
-        2,
-        on_fallback=reasons.append,
-    )
-
-    assert (count, store) == (4, [1, 2, 3, 4])
-    assert "store is not created in this function" in reasons[0]
-
-
-def builds_paths_from_the_environment(names):
-    import os
-
-    base = os.environ["HOME"]
-    out = []
-    for name in names:
-        out.append(os.path.join(base, name))
-    return out
-
-
-def reads_only_its_own_arguments(settings, names):
-    prefix = settings["prefix"]
-    out = []
-    for name in names:
-        out.append(prefix + name)
-    return out
-
-
-def test_a_fact_about_the_machine_is_not_looked_up_in_the_caller():
-    """``os.environ`` here is not ``os.environ`` on the cluster."""
-    assert not parallelize.plan(builds_paths_from_the_environment).pre_is_cheap
-    assert parallelize.plan(reads_only_its_own_arguments).pre_is_cheap
-
-
-def divides_into_the_callers_list(xs, out):
-    for x in xs:
-        out.append(10 // x)
-    return out
-
-
-def test_an_error_leaves_the_caller_what_a_direct_call_would_have():
-    seen_directly = []
-    with pytest.raises(ZeroDivisionError):
-        divides_into_the_callers_list([1, 2, 5, 0, 5, 1], seen_directly)
-
-    seen = []
-    plan = parallelize.plan(divides_into_the_callers_list)
-    with pytest.raises(ZeroDivisionError):
-        parallelize.run(
-            plan,
-            divides_into_the_callers_list,
-            ([1, 2, 5, 0, 5, 1], seen),
-            {},
-            in_process,
-            3,
-        )
-
-    assert seen == seen_directly == [10, 5, 2]
-
-
-def test_a_backend_that_cannot_copy_a_value_gets_the_loop_run_in_order():
-    def cannot_ship(body, env, chunks):
-        raise parallelize.CannotShip("settings holds a lock, which cannot be copied")
-
-    plan = parallelize.plan(squares)
-    reasons = []
-    result = parallelize.run(
-        plan, squares, (6,), {}, cannot_ship, 3, on_fallback=reasons.append
-    )
-
-    assert result == squares(6)
-    assert "cannot be copied" in reasons[0]
-
-
-def test_a_fallback_found_before_any_chunk_does_not_claim_side_effects_happened():
-    _, early = run_with_fallback(reads_part_of_the_collector, [1, 2, 3])
-    _, late = run_with_fallback(mutates_what_it_reads, [1, 2, 3, 4], {})
-
-    assert "happened in that attempt" not in early[0]
-    assert "happened in that attempt" in late[0]
-
-
-# -- second adversarial review ---------------------------------------------------
-
-
-def takes_items_out_of_turn(n):
-    it = iter(range(n))
-    out = []
-    for i in it:
-        out.append((i, next(it, None)))
-    return out
-
-
-def bump(state):
-    state["k"] += 1
-
-
-def runs_over_a_generator_that_reads_what_the_loop_changes(n):
-    state = {"k": 0}
-
-    def produce():
-        for i in range(n):
-            yield i + state["k"]
-
-    out = []
-    for x in produce():
-        bump(state)
-        out.append(x)
-    return out
-
-
-def runs_over_a_map(xs):
-    out = []
-    for x in map(abs, xs):
-        out.append(x)
-    return out
-
-
-@pytest.mark.parametrize(
-    "func,args,because",
-    [
-        (takes_items_out_of_turn, (10,), "can reach the iterator it runs over"),
-        (
-            runs_over_a_generator_that_reads_what_the_loop_changes,
-            (10,),
-            "runs over a generator, which produces its items as the loop goes",
-        ),
-        (runs_over_a_map, ([-1, 2, -3, 4],), "runs over a map"),
-    ],
-    ids=lambda value: getattr(value, "__name__", None),
-)
-def test_items_that_are_produced_as_the_loop_goes_are_not_listed_first(
-    func, args, because
-):
-    """Listing them up front would run the producer before the first
-    iteration: with different values, in a different order, or for ever."""
-    expected = func(*args)
-    plan = parallelize.plan(func)
-    assert plan.parallelizable, plan.explain()
-    reasons = []
-
-    result = parallelize.run(
-        plan, func, args, {}, in_process, 3, on_fallback=reasons.append
-    )
-
-    assert result == expected
-    assert because in reasons[0]
-
-
-def stops_half_way(n, out):
-    def produce():
-        for i in range(n):
-            if i == 5:
-                raise RuntimeError("no sixth item")
-            yield i
-
-    for x in produce():
-        out.append(x)
-    return out
-
-
-def test_a_producer_that_fails_half_way_leaves_what_came_before_it():
-    seen_directly, seen = [], []
-    with pytest.raises(RuntimeError):
-        stops_half_way(10, seen_directly)
-
-    with pytest.raises(RuntimeError, match="no sixth item"):
-        parallelize.run(
-            parallelize.plan(stops_half_way),
-            stops_half_way,
-            (10, seen),
-            {},
-            in_process,
-            3,
-        )
-
-    assert seen == seen_directly == [0, 1, 2, 3, 4]
-
-
-class CountsItsLoops:
-    def __init__(self, n):
-        self.n, self.loops = n, 0
-
-    def __iter__(self):
-        self.loops += 1
-        return iter(range(self.n))
-
-
-def loops_once_over(source):
-    out = []
-    for i in source:
-        out.append(i)
-    return out, source.loops
-
-
-def test_an_iterable_is_asked_for_its_items_once_as_the_loop_would():
-    how, result = outcome_of(loops_once_over, CountsItsLoops(5))
-
-    assert result == ([0, 1, 2, 3, 4], 1)
-    assert how == "split"
-
-
-def walks_plain_containers(xs, ys):
-    out = []
-    for position, (x, y) in enumerate(zip(xs, reversed(ys))):
-        out.append((position, x, y))
-    return out
-
-
-def test_iterators_that_only_walk_containers_are_still_divided():
-    how, result = outcome_of(walks_plain_containers, [1, 2, 3, 4], "abcd")
-
-    assert how == "split"
-    assert result == walks_plain_containers([1, 2, 3, 4], "abcd")
-
-
-def counts_with_a_handler(n):
-    counts = {}
-    for i in range(n):
-        k = i % 3
-        try:
-            counts[k] += 1
-        except KeyError:
-            counts[k] = 1
-    return counts
-
-
-def removes_what_may_be_absent(n):
-    seen = {0, 1, 2}
-    missing = []
-    for i in range(n):
-        try:
-            seen.remove(i)
-        except KeyError:
-            missing.append(i)
-    return seen, missing
-
-
-def removes_under_suppress(n):
-    import contextlib
-
-    seen = {0, 1, 2}
-    for i in range(n):
-        with contextlib.suppress(KeyError):
-            seen.remove(i)
+        seen.add(x % 3)
     return seen
 
 
-def assigns_a_frozen_attribute(n):
-    import dataclasses
-
-    @dataclasses.dataclass(frozen=True)
-    class Frozen:
-        x: int = 0
-
-    frozen = Frozen()
-    refused = []
-    for i in range(n):
-        try:
-            frozen.x = i
-        except Exception:
-            refused.append(i)
-    return refused
-
-
-@pytest.mark.parametrize(
-    "func",
-    [
-        counts_with_a_handler,
-        removes_what_may_be_absent,
-        removes_under_suppress,
-        assigns_a_frozen_attribute,
-    ],
-    ids=lambda value: value.__name__,
-)
-def test_a_write_whose_failure_the_loop_handles_is_not_postponed(func):
-    """Postponed, it would raise after the loop, outside the handler."""
-    how, explanation = outcome_of(func, 6)
-
-    assert how == "refused"
-    assert "inside try or with by something that can raise" in explanation
-
-
-def reads_and_collects_inside_with(paths):
-    out = []
-    for path in paths:
-        with open(path) as handle:
-            out.append(handle.read())
-    return out
-
-
-def test_collecting_inside_with_is_still_divided(tmp_path):
-    paths = []
-    for number in range(4):
-        path = tmp_path / f"{number}.txt"
-        path.write_text(f"file {number}")
-        paths.append(str(path))
-
-    how, result = outcome_of(reads_and_collects_inside_with, paths)
-
-    assert how == "split"
-    assert result == [f"file {number}" for number in range(4)]
-
-
-MISSING = object()
-SETTINGS = {"calls": 0}
-
-
-def marks_gaps_with_a_module_level_object(n):
-    out = []
-    for i in range(n):
-        out.append(MISSING if i % 2 else i)
-    return [value is MISSING for value in out]
-
-
-def test_a_module_level_object_is_collected_as_itself():
-    expected = marks_gaps_with_a_module_level_object(6)
-
-    how, result = outcome_of(marks_gaps_with_a_module_level_object, 6)
-
-    assert how == "split"
-    assert result == expected == [False, True, False, True, False, True]
-
-
-def changes_module_level_data_through_a_helper(n):
-    out = []
-    for i in range(n):
-        bump_settings()
-        out.append(SETTINGS["calls"])
-    return out
-
-
-def bump_settings():
-    SETTINGS["calls"] += 1
-
-
-def reads_module_level_data(n):
-    out = []
-    for i in range(n):
-        out.append(SETTINGS["calls"] + i)
-    return out
-
-
-def test_module_level_data_the_body_names_is_watched_for_changes():
-    """Only what the body names: a helper's own globals are out of sight."""
-    SETTINGS["calls"] = 0
-    how, result = outcome_of(reads_module_level_data, 4)
-    assert (how, result) == ("split", [0, 1, 2, 3])
-
-    plan = parallelize.plan(changes_module_level_data_through_a_helper)
-    assert plan.parallelizable, plan.explain()
-    reasons = []
-    parallelize.run(
-        plan,
-        changes_module_level_data_through_a_helper,
-        (4,),
-        {},
-        in_process,
-        2,
-        on_fallback=reasons.append,
-    )
-    assert "the loop changed SETTINGS" in reasons[0]
-
-
-def counts_on_itself(n):
-    out = []
-    for i in range(n):
-        counts_on_itself.count = getattr(counts_on_itself, "count", 0) + 1
-        out.append(counts_on_itself.count)
-    return out
-
-
-def test_assigning_to_an_attribute_of_a_function_is_refused():
-    how, explanation = outcome_of(counts_on_itself, 4)
-
-    assert how == "refused"
-    assert "counts_on_itself is not created in this function" in explanation
-
-
-def removes_then_fails_later(n):
-    remaining = [1, 2, 3]
-    for i in range(n):
-        remaining.remove(i + 1)
-        if i == 8:
-            raise KeyError("eight")
-    return remaining
-
-
-def test_the_error_a_postponed_write_would_have_raised_first_is_the_one_raised():
-    """``remaining.remove(4)`` fails at the fourth iteration; the ninth
-    raising something else in a worker must not get there first."""
-    with pytest.raises(ValueError):
-        removes_then_fails_later(12)
-
-    plan = parallelize.plan(removes_then_fails_later)
-    assert plan.parallelizable and plan.postpones_what_may_raise
-
-    with pytest.raises(ValueError):
-        parallelize.run(plan, removes_then_fails_later, (12,), {}, in_process, 3)
-
-
-def _squares(n):
-    out = []
-    for i in range(n):
-        out.append(i * i)
-    return out
-
-
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="exception notes (BaseException.add_note) arrived in Python 3.11",
-)
-def test_an_iteration_error_from_a_divided_loop_carries_the_note():
-    def failing(body, env, chunks):
-        raise KeyError("b")
-
-    plan = parallelize.plan(_squares)
-    with pytest.raises(KeyError) as raised:
-        parallelize.run(plan, _squares, (6,), {}, failing, 3)
-    assert "Raised in an iteration" in " ".join(raised.value.__notes__)
-
-
-def test_an_environment_build_failure_is_raised_as_is_and_not_retried_in_order():
-    """A build that outlasted venv_setup_timeout came back with "Raised in an
-    iteration of the loop ... pass parallel=False" attached, which read as
-    its cause; and away from here the loop would then have been run again in
-    order, through a second build. The backend's infrastructure errors are
-    marked ``NotFromAnIteration`` and pass straight through."""
-    from clustrix.utils import EnvironmentBuildTimeout
-
-    ran_in_order = []
-
-    def invoke(function, *arguments):
-        ran_in_order.append(function)
-        return function(*arguments)
-
-    def build_times_out(body, env, chunks):
-        raise EnvironmentBuildTimeout("took longer than venv_setup_timeout")
-
-    plan = parallelize.plan(_squares)
-    with pytest.raises(TimeoutError) as raised:
-        parallelize.run(plan, _squares, (6,), {}, build_times_out, 3, invoke=invoke)
-    print(getattr(raised.value, "__notes__", None), ran_in_order)
-    assert not getattr(raised.value, "__notes__", None)
-    assert not [f for f in ran_in_order if "rest" in getattr(f, "__name__", "")]
-
-
-def _doubled(xs):
-    acc = []
+def sets_dict_keys(xs):
+    table = {"start": 0}
     for x in xs:
-        acc.append(x * 2)
-    return acc
+        table[f"k{x}"] = x**2
+    return table
 
 
-def test_a_tree_another_library_annotated_is_divided_without_copying_its_notes():
-    """IPython's traceback display (``executing``) sets ``.parent`` on every
-    node of a module it reads, the ``Load()``/``Store()`` objects that
-    ``ast.parse`` shares among all trees included. A ``deepcopy`` of any
-    statement then copied that whole module: in a notebook, after one
-    traceback, dividing a loop took a hundred times longer (CI, Python 3.10:
-    4 s became 270 s)."""
-    import ast
+def fills_an_array(xs):
+    a = np.zeros(len(xs))
+    for i in range(len(xs)):
+        a[i] = i / 3
+    return a
 
-    import executing
 
-    shared = ast.parse("x = y").body[0]
+def fills_rows(xs):
+    a = np.zeros((len(xs), 3), dtype=np.float32)
+    for i, x in enumerate(xs):
+        a[i, 1:] = x
+        a[i][0] = -x
+    return a
+
+
+def sets_columns(xs):
+    frame = pd.DataFrame({"n": range(3)})
+    for x in xs:
+        frame[f"c{x}"] = [x, x + 1, x + 2]
+    return frame
+
+
+def sets_loc(xs):
+    frame = pd.DataFrame({"v": np.zeros(len(xs)), "w": np.zeros(len(xs))})
+    for i, x in enumerate(xs):
+        frame.loc[i, "v"] = float(x)
+        frame.iloc[i, 1] = x + 0.5
+        frame.at[i, "v"] = x + 0.25
+        frame.iat[i, 1] = x * 2.0
+    return frame
+
+
+def groups(xs):
+    by_parity = collections.defaultdict(list)
+    for x in xs:
+        by_parity[x % 2].append(x)
+    return by_parity
+
+
+def nested_items(xs):
+    table = {x: {} for x in xs}
+    for x in xs:
+        table[x]["square"] = x * x
+    return table
+
+
+def totals(xs):
+    total, product, count = 0.0, 1, collections.Counter()
+    for x in xs:
+        total += x * 0.1
+        product *= x + 1
+        count[x % 2] += 1
+    return total, product, count
+
+
+def logs(xs):
+    for x in xs:
+        log.info("item %s", x)
+        log.warning("large %d", x * 100)
+
+
+def list_comprehension(xs):
+    return [x * 2 for x in xs if x % 2]
+
+
+def dict_comprehension(xs):
+    table = {x: str(x) for x in xs}
+    return table
+
+
+def set_comprehension(xs):
+    return {x % 3 for x in xs}
+
+
+def comprehension_in_a_call(xs):
+    a = np.array([[x, x + 1] for x in xs])
+    return a.sum(axis=0)
+
+
+def two_fors(xs):
+    return [(x, y) for x in xs for y in range(x) if y != 1]
+
+
+def inner_loops(xs):
+    out = []
+    for x in xs:
+        total = 0
+        for y in range(10):
+            if y > x:
+                break
+            total += y
+        while total > 5:
+            total -= 1
+        out.append(total)
+    return out
+
+
+def collects_under_try_with_and_if(xs):
+    out, bad = [], []
+    for x in xs:
+        try:
+            with contextlib.suppress(KeyError):
+                if x > 1:
+                    out.append(6 // (x - 3))
+                {}["k"]
+        except ZeroDivisionError as error:
+            bad.append((x, str(error)))
+        finally:
+            out.append("end")
+    return out, bad
+
+
+def functions_in_the_body(xs):
+    out = []
+    for x in xs:
+
+        def double(v, by=2):
+            return v * by * x
+
+        out.append((double(3), sorted([3, 1, 2], key=lambda k: -k * x)))
+    return out
+
+
+def unpacks(pairs):
+    out = {}
+    for i, (name, *rest) in enumerate(pairs):
+        out[name] = (i, rest)
+    return out
+
+
+def a_generator_is_gone_over(xs):
+    out = []
+    for x in (y + 1 for y in xs):
+        out.append(x)
+    return out
+
+
+def code_around_the_loop(xs):
+    scale = 3
+    out = []
+    before = sorted(locals())
+    for x in xs:
+        out.append(x * scale)
+    # The loop variable does not exist after a divided loop.
+    after = sorted(set(locals()) - {"x"})
+    return out, before, after, sum(out)
+
+
+def deletes_and_binds(xs):
+    out = []
+    for x in xs:
+        a, b = x, x + 1
+        if (c := a + b) > 3:
+            del a
+        out.append(c)
+    return out
+
+
+PATTERNS = [
+    appends,
+    extends,
+    adds_to_a_set,
+    sets_dict_keys,
+    fills_an_array,
+    fills_rows,
+    sets_columns,
+    sets_loc,
+    groups,
+    nested_items,
+    totals,
+    list_comprehension,
+    dict_comprehension,
+    set_comprehension,
+    comprehension_in_a_call,
+    two_fors,
+    inner_loops,
+    collects_under_try_with_and_if,
+    functions_in_the_body,
+    a_generator_is_gone_over,
+    code_around_the_loop,
+    deletes_and_binds,
+]
+
+
+@pytest.mark.parametrize("function", PATTERNS, ids=lambda f: f.__name__)
+def test_an_accepted_loop_returns_what_the_function_does(function):
+    same_as_direct(function, [1, 2, 3, 4, 5, 6, 7])
+
+
+@pytest.mark.parametrize("function", PATTERNS, ids=lambda f: f.__name__)
+def test_a_loop_over_one_item(function):
+    same_as_direct(function, [2])
+
+
+def test_the_loop_variable_is_unpacked_in_the_pass():
+    same_as_direct(unpacks, [("a", 1, 2), ("b",), ("c", 3)])
+    # The third item does not unpack: the first two are written first.
+    answer, _, _ = same_as_direct(unpacks, [("a", 1), ("b", 2), 3])
+    assert "TypeError" in answer
+
+
+def test_log_calls_come_back_in_order(caplog):
+    with caplog.at_level(logging.INFO, "tests.parallelize"):
+        divided(logs, 3)([1, 2, 3, 4])
+        came_back = [r.getMessage() for r in caplog.records if r.name == log.name]
+        caplog.clear()
+        logs([1, 2, 3, 4])
+    assert came_back == [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize("function", PATTERNS, ids=lambda f: f.__name__)
+def test_a_loop_over_nothing_sends_nothing(function):
+    def nothing_is_sent(function, argument_lists):
+        raise AssertionError("a piece was sent")
+        yield
+
+    found = plan(function)
+    given = found.run(([],), {}, 3, nothing_is_sent)
+    assert repr(given) == repr(function([]))
+
+
+# -- the names code in the function sees (review G, class 3) -----------------
+
+
+def q_try(frames, limit):
+    out = []
+    for frame in frames:
+        try:
+            out.append(len(frame.query("a > @limit")))
+        except Exception:
+            out.append(-1)
+    return out
+
+
+def q_post_silent(frames, limit):
+    sizes = []
+    for frame in frames:
+        sizes.append(len(frame))
     try:
-        executing.Source.for_filename(parallelize.__file__)
-        assert "parent" in vars(shared.value.ctx), "executing no longer tags it"
+        return sizes, len(frames[0].query("a > @limit"))
+    except Exception:
+        return sizes, None
 
-        copies = {}
-        clone = parallelize._clone(shared, copies)
-        nodes = list(ast.walk(shared))
-        assert len(copies) == len(
-            nodes
-        ), f"copying a {len(nodes)}-node statement copied {len(copies)} nodes"
-        assert ast.dump(clone, include_attributes=True) == ast.dump(
-            shared, include_attributes=True
-        )
-        for node in ast.walk(clone):
-            assert not set(vars(node)) - {*node._fields, *node._attributes}, node
 
-        assert split_run(_doubled, [1, 2, 3, 4], jobs=2) == [2, 4, 6, 8]
-    finally:
-        # The tags stay on objects every later parse shares; take them off.
-        for node in (shared.value.ctx, shared.targets[0].ctx, ast.Del()):
-            vars(node).pop("parent", None)
+def locals_pre_json(xs, alpha=0.5, beta=2):
+    settings = {k: v for k, v in locals().items() if k != "xs"}
+    out = []
+    for x in xs:
+        out.append(x * alpha)
+    return out, settings
+
+
+def vars_post(xs):
+    scale = 2
+    out = []
+    for x in xs:
+        out.append(x * scale)
+    return "{scale} {out}".format(**vars())
+
+
+def formats_locals(xs, unit="cm"):
+    out = []
+    for x in xs:
+        out.append("%(x)s %(unit)s" % locals())
+    return out
+
+
+def evaluates(xs, by=3):
+    out = []
+    for x in xs:
+        out.append(eval("x * by + THRESHOLD"))
+    return out
+
+
+def queries_a_global(frames):
+    out = []
+    for frame in frames:
+        out.append(len(frame.query("a > @THRESHOLD")))
+    return out
+
+
+def test_code_that_reads_names_by_string():
+    frames = [pd.DataFrame({"a": range(n)}) for n in (3, 4, 5)]
+    assert same_as_direct(q_try, frames, 1)[0] == "[1, 2, 3]"
+    same_as_direct(q_post_silent, frames, 1)
+    same_as_direct(locals_pre_json, [1, 2])
+    same_as_direct(vars_post, [1, 2])
+    same_as_direct(formats_locals, [1, 2])
+    same_as_direct(evaluates, [1, 2])
+    assert same_as_direct(queries_a_global, frames)[0] == "[0, 1, 2]"
+
+
+def test_a_word_in_a_string_need_not_be_a_variable_that_can_be_sent(tmp_path):
+    def f(xs, file):
+        out = []
+        for x in xs:
+            out.append(f"file {x}")
+        return out
+
+    with open(tmp_path / "f", "w") as handle:
+        assert divided(f, 2)([1, 2], handle) == ["file 1", "file 2"]
+
+
+# -- variables of an enclosing function ---------------------------------------
+
+
+def test_a_variable_the_body_only_reads_may_come_from_outside():
+    def make(scale):
+        calls = []
+
+        def f(xs):
+            out = []
+            for x in xs:
+                out.append(x * scale)
+            calls.append(len(out))
+            return out
+
+        def rescale(value):
+            nonlocal scale
+            scale = value
+
+        return f, rescale, calls
+
+    f, rescale, calls = make(2)
+    run = divided(f, 2)
+    assert run([1, 2, 3]) == [2, 4, 6]
+    # The function around the loop has the real variables, not copies.
+    rescale(10)
+    assert run([1, 2, 3]) == [10, 20, 30]
+    assert calls == [3, 3]
+
+
+def test_a_variable_from_outside_that_the_loop_sets_is_refused():
+    count = 0
+
+    def adds(xs):
+        nonlocal count
+        for x in xs:
+            count += x
+        return count
+
+    with pytest.raises(LoopError, match="`count`, a variable from outside"):
+        plan(adds)
+    assert count == 0
+
+
+def test_a_method_and_its_private_names():
+    class Model:
+        def __init__(self):
+            self.__weight = 3
+
+        def scores(self, xs):
+            out = []
+            for x in xs:
+                out.append(x * self.__weight)
+            return out
+
+    assert divided(Model.scores, 2)(Model(), [1, 2]) == [3, 6]
+
+
+# -- shapes that are refused, with their messages ------------------------------
+
+
+def refusal(source):
+    """The message for ``source``, whose function is ``f``."""
+    module = types.ModuleType("written_here")
+    lines = source.strip("\n")
+    import linecache
+
+    name = f"<written here {abs(hash(lines))}>"
+    linecache.cache[name] = (len(lines), None, (lines + "\n").splitlines(True), name)
+    exec(compile(lines, name, "exec"), module.__dict__)
+    with pytest.raises(LoopError) as error:
+        plan(module.f)
+    message = str(error.value)
+    # The cell or file is named, and the message ends as a sentence.
+    assert message.startswith("f") and message.endswith(".")
+    return message
+
+
+REFUSED = {
+    "no loop": ("def f(xs):\n    return sum(xs)", "there is no loop to divide"),
+    "a loop under if": (
+        "def f(xs):\n    if xs:\n        for x in xs:\n            print(x)",
+        "there is no loop to divide",
+    ),
+    "break": (
+        "def f(xs):\n    for x in xs:\n        if x: break\n        print(x)",
+        "line 3: `break` ends the loop early",
+    ),
+    "return": (
+        "def f(xs):\n    for x in xs:\n        return x",
+        "line 3: `return` inside the loop",
+    ),
+    "yield": ("def f(xs):\n    for x in xs:\n        yield x", "is a generator"),
+    "async": (
+        "async def f(xs):\n    for x in xs:\n        print(x)",
+        "an async function",
+    ),
+    "a carried name": (
+        "def f(xs):\n    n = 0\n    out = []\n    for x in xs:\n"
+        "        n = n + x\n        out.append(n)\n    return out",
+        "line 5: `n` is read before this pass gives it a value",
+    ),
+    "a name carried through a branch": (
+        "def f(xs):\n    out = []\n    for x in xs:\n        if False:\n"
+        "            last = 0\n        else:\n            out.append(last)\n"
+        "        last = x\n    return out",
+        "`last` is read before",
+    ),
+    "a collector read by a method": (
+        "def f(xs):\n    out = []\n    for x in xs:\n        out.append(len(out))\n"
+        "    return out",
+        "line 4: the loop reads `out` and also collects into it",
+    ),
+    "a collector read by its key": (
+        "def f(xs):\n    d = {}\n    for x in xs:\n        d[x] = d.get(x, 0) + 1\n"
+        "    return d",
+        "the loop reads `d` and also collects into it",
+    ),
+    "a total read in the pass": (
+        "def f(xs):\n    t = 0\n    for x in xs:\n        t += x\n        print(t)\n"
+        "    return t",
+        "the loop reads `t`",
+    ),
+    "the loop variable used after the loop": (
+        "def f(xs):\n    for x in xs:\n        print(x)\n    return x",
+        "`x` is set inside the loop and read outside it",
+    ),
+    "a name of the body used after the loop": (
+        "def f(xs):\n    for x in xs:\n        y = x\n    return y",
+        "`y` is set inside the loop and read outside it",
+    ),
+    "a global that is set": (
+        "def f(xs):\n    global N\n    for x in xs:\n        N = x",
+        "the loop sets `N`, a variable from outside the function",
+    ),
+    "an attribute that is set": (
+        "def f(xs, m):\n    for x in xs:\n        m.n = x",
+        "the loop changes `m.n`",
+    ),
+    "a list of an attribute": (
+        "def f(xs, m):\n    for x in xs:\n        m.out.append(x)",
+        "collects into an attribute of `m`",
+    ),
+    "an item that is deleted": (
+        "def f(xs, d):\n    for x in xs:\n        del d[x]",
+        "the loop changes `d[x]`",
+    ),
+    "a loop that adds to what it goes over": (
+        "def f(xs):\n    for x in xs:\n        xs.append(x)",
+        "the loop goes over `xs` and adds to it",
+    ),
+    "super() in a function made in the body": (
+        "class A:\n    def f(self, xs):\n        for x in xs:\n"
+        "            print((lambda: super().__repr__())())\nf = A.f",
+        "`super` is used in a function defined inside the loop",
+    ),
+    "a target that is not a name": (
+        "def f(xs, d):\n    for d['k'] in xs:\n        print(d)",
+        "Use a plain name",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", REFUSED)
+def test_a_refused_loop_says_what_to_change(case):
+    source, expected = REFUSED[case]
+    message = refusal(source)
+    assert expected in message
+    print(message)
+
+
+def test_a_result_computed_from_its_own_element_says_where_to_write_it():
+    message = refusal(
+        "def f(rows):\n    for i in range(len(rows)):\n        rows[i] = rows[i] / 2"
+    )
+    assert "the loop reads `rows` and also collects into it" in message
+    assert "new" in message and "list" in message
+
+
+def test_the_error_is_raised_when_the_decorator_runs():
+    with pytest.raises(LoopError, match="there is no loop"):
+
+        @cluster(parallel=True)
+        def f(x):
+            return x
+
+
+def test_without_source_there_is_nothing_to_read():
+    space = {}
+    exec("def f(xs):\n    return [x for x in xs]", space)
+    with pytest.raises(LoopError, match="Python has no source for it"):
+        plan(space["f"])
+    with pytest.raises(LoopError, match="written with `def`"):
+        plan(lambda xs: [x for x in xs])
+    with pytest.raises(LoopError, match="written with `def`"):
+        plan(print)
+
+
+def test_a_file_edited_since_it_was_imported(tmp_path, monkeypatch):
+    import importlib
+
+    path = tmp_path / "edited_since.py"
+    path.write_text("def f(xs):\n    return [x + 1 for x in xs]\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = importlib.import_module("edited_since")
+    path.write_text("def f(xs):\n    return [x + 200 for x in xs]\n")
+    with pytest.raises(LoopError, match="edited since it was imported"):
+        plan(module.f)
+
+
+def test_another_decorator_in_between():
+    import functools
+
+    def twice(function):
+        @functools.wraps(function)
+        def wrapper(*args):
+            return function(*args) * 2
+
+        return wrapper
+
+    @twice
+    def f(xs):
+        return [x for x in xs]
+
+    with pytest.raises(LoopError, match="directly above `def`"):
+        plan(f)
+
+
+# -- explain -------------------------------------------------------------------
+
+
+def test_explain_says_what_is_brought_back_and_what_a_pass_is_given():
+    said = explain(totals)
+    print(said)
+    line = totals.__code__.co_firstlineno + 2
+    assert f"the loop at line {line} can be divided" in said
+    assert "total += x * 0.1" in said and "count[x % 2] += 1" in said
+    assert re.search("nothing but the item", said)
+    assert "independent" in said
+
+
+def test_explain_takes_the_decorated_function_and_gives_the_reason():
+    assert "can be divided" in explain(cluster(parallel=True)(appends))
+    assert "THRESHOLD" in explain(evaluates) and "by" in explain(evaluates)
+
+    @cluster(cores=1)
+    def f(xs):
+        n = 0
+        for x in xs:
+            n = n + x
+        return n
+
+    said = explain(f)
+    assert said.startswith("The loop cannot be divided.") and "`n`" in said

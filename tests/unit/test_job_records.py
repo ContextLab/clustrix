@@ -11,6 +11,7 @@ import json
 import os
 import time
 import stat
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -73,6 +74,111 @@ def test_same_call_same_key_in_different_processes(tmp_path):
     assert len(keys) == 1
     (key,) = keys
     assert len(key) == 64
+
+
+class Collides:
+    """A set has these in the order in which they were added."""
+
+    def __init__(self, name, held):
+        self.name = name
+        self.held = held
+
+    def __hash__(self):
+        return 0
+
+
+def test_the_order_of_a_set_is_not_in_a_digest():
+    """A set of classes has another order in every process. What was met in one
+    of them counted as seen for the next, and for all that came after the set."""
+
+    def digest(names):
+        held = ["the same list"]
+        items = {name: Collides(name, held) for name in "abc"}
+        found = {items[name] for name in names}
+        assert [item.name for item in found] == list(names)
+        return job_records.canonical_digest((found, items["b"], held))
+
+    assert digest("abc") == digest("cba") == digest("bac")
+
+
+PIECES = """
+from clustrix import job_records
+from clustrix.config import ClusterConfig
+from clustrix.parallelize import plan
+
+def step(i):
+    return i * 2
+
+def doubled(n):
+    out = []
+    for i in range(n):
+        out.append(step(i) + 1)
+    return out
+
+def dispatch(function, calls):
+    for position, call in enumerate(calls):
+        print(job_records.call_key(
+            function, call, {}, config=config, job_config={"cores": 1},
+            requirements={}, piece=(position, len(calls)),
+        ))
+    raise SystemExit
+
+config = ClusterConfig(cluster_type="slurm", cluster_host="h", username="u")
+plan(doubled).run((3,), {}, 3, dispatch)
+"""
+
+
+def _keys_of_the_pieces(tmp_path, seed, source=PIECES, package=None):
+    script = tmp_path / "loop.py"
+    script.write_text(source)
+    package = package or Path(__file__).resolve().parents[2]
+    env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONPATH=str(package))
+    command = [sys.executable, str(script)]
+    done = subprocess.run(command, capture_output=True, text=True, env=env, check=True)
+    keys = done.stdout.split()
+    assert len(set(keys)) == 3
+    return keys
+
+
+@requires_job_records
+def test_the_pieces_of_a_loop_have_the_same_keys_in_every_process(tmp_path):
+    """Or what an interrupted loop had finished is not found again."""
+    first = _keys_of_the_pieces(tmp_path, "0")
+    for seed in ("1", "2", "12345", "random", "random"):
+        assert _keys_of_the_pieces(tmp_path, seed) == first
+
+
+@requires_job_records
+@pytest.mark.parametrize(
+    "before, after", [("step(i) + 1", "step(i) + 2"), ("i * 2", "i * 3")]
+)
+def test_a_changed_loop_or_helper_gives_its_pieces_new_keys(tmp_path, before, after):
+    assert PIECES.count(before) == 1
+    first = _keys_of_the_pieces(tmp_path, "0")
+    changed = _keys_of_the_pieces(tmp_path, "0", PIECES.replace(before, after))
+    assert not set(first) & set(changed)
+
+
+@requires_job_records
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("seconds = time.perf_counter() - started", "seconds = 1.0"),
+        ("packed_end = packed[i] * shape[i]", "packed_end = packed[i]"),
+    ],
+    ids=["run_piece", "a function of a method"],
+)
+def test_a_changed_runner_gives_the_pieces_new_keys(tmp_path, before, after):
+    first = _keys_of_the_pieces(tmp_path, "0")
+    root = Path(__file__).resolve().parents[2]
+    ignore = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(root / "clustrix", tmp_path / "other" / "clustrix", ignore=ignore)
+    runner = tmp_path / "other" / "clustrix" / "loop_piece.py"
+    source = runner.read_text(encoding="utf-8")
+    assert source.count(before) == 1
+    runner.write_text(source.replace(before, after), encoding="utf-8")
+    changed = _keys_of_the_pieces(tmp_path, "0", package=tmp_path / "other")
+    assert not set(first) & set(changed)
 
 
 @requires_job_records
@@ -372,6 +478,38 @@ def test_an_object_that_cannot_be_described_is_reported_as_unkeyable():
 
     with pytest.raises(job_records.Unkeyable):
         job_records.canonical_digest(threading.Lock())
+
+
+def test_a_compiled_pattern_and_a_dataclass_are_described_by_what_they_hold():
+    """A warning filter's message pattern (a divided loop's pieces carry
+    the caller's filters) and a dataclass handed in (its fields' metadata
+    is a ``mappingproxy``) were Unkeyable -- ``__reduce_ex__`` refuses
+    both -- so every such call kept no job record and could not be resumed
+    (#183; review of fac6b45, F2). Each is described by what it holds: the
+    same value gives the same digest, a different one another."""
+    import dataclasses
+    import re
+    import types
+
+    def make(default):
+        @dataclasses.dataclass
+        class Rec:
+            n: int = default
+
+        Rec.__module__ = __name__
+        Rec.__qualname__ = "Rec"
+        return Rec
+
+    digest = job_records.canonical_digest
+    patterns = [digest(re.compile(p, f)) for p, f in (("a.*", 0), ("a.*", 0))]
+    print("patterns:", patterns)
+    assert patterns[0] == patterns[1]
+    assert digest(re.compile("a.*")) != digest(re.compile("b.*"))
+    assert digest(re.compile("a.*")) != digest(re.compile("a.*", re.I))
+    assert digest(make(1)) == digest(make(1))
+    assert digest(make(1)) != digest(make(2))
+    proxies = [digest(types.MappingProxyType(d)) for d in ({"k": 1}, {"k": 2})]
+    assert proxies[0] != proxies[1]
 
 
 @requires_job_records
@@ -1211,3 +1349,29 @@ def test_a_job_is_taken_over_only_from_a_client_that_is_gone():
     assert job_records.owner_state(record.data) == "this process"
     record.save(state=job_records.DELIVERED)
     assert job_records.owner_state(record.data) == "gone"
+
+
+def _class_whose_methods_return(value):
+    class Model:
+        @staticmethod
+        def fixed():
+            return value
+
+        @classmethod
+        def made(cls):
+            return value
+
+        @property
+        def size(self):
+            return value
+
+    return Model
+
+
+def test_a_class_with_a_property_or_a_static_method_can_be_described():
+    """Neither can be pickled as it is, so a call given an object of such a
+    class kept no record and could not be resumed."""
+    canonical_digest = job_records.canonical_digest
+    first = canonical_digest(_class_whose_methods_return(1))
+    assert first == canonical_digest(_class_whose_methods_return(1))
+    assert first != canonical_digest(_class_whose_methods_return(2))

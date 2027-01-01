@@ -92,7 +92,7 @@ def test_text_that_is_no_token_is_refused_by_its_source(
     shown = _everything_shown(refused.value) + caplog.text
     assert MARK not in shown
     assert "\\u2026" not in shown and "\u2026" not in shown
-    assert str(len(BAD[kind])) not in said
+    assert str(len(BAD[kind])) not in said.replace(where["file"], "")
 
 
 @pytest.mark.parametrize("source", ["setting", "variable"])

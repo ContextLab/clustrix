@@ -521,6 +521,15 @@ class ClusterExecutor:
             if remote_dir:
                 self._deliver(job_id, remote_dir)
 
+    def let_go(self, job_ids: Sequence[str]) -> None:
+        """The held results of ``job_ids`` will not reach the caller, whose
+        call ended early: the next identical call may take them back."""
+        for job_id in job_ids:
+            self.held.pop(job_id, None)
+            record = self.records.pop(job_id, None)
+            if record is not None:
+                record.release()
+
     def _deliver(self, job_id: str, remote_dir: str) -> None:
         # Delivered from here on, so the record says so *before*
         # cleanup_on_success may delete the only copy (#183): a client that
@@ -1000,7 +1009,7 @@ class ClusterExecutor:
         # Fallback for untracked jobs
         return self.scheduler_manager.get_error_log(job_id)
 
-    def _extract_original_exception(self, job_id: str) -> Optional[Exception]:
+    def _extract_original_exception(self, job_id: str) -> Optional[BaseException]:
         """Backward compatibility method."""
         # Check manager type for this job
         if job_id in self.active_jobs:

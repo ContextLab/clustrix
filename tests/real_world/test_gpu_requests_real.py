@@ -84,7 +84,6 @@ def _configure(cluster_type: str, **more) -> None:
         job_wait_timeout=300,
         **more,
     )
-    decorator_module._ABANDONED.clear()
 
 
 @pytest.fixture
@@ -132,7 +131,7 @@ def test_pieces_of_a_divided_loop_never_share_a_device(slurm_with_gpus):
     and two that overlap in time were given different devices."""
     configure(max_parallel_jobs=4)
 
-    @cluster(gpus=1, **RESOURCES)
+    @cluster(parallel=True, gpus=1, **RESOURCES)
     def train_each(settings):
         import os
         import time
@@ -208,7 +207,7 @@ def test_dividing_a_loop_across_gpus_on_a_host_without_any_says_so():
     _host_has_no_gpu()
     _configure("ssh", max_parallel_jobs=4)
 
-    @cluster(gpus=1, **RESOURCES)
+    @cluster(parallel=True, gpus=1, **RESOURCES)
     def train_each(settings):
         out = []
         for setting in settings:

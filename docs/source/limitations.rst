@@ -19,22 +19,25 @@ Loop parallelisation
 
 :doc:`parallel_loops` is the full account. In short:
 
-* Only a ``for`` loop, or a statement that is a single-``for`` comprehension,
-  at the top level of the decorated function is considered. Not a ``while``
-  loop, not a loop in a helper function, not a loop under ``if``, ``with`` or
-  ``try``. At most one loop per function is divided.
-* A loop is not divided when an iteration uses a value from the previous
-  one, contains ``break`` or ``return``, assigns a name that is used after
-  the loop, changes something the function did not create, or uses the
-  global ``random`` or NumPy generator at all (seeding it included). :func:`clustrix.explain` names the line and the reason.
-* Run-time checks catch a shared value being modified and the global random
-  state moving, and fall back to the sequential loop.
-* **No check sees state outside the values the loop was handed**: a
-  module-level cache, a file, a database, a GPU's random state. Side effects
-  of that kind happen once per iteration, in an unspecified order, and
-  locally in a worker process rather than in the caller.
+* No loop is divided unless the function is marked ``parallel=True``. With the
+  mark, you say that no pass depends on another.
+* One loop per function: the first ``for`` statement at the top level of the
+  function, or else the first list, dictionary or set comprehension. Not a
+  ``while`` loop, not a loop in a helper function, not a loop under ``if``,
+  ``with`` or ``try``.
+* A loop that cannot be divided raises ``clustrix.LoopError``. It is not run
+  in order instead.
+* Only what the loop collects in the ways listed there comes back. Each piece
+  works on copies, so other changes to objects are lost.
+* Not everything is checked. Passes that share a file, a database, a counter
+  in a module you import or a GPU's random state give wrong results
+  without an error (:ref:`parallel-loops-unseen`).
 * There are no SLURM job arrays. Each piece of a divided loop is a separate
-  ``sbatch`` submission, at most ``max_parallel_jobs`` at once.
+  ``sbatch`` submission, at most ``max_parallel_jobs`` of them. A job costs
+  seconds of submission and start-up whatever it does; when that is most of
+  the time a divided loop took, a warning says so.
+* The code before the loop runs on your machine. A directory it makes
+  (``os.makedirs("results")``) is not on the cluster; make it in the loop.
 * ``@cluster(gpus=1)`` has been run on an ``ssh`` host with eight RTX A6000s
   and on a GPU partition of a university SLURM cluster, and HuggingFace Jobs
   with ``hf_flavor="t4-small"`` computed on a ``Tesla T4`` with torch
@@ -49,7 +52,7 @@ Loop parallelisation
   Not run: more than two GPUs per job, a divided loop with ``gpus=2`` on
   SLURM, and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does
   nothing.
-* Locally, a function with no loop that can be divided runs once in the
+* Locally, a function that is not marked ``parallel=True`` runs once in the
   calling process whatever ``cores`` says, and a warning says so.
 
 .. _limitation-input-files:
@@ -80,8 +83,8 @@ A function defined in the REPL, in a notebook cell, or by ``exec()``
 serializes and runs correctly. Dill and cloudpickle serialize by value, so
 the worker never needs the source text.
 
-What needs the source is loop division. When the source is not available the
-function runs as one unit, and :func:`clustrix.explain` says so:
+Only ``parallel=True`` needs the source. Without it, a loop cannot be found
+or divided, and :func:`clustrix.explain` says so:
 
 .. code-block:: python
 
@@ -107,12 +110,11 @@ function runs as one unit, and :func:`clustrix.explain` says so:
 
 .. code-block:: text
 
-   sourceless:
-     not analysed: its source is not available (could not get source code)
+   The loop cannot be divided. sourceless: Python has no source for it (could not get source code), and the loop is found by reading the source. Define the function in a file or a notebook cell.
    still runs: [0, 1, 2]
 
 A function defined in a Jupyter cell or an IPython prompt does have source
-available, and its loop is divided.
+available, and its loop can be divided.
 
 
 Editable installs, git checkouts and local source trees
@@ -196,7 +198,7 @@ defaults to ``python:<your minor version>-slim``. If you override
 Things that genuinely cannot be sent
 ------------------------------------
 
-Sockets, live database connections, open file handles and locks cannot cross
+Sockets, live database connections, files open for writing and locks cannot cross
 to a worker in any useful sense. What actually happens depends on which
 serialization branch you land in, and the difference matters.
 
@@ -501,7 +503,7 @@ Smaller sharp edges
   builds a Python environment there; later jobs with the same requirements
   reuse it.
 * **Printed output of a remote job is not shown.** It is in the job's log
-  files on the cluster.
+  files on the cluster. What the passes of a divided loop print is shown.
 
 
 See also

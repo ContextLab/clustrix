@@ -229,9 +229,9 @@ Choosing inputs before a call
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Look at the filesystem in the calling process, and pass what you found to
-the decorated function. The loop in ``row_counts`` is then divided among
-workers or jobs (``path`` is private to each iteration and ``counts`` is
-only written to), and ``clustrix.explain(row_counts)`` says so:
+the decorated function. Each file is read on its own and ``counts`` is only
+written to, so the loop in ``row_counts`` is marked ``parallel=True`` and
+divided among workers or jobs:
 
 .. code-block:: python
 
@@ -242,7 +242,7 @@ only written to), and ``clustrix.explain(row_counts)`` says so:
 
     config = ClusterConfig(cluster_type="local", local_work_dir=".")
 
-    @cluster(cores=2)
+    @cluster(parallel=True, cores=2)
     def row_counts(paths):
         counts = {}
         for path in paths:

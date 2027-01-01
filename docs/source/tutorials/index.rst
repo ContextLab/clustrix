@@ -27,9 +27,9 @@ about Clustrix.
 
 1. :doc:`01_first_steps` -- install, decorate a function, find out where it
    ran, ``configure()`` and ``clustrix.explain()``.
-2. :doc:`02_parallel_loops` -- loops divided among worker processes: measured
-   examples, the loops that are not divided and how to rewrite them, the
-   run-time checks, what no check can see, and ``gpus=N``.
+2. :doc:`02_parallel_loops` -- loops divided among worker processes with
+   ``parallel=True``: the rules, loops that break them and how to rewrite
+   them, what is checked and what is not, and ``gpus=N``.
 3. :doc:`03_ssh_cluster` -- a remote machine over SSH: host keys, the remote
    environment, exceptions, a loop as several jobs, cleaning up.
 4. :doc:`04_slurm` -- SLURM: partition, memory and time, one job per chunk,

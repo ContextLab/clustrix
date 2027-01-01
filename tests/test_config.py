@@ -24,7 +24,6 @@ class TestClusterConfig:
         assert config.default_cores == 4
         assert config.default_memory == "8GB"
         assert config.default_time == "01:00:00"
-        assert config.auto_parallel is True
         assert config.max_parallel_jobs == 100
         assert config.cleanup_on_success is True
 

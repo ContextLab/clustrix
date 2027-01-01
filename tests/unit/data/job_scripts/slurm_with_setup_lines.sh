@@ -73,6 +73,7 @@ except Exception as e:
     try:
         _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)
     except Exception:
+        _payload.pop('exception_chain', None)
         _blob = pickle.dumps(_payload, protocol=4)
     with open('error_venv1_deserialize.pkl', 'wb') as f:
         f.write(_blob)
@@ -106,6 +107,10 @@ import traceback
 
 print('VENV2 - Executing function')
 print('Python version:', sys.version)
+
+# A SIGINT the job receives (scancel --signal=INT, an administrator)
+# is not the user's error: a function that swallowed it still fails.
+_interrupted = []
 
 try:
     import os
@@ -200,27 +205,68 @@ try:
     _number_shipped_code(_shipped_modules)
     
     # Execute the function
+    import signal as _signal
+    def _on_sigint(_signum, _frame):
+        _interrupted.append(_signum)
+        raise KeyboardInterrupt
+    if _signal.getsignal(_signal.SIGINT) is not _signal.SIG_IGN:
+        _signal.signal(_signal.SIGINT, _on_sigint)
     result = func(*args, **kwargs)
+    if _interrupted:
+        raise KeyboardInterrupt
     print('Function execution completed successfully')
     
     # Save result for VENV1 to serialize
     with open('result_raw.pkl', 'wb') as f:
         _ser.dump(result, f, protocol=4)
     
-except Exception as e:
+except BaseException as e:
+    if isinstance(e, SystemExit):
+        raise
     print('VENV2 - Error during execution:', str(e))
     traceback.print_exc()
     import os as _os
     _payload = {'error': str(e), 'traceback': traceback.format_exc(), 'stage': 'venv2_execute'}
+    def _exception_links(error):
+        import builtins
+        groups = getattr(builtins, 'BaseExceptionGroup', None)
+        found = []
+        index = {}
+        pending = [error]
+        while pending:
+            current = pending.pop(0)
+            if id(current) in index:
+                continue
+            index[id(current)] = len(found)
+            found.append(current)
+            for linked in (current.__cause__, current.__context__):
+                if linked is not None:
+                    pending.append(linked)
+            if groups is not None and isinstance(current, groups):
+                pending.extend(current.exceptions)
+        links = []
+        for current in found:
+            cause = current.__cause__
+            context = current.__context__
+            links.append((None if cause is None else index[id(cause)], None if context is None else index[id(context)], bool(current.__suppress_context__)))
+        return (found, links)
+    _payload['exception_chain'] = _exception_links(e)
+    try:
+        _ser.dumps(_payload['exception_chain'], protocol=4)
+    except Exception:
+        _payload['exception_chain'] = None
     try:
         _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)
     except Exception:
+        _payload.pop('exception_chain', None)
         _blob = pickle.dumps(_payload, protocol=4)
     with open('error_venv2_execute.pkl', 'wb') as f:
         f.write(_blob)
     if not _os.path.exists('error.pkl'):
         with open('error.pkl', 'wb') as f:
             f.write(_blob)
+    if not isinstance(e, Exception):
+        sys.exit(1)
     raise
 "
 _clustrix_status=$?
@@ -303,6 +349,7 @@ except Exception as e:
     try:
         _blob = _ser.dumps(dict(_payload, exception=e), protocol=4)
     except Exception:
+        _payload.pop('exception_chain', None)
         _blob = pickle.dumps(_payload, protocol=4)
     with open('error_venv1_serialize.pkl', 'wb') as f:
         f.write(_blob)

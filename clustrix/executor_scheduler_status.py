@@ -12,27 +12,10 @@ import time
 import logging
 from typing import Dict, Any, List, Optional
 
+from .loop_workers import add_remote_traceback, restore_chain
 from .utils import loads_remote_payload, missing_module_note, verify_signed_payload
 
 logger = logging.getLogger(__name__)
-
-
-class RemoteTraceback(Exception):
-    """The traceback of an exception raised on the worker, as text.
-
-    A traceback object cannot cross to another process, so the worker ships
-    its formatted text and the exception re-raised here carries it as
-    ``__cause__``. Python then prints it above the local traceback, which is
-    the only way the line of the user's function that actually failed reaches
-    them: the local traceback ends inside clustrix.
-    """
-
-    def __init__(self, text: str):
-        super().__init__(text)
-        self.text = text
-
-    def __str__(self) -> str:
-        return "\n" + self.text
 
 
 #: How many lines of a failed job's log its error message quotes.
@@ -846,7 +829,7 @@ class SchedulerStatusManager:
 
     def extract_original_exception(
         self, job_id: str, active_jobs: Dict[str, Any]
-    ) -> Optional[Exception]:
+    ) -> Optional[BaseException]:
         """The exception a failed job raised, with notes saying where it ran.
 
         The re-raised exception is the function's own, so ``except
@@ -882,7 +865,7 @@ class SchedulerStatusManager:
 
     def _unpickled_exception(
         self, job_id: str, active_jobs: Dict[str, Any]
-    ) -> Optional[Exception]:
+    ) -> Optional[BaseException]:
         """
         Extract and reconstruct the original exception from a failed remote job.
 
@@ -908,7 +891,7 @@ class SchedulerStatusManager:
             active_jobs: Dictionary of active job information
 
         Returns:
-            Optional[Exception]: The original exception object if successfully extracted,
+            Optional[BaseException]: The original exception object if successfully extracted,
                                RuntimeError for recoverable data, or None if extraction
                                fails completely.
 
@@ -952,18 +935,31 @@ class SchedulerStatusManager:
                 error_data = loads_remote_payload(payload)
 
                 # Return the exception object if it is one
-                if isinstance(error_data, Exception):
+                # BaseException: what the function raised may be a
+                # ``class Stop(BaseException)`` or KeyboardInterrupt of its
+                # own (stage 2 reports those too), raised here as itself.
+                if isinstance(error_data, BaseException):
                     return error_data
                 elif isinstance(error_data, dict):
                     # The remote stages ship the exception object itself under
                     # 'exception'. Prefer it: rebuilding from the message alone
                     # loses the type, so `except ValueError` would not fire.
                     original = error_data.get("exception")
-                    if isinstance(original, Exception):
+                    if isinstance(original, BaseException):
+                        chain = error_data.get("exception_chain")
+                        if (
+                            type(chain) is tuple
+                            and len(chain) == 2
+                            and chain[0]
+                            and chain[0][0] is original
+                        ):
+                            # Pickled with the exception, so the same
+                            # objects: the chain the function made.
+                            restore_chain(*chain)
                         if error_data.get("traceback"):
-                            original.__cause__ = RemoteTraceback(
-                                str(error_data["traceback"])
-                            )
+                            # A note, not ``__cause__``: the chain is the
+                            # function's own.
+                            add_remote_traceback(original, str(error_data["traceback"]))
                         return original
                     if "error" in error_data:
                         return RuntimeError(error_data["error"])

@@ -47,9 +47,9 @@ called, and returns, exactly as before.
 Step 2: let a loop use your CPUs
 --------------------------------
 
-If the function has a loop whose iterations do not depend on one another,
-it is divided among worker processes: one per CPU this process may use, or
-``cores`` of them.
+If no pass of your loop depends on another pass, say so with
+``parallel=True``. The loop is then divided among worker processes: one per
+CPU this process may use, or ``cores`` of them.
 
 .. code-block:: python
 
@@ -58,7 +58,7 @@ it is divided among worker processes: one per CPU this process may use, or
     import clustrix
     from clustrix import cluster
 
-    @cluster(cores=4)
+    @cluster(parallel=True, cores=4)
     def simulate(seeds, steps):
         import os
         import random
@@ -77,12 +77,14 @@ it is divided among worker processes: one per CPU this process may use, or
     print(len(finals), "results from", len(workers), "process(es)")
     print(clustrix.explain(simulate))
 
-``clustrix.explain`` says whether a loop will be divided and, if not, which
-line prevents it. The result is the same as an undivided run, in the same
-order. Clustrix checks what it can, before and while the loop runs, and falls
-back to running the loop in order when a check fails; it cannot see side
-effects outside the values the loop was handed (files, module-level caches).
-:doc:`tutorials/02_parallel_loops` goes through all of this.
+Each pass makes its own random generator, and the loop only writes to
+``finals`` and ``workers``, so no pass depends on another. The results are in
+loop order, as in an ordinary run.
+
+``clustrix.explain`` says what will be divided, or which line prevents it.
+Clustrix checks what it can and stops with an error when a check fails. It
+cannot check everything: :doc:`parallel_loops` has the rules, and
+:doc:`tutorials/02_parallel_loops` goes through them with examples.
 
 .. _quickstart-ssh:
 
@@ -141,12 +143,16 @@ Step 4: or submit to SLURM
         max_parallel_jobs=20,
     )
 
-    @cluster(cores=1, memory="2GB", time="00:30:00")
+    @cluster(parallel=True, cores=1, memory="2GB", time="00:30:00")
     def simulate(seeds, steps):
-        ...
+        results = []
+        for seed in seeds:
+            results.append(run_one(seed, steps))
+        return results
 
-``cores``, ``memory`` and ``time`` describe one job. A loop that can be
-divided becomes one job per chunk, at most ``max_parallel_jobs`` of them.
+``cores``, ``memory`` and ``time`` describe one job. With ``parallel=True``
+the loop becomes at most ``max_parallel_jobs`` jobs, one per piece. Without
+it, the function is one job.
 See :doc:`tutorials/04_slurm`.
 
 .. _quickstart-filesystem:

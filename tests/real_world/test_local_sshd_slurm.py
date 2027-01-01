@@ -28,10 +28,9 @@ import traceback
 
 import pytest
 
-from clustrix import cluster, configure, get_config
-from clustrix import decorator as decorator_module
+from clustrix import LoopError, cluster, configure, get_config
 from clustrix.executor import ClusterExecutor
-from clustrix.executor_scheduler_status import RemoteTraceback
+from clustrix.loop_workers import REMOTE_TRACEBACK_NOTE
 from clustrix.utils import serialize_function
 
 HOST = os.environ.get("CLUSTRIX_TEST_SSH_HOST")
@@ -310,7 +309,12 @@ def test_an_exception_arrives_as_itself_with_the_remote_traceback(backend):
     with pytest.raises(JobError, match="boom-123") as caught:
         job()
 
-    assert isinstance(caught.value.__cause__, RemoteTraceback)
+    # The remote traceback is a note; the chain is the function's own
+    # (review C5: it used to be ``__cause__``). It is the first note: the
+    # job's own notes (where it ran, what it printed, #183) follow it. This
+    # assertion said ``[-1]``, written before those notes were added.
+    assert caught.value.__cause__ is None
+    assert caught.value.__notes__[0].startswith(REMOTE_TRACEBACK_NOTE)
     text = "".join(traceback.format_exception(caught.value))
     assert "in job" in text and "JobError: boom-123" in text
 
@@ -562,7 +566,7 @@ def test_a_loop_is_divided_into_jobs_and_returns_the_direct_answer(backend):
         return out
 
     values = list(range(6))
-    result = cluster(**RESOURCES)(where)(values)
+    result = cluster(parallel=True, **RESOURCES)(where)(values)
 
     assert [v for v, _, _ in result] == [v for v, _, _ in where(values)]
     pids = {pid for _, pid, _ in result}
@@ -579,7 +583,47 @@ def test_a_loop_is_divided_into_jobs_and_returns_the_direct_answer(backend):
     ), f"sacct -X does not show four completed jobs: {states}"
 
 
-def test_a_loop_that_cannot_be_divided_is_one_job(backend):
+def test_a_loop_calling_what_its_module_imported_from_a_project_module_divides(
+    backend, tmp_path, monkeypatch
+):
+    """The loop's module does ``from imported_helper import scale, Box``,
+    a project module the host cannot import. fac6b45 sent those globals
+    pickled by reference, and every piece raised ``ModuleNotFoundError``
+    there while the undivided job returned (review of fac6b45, F1)."""
+    (tmp_path / "imported_helper.py").write_text(
+        "def scale(value, by=3):\n"
+        "    return value * by\n"
+        "class Box:\n"
+        "    def __init__(self, value):\n"
+        "        self.value = value + 1\n"
+    )
+    (tmp_path / "calls_imported_helper.py").write_text(
+        "import os\n"
+        "from imported_helper import scale, Box\n"
+        "def scaled(values):\n"
+        "    out = []\n"
+        "    for value in values:\n"
+        "        out.append((scale(value) + Box(value).value, os.getpid()))\n"
+        "    return out\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import calls_imported_helper
+    import imported_helper
+
+    monkeypatch.setitem(sys.modules, "imported_helper", imported_helper)
+    monkeypatch.setitem(sys.modules, "calls_imported_helper", calls_imported_helper)
+    configure(max_parallel_jobs=3)
+
+    result = cluster(parallel=True, **RESOURCES)(calls_imported_helper.scaled)(
+        list(range(6))
+    )
+
+    assert [v for v, _ in result] == [v * 4 + 1 for v in range(6)]
+    pids = {pid for _, pid in result}
+    assert len(pids) == 3 and os.getpid() not in pids, "three pieces, three jobs"
+
+
+def test_an_unmarked_function_with_a_loop_is_one_job(backend):
     @cluster(**RESOURCES)
     def running_total(values):
         import os
@@ -599,15 +643,10 @@ def test_a_loop_that_cannot_be_divided_is_one_job(backend):
     assert len(slurm_ids) == 1 and (slurm_ids == {None}) == (backend == "ssh")
 
 
-def test_a_split_found_unsafe_on_the_cluster_falls_back_to_the_direct_answer(
-    backend, caplog
-):
-    """Each chunk reports that it changed a value its iterations share; the
-    loop is then run again whole, in order, as one job."""
+def test_a_value_the_passes_share_is_an_error_not_an_answer(backend):
+    """Each piece sees that a pass changed a value it was given. The loop is
+    not divisible, and the call says so."""
     configure(max_parallel_jobs=2)
-    # An abandoned split is remembered per function *source*, and this
-    # function is defined afresh for each backend from the same source.
-    decorator_module._ABANDONED.clear()
 
     def tallied(values, counter):
         def bump(amount):
@@ -619,13 +658,8 @@ def test_a_split_found_unsafe_on_the_cluster_falls_back_to_the_direct_answer(
             out.append(bump(value))
         return out
 
-    expected = tallied([1, 2, 3, 4], {"total": 10})
-
-    with caplog.at_level("WARNING", logger="clustrix.decorator"):
-        result = cluster(**RESOURCES)(tallied)([1, 2, 3, 4], {"total": 10})
-
-    assert result == expected == [11, 13, 16, 20]
-    assert "tallied: not split -- the loop changed" in caplog.text
+    with pytest.raises(LoopError, match="the loop changes `counter`"):
+        cluster(parallel=True, **RESOURCES)(tallied)([1, 2, 3, 4], {"total": 10})
 
 
 # -- a divided loop that is interrupted, or fails ----------------------------------
@@ -641,7 +675,7 @@ configure(cluster_type=sys.argv[1], cluster_host={host!r}, cluster_port={port!r}
           job_poll_interval=1, job_wait_timeout=300, max_parallel_jobs=3,
           auto_stage=False)
 
-@cluster(cores=1, memory="200MB", time="00:05:00")
+@cluster(parallel=True, cores=1, memory="200MB", time="00:05:00")
 def slow(n):
     out = []
     for i in range(n):
@@ -745,7 +779,31 @@ def test_a_failing_chunk_stops_the_others_without_complaint(backend, caplog):
     started = time.monotonic()
     with caplog.at_level("WARNING", logger="clustrix.decorator"):
         with pytest.raises(JobError, match="the first chunk fails"):
-            cluster(**RESOURCES)(trips)([0, 1, 2])
+            cluster(parallel=True, **RESOURCES)(trips)([0, 1, 2])
 
     assert time.monotonic() - started < 50, "it waited for the other chunks"
     assert "Could not cancel" not in caplog.text, caplog.text
+
+
+@pytest.mark.parametrize("at", [0, 5], ids=["first-piece", "later-piece"])
+def test_sys_exit_in_a_divided_loop_exits_as_a_direct_call_does(backend, at):
+    """Review C7: ``sys.exit(3)`` in an iteration ended the piece's job with
+    status 3 and no report, so the caller saw a job failure. A direct call
+    of the loop exits, and the piece's exit is raised here as
+    ``SystemExit(3)``. An undivided job's ``sys.exit`` is still a job
+    failure (``test_a_function_that_exits_is_a_failure_that_says_so``)."""
+    configure(max_parallel_jobs=3, replicate_local_environment=False)
+
+    def exits(values, stop_at):
+        out = []
+        for value in values:
+            if value == stop_at:
+                sys.exit(3)
+            out.append(value)
+        return out
+
+    with pytest.raises(SystemExit) as caught:
+        cluster(parallel=True, **RESOURCES)(exits)(list(range(6)), at)
+
+    print(f"stop at {at}: raised {caught.value!r}")
+    assert caught.value.code == 3

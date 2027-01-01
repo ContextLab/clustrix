@@ -23,8 +23,8 @@ The four backends
      - Runs the function
    * - ``local``
      - The default
-     - On this machine: in the calling process, or, for a loop that can be
-       divided, among worker subprocesses -- every CPU unless ``cores`` or
+     - On this machine: in the calling process, or, for a loop marked
+       ``parallel=True``, among worker subprocesses -- every CPU unless ``cores`` or
        ``default_cores`` was given, and one NVIDIA GPU per worker, in turn,
        when there are any. See :doc:`parallel_loops`.
    * - ``ssh``
@@ -105,7 +105,7 @@ a ``cluster_type`` raises, rather than being ignored.
 On both, clustrix builds the job's Python environment itself, under
 ``remote_work_dir``, from a CPython of your own minor version that it
 downloads, and uses nothing the host has installed (:ref:`two-venv`). A loop
-that can be divided becomes one job per piece, at most ``max_parallel_jobs``
+marked ``parallel=True`` becomes one job per piece, at most ``max_parallel_jobs``
 of them; each piece of a SLURM loop is its own ``sbatch``, since there are no
 job arrays. Local files the call names are staged first
 (:doc:`input_files`). The :doc:`tutorials/03_ssh_cluster` and

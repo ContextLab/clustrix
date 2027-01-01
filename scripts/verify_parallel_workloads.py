@@ -4,8 +4,8 @@
 Each workload is an ordinary function with a loop, written the way it would
 be for a laptop. It is called directly, then through ``@cluster`` on each
 backend named on the command line, and the two results must be equal. The
-report says, per workload and backend, whether the loop was divided, into
-how many processes, and how long it took.
+report says, per workload and backend, in how many processes the passes ran
+and how long it took. A loop that has to be refused is one of them.
 
     python scripts/verify_parallel_workloads.py local
     python scripts/verify_parallel_workloads.py local ssh slurm \
@@ -125,9 +125,9 @@ def make_workloads(data_dir: Path):
             {},
         ),
         ("per-subject files (staged)", per_subject_statistics, (str(data_dir),), {}),
-        ("running balance (must not split)", running_balance, ([5.0] * 12,), {}),
+        ("running balance (must be refused)", running_balance, ([5.0] * 12,), {}),
         (
-            "set mutated in the loop (must fall back)",
+            "set read and added to (must be refused)",
             deduplicate,
             ([3, 1, 3, 2, 1, 4, 2, 5], set()),
             {},
@@ -193,11 +193,22 @@ def main(backends) -> int:
         direct_seconds = time.perf_counter() - started
         print(f"   direct call            {direct_seconds:6.2f}s")
 
+        if function in (running_balance, deduplicate):
+            # A pass needs what the passes before it did.
+            try:
+                cluster(parallel=True)(function)
+            except clustrix.LoopError as error:
+                print(f"   refused, as it has to be: {error}")
+            else:
+                failures += 1
+                print("   ACCEPTED: a loop whose passes depend on each other")
+            continue
+
         for backend in backends:
             configure_backend(backend)
-            decorated = cluster(cores=4 if backend == "local" else 1, **RESOURCES)(
-                function
-            )
+            decorated = cluster(
+                parallel=True, cores=4 if backend == "local" else 1, **RESOURCES
+            )(function)
             # Twice: the first call of a function pays for starting workers
             # (or building the remote environment) and for importing its
             # libraries there; the second shows what a call costs after that.

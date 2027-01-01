@@ -117,7 +117,13 @@ INVENTORY = {
     ("hf_jobs.py", "HFJobsManager._read_folder"): "a result the job's key decrypted",
     ("hf_jobs.py", "_open_file"): "an encrypted result, downloaded a moment ago",
     ("hf_jobs.py", "_seal_file"): "nothing: it writes the encrypted payload",
-    ("loop_workers.py", "_survives_pickling"): "a pickle round trip in memory",
+    (
+        "loop_piece.py",
+        "_GlobalGenerators._loader.find_and_load",
+    ): "a module, by the import machinery",
+    ("loop_piece.py", "_loaded"): "a piece's arguments, items and results",
+    ("loop_workers.py", "_defined_in_main"): "the script's code, from the worker",
+    ("loop_workers.py", "_lead_a_group.let_go"): "the null device",
     ("loop_workers.py", "_Worker.run"): "a chunk result from a worker",
     ("loop_workers.py", "worker_main"): "the parent's pickled task on a pipe",
     ("ssh_utils.py", "deploy_public_key"): "a public key file",
@@ -138,6 +144,10 @@ INVENTORY = {
     ("utils.py", "deserialize_function"): "a serialized function",
     ("utils.py", "fetch_uv_archive"): "the uv release archive (SHA-256 checked)",
     ("utils.py", "loads_remote_payload"): "a remote payload",
+    (
+        "worker_state.py",
+        "ProcessState._noted.find_and_load",
+    ): "a module, by the import machinery",
 }
 
 

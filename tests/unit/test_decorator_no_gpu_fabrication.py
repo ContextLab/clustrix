@@ -36,10 +36,10 @@ accept one, so an ordinary function raised::
 
 and a function that did accept it got back a list of per-chunk results
 instead of its own return value. That protocol is gone: ``@cluster`` now
-divides a loop with ``clustrix.parallelize``, which never calls the user's
+divides a loop with ``clustrix.parallelize`` where the user asks for it, which never calls the user's
 function with anything but the caller's arguments. What is guarded here is
-that the remote path returns the function's own answer -- when it divides the
-loop into jobs, and when it declines to.
+that the remote path returns the function's own answer, whole or divided into
+jobs, and that a loop that cannot be divided is refused.
 
 Nothing here is mocked. ``SubprocessJobRunner`` is the real two-method executor
 from ``test_execute_single_no_fabrication``: it writes the exact bytes
@@ -55,7 +55,10 @@ from pathlib import Path
 import pytest
 
 import clustrix
-from clustrix.decorator import _execute_single, _plan_for, _run_split_remotely
+from clustrix import LoopError, cluster
+from clustrix.config import ClusterConfig
+from clustrix.decorator import _divide_remotely, _execute_single
+from clustrix.parallelize import plan
 
 # The real executor, reused rather than re-written. tests/unit has no
 # __init__.py, so pytest's default "prepend" import mode puts this directory on
@@ -149,7 +152,7 @@ def collects_extra(n, **kwargs):
 
 
 def running_maximum(values):
-    """Each iteration needs the previous one, so this loop is not divided."""
+    """Each iteration needs the previous one, so this loop cannot be divided."""
     best = values[0]
     history = []
     for value in values:
@@ -185,38 +188,42 @@ def test_the_chunk_keyword_protocol_no_longer_exists():
     assert offenders == [], f"a chunk keyword is injected at: {offenders}"
 
 
+def divided_into_jobs(runner, function, args, kwargs, jobs):
+    runner.config = ClusterConfig(
+        cluster_type="slurm", cluster_host="unused.invalid", max_parallel_jobs=jobs
+    )
+    return _divide_remotely(
+        plan(function),
+        runner,
+        args,
+        kwargs,
+        JOB,
+        lambda body, given, named: (given, named),
+    )
+
+
 def test_a_loop_divided_into_jobs_returns_the_users_answer(runner):
     """Four jobs, each a fresh interpreter, and the caller's own return value
     -- not a list of four pieces of it."""
-    plan = _plan_for(collect)
-    assert plan.parallelizable, plan.explain()
-
-    result = _run_split_remotely(plan, runner, collect, (8,), {}, JOB, max_jobs=4)
+    result = divided_into_jobs(runner, collect, (8,), {}, 4)
 
     assert result == collect(8) == [0, 10, 20, 30, 40, 50, 60, 70]
-    assert len(runner.submitted) == 4, "one job per chunk of the loop"
+    assert len(runner.submitted) == 4, "one job per piece of the loop"
 
 
 def test_a_function_is_never_handed_a_keyword_its_caller_did_not_pass(runner):
     """``**kwargs`` would receive anything invented. It receives nothing."""
-    plan = _plan_for(collects_extra)
-    assert plan.parallelizable, plan.explain()
-
-    result = _run_split_remotely(
-        plan, runner, collects_extra, (3,), {"mine": 1}, JOB, max_jobs=3
-    )
+    result = divided_into_jobs(runner, collects_extra, (3,), {"mine": 1}, 3)
 
     assert result == collects_extra(3, mine=1) == [["mine"]] * 3
 
 
-def test_a_loop_that_cannot_be_divided_is_one_plain_job_with_the_users_answer(runner):
-    """Declining to divide must run the function, not return an empty list.
-
-    ``[]`` -- what no chunks would have combined to -- would be a fabricated
-    answer of the same class as defect 1. This is what ``@cluster`` does on
-    the remote path when the plan says no.
-    """
-    assert not _plan_for(running_maximum).parallelizable
+def test_a_loop_that_cannot_be_divided_is_refused_and_unmarked_is_one_job(runner):
+    """``[]`` -- what no pieces would have combined to -- would be a fabricated
+    answer of the same class as defect 1. Marked, the function is refused;
+    unmarked, it is one plain job with the user's answer."""
+    with pytest.raises(LoopError, match="`best` is read before"):
+        cluster(parallel=True)(running_maximum)
 
     result = _execute_single(runner, running_maximum, ([3, 1, 4, 1, 5],), {}, JOB)
 

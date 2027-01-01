@@ -37,27 +37,20 @@ def test_a_job_is_named_after_its_function():
 
 
 def test_each_piece_of_a_divided_loop_names_the_function_it_came_from():
-    """A real split: ``pre``, ``body``, ``post`` and ``rest`` are functions
-    clustrix generated, and none of them is called ``simulate_market``."""
-    plan = parallelize.plan(simulate_market)
-    assert plan.parallelizable, plan.explain()
-    split = parallelize.bind(plan, simulate_market)
+    """The function a piece's job runs is clustrix's own. The job is named for
+    the user's."""
+    sent = []
 
-    names = {
-        part: scheduler_job_name(getattr(split, part))
-        for part in ("pre", "body", "post", "rest")
-    }
-    print(names)
+    def record(function, argument_lists):
+        for arguments in argument_lists:
+            sent.append(serialize_function(function, arguments, {}))
+            yield from parallelize.run_here(function, [arguments])
 
-    assert names == {
-        "pre": "simulate_market.pre",
-        "body": "simulate_market.body",
-        "post": "simulate_market.post",
-        "rest": "simulate_market.rest",
-    }
-    env = split.pre(parallelize.bound_arguments(simulate_market, ([1, 2],), {}))
-    shipped = serialize_function(split.body, (env, [1, 2]), {})
-    assert shipped["func_info"]["job_name"] == "simulate_market.body"
+    direct = simulate_market([1, 2])
+    assert parallelize.plan(simulate_market).run(([1, 2],), {}, 2, record) == direct
+
+    names = [shipped["func_info"]["job_name"] for shipped in sent]
+    assert names == ["simulate_market.loop"] * 2
 
 
 @pytest.mark.parametrize(

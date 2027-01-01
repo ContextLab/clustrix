@@ -579,10 +579,8 @@ def test_a_timed_out_build_says_what_it_was_building_and_what_to_try(
     """A simulated user with ``replicate_local_environment=False`` was told
     to set it to False, under a line saying "Replicating local environment",
     and the error carried a note blaming an iteration of a divided loop.
-    The error names what was being built and which setting chose it,
-    advises only what is not already in effect, and is marked as not raised
-    by an iteration (``parallelize.NotFromAnIteration``)."""
-    from clustrix import parallelize
+    The error names what was being built and which setting chose it, and
+    advises only what is not already in effect."""
     from clustrix.utils import EnvironmentBuildTimeout
 
     connection, config, job = account
@@ -597,7 +595,6 @@ def test_a_timed_out_build_says_what_it_was_building_and_what_to_try(
     message = str(timed_out.value)
     print(message)
     assert isinstance(timed_out.value, EnvironmentBuildTimeout)
-    assert isinstance(timed_out.value, parallelize.NotFromAnIteration)
     assert "Replicating" not in message
     assert f"replicate_local_environment={replicate}" in message
     if replicate:

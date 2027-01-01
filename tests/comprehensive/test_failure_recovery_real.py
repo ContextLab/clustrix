@@ -79,7 +79,7 @@ class TestLocalFailures:
     @needs_workers
     def test_an_exception_in_a_worker_arrives_as_itself(self):
         configure(cluster_type="local")
-        divided = cluster(cores=WORKERS)(_double_unless)
+        divided = cluster(parallel=True, cores=WORKERS)(_double_unless)
 
         with pytest.raises(ItemRefused, match="item 5 refused"):
             divided(list(range(8)), 5)
@@ -88,7 +88,7 @@ class TestLocalFailures:
     @needs_workers
     def test_a_memory_error_in_a_worker_arrives_as_a_memory_error(self):
         configure(cluster_type="local")
-        divided = cluster(cores=WORKERS)(_allocate_at)
+        divided = cluster(parallel=True, cores=WORKERS)(_allocate_at)
 
         with pytest.raises(MemoryError):
             divided(list(range(8)), 2)
@@ -99,12 +99,12 @@ class TestLocalFailures:
         naming its exit status, rather than hanging or returning a partial
         result; the pool replaces it and the next divided call is correct."""
         configure(cluster_type="local")
-        divided = cluster(cores=WORKERS)(_exit_in_worker_at)
+        divided = cluster(parallel=True, cores=WORKERS)(_exit_in_worker_at)
 
         with pytest.raises(WorkerDied, match="exit status 3"):
             divided(list(range(8)), 5)
 
-        recovered = cluster(cores=WORKERS)(_double_unless)
+        recovered = cluster(parallel=True, cores=WORKERS)(_double_unless)
         assert recovered(list(range(8)), None) == [i * 2 for i in range(8)]
 
 

@@ -100,8 +100,11 @@ tests/real_world/screenshots/
 # Local agent tooling (worktrees, compound lessons)
 .claude/worktrees/
 .claude/compound/
+<<<<<<< HEAD
+=======
 
 # Hypothesis example database (tests/unit/test_property_*.py)
+>>>>>>> origin/dev
 .hypothesis/
 
 # Session notes kept beside the checkout (not project files)
