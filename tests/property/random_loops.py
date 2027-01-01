@@ -16,6 +16,7 @@ import array
 import collections
 import contextlib
 import dataclasses
+import enum
 import functools
 import io
 import itertools
@@ -24,6 +25,7 @@ import random
 import re
 import sys
 import types
+import typing
 import warnings
 
 import numpy as np
@@ -53,6 +55,41 @@ class Extended(Slotted):
 class Record:
     x: int
     parts: list = dataclasses.field(default_factory=list)
+
+
+class Doubled(list):
+    """A list takes from it what its ``__iter__`` gives, not what is in it."""
+
+    def __iter__(self):
+        return (value for value in [*super().__iter__()] * 2)
+
+
+#: Classes of the program itself: they are sent by value, and have to come back
+#: as what they were.
+OWN_CLASSES = """
+class Named(typing.NamedTuple):
+    x: int
+    parts: list = []
+
+class Options(dict):
+    __getattr__ = dict.__getitem__
+
+class Kind(enum.Enum):
+    A = (1, 'one')
+    B = (2, 'two')
+    FIRST = (1, 'one')
+    def __init__(self, number, label):
+        self.label = label
+
+class Model:
+    made = []
+    def __init__(self, x):
+        self.x = x
+    def value(self):
+        return self.x + SCALE + len(self.made)
+
+SCALE = 1
+"""
 
 
 class Trouble(Exception):
@@ -97,6 +134,8 @@ COLLECTORS = {
     "F": "pd.DataFrame(np.zeros((n, 2)), columns=['p', 'q'])",
     "FS": "pd.DataFrame({'name': ['a'] * n, 'p': 0.0, 'q': 0.0})",
     "FO": "pd.DataFrame({'p': [None] * n, 'q': [0] * n}, dtype=object)",
+    "FM": "pd.DataFrame(np.zeros((n, 2)), columns=['p', 'q'], "
+    "index=pd.MultiIndex.from_product([range(n), ['a']]))",
     "FE": "pd.DataFrame(columns=['p', 'q'])",
     "R": "pd.Series(0.0, index=range(n))",
     "RO": "pd.Series([None] * n, dtype=object)",
@@ -150,11 +189,22 @@ VALUES = {
         "Slotted(x)|Extended(x)|Record(x, [x])",
         "{v}.x = -7|{v}.parts.append(3)",
     ),
+    "named": ("Named(x, [x])", "{v}.parts.append(3)"),
+    "options": ("Options(p=x, q=[x])", "{v}['p'] = {v}.p + 1|{v}.q.append(3)"),
+    "member": ("Kind.B|Kind.FIRST|Kind((1, 'one'))", "{v} = {v}.label"),
+    "model": ("Model(x)|(lambda: SCALE + x)", "{v}.more = x"),
+    "doubled": ("Doubled([x, 1])", "{v}.append(3)|{v}[0] = 7"),
     "error": ("Trouble(x)|ImportError('no', name=f'n{x}')", "{v}.more = [x]"),
     "function": ("(lambda y=x: y)|functools.partial(max, x)", "{v} = None"),
     "tensor": (
-        "torch.tensor([x, 2.0])|torch.ones(3)[1:] * x",
+        "torch.tensor([x, 2.0])|torch.ones(3)[1:] * x|torch.arange(4.0)[::2] + x"
+        "|torch.tensor([x + 1j, 2]).conj()",
         "{v}.mul_(3)|{v}[0] = 99",
+    ),
+    "matrix": (
+        "(torch.arange(4.0).reshape(2, 2) + x).t()|torch.ones(2, 1).expand(2, 2)"
+        "|(torch.arange(6.0) * x).reshape(3, 2).t()",
+        "{v} = {v} * 2|{v}[0] = 99",
     ),
     "scalar": ("torch.tensor(x * 1.0)", "{v}.add_(1)"),
     # Of something that the pass has too, by the name ``base``.
@@ -207,7 +257,7 @@ L.append({v}[:1])|D[i] = {v}[::-1]|TC[i] = complex({v}[0], 1)
 NUMBER = """
 A[i] = {v}|A[i] += {v}|t += {v}|t *= {v}|t -= {v}|C[i % 2] += {v}|DI[i % 2] += {v}
 R[i] = {v}|R.loc[i] += {v}|F.at[i, 'p'] = {v}|F.iat[i, 1] = {v}|F.loc[i, 'q'] = {v}
-FS.at[i, 'p'] = {v}|FS.loc[i, 'q'] += {v}|AR[i] = ({v}, [{v}, {v}])|S.add({v})
+FM.iat[i, 0] = {v}|FM.iloc[i, 1] = {v}|FS.at[i, 'p'] = {v}|FS.loc[i, 'q'] += {v}|AR[i] = ({v}, [{v}, {v}])|S.add({v})
 A2[i, i % 2] = {v}|T[i, 0] = {v}|M[i][1] += {v}|AM[i, 0] = {v}|A[i] = A2[i, 0] = {v}
 C['k'] = {v}|DK['c'] += {v}|tl *= {v}|A[POSITION[i]] = {v}|A[i:i + 1] = {v}|ta += {v}
 A[np.arange(n)[i:i + 1][0]] = {v}|A[np.arange(n) == i] = {v}|ts += str({v})
@@ -266,6 +316,10 @@ TAKES = {
     "ints": ("SEQUENCE", "PAIR"),
     "series": ("PAIR", "SEQUENCE"),
     "tensor": ("PAIR", "SEQUENCE"),
+    "matrix": ("SEQUENCE",),
+    "doubled": ("SEQUENCE",),
+    "named": ("SEQUENCE",),
+    "options": ("SEQUENCE",),
     "scalar": ("NUMBER", "SEQUENCE"),
     "view": ("SEQUENCE", "PAIR"),
     "tensor view": ("SEQUENCE", "PAIR"),
@@ -290,6 +344,14 @@ ITEMS = {
     ),
     "[(y, [y, TABLE]) for y in NUMBERS]": ("(x, o)", "o[0] = 5|o[1][0] = 2"),
     "((y, buffer(y)) for y in NUMBERS)": ("(x, o)", "o[0] = 5"),
+    "((y, refill(y)) for y in NUMBERS)": (
+        "(x, o)",
+        "L.append(o['l'][0])|L.append([*o['l']])|D[i] = dict(o)['y']|o['l'][0] += 1",
+    ),
+    "((y, map(len, [refill(y)['l']])) for y in NUMBERS)": ("(x, o)", "L += o"),
+    "((y, [refill(y), y]) for y in NUMBERS)": ("(x, o)", "L.append(o[0]['l'][0])"),
+    "zip(NUMBERS, DATES.iterrows())": ("(x, o)", "o[1]['a'] = 5"),
+    "((k, g) for k, g in DATES.groupby('k'))": ("(x, o)", "o['a'] = 5"),
     "((y, np.full(3, y)) for y in NUMBERS)": ("(x, o)", "o[0] = 5|o += 1"),
     "[(y, iter([y, 1, 2])) for y in NUMBERS]": ("(x, o)", "next(o)|list(o)"),
     "((y, map(str, [y, 1])) for y in NUMBERS)": ("(x, o)", "next(o)"),
@@ -303,6 +365,10 @@ ITEMS = {
     "((k, g) for k, g in FRAME.groupby('k'))": ("(x, o)", "o['a'] = 5"),
     "((k, g) for k, g in itertools.groupby(NUMBERS))": ("(x, o)", "next(o)"),
     "zip(NUMBERS, torch.ones(n, 2))": ("(x, o)", "o[0] = 5|o.mul_(2)"),
+    "zip(NUMBERS, torch.arange(4.0 * n).reshape(2, 2, n).mT.transpose(0, 1))": (
+        "(x, o)",
+        "o[0] = 5|o.mul_(2)|T[i] = o[0]",
+    ),
 }
 
 NEEDS = ("T", "TT", "TC")
@@ -311,6 +377,12 @@ NEEDS = ("T", "TT", "TC")
 def buffer(y, _made=np.zeros(3)):
     """The same array each time, filled again."""
     _made[:] = y
+    return _made
+
+
+def refill(y, _made={"l": [0], "y": 0}):
+    """The same dict each time, and the same list in it, filled again."""
+    _made["l"][0] = _made["y"] = y
     return _made
 
 
@@ -366,7 +438,7 @@ def program(seed, attempt=0):
         if (
             roll < 0.79
             and changes
-            and not re.search(r"buffer|itertools\.groupby", over)
+            and not re.search(r"buffer|refill|itertools\.groupby", over)
         ):
             return [draw.choice(["L.append(o)", "D[i] = o", "LN[i] = [o]"])]
         if roll < 0.83:
@@ -397,6 +469,9 @@ def program(seed, attempt=0):
     if draw.random() < 0.05:
         held, use = draw.choice(HOLDERS)
         lines += [use, write("v")]
+    if not held and draw.random() < 0.04:
+        held, use = draw.choice([view for view in VIEWS if torch or view[0] != "T"])
+        lines += [use, write("v")]
     reader = draw.choice(READERS)
     if draw.random() < 0.06:
         lines += [
@@ -415,7 +490,7 @@ def program(seed, attempt=0):
     used = [
         name
         for name in COLLECTORS
-        if re.search(rf"(?<![\w.'\"]){name}\b(?!['\"(])", text)
+        if re.search(rf"(?<![\w.'\"]){name}\b(?!['\"(])", f"{text}\n{held}")
         and (torch or name not in NEEDS)
     ]
     first = [f"    {name} = {COLLECTORS[name]}" for name in used]
@@ -450,6 +525,10 @@ HOLDERS = [
         ("{{'r': ({}, 1)}}", "H['r'][0]"),
         ("np.array([{}, None], object)", "H[0]"),
         ("pd.DataFrame({{'r': [{}]}})", "H.r.iloc[0]"),
+        (
+            "pd.DataFrame({{'r': [{}]}}, index=pd.MultiIndex.from_tuples([(1, 2)]))",
+            "H.r.iloc[0]",
+        ),
         ("pd.Series([{}])", "H[0]"),
         ("types.SimpleNamespace(r={})", "H.r"),
         ("(lambda one: lambda: one)({})", "H()"),
@@ -474,6 +553,19 @@ HOLDERS = [
         ("{{1}}", "{0}.add(x + 5) or len({0})"),
     ]
     for first in [held.format(made.format())]
+]
+
+
+#: A view from before the loop of what it may collect into, and a use of it.
+VIEWS = [
+    ("V = F['p'].to_numpy()", "v = V.sum()"),
+    ("V = F['q'].array", "v = V[0]"),
+    ("V = np.frombuffer(AY, 'q')", "v = int(V.sum())"),
+    ("V = memoryview(AY)", "v = V[i - 1]"),
+    ("V = A2.T", "v = V[0].sum()"),
+    ("V = pd.DataFrame(A2, copy=False)", "v = V.iat[0, 0]"),
+    ("V = T.t()", "v = V[0].sum().item()"),
+    ("V = R.array", "v = V[i - 1]"),
 ]
 
 
@@ -508,7 +600,7 @@ def _comprehension(draw, kinds, over, target, changes):
     """A loop that is an expression."""
     made = [m for k in kinds for m in VALUES[k][0].split("|") if "{v}" not in m]
     value = draw.choice(made)
-    if changes and "buffer" not in over and "itertools.groupby" not in over:
+    if changes and not re.search(r"buffer|refill|itertools\.groupby", over):
         value = draw.choice([value, "(x, o)", "[o, x]", "pair(o)"])
     value = draw.choice(
         [value, f"pair({value})", f"(w := {value}, w)", f"[{value}] * 2"]
@@ -566,16 +658,26 @@ SPACE = {
     **{one.__name__: one for one in (array, collections, functools, itertools)},
     **{one.__name__: one for one in (random, types)},
     **{one.__name__: one for one in (Slotted, Extended, Record, Trouble)},
-    **{one.__name__: one for one in (buffer, counter, same, pair, each)},
+    **{one.__name__: one for one in (buffer, refill, counter, same, pair, each)},
+    **{one.__name__: one for one in (Doubled, enum, typing)},
     **{"np": np, "pd": pd, "torch": torch, "POSITION": POSITION, "THIS": __file__},
     "__name__": __name__,
+    "DATES": pd.DataFrame(
+        {
+            "k": [0, 1, 2, 3],
+            "a": [1.5] * 4,
+            "d": pd.date_range("2024-01-01", periods=4),
+            "l": [[1], [2], [3], [4]],
+        }
+    ),
 }
 
 
 def compiled(seed, text):
     name = f"<random loop {seed}>"
     linecache.cache[name] = (len(text), None, text.splitlines(True), name)
-    space = dict(SPACE)
+    space = dict(SPACE, DATES=SPACE["DATES"].copy())
+    exec(OWN_CLASSES, space)  # noqa: S102
     exec(compile(text, name, "exec"), space)  # noqa: S102
     return space["f"]
 
@@ -612,7 +714,11 @@ def seen(value, known):
         )
         return kind.__name__, str(value.dtype), value.shape, repr(whole)
     if torch is not None and isinstance(value, torch.Tensor):
-        return "tensor", str(value.dtype), repr(value.tolist())
+        # The order of the dimensions in memory. A view comes back without the
+        # gaps between its numbers.
+        steps = [-step for step in value.stride()]
+        layout = sorted(range(value.ndim), key=steps.__getitem__)
+        return "tensor", str(value.dtype), layout, value.is_conj(), repr(value.tolist())
     if isinstance(value, pd.DataFrame):
         parts = [(str(name), inner(value[name])) for name in value.columns]
         return "frame", inner(list(value.index)), parts
@@ -638,6 +744,8 @@ def seen(value, known):
         return kind.__name__, [inner(v) for v in value]
     if isinstance(value, np.void):
         return "record", repr(value)
+    if isinstance(value, enum.Enum):
+        return kind.__name__, value.name, value.label
     slots = [getattr(value, name, "unset") for name in ("x", "parts")]
     return kind.__name__, inner(slots), inner(getattr(value, "__dict__", {}))
 

@@ -1333,3 +1333,31 @@ def test_a_marked_generator_function_is_one():
         for function in (answering_later, cluster()(answering_later))
     ]
     assert plain == marked == [5, 8, "told", 9]
+
+
+# --------------------------------------------------------------------------
+# Found by the random programs
+# --------------------------------------------------------------------------
+
+
+class Twice(list):
+    def __iter__(self):
+        return (value for value in [*super().__iter__()] * 2)
+
+
+class Upper(dict):
+    def items(self):
+        return [(key.upper(), value) for key, value in super().items()]
+
+
+def with_their_own_way(given):
+    out = []
+    for i in range(3):
+        out.append(Twice([i, 1]))
+        out.append(Upper(a=i))
+        out.append((len(given[0]), list(given[1])))
+    return [list.__len__(x) for x in out[::3]], [dict.keys(x) for x in out[1::3]], out
+
+
+def test_a_container_that_is_gone_through_in_its_own_way():
+    same(with_their_own_way, lambda: ((Twice([1, 2]), Upper(b=2)),))

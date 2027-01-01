@@ -2053,6 +2053,8 @@ class Sender(cloudpickle.Pickler):
             # NumPy's own way makes one that ignores what is written to it.
             numpy = importlib.import_module("numpy")
             return _as_record, (numpy.array([value], value.dtype),)
+        if _goes_its_own_way(kind):
+            return _reduced_container(value)
         reduced = super().reducer_override(value)
         if (
             isinstance(value, type)
@@ -2269,6 +2271,28 @@ def _filled_enum(kind, state):
     fill(kind, state)
     for name, attributes in own.items():
         vars(kind[name]).update(attributes)
+
+
+def _goes_its_own_way(kind):
+    """Whether this is a class derived from list or dict that gives something
+    else than what it holds when it is gone through."""
+    plain = (
+        kind.__reduce_ex__ is object.__reduce_ex__
+        and kind.__reduce__ is object.__reduce__
+    )
+    if issubclass(kind, list):
+        return plain and kind.__iter__ is not list.__iter__
+    return plain and issubclass(kind, dict) and kind.items is not dict.items
+
+
+def _reduced_container(value):
+    """As Python does, but with what it holds."""
+    make, given, state, items, pairs = value.__reduce_ex__(5)
+    if items is not None:
+        items = list.__iter__(value)
+    if pairs is not None:
+        pairs = iter(dict.items(value))
+    return make, given, state, items, pairs
 
 
 def _reduced_file(file):
