@@ -1433,13 +1433,14 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
     def __init__(self, carried: Any):
         self._sink = io.BytesIO()
         super().__init__(self._sink, carried, self._keep)
-        self.copies = True
         self._refs: Dict[int, Tuple[Tuple[str, int], Any]] = {}
         self._buffers: List[bytes] = []
         #: The bytes of the nth buffer of the item before. ``zip(repeat(model),
         #: xs)`` has the same ones in every item: they are kept once.
         self._before: Dict[int, bytes] = {}
         self._groups: Dict[int, Tuple[str, List[Any]]] = {}
+        #: Functions without what they hold, by their code and globals.
+        self._bare: Dict[Tuple[int, int], Any] = {}
         #: The name of a collector that the item has.
         self._reaches: Optional[str] = None
 
@@ -1462,7 +1463,12 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
     def persistent_id(self, value: Any) -> Any:
         if type(value) in _PIECE._PLAIN:
             return None
-        if isinstance(value, (type, types.FunctionType)):
+        kind = type(value)
+        if kind is types.FunctionType and (
+            value.__closure__ or value.__defaults__ or value.__kwdefaults__
+        ):
+            return None  # what it holds is taken now
+        if kind in (types.FunctionType, _PIECE._Bare) or isinstance(value, type):
             # Once for all items, in the pickle that these become part of.
             ref = ("ref", len(self._refs))
             return self._refs.setdefault(id(value), (ref, value))[0]
@@ -1477,6 +1483,22 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
         if pid is not None and pid[0] == "collector":
             self._reaches = pid[1]
         return pid
+
+    def _reduced_function(self, value: Any) -> Any:
+        if not _PIECE._sent_by_value(value):
+            return NotImplemented
+        key = id(value.__code__), id(value.__globals__)
+        bare = self._bare.setdefault(key, _PIECE._Bare(value))
+        parts = {"__defaults__": value.__defaults__, **vars(value)}
+        parts["__kwdefaults__"] = value.__kwdefaults__
+        return (
+            _PIECE._dressed,
+            (bare, value.__closure__),
+            parts,
+            None,
+            None,
+            _PIECE._with_parts,
+        )
 
     def _keep(self, buffer: pickle.PickleBuffer) -> bool:
         """Whether the buffer is to be written into the pickle itself."""

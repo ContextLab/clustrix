@@ -229,16 +229,10 @@ class _Records(logging.Handler):
                 found["exc_info"] = None
             for name, value in found.items():
                 if type(value) not in _ATOMS:  # from ``extra``
-                    found[name] = self._as_it_is_now(value)
+                    found[name] = self._carried.copied(value, str)
             self._events.append(("log", (found, self._configures())))
         except Exception:  # noqa: BLE001 - logging says so on stderr
             self.handleError(record)
-
-    def _as_it_is_now(self, value):
-        try:
-            return self._carried.opened(sent(value, self._carried))
-        except Exception:  # noqa: BLE001 - it cannot be sent; its text can
-            return str(value)
 
     def _configures(self):
         """Whether it came from ``logging.info`` or the like, which gives the
@@ -288,10 +282,12 @@ def _logs_to(handler, levels, disabled):
 
 
 @contextlib.contextmanager
-def _captured(events, filters):
+def _captured(events, filters, carried):
     """Text and warnings become events; the caller's warning filters hold."""
 
     def record(message, category, filename, lineno, file=None, line=None):
+        if vars(message) or not _SIMPLE.issuperset(map(type, message.args)):
+            message = carried.copied(message, lambda live: live)
         events.append(("warning", (message, filename, lineno)))
 
     default = warnings.defaultaction
@@ -578,6 +574,11 @@ class _Digest(cloudpickle.Pickler):
             self._seen.add(id(value))
             self.others.append(value)
         return ("other", kind.__qualname__)
+
+    def reducer_override(self, value):
+        if _is_tensor(value):
+            return _reduced_tensor(value)
+        return super().reducer_override(value)
 
     def of(self, value):
         self._top = value
@@ -934,16 +935,23 @@ def _has_no_state(value):
     kind = type(value)
     if kind is object:
         return True
-    return (
+    if not (
         kind.__new__ is object.__new__
         and kind.__reduce_ex__ is object.__reduce_ex__
         and kind.__reduce__ is object.__reduce__
         and getattr(kind, "__getstate__", None) is getattr(object, "__getstate__", None)
-        # Made by a class statement, and not in C with fields of its own.
-        and kind.__dictoffset__ != 0
-        and kind.__basicsize__ <= object.__basicsize__ + 2 * struct.calcsize("P")
-        and object.__getattribute__(value, "__dict__") == {}
-    )
+        and kind.__flags__ & 1 << 9  # made by a class statement
+    ):
+        return False
+    slots = copyreg._slotnames(kind)
+    size = object.__basicsize__ + (2 + len(slots)) * struct.calcsize("P")
+    if kind.__basicsize__ > size:
+        return False  # a base class written in C has fields of its own
+    for name in slots:
+        with contextlib.suppress(AttributeError):
+            object.__getattribute__(value, name)
+            return False
+    return not kind.__dictoffset__ or not object.__getattribute__(value, "__dict__")
 
 
 def _is_tensor(value):
@@ -1008,8 +1016,9 @@ class Carried:
         self.in_caller = in_caller
         #: id -> (the object, its persistent id)
         self.ids = {}
-        #: number -> the object
+        #: number -> the object; a piece has numbers of its own.
         self.known = {}
+        self._numbers = itertools.count() if in_caller else itertools.count(-1, -1)
         #: What is collected into, by name; in a piece, the stand-ins.
         self.collectors = {}
         #: type -> what to do with a value of it, or None.
@@ -1032,7 +1041,9 @@ class Carried:
         self._kept = []
         self._seeders = {}
         # Each is named here: a job has only the functions this code names.
-        self._ours = {f.__name__: f for f in (_made_error, _with_attributes, _cached)}
+        ours = (_made_error, _with_attributes, _cached, _as_tensor, _as_record)
+        ours += (_filled, _dressed, _with_parts, self._arrived)
+        self._ours = {f.__name__: f for f in ours}
         for name, function in self._ours.items():
             self._name(function, "piece", name)
         if in_caller:
@@ -1144,10 +1155,28 @@ class Carried:
 
     def _number(self, value, kind):
         word = "known" if self.in_caller else "new"
-        number = len(self.known)
+        number = next(self._numbers)
         self.known[number] = value
         name = self._name if kind is float else self._mark
         return name(value, word, number, kind)
+
+    def sent_function(self, function, reduced):
+        """``reduced``, with a number for a function of the caller's: one that
+        comes back, as a key of a dict, is then the caller's own."""
+        if not self.in_caller:
+            return reduced
+        number = next(self._numbers)
+        self.known[number] = function
+        make, given, state, *_ = reduced
+        # Looked up: ``self._arrived`` is another object every time.
+        arrived = self._ours["_arrived"]
+        return make, given, (number, state, reduced[5]), None, None, arrived
+
+    def _arrived(self, function, state):
+        number, state, fill = state
+        fill(function, state)
+        self.known[number] = function
+        self._name(function, "known", number, None)
 
     def _mark(self, value, *pid):
         self._marked[id(value)] = pid
@@ -1196,6 +1225,14 @@ class Carried:
     def opened(self, data):
         """What :class:`Sender` wrote."""
         return _Opener(data, self).load()
+
+    def copied(self, value, otherwise):
+        """``value`` as it is now, for an event that is sent later; what
+        ``otherwise`` makes of it if it cannot be sent."""
+        try:
+            return self.opened(sent(value, self))
+        except Exception:  # noqa: BLE001 - reported when the events are sent
+            return otherwise(value)
 
 
 #: Types of most of what is pickled, that never have a persistent id.
@@ -1272,8 +1309,42 @@ def _made_error(kind, builtin, given, arguments):
 
 def _with_attributes(value, attributes):
     for name, attribute in attributes.items():
-        # Past a ``__setattr__`` of its own that refuses attributes.
-        object.__setattr__(value, name, attribute)
+        # Past a ``__setattr__`` of its own that refuses attributes. Some of
+        # the fields of a built-in exception can only be read.
+        with contextlib.suppress(AttributeError, TypeError):
+            object.__setattr__(value, name, attribute)
+
+
+def _as_tensor(data, dtype, shape, requires_grad):
+    torch = importlib.import_module("torch")
+    flat = torch.frombuffer(data, dtype=dtype) if len(data) else torch.empty(0)
+    return flat.to(dtype).reshape(shape).requires_grad_(requires_grad)
+
+
+def _as_record(array):
+    return array[0]
+
+
+def _filled(cell, contents):
+    cell.cell_contents = contents[0]
+
+
+class _Bare:
+    """A function without what it holds, which :func:`_dressed` adds."""
+
+    def __init__(self, function):
+        self.function = function
+
+
+def _dressed(bare, closure):
+    return types.FunctionType(
+        bare.__code__, bare.__globals__, bare.__name__, None, closure
+    )
+
+
+def _with_parts(function, parts):
+    for name, value in parts.items():
+        setattr(function, name, value)
 
 
 def _cached(function, parameters):
@@ -1297,24 +1368,9 @@ def _package(kind):
     return str(kind.__module__).partition(".")[0]
 
 
-_OWN_WAYS = ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__")
-
-
 def _made_by_statement(kind):
     """The classes of ``kind`` that a class statement made."""
     return [c for c in kind.__mro__ if c.__flags__ & 1 << 9]
-
-
-def _pickles_itself(kind):
-    return any(name in vars(c) for c in _made_by_statement(kind) for name in _OWN_WAYS)
-
-
-def _has_slots(kind):
-    """Whether cloudpickle would lose where a value's attributes are: it makes
-    a class of the user's script again without its ``__slots__``."""
-    if _pickles_itself(kind) or hasattr(kind, "__setstate__"):
-        return False  # the second: a base class written in C, as pandas 2 has
-    return any("__slots__" in vars(c) for c in _made_by_statement(kind))
 
 
 class Sender(cloudpickle.Pickler):
@@ -1330,12 +1386,8 @@ class Sender(cloudpickle.Pickler):
         self._ids = carried.ids
         self._kinds = carried.kinds
         self._handler = carried.handler
-        #: Whether each value is sent by itself, as an item or a result, and
-        #: not together with others that may share its memory.
-        self.copies = not carried.in_caller
         self._careful = careful
         self._links = links
-        self._slots = {}
 
     def persistent_id(self, value):
         if type(value) in _PLAIN:
@@ -1354,38 +1406,54 @@ class Sender(cloudpickle.Pickler):
             # Of a loop around this one.
             state = object.__getattribute__(value, "_state")
             return type(value), (state["name"],)
-        if _is_tensor(value) and self.copies:
+        if _is_tensor(value):
             if value.grad_fn is not None and not self._carried.in_caller:
                 raise _Refused(
                     "a collected tensor is part of an autograd graph, which cannot "
                     "leave the piece. Collect tensor.detach(), or tensor.item() "
                     "for a number."
                 )
-            if value.device.type == "cpu" and type(value).__name__ == "Tensor":
-                size = value.numel() * value.element_size()
-                if not value.is_sparse and value.untyped_storage().nbytes() > size:
-                    # As NumPy does; torch would pickle all that it is a view of.
-                    alone = value.detach().clone().requires_grad_(value.requires_grad)
-                    return alone.__reduce_ex__(5)
+            return _reduced_tensor(value)
         if isinstance(value, BaseException):
             return self._reduced_error(value)
         kind = type(value)
+        if kind is types.FunctionType:
+            return self._reduced_function(value)
+        if kind is types.CellType:
+            return _reduced_cell(value)
         if kind is functools._lru_cache_wrapper and _sent_by_value(value):
             return _cached, (value.__wrapped__, value.cache_parameters())
         if kind is types.BuiltinFunctionType:
             owner = self._ids.get(id(value.__self__))
             if owner is not None and owner[1] and owner[1][0] == "stream":
                 return getattr, (value.__self__, value.__name__)
+        if kind is _Bare:
+            make, given, (_, state), *rest = self._dynamic_function_reduce(
+                value.function
+            )
+            empty = dict.fromkeys(("__closure__", "__defaults__", "__kwdefaults__"))
+            return make, given, ({}, {**state, **empty}), *rest
         if self._carried.in_caller and _package(kind) == "tqdm":
             raise TypeError("processes cannot share a progress bar")
-        if kind not in self._slots:
-            self._slots[kind] = not isinstance(value, type) and _has_slots(kind)
-        if self._slots[kind]:
-            make, given, state, *rest = value.__reduce_ex__(4)
-            if isinstance(state, tuple):
-                state = {**(state[0] or {}), **state[1]}
-            return make, given, state or {}, *rest, _with_attributes
-        return super().reducer_override(value)
+        if _is_record(value):
+            # NumPy's own way makes one that ignores what is written to it.
+            numpy = importlib.import_module("numpy")
+            return _as_record, (numpy.array([value], value.dtype),)
+        reduced = super().reducer_override(value)
+        if isinstance(value, type) and isinstance(reduced, tuple):
+            return _with_slots(value, reduced)
+        return reduced
+
+    def _reduced_function(self, value):
+        """As cloudpickle does, but functions that share a variable share it
+        there too."""
+        reduced = super().reducer_override(value)
+        if not isinstance(reduced, tuple):
+            return reduced
+        make, (*given, _), (state, more), *rest = reduced
+        more["__closure__"] = None
+        reduced = make, (*given, value.__closure__), (state, more), *rest
+        return self._carried.sent_function(value, reduced)
 
     def _reduced_error(self, value):
         """An exception or a warning, rebuilt without calling its class.
@@ -1396,14 +1464,14 @@ class Sender(cloudpickle.Pickler):
         kind = type(value)
         made = _made_by_statement(kind)
         builtin = next(c for c in kind.__mro__ if c not in made)
-        if builtin.__module__ != "builtins" or (
-            _pickles_itself(kind) and not self._careful
-        ):
+        own = any({"__reduce__", "__reduce_ex__"} & vars(c).keys() for c in made)
+        if builtin.__module__ != "builtins" or (own and not self._careful):
             return super().reducer_override(value)
-        # An OSError's file name is here and not in its ``args``.
-        _, given, *_ = builtin.__reduce__(value)
+        _, given, *state = builtin.__reduce__(value)
         arguments = value.args
-        attributes = dict(vars(value))
+        attributes = _fields(builtin, value)
+        attributes.update((state and state[0]) or {})
+        attributes.update(vars(value))
         for name in copyreg._slotnames(kind):
             with contextlib.suppress(AttributeError):
                 attributes[name] = object.__getattribute__(value, name)
@@ -1440,6 +1508,75 @@ class Sender(cloudpickle.Pickler):
             return None
         except Exception as error:  # noqa: BLE001 - any failure is the answer
             return f"{type(error).__name__}: {error}"
+
+
+def _fields(builtin, error):
+    """The fields a built-in exception has besides its arguments: the ``name``
+    of an ImportError, which pickle keeps, or of a NameError, which it drops.
+    Not the ``obj`` of an AttributeError, which can be anything and large."""
+    found = {}
+    for base in builtin.__mro__:
+        for name, field in vars(base).items():
+            if type(field) is types.MemberDescriptorType and name != "obj":
+                value = getattr(error, name)
+                if value is not None and not name.startswith("__"):
+                    found[name] = value
+    return found
+
+
+def _reduced_tensor(value):
+    """A tensor on the CPU by its own numbers. Torch would send all the memory
+    that a view is a view of, with every row of a table."""
+    plain = (
+        type(value).__name__ == "Tensor"
+        and value.device.type == "cpu"
+        and str(value.layout) == "torch.strided"
+        and not value.is_quantized
+        and not vars(value)
+    )
+    if plain:
+        torch = importlib.import_module("torch")
+        flat = value.detach().resolve_conj().resolve_neg().reshape(-1).contiguous()
+        data = pickle.PickleBuffer(flat.view(torch.uint8).numpy())
+        return _as_tensor, (data, value.dtype, value.shape, value.requires_grad)
+    return value.__reduce_ex__(5)
+
+
+def _reduced_cell(cell):
+    try:
+        contents = (cell.cell_contents,)
+    except ValueError:
+        return types.CellType, ()
+    # The contents come later: a function can be in a cell of its own.
+    return types.CellType, (), contents, None, None, _filled
+
+
+def _with_slots(kind, reduced):
+    """What cloudpickle makes of a class of the script, with its ``__slots__``:
+    it makes one whose objects have a ``__dict__`` instead."""
+    slots = vars(kind).get("__slots__")
+    if slots is None or reduced[0].__name__ != "_make_skeleton_class":
+        return reduced
+    make, given, (attributes, more), *rest = reduced
+    given = [
+        {**part, "__slots__": slots} if isinstance(part, dict) else part
+        for part in given
+    ]
+    attributes = {
+        name: value
+        for name, value in attributes.items()
+        if type(value) is not types.MemberDescriptorType and name != "__slots__"
+    }
+    return make, tuple(given), (attributes, more), *rest
+
+
+def _is_record(value):
+    """Whether it is one row of a structured NumPy array."""
+    return (
+        _package(type(value)) == "numpy"
+        and type(value).__name__ in ("void", "record")
+        and value.dtype.names is not None
+    )
 
 
 def sent(value, carried, careful=False, links=True):
@@ -1775,7 +1912,7 @@ def _run(
     log = writes.log
     stand_ins = list(carried.collectors.values())
     try:
-        with _captured(events, filters), contextlib.ExitStack() as undo:
+        with _captured(events, filters, carried), contextlib.ExitStack() as undo:
             given = [
                 (name, value)
                 for position, (name, value) in enumerate(zip(names, inputs))
