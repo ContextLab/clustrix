@@ -693,7 +693,7 @@ class _Digest(cloudpickle.Pickler):
             self._whole
             or isinstance(value, _CONTAINERS + (random.Random, pickle.PickleBuffer))
             or package in _CHECKED_PACKAGES
-            and not hasattr(value, "state_dict")  # a torch module or optimizer
+            and attribute_of(value, "state_dict") is None  # a torch module or optimizer
         ):
             return None
         if id(value) not in self._seen:
@@ -763,7 +763,9 @@ def _values_to_watch(body, inputs, reached):
     found = [(f"`{name}`", value) for name, value in inputs]
     watched = []
     for name, value in body.__globals__.items():
-        if not name.startswith("__") and not hasattr(value, "cx_called"):
+        if not name.startswith("__") and "cx_called" not in (
+            vars(value) if type(value) is types.FunctionType else ()
+        ):
             watched.append(
                 (f"the global `{name}`", functools.partial(body.__globals__.get, name))
             )
@@ -785,6 +787,14 @@ def _values_to_watch(body, inputs, reached):
 
 def _itself(value):
     return value
+
+
+def attribute_of(value, name, default=None):
+    """``getattr`` of any object: a ``__getattr__`` may raise what it likes."""
+    try:
+        return getattr(value, name, default)
+    except Exception:  # noqa: BLE001 - such as KeyError, of an ``AttrDict``
+        return default
 
 
 def _besides_iterators(item):
@@ -889,13 +899,13 @@ class _Reached:
                 if not (special or callable(one) or hasattr(type(one), "__get__")):
                     called = f"`{attribute}` of the class `{value.__name__}`"
                     self.held.append((called, value, attribute))
-            held = [(n, getattr(v, "__func__", v)) for n, v in held]
+            held = [(n, attribute_of(v, "__func__", v)) for n, v in held]
             return [(f"`{n}`", v) for n, v in held] + [(name, value.__base__)]
         if isinstance(value, (list, tuple, dict)) and len(value) <= 100:
             held = value.values() if isinstance(value, dict) else value
             name = name.removeprefix("a generator in ")
             return [(f"a generator in {name}", v) for v in held]
-        held = list(getattr(value, "__dict__", {}).items())
+        held = list(attribute_of(value, "__dict__", {}).items())
         for slot in copyreg._slotnames(kind) if kind not in _ATOMS else ():
             with contextlib.suppress(AttributeError):
                 held.append((slot, object.__getattribute__(value, slot)))
@@ -1251,7 +1261,7 @@ def _elements(value):
         return list(value)
     if hasattr(type(value), "__array_interface__"):
         return value.ravel().tolist() if value.dtype.hasobject else []
-    return [*getattr(value, "__dict__", {}).values()]
+    return [*attribute_of(value, "__dict__", {}).values()]
 
 
 #: Nothing in these can be changed, or leads to anything.
@@ -1364,11 +1374,14 @@ class Carried:
         self._memory = []
         self._kept = []
         self._seeders = {}
+        #: id -> the number of the global variables of a function.
+        self._spaces = {}
         #: The standard streams that there were when it was made.
         self._streams = {}
         # Each is named here: a job has only the functions this code names.
         ours = (_made_error, _with_attributes, _cached, _as_tensor, _as_record)
         ours += (_as_view, _filled, _dressed, _with_parts, self._arrived)
+        ours += (_filled_enum, _made_function)
         self._ours = {f.__name__: f for f in ours}
         for name, function in self._ours.items():
             self._name(function, "piece", name)
@@ -1485,23 +1498,29 @@ class Carried:
         name = self._name if kind is float else self._mark
         return name(value, word, number, kind)
 
-    def sent_function(self, function, reduced):
-        """``reduced``, with a number for a function of the caller's: one that
-        comes back, as a key of a dict, is then the caller's own."""
-        if not self.in_caller:
-            return reduced
+    def sent_definition(self, value, reduced):
+        """``reduced``, with a number for a function or a class of the caller's:
+        one that comes back is then the caller's own, and not a copy that takes
+        the place of what the caller's class has."""
+        make, given, state, *_, fill = reduced
         number = next(self._numbers)
-        self.known[number] = function
-        make, given, state, *_ = reduced
+        self.known[number] = value
+        space = None
+        if type(value) is types.FunctionType:
+            space = self._spaces.setdefault(id(value.__globals__), number + 0.5)
+            self.known[space] = value.__globals__
         # Looked up: ``self._arrived`` is another object every time.
         arrived = self._ours["_arrived"]
-        return make, given, (number, state, reduced[5]), None, None, arrived
+        return make, given, (number, space, state, fill), None, None, arrived
 
-    def _arrived(self, function, state):
-        number, state, fill = state
-        fill(function, state)
-        self.known[number] = function
-        self._name(function, "known", number, None)
+    def _arrived(self, value, state):
+        number, space, state, fill = state
+        fill(value, state)
+        self.known[number] = value
+        self._name(value, "known", number, None)
+        if space is not None:
+            self.known[space] = value.__globals__
+            self._name(value.__globals__, "known", space, None)
 
     def _mark(self, value, *pid):
         self._marked[id(value)] = pid
@@ -1701,14 +1720,29 @@ class _Bare:
 
 
 def _dressed(bare, closure):
-    return types.FunctionType(
-        bare.__code__, bare.__globals__, bare.__name__, None, closure
-    )
+    return _made_function(bare.__code__, bare.__globals__, closure)
+
+
+def _made_function(code, space, closure):
+    return types.FunctionType(code, space, code.co_name, None, closure)
 
 
 def _with_parts(function, parts):
     for name, value in parts.items():
         setattr(function, name, value)
+
+
+#: What a function has besides its code, its variables and its attributes.
+_OF_A_FUNCTION = (
+    *("__name__", "__qualname__", "__module__", "__doc__"),
+    *("__defaults__", "__kwdefaults__", "__annotations__"),
+)
+
+
+def _parts_of_function(function):
+    """For :func:`_with_parts`."""
+    parts = {name: getattr(function, name) for name in _OF_A_FUNCTION}
+    return {**parts, "__dict__": vars(function).copy()}
 
 
 def _cached(function, parameters):
@@ -1826,20 +1860,33 @@ class Sender(cloudpickle.Pickler):
             numpy = importlib.import_module("numpy")
             return _as_record, (numpy.array([value], value.dtype),)
         reduced = super().reducer_override(value)
-        if isinstance(value, type) and isinstance(reduced, tuple):
-            return _with_slots(value, reduced)
+        if (
+            isinstance(value, type)
+            and reduced is not NotImplemented
+            and len(reduced) > 2
+        ):
+            reduced = _with_members(value, _with_slots(value, reduced))
+            if self._carried.in_caller:
+                return self._carried.sent_definition(value, reduced)
         return reduced
 
     def _reduced_function(self, value):
         """As cloudpickle does, but functions that share a variable share it
-        there too."""
+        there too; and one that a pass made, and that reads the caller's global
+        variables, reads those themselves when it is back."""
+        if id(value.__globals__) in self._ids and _sent_by_value(value):
+            given = value.__code__, value.__globals__, value.__closure__
+            parts = _parts_of_function(value)
+            return _made_function, given, parts, None, None, _with_parts
         reduced = super().reducer_override(value)
         if not isinstance(reduced, tuple):
             return reduced
         make, (*given, _), (state, more), *rest = reduced
         more["__closure__"] = None
         reduced = make, (*given, value.__closure__), (state, more), *rest
-        return self._carried.sent_function(value, reduced)
+        if not self._carried.in_caller:
+            return reduced
+        return self._carried.sent_definition(value, reduced)
 
     def _reduced_error(self, value):
         """An exception or a warning, rebuilt without calling its class.
@@ -1976,22 +2023,58 @@ def _reduced_cell(cell):
 
 
 def _with_slots(kind, reduced):
-    """What cloudpickle makes of a class of the script, with its ``__slots__``:
-    it makes one whose objects have a ``__dict__`` instead."""
-    slots = vars(kind).get("__slots__")
-    if slots is None or reduced[0].__name__ != "_make_skeleton_class":
+    """What cloudpickle makes of a class of the script, with its name in full
+    and its ``__slots__``: it makes one whose objects have a ``__dict__``."""
+    if reduced[0].__name__ != "_make_skeleton_class":
         return reduced
     make, given, (attributes, more), *rest = reduced
-    given = [
-        {**part, "__slots__": slots} if isinstance(part, dict) else part
-        for part in given
-    ]
+    slots = vars(kind).get("__slots__")
+    if any(attribute_of(b, "__name__") == "NamedTuple" for b in given[2]):
+        slots = None  # it makes a class with slots by itself
+    first = {"__qualname__": kind.__qualname__}
+    if slots is not None:
+        first["__slots__"] = slots
+    given = [{**part, **first} if isinstance(part, dict) else part for part in given]
+    if slots is None:
+        return make, tuple(given), (attributes, more), *rest
     attributes = {
         name: value
         for name, value in attributes.items()
         if type(value) is not types.MemberDescriptorType and name != "__slots__"
     }
     return make, tuple(given), (attributes, more), *rest
+
+
+_OF_A_MEMBER = frozenset({"_name_", "_value_", "__objclass__", "_sort_order_"})
+
+
+def _with_members(kind, reduced):
+    """What cloudpickle makes of an Enum of the script, with the attributes that
+    its members have, and the other names of a member."""
+    if reduced[0].__name__ != "_make_skeleton_enum":
+        return reduced
+    make, (bases, name, full, _, *given), (state, more), *rest, fill = reduced
+    members = dict(kind.__members__)
+    state = {k: v for k, v in state.items() if k not in members}, more
+    values = {name: member.value for name, member in members.items()}
+    own = {
+        name: {k: v for k, v in vars(member).items() if k not in _OF_A_MEMBER}
+        for name, member in members.items()
+    }
+    return (
+        make,
+        (bases, name, full, values, *given),
+        (state, own, fill),
+        *rest,
+        (_filled_enum),
+    )
+
+
+def _filled_enum(kind, state):
+    state, own, fill = state
+    fill(kind, state)
+    for name, attributes in own.items():
+        vars(kind[name]).update(attributes)
 
 
 def _is_record(value):
@@ -2059,7 +2142,7 @@ def _is_numbers(value, single):
     of it. ``single``: one cell takes the whole value."""
     if _is_record(value):
         return False
-    if hasattr(value, "dtype") or hasattr(value, "dtypes"):
+    if hasattr(type(value), "dtype") or hasattr(type(value), "dtypes"):
         kinds = getattr(value, "dtypes", None)
         kinds = [value.dtype] if kinds is None or hasattr(kinds, "kind") else kinds
         return not (single and value.ndim) and all(
@@ -2260,7 +2343,7 @@ class _Writes:
         elif hasattr(type(value), "__next__"):
             return iter(self._gone_through(value))
         elif (kind == "fixed" or kind == "list" and several) and hasattr(
-            value, "__array__"
+            type(value), "__array__"
         ):
             self._refuse(
                 f"{text} adds an array to a list or a tuple, which makes an "

@@ -495,3 +495,185 @@ def test_a_list_in_a_cell_is_in_the_table_too():
 
     for function in (groups, rows, tuples):
         refused(function, _table([[1], [2], [3]]), match=r"an item .* \(a list\)")
+
+
+# --------------------------------------------------------------------------
+# 4. Classes and functions of the program stay what they are
+# --------------------------------------------------------------------------
+
+OWN_CLASSES = """
+import abc, collections
+
+class Model:
+    registry = {}
+    def __init_subclass__(cls):
+        Model.registry[cls.__name__] = cls
+    def __init__(self, slope):
+        self.slope = slope
+
+class Linear(Model):
+    def predict(self, x):
+        return self.slope * x
+
+SETTINGS = {"scale": 1}
+LOG = []
+
+class Simulation:
+    settings = SETTINGS
+    log = LOG
+    def __init__(self, x):
+        self.x = x
+    def value(self):
+        return self.x * SETTINGS["scale"] * self.settings["scale"]
+
+class Shape(abc.ABC):
+    @abc.abstractmethod
+    def area(self): ...
+
+class Square(Shape):
+    def area(self):
+        return 1
+
+@mark
+def fitted(n):
+    out = []
+    for slope in range(n):
+        out.append(Linear(slope))
+    return out
+
+@mark
+def simulated(n):
+    out = []
+    for x in range(n):
+        out.append(Simulation(x))
+    return out
+
+@mark
+def squares(n):
+    out = []
+    for _ in range(n):
+        out.append(Square())
+    return out
+
+@mark
+def counted(n):
+    out = collections.Counter()
+    for i in range(n):
+        out[Linear] += i
+    return out
+
+if __name__ == "__main__":
+    models = fitted(3)
+    print(Model.registry["Linear"] is Linear, type(models[2]) is Linear)
+    print(Model.registry["Linear"](3).predict(2), models[2].predict(2))
+    runs = simulated(3)
+    SETTINGS["scale"] = 10
+    LOG.append("done")
+    print([run.value() for run in runs], runs[0].log, Simulation(5).value())
+    print(all(isinstance(s, Shape) and type(s) is Square for s in squares(2)))
+    print(counted(4)[Linear])
+"""
+
+
+def test_a_class_of_the_script_is_not_filled_again(tmp_path):
+    shown = same_script(tmp_path, OWN_CLASSES)
+    assert shown.splitlines()[2] == "[0, 100, 200] ['done'] 500"
+
+
+OWN_FUNCTIONS = """
+SCALE = 2
+
+def helper(x):
+    return x * SCALE
+
+@mark
+def made(n):
+    out = []
+    for i in range(n):
+        class Step:
+            number = i
+            def value(self):
+                return helper(1) + self.number
+        out.append((lambda x, i=i: helper(x) + SCALE + i, Step()))
+    return out
+
+if __name__ == "__main__":
+    found = made(3)
+    SCALE = 10
+    print([(f(1), step.value()) for f, step in found])
+    print([f.__globals__ is globals() for f, _ in found], found[0][0].__qualname__)
+    print(type(found[0][1]).__qualname__)
+"""
+
+
+def test_a_function_made_in_a_pass_reads_the_globals_of_the_script(tmp_path):
+    shown = same_script(tmp_path, OWN_FUNCTIONS)
+    assert shown.startswith("[(20, 10), (21, 11), (22, 12)]")
+
+
+KINDS = """
+import enum, typing
+
+class Point(typing.NamedTuple):
+    x: int
+    y: float = 2.0
+
+class Settings(dict):
+    __getattr__ = dict.__getitem__
+
+class Planet(enum.Enum):
+    EARTH = (5, 1)
+    MARS = (6, 2)
+    HOME = (5, 1)
+    def __init__(self, mass, moons):
+        self.mass = mass
+        self.moons = moons
+
+class Labelled(enum.Enum):
+    def __new__(cls, value, label):
+        made = object.__new__(cls)
+        made._value_ = value
+        made.label = label
+        return made
+    ONE = 1, "one"
+    TWO = 2, "two"
+
+class Weight(float, enum.Enum):
+    LIGHT = 1.5
+
+DEFAULTS = Settings(rate=4)
+
+@mark
+def points(n):
+    out = []
+    for i in range(n):
+        out.append(Point(i))
+    return out
+
+@mark
+def rates(configs):
+    out = []
+    for config in configs:
+        out.append(config.rate * 2 + DEFAULTS.rate)
+    return out
+
+@mark
+def members(n):
+    out = []
+    for _ in range(n):
+        two = Labelled(2)
+        out.append((Planet.MARS.moons, Planet.HOME.mass, two.label, Planet.HOME))
+        out.append(Weight.LIGHT * 2)
+    return out
+
+if __name__ == "__main__":
+    found = points(3)
+    print(found, type(found[0]) is Point, found[1]._asdict(), found[1].x)
+    print(rates([Settings(rate=1), Settings(rate=2)]))
+    found = members(2)
+    print(found, found[0][3] is Planet.EARTH, list(Planet.__members__))
+"""
+
+
+def test_named_tuples_enums_and_dicts_with_attributes(tmp_path):
+    same_script(tmp_path, KINDS)

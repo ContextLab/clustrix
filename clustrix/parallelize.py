@@ -948,7 +948,7 @@ def _described(value: Any, depth: int, grown: bool = True) -> tuple:
         table = hasattr(value, "columns")
         kinds = value.dtypes if table else [value.dtype]
         return "frame", (table, any(kind == object for kind in kinds)), None
-    if hasattr(value, "__array_finalize__"):
+    if hasattr(kind, "__array_finalize__"):
         if not value.dtype.hasobject:
             return "numbers", None, None
         return "objects", value.shape, _elements(value.flat, depth)
@@ -960,7 +960,7 @@ def _described(value: Any, depth: int, grown: bool = True) -> tuple:
                 return name, None, None
             size = None if grown or name == "dict" else len(value)
             found = value.values() if name == "dict" else value
-            factory = getattr(value, "default_factory", None)
+            factory = _PIECE.attribute_of(value, "default_factory")
             if base is collections.Counter:
                 factory = int
             extra = [factory()] if factory and factory in _FACTORIES else []
@@ -1688,13 +1688,6 @@ def _as_yielded(
     return items, changed, folders
 
 
-#: What a function has besides its code, its variables and its attributes.
-_OF_A_FUNCTION = (
-    *("__name__", "__qualname__", "__module__", "__doc__"),
-    *("__defaults__", "__kwdefaults__", "__annotations__"),
-)
-
-
 class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
     """Pickles one item after the other, as ``loop_piece.Captured``."""
 
@@ -1759,12 +1752,10 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
             return NotImplemented
         key = id(value.__code__), id(value.__globals__)
         bare = self._bare.setdefault(key, _PIECE._Bare(value))
-        parts = {name: getattr(value, name) for name in _OF_A_FUNCTION}
-        parts["__dict__"] = vars(value).copy()
         return (
             _PIECE._dressed,
             (bare, value.__closure__),
-            parts,
+            _PIECE._parts_of_function(value),
             None,
             None,
             _PIECE._with_parts,
@@ -1801,10 +1792,10 @@ def _walk_under(iterator: Any) -> Any:
         if id(value) in seen or isinstance(value, (type, types.ModuleType)):
             continue
         seen.add(id(value))
-        if getattr(value, "gi_code", None) in _WALKS:
+        if type(value) is types.GeneratorType and value.gi_code in _WALKS:
             return value
         if isinstance(value, (Iterator, tuple, list, dict, types.FrameType)) or hasattr(
-            value, "__iter__"
+            type(value), "__iter__"
         ):
             pending += gc.get_referents(value)
     return None
@@ -2047,7 +2038,7 @@ def _base_alone() -> int:
 def _is_a_view_of_more(value: Any, grouped: bool) -> bool:
     """Whether changing ``value`` changes memory that is not an object here:
     a mapped file, or what a Series shares with its data frame."""
-    base = getattr(value, "base", None)
+    base = _PIECE.attribute_of(value, "base")
     if hasattr(type(value), "__array_interface__") and base is not None:
         return not hasattr(type(base), "__array_interface__")
     if _PIECE._package(type(value)) != "pandas" or grouped:
