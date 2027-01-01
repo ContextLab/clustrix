@@ -1114,7 +1114,7 @@ class Carried:
         if self._alone is None:
             probe = Carried(in_caller=True)
             probe._alone = 0
-            sent([random.Random()], probe)
+            sent([iter([])], probe)
             self._alone = probe._alone
         again = id(value) in self.met or (
             self._piece_of.setdefault(id(value), self.piece) != self.piece
@@ -1781,6 +1781,8 @@ def _run(
             watched = [found for found in values if _is_generator(found[1])]
             watched += reached.generators + values
             for at, path, name in held:
+                if type(items[at]) is Captured:
+                    items[at] = items[at].opened(carried)
                 part = items[at]
                 for index in path:
                     part = part[index]

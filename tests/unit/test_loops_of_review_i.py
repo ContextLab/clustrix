@@ -1602,3 +1602,53 @@ def calls_it(n, function):
 
 def test_a_function_with_an_attribute_of_its_own():
     same(calls_it, lambda: (3, counted_calls))
+
+
+class Panel:
+    """Changes when it is pickled, as a matplotlib ``Axes`` does."""
+
+    def __init__(self):
+        self.lines, self.drawn = [], 0
+
+    def plot(self, line):
+        self.lines.append(line)
+
+    def __getstate__(self):
+        self.drawn += 1
+        return dict(self.__dict__)
+
+
+def plots_of_panels(n, pairs):
+    panels = [Panel() for _ in range(n)]
+    out = []
+    for item in iter([(i, p) for i, p in enumerate(panels)] if pairs else panels):
+        panel = item[1] if pairs else item
+        panel.plot(1)
+        out.append(len(panel.lines))
+    return out, [len(panel.lines) for panel in panels]
+
+
+@pytest.mark.parametrize("pairs", [False, True])
+def test_an_item_that_changes_as_it_is_sent_is_still_watched(pairs):
+    for cores in (1, 2):
+        with pytest.warns(UserWarning, match="changed an item the loop goes over"):
+            run = cluster(parallel=True, cores=cores)(plots_of_panels)(4, pairs)
+        assert run == ([1, 1, 1, 1], [0, 0, 0, 0])
+
+
+def writes_into_rows_changed_later(n):
+    rows = [np.zeros(2) for _ in range(n)]
+
+    def reader():
+        for i, row in enumerate(rows):
+            row[0] = i
+            yield row
+            row[1] = 5
+
+    for row in reader():
+        row *= 2
+    return rows
+
+
+def test_an_array_its_iterator_changes_later_is_still_watched():
+    refused(writes_into_rows_changed_later, 4, match="changes an item the loop goes")

@@ -1384,8 +1384,13 @@ _DONE_WITH = _in_a_loop()
 _IN_FULL = frozenset({"builtins", "collections", "numpy", "pandas", "torch"})
 
 
-def _as_yielded(iterable: Iterable[Any], carried: Any) -> List[Any]:
+def _as_yielded(
+    iterable: Iterable[Any], carried: Any
+) -> Tuple[List[Any], List[Tuple[int, Any]]]:
     """What ``iterable`` yields, each item as it is when it is yielded.
+
+    Returns the items, and the place and the pickle of each that has changed
+    since: the caller puts those in once it knows who else has the items.
 
     An ordinary loop is done with an item when it asks for the next, and an
     iterator may then fill the same buffer again. So each item is pickled
@@ -1407,9 +1412,10 @@ def _as_yielded(iterable: Iterable[Any], carried: Any) -> List[Any]:
             captured.append((len(items), capture.of(item)))
         items.append(item)
         del item
+    changed = []
     for place, before in captured:
         if capture.of(items[place]) != before:
-            items[place] = before
+            changed.append((place, before))
             if before.generators:
                 raise LoopError(
                     "an item the loop goes over has a random generator, and what "
@@ -1418,7 +1424,7 @@ def _as_yielded(iterable: Iterable[Any], carried: Any) -> List[Any]:
                 )
             if before.reaches is not None:
                 raise LoopError(_PIECE._reads_a_collector(before.reaches, _AN_ITEM))
-    return items
+    return items, changed
 
 
 class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
@@ -1787,14 +1793,17 @@ class _Run:
             self.items = iterable
             return
         in_full = kind.__module__ in _IN_FULL or kind.__module__.startswith("pandas.")
+        changed: List[Tuple[int, Any]] = []
         if in_full and not isinstance(iterable, Iterator):
             self.items = list(iterable)
         else:
             prunes = _walks(iterable)
-            self.items = _as_yielded(iterable, self.carried)
+            self.items, changed = _as_yielded(iterable, self.carried)
             if prunes:
                 self.held = _folders_to_walk(self.items)
         self.held += _held_elsewhere(self.items, iterable, unheld)
+        for place, before in changed:
+            self.items[place] = before
 
     def _events(self) -> Iterator[Tuple[int, Any]]:
         self._list_items()
