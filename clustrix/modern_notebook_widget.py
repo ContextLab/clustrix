@@ -174,10 +174,10 @@ def test_job():
 #: or who pays for it.
 BACKEND_DESCRIPTIONS = {
     "local": (
-        "Runs on this machine. A loop the function can divide is spread "
-        "over CPUs worker processes (empty or -1: every CPU), each given one GPU in "
-        "turn when there are NVIDIA GPUs. Memory and walltime are not "
-        "enforced here."
+        "Runs on this machine. The loop of a function marked parallel=True is "
+        "spread over CPUs worker processes (empty or -1: every CPU), each given "
+        "one GPU in turn when there are NVIDIA GPUs. Memory and walltime are "
+        "not enforced here."
     ),
     "ssh": "Runs on one remote machine over SSH, with no scheduler.",
     "slurm": "Submits a batch job to a SLURM scheduler over SSH.",
