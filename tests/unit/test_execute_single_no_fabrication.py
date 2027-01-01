@@ -42,6 +42,7 @@ import pytest
 import clustrix
 from clustrix.config import ClusterConfig
 from clustrix.decorator import _execute_single
+from clustrix.progress import Progress
 
 REPO_ROOT = str(Path(clustrix.__file__).resolve().parent.parent)
 
@@ -87,6 +88,7 @@ class SubprocessJobRunner:
         # What ``_execute_single`` reads to decide whether a call keeps a
         # job record (#183): ssh and slurm do; this runner is neither.
         self.config = ClusterConfig()
+        self.progress = Progress()  # as an executor built without one has
 
     def submit_job(self, func_data, job_config, record=None):
         job_id = f"job{len(self.submitted)}"

@@ -49,20 +49,22 @@ def test_a_call_says_what_it_is_doing(hub, capsys):  # noqa: F811
     assert finished.startswith("clustrix: add() finished after ")
 
 
-def test_the_first_message_comes_before_anything_is_packed(
-    hub, capsys, monkeypatch  # noqa: F811
-):
+class SaysWhenPacked:
+    """An argument that notes what had been printed when it was packed."""
+
+    def __init__(self, capsys, seen):
+        self.capsys, self.seen = capsys, seen
+
+    def __reduce__(self):
+        self.seen.append(_lines(self.capsys))
+        return int, (2,)
+
+
+def test_the_first_message_comes_before_anything_is_packed(hub, capsys):  # noqa: F811
     """Packing and uploading are the wait that looks like a hang."""
     seen = []
-    pack = clustrix.decorator.serialize_function
-
-    def packing(*args):
-        seen.extend(_lines(capsys))
-        return pack(*args)
-
-    monkeypatch.setattr("clustrix.decorator.serialize_function", packing)
-    clustrix.cluster(add)(2, 3)
-    assert seen == ["clustrix: sending add() to HuggingFace Jobs..."]
+    assert clustrix.cluster(add)(SaysWhenPacked(capsys, seen), 3) == 5
+    assert seen[0] == ["clustrix: sending add() to HuggingFace Jobs..."]
 
 
 def test_a_background_call_says_so_before_it_returns(hub, capsys):  # noqa: F811
