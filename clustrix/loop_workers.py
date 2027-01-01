@@ -41,6 +41,16 @@ disk since it imported them (the caller edited and reloaded one) hands the
 task back and ends, and the task runs on a worker started then; modules of
 the standard library and of installed packages are not watched.
 
+How a worker ends
+-----------------
+
+When its pipe closes, a worker leaves as any Python program does, so the
+exit handlers of what the passes imported run (loky's, which ends its own
+workers, is one). It has :data:`ENDING_SECONDS` for that. Everything a pass
+started belongs to the worker's process group (on Windows, to its job
+object), and what is left of the group is ended after it: see
+:func:`_lead_a_group` and :func:`_close_all`.
+
 What the passes of a loop print, warn about and raise is part of the result
 of the piece (``clustrix.loop_piece``); this module does not look at it.
 """
@@ -62,7 +72,7 @@ import threading
 import time
 import types
 import warnings
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import (
     IO,
@@ -282,9 +292,149 @@ def _adopt(directory: Optional[str], environment: Optional[Dict[str, str]]) -> N
 #: How often a worker that cannot be told of a hang-up looks for itself.
 _PARENT_CHECK_SECONDS = 1.0
 
+#: How long a worker may take to leave (its exit handlers included), and an
+#: interrupted task to stop, before the process is killed.
+ENDING_SECONDS = 3.0
 
-def _exit_when_parent_is_gone(request_fd: int) -> None:
-    """Start a thread that ends this worker as soon as its parent is gone.
+#: How long what is left of a worker's group has between SIGTERM and SIGKILL.
+#: ``multiprocessing``'s resource tracker ignores the first: it removes
+#: shared memory and temporary folders once the others are gone, then ends.
+_LEFTOVER_SECONDS = 1.0
+
+#: The same from outside the group, for a worker nobody waits for. It stops
+#: as soon as the group is empty, so the number cannot have been reused.
+_END_GROUP_SCRIPT = """
+kill -TERM "-$1"
+for pause in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.1
+    kill -0 "-$1" || exit 0
+done
+kill -KILL "-$1"
+"""
+
+
+def _signal_group(group: int, signum: int) -> bool:
+    """Send ``signum`` (0: nothing) to a process group; whether it exists."""
+    try:
+        os.killpg(group, signum)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS: only processes that have ended and are not yet reaped.
+        return True
+    return True
+
+
+def _end_own_group() -> None:
+    """End this worker and everything in its group, now."""
+    try:
+        # bandit B603: a fixed script; the argument is a process id.
+        subprocess.Popen(  # nosec B603
+            ["/bin/sh", "-c", _END_GROUP_SCRIPT, "sh", str(os.getpid())],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    finally:
+        os._exit(1)
+
+
+def _lead_a_group(at_exit: List[Callable[[], None]], pipes: Sequence[int]) -> None:
+    """Make what this worker starts from now on end with it.
+
+    ``at_exit`` is run after every other exit handler: the ones that end
+    their processes in an orderly way (loky, ``multiprocessing``) go first.
+    A process that a pass gave a session of its own is not in the group.
+
+    A child made by ``fork`` lets go of ``pipes``: while it held them, the
+    caller could not see that this worker had been killed.
+    """
+    if os.name == "nt":
+        _enter_a_job_object()
+        return
+    worker = os.getpid()
+    os.setpgid(0, 0)
+
+    def end_the_rest() -> None:
+        if os.getpid() == worker:  # not a child made by ``fork``
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            _signal_group(worker, signal.SIGTERM)
+
+    def let_go() -> None:
+        null = os.open(os.devnull, os.O_RDWR)
+        for pipe in pipes:
+            os.dup2(null, pipe, inheritable=False)
+        os.close(null)
+
+    at_exit.append(end_the_rest)
+    os.register_at_fork(after_in_child=let_go)
+
+
+def _enter_a_job_object() -> None:
+    """Windows: put this process in a job object that ends with it.
+
+    The only handle to the job is this process's, so the system closes it
+    however this process ends, and then ends every process in the job.
+    """
+    import ctypes
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(f"count_{n}", ctypes.c_uint64) for n in range(6)]
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [
+            ("per_process_user_time_limit", ctypes.c_int64),
+            ("per_job_user_time_limit", ctypes.c_int64),
+            ("limit_flags", ctypes.c_uint32),
+            ("minimum_working_set_size", ctypes.c_size_t),
+            ("maximum_working_set_size", ctypes.c_size_t),
+            ("active_process_limit", ctypes.c_uint32),
+            ("affinity", ctypes.c_size_t),
+            ("priority_class", ctypes.c_uint32),
+            ("scheduling_class", ctypes.c_uint32),
+            ("io_info", IoCounters),
+            ("process_memory_limit", ctypes.c_size_t),
+            ("job_memory_limit", ctypes.c_size_t),
+            ("peak_process_memory_used", ctypes.c_size_t),
+            ("peak_job_memory_used", ctypes.c_size_t),
+        ]
+
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p
+    kernel32.CreateJobObjectW.restype = handle
+    kernel32.CreateJobObjectW.argtypes = [handle, ctypes.c_wchar_p]
+    kernel32.GetCurrentProcess.restype = handle
+    kernel32.SetInformationJobObject.argtypes = [
+        handle,
+        ctypes.c_int,
+        handle,
+        ctypes.c_uint32,
+    ]
+    kernel32.AssignProcessToJobObject.argtypes = [handle, handle]
+
+    limits = Limits(limit_flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    job = kernel32.CreateJobObjectW(None, None)
+    if not (
+        job
+        # 9: JobObjectExtendedLimitInformation
+        and kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        )
+        and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+    ):
+        warnings.warn(
+            "processes that a pass of a divided loop starts may outlive this "
+            "program: Windows refused a job object (error "
+            f"{getattr(ctypes, 'get_last_error')()})",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
+def _exit_when_parent_is_gone(request_fd: int, busy: threading.Event) -> None:
+    """Start a thread that sees to it that this worker ends once the parent
+    has closed the pipe, or is gone.
 
     A worker only reads the pipe between tasks. One in the middle of a
     chunk when its parent was killed -- SIGTERM, SIGKILL, a restarted
@@ -303,9 +453,11 @@ def _exit_when_parent_is_gone(request_fd: int) -> None:
     short-lived pool threads, so every worker would be killed at the end of
     the call that started it.
 
-    The exit is ``os._exit``: the task is in the middle of user code that
-    cannot be interrupted from here. Nothing it was writing is finished or
-    removed, and processes it started itself are not stopped.
+    A worker with no task (``busy`` is clear) leaves by itself, and is ended
+    from here only if that takes too long. One in the middle of a task whose
+    parent is gone is ended at once, with ``os._exit``: the user code cannot
+    be interrupted from here, and nothing it was writing is finished or
+    removed.
     """
     parent = os.getppid()
 
@@ -314,27 +466,38 @@ def _exit_when_parent_is_gone(request_fd: int) -> None:
         if hasattr(select, "poll"):
             hung_up = select.poll()
             hung_up.register(request_fd, 0)
-        while True:
+        gone = False
+        while not gone:
             if hung_up is not None:
                 gone = bool(hung_up.poll(_PARENT_CHECK_SECONDS * 1000))
             else:
                 time.sleep(_PARENT_CHECK_SECONDS)
-                gone = False
-            if gone or os.getppid() != parent:
-                os._exit(1)
+            gone = gone or os.getppid() != parent
+        deadline = time.monotonic() + ENDING_SECONDS
+        while time.monotonic() < deadline:
+            if busy.is_set() and os.getppid() != parent:
+                break
+            time.sleep(0.02)
+        _end_own_group()
 
     threading.Thread(target=watch, name="clustrix-parent-watch", daemon=True).start()
 
 
-def worker_main() -> None:
+def worker_main(at_exit: List[Callable[[], None]]) -> None:
     """Serve tasks from the parent until its end of the pipe closes.
+
+    What is put in ``at_exit`` is called by the first exit handler this
+    process registered, which is the last to run.
 
     Between tasks that is noticed by the read below, which returns. During
     one it is noticed by :func:`_exit_when_parent_is_gone`.
     """
     requests = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
-    _exit_when_parent_is_gone(requests.fileno())
     replies = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+    _lead_a_group(at_exit, (requests.fileno(), replies.fileno()))
+    #: Set while a task is running.
+    busy = threading.Event()
+    _exit_when_parent_is_gone(requests.fileno(), busy)
     # The protocol owns the real stdin and stdout from here on. Anything
     # that writes to file descriptor 1 directly -- a C library, a child
     # process -- goes to stderr instead of corrupting a reply.
@@ -355,9 +518,16 @@ def worker_main() -> None:
         interrupted.append(signum)
         raise KeyboardInterrupt
 
+    if os.name != "nt":
+        # Blocked since before this process started (see ``_Worker``).
+        if signal.SIGINT in signal.sigpending():
+            return  # stopped before it was given anything to do
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGINT])
+
     while True:
-        # Ctrl-C in a terminal, and a notebook kernel shutting down, signal
-        # every process of the group. An interrupt belongs to the task that
+        # A notebook kernel shutting down signals every process it started,
+        # and the pool interrupts a task. An interrupt belongs to the task that
         # is running; a worker with none has nothing to stop, and raising
         # in the middle of a read would lose part of the next request and
         # print a traceback for every idle worker.
@@ -366,6 +536,7 @@ def worker_main() -> None:
         if request is None:
             return
         interrupted.clear()
+        busy.set()
         reply: Tuple[str, Any]
         try:
             signal.signal(signal.SIGINT, interrupt)
@@ -381,6 +552,7 @@ def worker_main() -> None:
                 # import the new one. This one cannot unload the old, so it
                 # hands the task back and ends.
                 _send(replies, cloudpickle.dumps(("out of date", None)))
+                busy.clear()
                 return
             _adopt(directory, environment)
             _adopt_path(path)
@@ -406,6 +578,7 @@ def worker_main() -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         _note_loaded_modules(loaded)
         _send(replies, packed)
+        busy.clear()
 
 
 #: Where installed packages and the standard library live: modules from
@@ -487,6 +660,31 @@ def _unloadable_reason(error: BaseException) -> str:
 # --------------------------------------------------------------------------
 
 
+#: What a worker runs. Its first exit handler is registered before anything
+#: is imported, so it runs after every other.
+_WORKER_PROGRAM = """
+import atexit
+last = []
+atexit.register(lambda: [act() for act in last])
+from clustrix.loop_workers import worker_main
+worker_main(last)
+"""
+
+
+@contextlib.contextmanager
+def _interrupts_held() -> Generator[None, None, None]:
+    """Block SIGINT in this thread, and so in a process it starts: one that
+    is still importing would print a traceback. The worker unblocks it."""
+    if os.name == "nt":
+        yield
+        return
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
 class _Worker:
     """One worker process and the pipe to it."""
 
@@ -503,19 +701,19 @@ class _Worker:
         }
         #: The environment last sent with a task; resent only when it changes.
         self._sent_environment: Optional[Dict[str, str]] = None
-        self._killed = False
-        # bandit B603: argv list, no shell; this interpreter, running clustrix's worker.
-        self.process = subprocess.Popen(  # nosec B603
-            [
-                sys.executable,
-                *_interpreter_flags(),
-                "-c",
-                "from clustrix.loop_workers import worker_main; worker_main()",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            env={**os.environ, **self._owned},
-        )
+        #: Set once this worker is told to stop: it is given nothing more.
+        self._stopped = False
+        #: The process that started this one, and may end it.
+        self.owner = os.getpid()
+        with _interrupts_held():
+            # bandit B603: argv list, no shell; this interpreter, running
+            # clustrix's worker.
+            self.process = subprocess.Popen(  # nosec B603
+                [sys.executable, *_interpreter_flags(), "-c", _WORKER_PROGRAM],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                env={**os.environ, **self._owned},
+            )
 
     def environment_for(self, callers: Dict[str, str]) -> Dict[str, str]:
         """The environment a task from a caller with ``callers`` runs in.
@@ -538,8 +736,8 @@ class _Worker:
         callers: Dict[str, str],
         path: List[str],
     ) -> Tuple[str, Any]:
-        """Run one task. Raises :class:`_OutOfDate`, and the process ends,
-        when a module the worker imported has changed on disk since."""
+        """Run one task. Raises :class:`_OutOfDate`, and the worker is not
+        used again, when a module it imported has changed on disk since."""
         # bandit B101: type narrowing for mypy; Popen was given PIPE for both.
         assert (
             self.process.stdin is not None and self.process.stdout is not None
@@ -564,29 +762,67 @@ class _Worker:
             )
         outcome = cloudpickle.loads(reply)
         if outcome[0] == "out of date":
-            self.process.wait()
+            self._stopped = True
             raise _OutOfDate
+        if outcome[0] == "error" and self._stopped:
+            raise WorkerDied("a worker process was stopped during its task")
         return outcome
 
     def alive(self) -> bool:
         # For a moment after it is killed, ``poll`` says it is still running.
-        return not self._killed and self.process.poll() is None
+        return not self._stopped and self.process.poll() is None
+
+    def interrupt(self) -> None:
+        """Stop the task this worker is running, as Ctrl-C would. Windows
+        cannot send that to one process: there the worker is killed."""
+        self._stopped = True
+        with contextlib.suppress(OSError):
+            if os.name == "nt":
+                self.process.kill()
+            else:
+                self.process.send_signal(signal.SIGINT)
 
     def kill(self) -> None:
-        self._killed = True
+        self._stopped = True
         with contextlib.suppress(OSError):
             self.process.kill()
 
-    def close(self) -> None:
-        for stream in (self.process.stdin, self.process.stdout):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
+
+def _close_all(workers: Sequence[_Worker]) -> None:
+    """End these workers, together, and what their tasks left running.
+
+    Each is told by the end of its pipe and leaves by the interpreter's
+    normal exit. One that takes longer than :data:`ENDING_SECONDS` is
+    killed. Then what is left of its process group is sent SIGTERM, and
+    after a moment SIGKILL. (On Windows its job object does this.)
+    """
+    # A process forked from this one runs this at its exit too.
+    workers = [worker for worker in workers if worker.owner == os.getpid()]
+    for worker in workers:
+        if worker.process.stdin is not None:
+            with contextlib.suppress(OSError):
+                worker.process.stdin.close()
+    deadline = time.monotonic() + ENDING_SECONDS
+    for worker in workers:
         try:
-            self.process.wait(timeout=5)
+            worker.process.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            worker.process.kill()
+            worker.process.wait()
+    if os.name != "nt":
+        groups = [worker.process.pid for worker in workers]
+        groups = [group for group in groups if _signal_group(group, signal.SIGTERM)]
+        deadline = time.monotonic() + _LEFTOVER_SECONDS
+        while groups and time.monotonic() < deadline:
+            time.sleep(0.01)
+            groups = [group for group in groups if _signal_group(group, 0)]
+        for group in groups:
+            _signal_group(group, signal.SIGKILL)
+    for worker in workers:
+        # Last: another thread may be reading it until the process is gone.
+        if worker.process.stdout is not None:
+            with contextlib.suppress(OSError):
+                worker.process.stdout.close()
 
 
 @dataclass
@@ -679,7 +915,7 @@ class WorkerPool:
                     if self._usable(worker):
                         return worker
                     self._all.remove(worker)
-                    worker.close()
+                    _close_all([worker])
                 if len(self._all) < self.size:
                     return self._start_worker()
                 # Every worker is busy with another caller's task.
@@ -718,7 +954,7 @@ class WorkerPool:
                 retired, self._idle = self._idle, []
                 for worker in retired:
                     self._all.remove(worker)
-                    worker.close()
+                _close_all(retired)
             if workers > self.size:
                 self.size = workers
             self._available.notify_all()
@@ -730,7 +966,7 @@ class WorkerPool:
             else:
                 if worker in self._all:
                     self._all.remove(worker)
-                worker.close()
+                _close_all([worker])
             # Either a worker is idle, or there is room to start one.
             self._available.notify()
 
@@ -762,9 +998,11 @@ class WorkerPool:
     def _abandon(self, batch: _Batch, futures: Sequence[Future]) -> None:
         """Stop the tasks of a call nobody is waiting for any more.
 
-        A task cannot be interrupted from outside, so the workers running
-        this call's tasks are killed; the pool starts others when it next
-        needs them. Tasks not yet started are never started.
+        The workers running this call's tasks are interrupted, so that what
+        the tasks started is cleaned up, and killed if that takes longer
+        than :data:`ENDING_SECONDS`. They are not used again; the pool
+        starts others when it next needs them. Tasks not yet started are
+        never started.
         """
         for future in futures:
             future.cancel()
@@ -772,7 +1010,13 @@ class WorkerPool:
             batch.abandoned = True
             # Under the lock: a worker whose task has just ended is either
             # still in ``busy``, and is not kept, or already another call's.
-            for worker in batch.busy:
+            busy = list(batch.busy)
+            for worker in busy:
+                worker.interrupt()
+        try:
+            wait(futures, timeout=ENDING_SECONDS)
+        finally:  # a second Ctrl-C included
+            for worker in busy:
                 worker.kill()
 
     def imap(
@@ -792,7 +1036,7 @@ class WorkerPool:
         first result is asked for (see the module docstring).
 
         If the iterator is closed, or the caller is interrupted while it
-        waits, the workers running the remaining tasks are killed.
+        waits, the workers running the remaining tasks are stopped.
 
         Raises :class:`NotPicklable` if a task cannot be sent,
         :class:`NotLoadable` if a worker could not unpickle one,
@@ -867,10 +1111,12 @@ class WorkerPool:
     def close(self) -> None:
         with self._available:
             self._closed = True
+            for worker in self._all:
+                if worker not in self._idle and worker.owner == os.getpid():
+                    worker.interrupt()
             workers, self._all, self._idle = self._all, [], []
             self._available.notify_all()
-        for worker in workers:
-            worker.close()
+        _close_all(workers)
 
     def __enter__(self) -> "WorkerPool":
         return self

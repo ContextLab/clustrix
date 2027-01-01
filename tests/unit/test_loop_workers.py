@@ -543,10 +543,26 @@ def test_results_are_given_as_they_come_and_closing_stops_the_rest(pool):
     assert len(list(pool.imap(napping, [(0.0,)] * 3))) == 3
 
 
+def workers_of(driver):
+    """The ids of the workers a running program started."""
+    return subprocess.run(
+        ["pgrep", "-P", str(driver.pid), "-f", "clustrix.loop_workers"],
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+
+
+def still_running(pids):
+    shown = subprocess.run(
+        ["ps", "-o", "pid=,stat=", "-p", ",".join(pids)], capture_output=True, text=True
+    ).stdout.splitlines()
+    return [line.split()[0] for line in shown if "Z" not in line.split()[1]]
+
+
 def test_an_interrupt_does_not_wait_for_the_tasks_or_leave_workers(tmp_path):
     """W3. Ctrl-C during a divided loop used to return only when every
-    chunk had finished. The workers busy with the abandoned tasks are killed
-    and the interrupt is raised at once."""
+    chunk had finished. The workers busy with the abandoned tasks are
+    interrupted and the interrupt is raised at once."""
     script = tmp_path / "driver.py"
     script.write_text(textwrap.dedent("""
             import signal, time
@@ -575,11 +591,7 @@ def test_an_interrupt_does_not_wait_for_the_tasks_or_leave_workers(tmp_path):
     try:
         assert driver.stdout.readline().strip() == "READY"
         time.sleep(1.0)
-        workers = subprocess.run(
-            ["pgrep", "-g", str(driver.pid), "-f", "clustrix.loop_workers"],
-            capture_output=True,
-            text=True,
-        ).stdout.split()
+        workers = workers_of(driver)
         assert len(workers) == 3
         interrupted = time.perf_counter()
         os.kill(driver.pid, signal.SIGINT)
@@ -592,11 +604,7 @@ def test_an_interrupt_does_not_wait_for_the_tasks_or_leave_workers(tmp_path):
     print(f"exited {elapsed:.2f}s after SIGINT, status {driver.returncode}\n{err}")
     assert "KeyboardInterrupt" in err and "FINISHED" not in out
     assert elapsed < 3, f"waited {elapsed:.1f}s for 6-second tasks nobody wants"
-    left = subprocess.run(
-        ["pgrep", "-g", str(driver.pid), "-f", "clustrix.loop_workers"],
-        capture_output=True,
-        text=True,
-    ).stdout.split()
+    left = still_running(workers)
     assert left == [], f"worker processes left behind: {left}"
 
 
@@ -640,26 +648,20 @@ def test_workers_do_not_outlive_a_parent_that_was_killed(tmp_path, signal_name):
         env={**os.environ, "PYTHONPATH": PACKAGE_ROOT, "HOME": str(tmp_path)},
     )
 
-    def workers():
-        return subprocess.run(
-            ["pgrep", "-g", str(driver.pid), "-f", "clustrix.loop_workers"],
-            capture_output=True,
-            text=True,
-        ).stdout.split()
-
     try:
         deadline = time.monotonic() + 60
         while len(os.listdir(markers)) < 3 and time.monotonic() < deadline:
             time.sleep(0.1)
         assert len(os.listdir(markers)) >= 3, "the loop never started in 3 workers"
-        assert len(workers()) == 3
+        workers = workers_of(driver)
+        assert len(workers) == 3
         os.kill(driver.pid, how)
         driver.wait(timeout=30)
         killed = time.monotonic()
-        while workers() and time.monotonic() - killed < 5:
+        while still_running(workers) and time.monotonic() - killed < 5:
             time.sleep(0.1)
         gone_after = time.monotonic() - killed
-        left = workers()
+        left = still_running(workers)
         started = sorted(os.listdir(markers))
         time.sleep(5)  # two more iterations' worth, had anything survived
         later = sorted(os.listdir(markers))

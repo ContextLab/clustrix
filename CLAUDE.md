@@ -121,7 +121,7 @@ Per job. SLURM: `#SBATCH --gres=gpu:N`. `ssh`/local: a divided loop gets one dev
 
 ## Runtime behaviour that must be kept
 
-- A stopped call stops its jobs: `KeyboardInterrupt` and SIGTERM (when the process has no handler; `decorator._sigterm_stops_the_call`) cancel the call's remote jobs, then the process dies by the signal; SIGKILL cannot be handled. Local workers exit when their parent is gone (`loop_workers._exit_when_parent_is_gone`) and ignore SIGINT while idle.
+- A stopped call stops its jobs: `KeyboardInterrupt` and SIGTERM (when the process has no handler; `decorator._sigterm_stops_the_call`) cancel the call's remote jobs, then the process dies by the signal; SIGKILL cannot be handled. Local workers leave by the normal interpreter exit when the pool closes (bounded; then their process group is ended, `loop_workers._close_all`), end when their parent is gone (`loop_workers._exit_when_parent_is_gone`) and ignore SIGINT while idle.
 - A short job comes back quickly: polling starts one second apart and backs off to `job_poll_interval` (the ceiling). A scheduler manager resolves the remote environment once per set of requirements, not per submission.
 - Remote cleanup is configurable via `cleanup_on_success`.
 - **Notebook widget**: `modern_notebook_widget.py` (behaviour) and `widget_style.py` (stylesheet); there is no second widget. Keep three states apart: the live config (`get_config()`, named in the header), each saved profile, and the form — a draft only **Apply** saves and makes live. The header pill says only whether the form is what `@cluster` uses; the last action's outcome is reported beside the console. "Test connection" and "Run test job" go through `ClusterExecutor`/`HFJobsManager` for real; an unknown host shows its fingerprint and "Trust this host" records exactly that key (`ssh_security.trust_offered_host_key`). `ssh_host_key_policy` and `hf_image` are never applied from a profile. Verify any change with screenshots in a real Jupyter, light and dark.
@@ -155,7 +155,7 @@ This list governs; do not cite `.claude/CLAUDE.md`'s "do not use mock services f
 4. **Production code must never know it is being tested** (#116): no `isinstance(x, Mock)`, no test-only branches, no importable fake modules. `grep -rn "unittest.mock\|MagicMock\|isinstance(.*Mock" clustrix/` must stay empty.
 5. **Never weaken a test to make it pass.** Fix the code; if the assertion is wrong, say so explicitly and rewrite it.
 
-No test module uses `unittest.mock` (#117). Of the 190 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
+No test module uses `unittest.mock` (#117). Of the 191 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
 
 External functionality (anything not testable locally) must be validated for real, without fallbacks, at least once before an issue is checked off; track what was validated in the issue. After that, mocked tests may avoid repeated API fees.
 

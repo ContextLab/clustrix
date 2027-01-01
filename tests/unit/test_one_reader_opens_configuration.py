@@ -120,6 +120,7 @@ INVENTORY = {
     ("loop_piece.py", "_survives"): "a pickle round trip in memory",
     ("loop_piece.py", "failure_of"): "a pickle round trip in memory",
     ("loop_workers.py", "_defined_in_main"): "the script's code, from the worker",
+    ("loop_workers.py", "_lead_a_group.let_go"): "the null device",
     ("loop_workers.py", "rebuilt_error"): "a pass's exception, from a piece",
     ("loop_workers.py", "_Worker.run"): "a chunk result from a worker",
     ("loop_workers.py", "worker_main"): "the parent's pickled task on a pipe",

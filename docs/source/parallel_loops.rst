@@ -463,6 +463,39 @@ Locally
 * Each worker's numerical libraries are told their share of the CPUs
   (``OMP_NUM_THREADS`` and the like), unless you set those variables yourself.
 
+Processes that a pass starts locally
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A pass may start processes of its own: ``n_jobs=2`` in scikit-learn,
+``multiprocessing``, ``concurrent.futures`` or ``subprocess``. They end when
+your program does:
+
+* When the program ends, or Ctrl-C stops the loop, each worker leaves as a
+  Python program normally does, so ``atexit`` handlers run. After Ctrl-C the
+  pass gets a ``KeyboardInterrupt`` first, so its ``finally`` blocks run. A
+  worker that takes longer than 3 seconds is killed. Processes it leaves
+  behind are sent SIGTERM and, after 1 second, SIGKILL.
+* When one pass fails, the other workers of the loop are stopped in the same
+  way.
+* When a worker is killed in the middle of a pass (out of memory, for
+  example), the processes it started are ended too. Its ``atexit`` handlers
+  and ``finally`` blocks do not run.
+* When your program itself is killed (``kill``, ``kill -9``), a worker with
+  nothing to do leaves normally. One in the middle of a pass is ended at once,
+  with what it started. Files it was writing stay unfinished.
+
+What this does not cover:
+
+* A process started in a session of its own (``start_new_session=True``,
+  ``setsid``, a daemon) is not ended.
+* A server that a pass starts and that should go on after your program must be
+  started in a session of its own.
+* Ctrl-Z suspends your program, but not a pass that is already running.
+* On Windows, Ctrl-C and a failed pass end the other workers at once, without
+  their ``finally`` blocks and ``atexit`` handlers. If your program is killed
+  there, a pass that is running finishes first. This part has not been run on
+  Windows.
+
 On SLURM
 ~~~~~~~~
 
