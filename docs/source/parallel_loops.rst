@@ -331,6 +331,11 @@ collects comes back as copies. Two results that were the same object
 array or a tensor of its own. The ``.grad`` of a model made before the loop is
 lost.
 
+An object of your own class that is used as a key comes back as a new key,
+unless the class defines ``__eq__`` and ``__hash__``. If ``out`` already has
+``model`` as a key, ``out[model] = score`` in the loop adds a second entry and
+leaves the first as it was. Use a name or a number as the key.
+
 *Caches.* A function of your script with ``functools.lru_cache`` starts each
 piece with an empty cache of the same size.
 
