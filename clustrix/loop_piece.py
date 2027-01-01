@@ -119,7 +119,7 @@ class _Stream(io.StringIO):
     """
 
     encoding = errors = None  # type: ignore[assignment]
-    terminal = False
+    terminal = seeks = line_buffering = False  # type: ignore[assignment]
 
     def __init__(self, name):
         super().__init__()
@@ -127,6 +127,9 @@ class _Stream(io.StringIO):
         self.events = None
 
     def write(self, text):
+        if not isinstance(text, str):
+            kind = type(text).__name__
+            raise TypeError(f"write() argument must be str, not {kind}")
         if self.events is None:
             now = getattr(sys, self._name)
             return (getattr(sys, f"__{self._name}__") if now is self else now).write(
@@ -140,6 +143,28 @@ class _Stream(io.StringIO):
 
     def isatty(self):
         return self.terminal
+
+    def _unreadable(self, *_):
+        raise io.UnsupportedOperation("not readable")
+
+    read = readline = readlines = __next__ = _unreadable
+
+    def readable(self):
+        return False
+
+    def seekable(self):
+        return self.seeks
+
+    def _reconfigure(self, **options):
+        """Of the caller's too, which writes the text in the end."""
+        for name in ("encoding", "errors"):
+            if options.get(name) is not None:
+                setattr(self, name, options[name])
+        for name in ("line_buffering", "write_through"):
+            if options.get(name) is not None:
+                vars(self)[name] = bool(options[name])
+        if self.events is not None:
+            self.events.append(("reconfigure", (self._name, options)))
 
     def fileno(self):
         """Of the process: ``subprocess`` can write to it, past the loop."""
@@ -158,8 +183,16 @@ class _Bytes:
     def writable(self):
         return True
 
+    def readable(self):
+        return False
+
+    seekable = isatty = readable
+
+    def fileno(self):
+        return self._stream.fileno()
+
     def write(self, data):
-        data = bytes(data)
+        data = bytes(memoryview(data))
         if self._stream.events is not None:
             self._stream.events.append((self._stream._name, data))
         return len(data)
@@ -167,49 +200,63 @@ class _Bytes:
     def flush(self):
         pass
 
+    close = flush
+
 
 _STREAMS = "_clustrix_piece_streams"
 
 
 @contextlib.contextmanager
 def _streams_to(events, like):
-    """``sys.stdout`` and ``sys.stderr`` add to ``events``. ``like``: the
-    encoding and its errors of the caller's two, whether each is a terminal
-    and whether it takes bytes."""
+    """``sys.stdout`` and ``sys.stderr`` add to ``events``. ``like`` says how
+    the caller's two are: see :func:`streams_like`."""
     streams = getattr(sys, _STREAMS, None)
     if streams is None:
         streams = _Stream("stdout"), _Stream("stderr")
         setattr(sys, _STREAMS, streams)
     before = [dict(vars(stream)) for stream in streams]
-    for stream, (encoding, errors, terminal, binary) in zip(streams, like):
-        stream.encoding, stream.errors, stream.terminal = encoding, errors, terminal
-        stream.events = events
-        vars(stream).pop("buffer", None)
+    for stream, (facts, terminal, seeks, binary, changes) in zip(streams, like):
+        for name in ("buffer", "reconfigure", *_OF_A_STREAM):
+            vars(stream).pop(name, None)
+        vars(stream).update(facts, terminal=terminal, seeks=seeks, events=events)
         if binary:
             stream.buffer = _Bytes(stream)
+        if changes:
+            stream.reconfigure = stream._reconfigure
     try:
         with (
             contextlib.redirect_stdout(streams[0]),
             contextlib.redirect_stderr(streams[1]),
         ):
-            yield
+            yield streams
+            for stream in (sys.stdout, sys.stderr):
+                with contextlib.suppress(AttributeError, ValueError):
+                    stream.flush()  # one that a pass has put around ours
     finally:
         for stream, old in zip(streams, before):
             vars(stream).clear()
             vars(stream).update(old)
 
 
+_OF_A_STREAM = ("encoding", "errors", "line_buffering", "write_through", "mode")
+
+
 def streams_like():
-    """What :func:`_streams_to` is told of this process's own."""
+    """Of ``sys.stdout`` and ``sys.stderr``: some attributes, whether it is a
+    terminal, whether it can seek, whether it takes bytes, and whether ``reconfigure`` is there.
+    """
     found = []
     for stream in (sys.stdout, sys.stderr):
-        try:
-            terminal = bool(stream.isatty())
-        except (AttributeError, ValueError):  # none, or closed
-            terminal = False
-        names = [getattr(stream, name, None) for name in ("encoding", "errors")]
-        names = [str(name) if isinstance(name, str) else None for name in names]
-        found.append((*names, terminal, hasattr(stream, "buffer")))
+        answers = []
+        for name in ("isatty", "seekable"):
+            try:
+                answers.append(bool(getattr(stream, name)()))
+            except (AttributeError, ValueError):  # none, or closed
+                answers.append(False)
+        facts = {name: attribute_of(stream, name) for name in _OF_A_STREAM}
+        facts = {n: v for n, v in facts.items() if type(v) in (str, bool)}
+        has = [hasattr(stream, name) for name in ("buffer", "reconfigure")]
+        found.append((facts, *answers, *has))
     return tuple(found)
 
 
@@ -269,7 +316,14 @@ def _sendable_record(record, carried):
     return found
 
 
-def _stands_for(kind, name):
+class _Passes(logging.Filter):
+    """In the place of a filter: the caller's own has its turn later."""
+
+    def filter(self, record):
+        return True
+
+
+def _stands_for(kind, name, level, filters):
     """A handler that does nothing, where the caller's logger has one: a pass
     may look whether there is one, and of what class."""
     made = getattr(importlib.import_module(f"logging{kind[0]}"), kind[1])
@@ -278,7 +332,8 @@ def _stands_for(kind, name):
     handler.name = name
     for method in ("emit", "handle", "flush", "close"):
         setattr(handler, method, lambda *args: None)
-    vars(handler).update(stream=None, baseFilename=None)
+    vars(handler).update(stream=None, baseFilename=None, level=level)
+    handler.filters = [_Passes() for _ in range(filters)]
     handler.clustrix_stand_in = True
     return handler
 
@@ -288,8 +343,9 @@ def _logs_to(events, carried, loggers, disabled):
     """A log record becomes an event, which the caller's handlers get later.
 
     ``loggers``: name -> level, whether it propagates, whether it is disabled,
-    and the classes and names of its handlers, of the caller's loggers; the
-    root logger's name is ``""``. A handler that a pass adds itself is used at
+    how many filters it has, and the class, name, level and number of filters of
+    its handlers, of the caller's loggers; the root logger's name is ``""``. A
+    handler that a pass adds itself is used at
     once, and the event says so.
     """
     root = logging.getLogger()
@@ -305,9 +361,11 @@ def _logs_to(events, carried, loggers, disabled):
             logging.getLogger(name)
     for name, one in [("", root), *manager.loggerDict.items()]:
         if isinstance(one, logging.Logger):
-            level, propagates, off, handlers = loggers.get(name, (0, True, False, ()))
+            said = loggers.get(name, (0, True, False, 0, ()))
+            level, propagates, off, filters, handlers = said
             one.handlers = [_stands_for(*handler) for handler in handlers]
-            one.filters, one.propagate, one.disabled = [], propagates, off
+            one.filters = [_Passes() for _ in range(filters)]
+            one.propagate, one.disabled = propagates, off
             one.level = level
     root.setLevel(root.level)  # forgets what each logger had enabled
     manager.disable = disabled
@@ -338,7 +396,7 @@ def _logs_to(events, carried, loggers, disabled):
             return
         # The caller's root logger gets it, as in an ordinary loop.
         events.append(("configure", options))
-        root.handlers = [_stands_for(("", "StreamHandler"), None)]
+        root.handlers = [_stands_for(("", "StreamHandler"), None, 0, 0)]
         if options.get("level") is not None:
             root.setLevel(options["level"])
 
@@ -355,14 +413,66 @@ def _logs_to(events, carried, loggers, disabled):
         root.setLevel(root.level)
 
 
+class _Probe(Warning):
+    """To ask Python whether the filters have been set since."""
+
+
+def _levels_outside(frame, code, filename, lineno):
+    """How many calls outside of the function with this code the place is, 0 if
+    it is in it or in what it calls."""
+    levels = None
+    while frame is not None:
+        here = (frame.f_code.co_filename, frame.f_lineno) == (filename, lineno)
+        if here:
+            return levels or 0
+        if levels is not None:
+            levels += 1
+        elif frame.f_code is code:
+            levels = 1
+        frame = frame.f_back
+    return 0
+
+
 @contextlib.contextmanager
-def _captured(events, filters, carried):
-    """Warnings become events; the caller's filters hold."""
+def _captured(events, filters, carried, body):
+    """Warnings become events; the caller's filters hold.
+
+    Gives what is called before and after each pass. An event says more than what
+    and where: whether the pass had filters of its own then, which have decided;
+    whether any filters were set since the event before, after which Python shows
+    again what it has shown once; and how far outside of ``body`` the place is,
+    as ``stacklevel=2`` says.
+    """
+    registry = {}  # where Python notes what it has shown, until filters are set
+    shown = ("", _Probe, 0)
+    set_since = False
+
+    def look(ours=False):
+        """``ours``: between two passes, where nothing that is set counts."""
+        nonlocal set_since
+        try:
+            warnings.warn_explicit("", _Probe, "", 0, registry=registry)
+        except _Probe:
+            pass
+        if shown not in registry:
+            registry[shown] = True
+            set_since = set_since or not ours
+
+    def moved():
+        nonlocal set_since
+        look()
+        found, set_since = set_since, False
+        return found
 
     def record(message, category, filename, lineno, file=None, line=None):
+        if category is _Probe:
+            return
+        own = (warnings.filters, warnings.defaultaction) != (ours, filters[1])
+        outside = _levels_outside(sys._getframe(1), body.__code__, filename, lineno)
         if vars(message) or not _SIMPLE.issuperset(map(type, message.args)):
             message = carried.copied(message, lambda live: live)
-        events.append(("warning", (message, filename, lineno)))
+        said = message, filename, lineno, own, moved(), outside
+        events.append(("warning", said))
 
     default = warnings.defaultaction
     with warnings.catch_warnings():
@@ -384,9 +494,12 @@ def _captured(events, filters, carried):
             )
             for action, message, category, module, lineno in sent
         ]
+        ours = list(warnings.filters)
         warnings.showwarning = record
         try:
-            yield
+            yield look
+            if set_since:
+                events.append(("warning", None))
         finally:
             warnings.defaultaction = default
 
@@ -397,12 +510,17 @@ def _captured(events, filters, carried):
 
 
 def _python_state(module):
-    """What reads the state of ``random``. Its memory is compared and not
-    ``getstate()``, which makes a tuple of 625 numbers after every pass."""
+    """What reads the state of ``random``: in its memory, and not with
+    ``getstate()``, which makes a tuple of 625 numbers after every pass.
+
+    The memory is a position, which every draw moves, and 624 numbers, all of
+    which change when the position starts again. So it is enough to compare the
+    position and a few of the numbers.
+    """
     generator = module.random.__self__
     start = id(generator) + object.__basicsize__
-    size = type(generator).__base__.__basicsize__ - object.__basicsize__
-    return lambda: (ctypes.string_at(start, size), generator.gauss_next)
+    memory = (ctypes.c_uint32 * 625).from_address(start)
+    return lambda: (memory[0], memory[200], memory[400], generator.gauss_next)
 
 
 def _numpy_state(module):
@@ -413,9 +531,10 @@ def _numpy_state(module):
         bits = module.random.mtrand._rand._bit_generator
         raw = None
         if type(bits).__name__ == "MT19937":
-            # 624 numbers and a position. A draw that only takes the second
-            # normal number of a pair leaves them as they are.
-            raw = id(bits), ctypes.string_at(address(bits), 2500)
+            # 624 numbers and a position, as above. A draw that only takes the
+            # second normal number of a pair leaves them as they are.
+            memory = memory_of(bits)
+            raw = id(bits), memory[624], memory[200], memory[400]
             if raw == last[0] and not last[1]:
                 return last[2]
         state = module.random.get_state(legacy=False)
@@ -428,12 +547,13 @@ def _numpy_state(module):
         )
         return last[2]
 
-    addresses = {}
+    memories = {}
 
-    def address(bits):
-        if id(bits) not in addresses:
-            addresses[id(bits)] = bits, bits.ctypes.state_address
-        return addresses[id(bits)][1]
+    def memory_of(bits):
+        if id(bits) not in memories:
+            start = bits.ctypes.state_address
+            memories[id(bits)] = bits, (ctypes.c_uint32 * 625).from_address(start)
+        return memories[id(bits)][1]
 
     return read
 
@@ -705,6 +825,10 @@ class _Digest(cloudpickle.Pickler):
             # Which a pickle leaves out, and ``backward()`` adds to.
             grad = value.grad if value.is_leaf else None
             return reduced if grad is None else (list, ((reduced, grad),))
+        if type(value) is io.TextIOWrapper and hasattr(value.buffer, "getvalue"):
+            with contextlib.suppress(OSError):  # a `for` is going through it
+                return str, (value.tell(),)
+            return str, (value.buffer.tell(),)
         return super().reducer_override(value)
 
     def of(self, value):
@@ -1434,7 +1558,7 @@ class Carried:
         # Each is named here: a job has only the functions this code names.
         ours = (_made_error, _with_attributes, _cached, _as_tensor, _as_record)
         ours += (_as_view, _filled, _dressed, _with_parts, self._arrived)
-        ours += (_filled_enum, _made_function)
+        ours += (_filled_enum, _made_function, _as_file)
         self._ours = {f.__name__: f for f in ours}
         for name, function in self._ours.items():
             self._name(function, "piece", name)
@@ -1923,6 +2047,8 @@ class Sender(cloudpickle.Pickler):
             raise TypeError("processes cannot share a progress bar")
         if kind.__module__ == "itertools":
             return _without_warnings(value.__reduce_ex__, 5)
+        if kind is io.TextIOWrapper:
+            return _reduced_file(value)
         if _is_record(value):
             # NumPy's own way makes one that ignores what is written to it.
             numpy = importlib.import_module("numpy")
@@ -2145,6 +2271,31 @@ def _filled_enum(kind, state):
         vars(kind[name]).update(attributes)
 
 
+def _reduced_file(file):
+    """An open text file, with its bytes: ``tell()`` counts those, so the
+    ``StringIO`` that cloudpickle makes of it is wrong about a place."""
+    make, (text,) = cloudpickle.cloudpickle._file_reduce(file)
+    place = text.tell()
+    try:
+        with open(file.name, "rb") as raw:
+            data = raw.read()
+    except (OSError, TypeError):  # it is not there any more, or has no name
+        return make, (text,)
+    as_written = "\r" in text.getvalue()  # it was opened with ``newline=""``
+    given = data, file.name, file.mode, file.encoding, file.errors, as_written, place
+    return _as_file, given
+
+
+def _as_file(data, name, mode, encoding, errors, as_written, place):
+    raw = io.BytesIO(data)
+    raw.name = name
+    newline = "" if as_written else None
+    file = io.TextIOWrapper(raw, encoding, errors, newline)
+    file.mode = mode
+    file.seek(place)
+    return file
+
+
 def _is_record(value):
     """Whether it is one row of a structured NumPy array."""
     return (
@@ -2308,6 +2459,8 @@ class _Writes:
 
     def __init__(self, events, sites, unset):
         self._events = events
+        #: For :meth:`names`.
+        self.held, self.order = {}, {}
         #: Of an exception, the variable that it says has no value, or None.
         self._unset = unset
         self._sites = sites
@@ -2322,6 +2475,15 @@ class _Writes:
         self._own = collections.defaultdict(dict)
         self._loose = collections.defaultdict(list)
         self._tails = {}
+
+    def names(self, found):
+        """What ``locals()`` or ``dir()`` gave, as in an ordinary loop."""
+        kept = {n: None for n in found if not n.startswith("__cx_")}
+        if isinstance(found, list):
+            return sorted({**kept, **self.held})
+        kept = {**{n: found[n] for n in kept}, **self.held}
+        last = len(self.order)
+        return dict(sorted(kept.items(), key=lambda i: self.order.get(i[0], last)))
 
     def log(self, site, *values):
         spec = self._sites[site]
@@ -2754,11 +2916,11 @@ def unloadable_reason(error):
 def run_piece(data, streams):
     """Run the piece that ``parallelize.PieceArguments`` wrote in ``data``."""
     events = []
-    with _streams_to(events, streams):
-        return _opened_and_run(Carried(in_caller=False), data, events)
+    with _streams_to(events, streams) as ours:
+        return _opened_and_run(Carried(in_caller=False), data, events, ours)
 
 
-def _opened_and_run(carried, data, events):
+def _opened_and_run(carried, data, events, streams):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -2766,6 +2928,8 @@ def _opened_and_run(carried, data, events):
         # What the caller's modules print and warn about when they are
         # imported was shown when the caller imported them.
         events.clear()
+        # One may have put its own around them: the caller's does that work.
+        sys.stdout, sys.stderr = streams
     except Exception as error:  # noqa: BLE001 - reported
         why = (
             f"what the loop needs could not be loaded in the process that runs "
@@ -2825,6 +2989,7 @@ def _run(
     filters,
     logs,
     shared,
+    seen,
 ):
     """Run ``body`` over ``items``; return ``(events, writes, failure, seconds)``.
 
@@ -2847,11 +3012,14 @@ def _run(
         filters: The caller's warning filters.
         logs: The caller's loggers, for :func:`_logs_to`.
         shared: The names of the global variables that are collected into.
+        seen: For a body that calls ``locals()``, the function's variables in
+            order, and those of them that are collected into.
 
     Returns:
         The events, as bytes, are ``(site, values)`` for a collecting statement,
-        ``("stdout" | "stderr", text or bytes)``, ``("warning", (the warning,
-        file, line))``, ``("log", (the record's attributes, whether a handler
+        ``("stdout" | "stderr", text or bytes)``, ``("reconfigure", (which of
+        them, options))``, ``("warning", what _captured says or None)``,
+        ``("log", (the record's attributes, whether a handler
         of the pass had it))``, ``("configure", options of basicConfig)`` and
         ``("lost", message)``, in the order they happened.
         ``writes`` is how many ``(site, values)`` each pass made. ``failure``
@@ -2869,9 +3037,16 @@ def _run(
     for name in shared:
         stand_in = carried.find(("collector", name), {})
         object.__getattribute__(stand_in, "_state")["route"] = "a global variable"
+    for name in seen[1]:
+        writes.held[name] = carried.find(("collector", name), {})
+        object.__getattribute__(writes.held[name], "_state")["route"] = "`locals()`"
+    writes.order = {name: place for place, name in enumerate(seen[0])}
     stand_ins = list(carried.collectors.values())
     try:
-        with _captured(events, filters, carried), contextlib.ExitStack() as undo:
+        with (
+            _captured(events, filters, carried, body) as look,
+            contextlib.ExitStack() as undo,
+        ):
             given = [
                 (name, value)
                 for position, (name, value) in enumerate(zip(names, inputs))
@@ -2906,7 +3081,9 @@ def _run(
                     own = [(_AN_ITEM, functools.partial(_itself, p)) for p in parts]
                 item_before = _states(own)
                 try:
+                    look(ours=True)
                     body(item, log, *arguments)
+                    look()
                 except BaseException as error:  # noqa: BLE001 - raised in the caller
                     _check_not_used(stand_ins, body, given)
                     if isinstance(error, _Refused):

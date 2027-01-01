@@ -594,7 +594,23 @@ def _log_call(site: int, values: List[ast.expr]) -> ast.Expr:
 
 class _Caught(ast.NodeTransformer):
     """Makes each handler in the body look whether what it caught says that a
-    variable has no value: an earlier pass may have set it."""
+    variable has no value: an earlier pass may have set it. And ``locals()``,
+    ``vars()`` and ``dir()`` are as in an ordinary loop."""
+
+    def __init__(self, have: Set[str]):
+        #: Those of the three that are Python's own.
+        self._own = {"locals", "vars", "dir"} - have
+        self.looks = False
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        called = getattr(node.func, "id", None)
+        if called not in self._own or node.args or node.keywords:
+            return node
+        self.looks = True
+        names = ast.parse(f"{_LOG}.__self__.names", mode="eval").body
+        made = ast.copy_location(ast.Call(names, [node], []), node)
+        return ast.fix_missing_locations(made)
 
     def _as_it_is(self, node: Any) -> Any:
         return node
@@ -1052,6 +1068,9 @@ class LoopPlan:
     builds: Optional[str]
     #: What a statement makes longer or adds to as a whole.
     grown: Set[str] = field(default_factory=set)
+    #: For a body that calls ``locals()``: the function's variables, in order,
+    #: and those of them that are collected into.
+    seen: Tuple[Tuple[str, ...], Tuple[str, ...]] = ((), ())
     #: The function's first line, and its source, for tracebacks.
     source: Tuple[int, List[str]] = (1, [])
     #: The loop variable, when it is a single name.
@@ -1169,7 +1188,7 @@ def _planned(
 
     owner = _class_of(func)
     free = set(func.__code__.co_freevars)
-    inputs, mentioned = _inputs_of(
+    inputs, mentioned, in_texts = _inputs_of(
         body,
         own | set(transformer.collectors),
         local,
@@ -1190,8 +1209,16 @@ def _planned(
     ]
     unpack = ast.Assign([target], ast.Name(_ITEM, ast.Load()))
     ast.fix_missing_locations(ast.copy_location(unpack, target))
-    body = [_Caught().visit(part) for part in body]
+    caught = _Caught(local | free | set(func.__globals__))
+    body = [caught.visit(part) for part in body]
+    seen: Tuple[Tuple[str, ...], Tuple[str, ...]] = ((), ())
+    if caught.looks:
+        code = func.__code__
+        order = code.co_varnames + code.co_cellvars + code.co_freevars
+        seen = order, tuple(n for n in transformer.collectors if n in order)
     template.body = [*unset, unpack, *body]
+    if in_texts:  # a global variable is sent if the code names it
+        template.body[:0] = ast.parse(f"lambda: ({', '.join(in_texts)},)").body
     if joint:
         template.body.insert(0, ast.Nonlocal(joint))
     for node in [template, *unset]:
@@ -1250,6 +1277,7 @@ def _planned(
         grown=transformer.grown,
         source=source,
         target=target.id if isinstance(target, ast.Name) else None,
+        seen=seen,
     )
 
 
@@ -1470,14 +1498,13 @@ def _inputs_of(
     shared: Set[str],
     outside: Dict[str, Any],
     before: List[ast.stmt],
-) -> Tuple[List[str], Set[str]]:
+) -> Tuple[List[str], Set[str], List[str]]:
     """The function's variables a pass is given.
 
     Those the body names; those named in a string in it, as pandas'
     ``df.query("a > @limit")`` does; and all of them if it calls ``locals``,
-    ``eval`` or the like. A module-level variable reaches a piece only if the
-    body names it, so one that a string names is given in the same way. The
-    second value holds those the body itself does not name.
+    ``eval`` or the like. The second value holds those the body itself does not
+    name, and the third the module-level variables that only a string names.
     """
 
     def is_variable(name: str) -> bool:
@@ -1516,15 +1543,13 @@ def _inputs_of(
     }
     if called_later & _EVALUATES:  # ``query = df.query``
         words |= local | free
-    if named & {"eval", "exec"} or evaluates:
+    if named & {"eval", "exec", "globals"} or evaluates:
         marked = words
     if named & _SEES_EVERY_NAME:
         words |= local | free
-    given = {n for n in named | words if is_variable(n)} | {
-        n for n in marked - named - shared if not is_variable(n) and n in outside
-    }
-    given -= not_inputs
-    return sorted(given), given - named
+    given = {n for n in named | words if is_variable(n)} - not_inputs
+    in_texts = {n for n in marked - named - shared if not is_variable(n)} - not_inputs
+    return sorted(given), given - named, sorted(in_texts & set(outside))
 
 
 def _replay(
@@ -2254,6 +2279,7 @@ class _Run:
                     filters,
                     logs,
                     self.shared_names,
+                    self.plan.seen,
                 ),
                 self.carried,
             )
@@ -2440,8 +2466,10 @@ class _Run:
                     self.writing = False
                 elif kind in ("stdout", "stderr"):
                     _write_to(getattr(sys, kind), value)
+                elif kind == "reconfigure":
+                    getattr(sys, value[0]).reconfigure(**value[1])
                 elif kind == "warning":
-                    self._warn(modules, *value)
+                    self._warn(modules, *value or (None, "", 0, False, True, 0))
                 elif kind == "log":
                     self._log(*value)
                 elif kind == "configure":
@@ -2515,19 +2543,46 @@ class _Run:
         if not handled or logger.hasHandlers():
             logger.handle(logging.makeLogRecord(found))
 
+    def _frame_outside(self, levels: int) -> Any:
+        """The frame that an ordinary call has ``levels`` outside of it."""
+        frame: Any = sys._getframe(1)
+        while frame is not None and frame.f_code is not self.plan.caller.__code__:
+            frame = frame.f_back
+        package = __name__.partition(".")[0] + "."
+        for _ in range(levels):
+            frame = frame and frame.f_back
+            while frame and frame.f_globals.get("__name__", "").startswith(package):
+                frame = frame.f_back
+        return frame
+
     def _warn(
         self,
         modules: Dict[str, Any],
-        message: Warning,
+        message: Optional[Warning],
         filename: str,
         line: int,
+        own: bool,
+        moved: bool,
+        outside: int,
     ) -> None:
         """Issue a pass's warning as from the module that raised it, so the
-        filters and the once-per-line rule apply as in an ordinary call."""
-        own = self.plan.caller.__code__.co_filename
+        filters and the once-per-line rule apply as in an ordinary call. See
+        ``loop_piece._captured``."""
+        if moved:
+            with warnings.catch_warnings():
+                pass  # Python forgets what it has shown once
+        if message is None:
+            return
+        frame = self._frame_outside(outside) if outside else None
+        if frame is not None:
+            filename, line = frame.f_code.co_filename, frame.f_lineno
+            modules[filename] = frame.f_globals
+        if own:
+            warnings.showwarning(message, type(message), filename, line)
+            return
         if filename not in modules:
             space = self.plan.caller.__globals__
-            if filename != own:
+            if filename != self.plan.caller.__code__.co_filename:
                 space = next(
                     (
                         vars(module)
@@ -2568,20 +2623,24 @@ def _caller_loggers() -> Tuple[Dict[str, tuple], int]:
     loggers = {}
     for name, one in found.items():
         if isinstance(one, logging.Logger):
-            handlers = tuple(map(_class_of_handler, one.handlers))
-            said = one.level, one.propagate, one.disabled, handlers
-            if said != (0, True, False, ()):
+            handlers = tuple(map(_described_handler, one.handlers))
+            filters = len(one.filters)
+            said = one.level, one.propagate, one.disabled, filters, handlers
+            if said != (0, True, False, 0, ()):
                 loggers[name] = said
     return loggers, root.manager.disable
 
 
-def _class_of_handler(handler: Any) -> Tuple[Tuple[str, str], Optional[str]]:
+def _described_handler(handler: Any) -> Tuple[Tuple[str, str], Optional[str], Any, int]:
     """The class of ``logging`` that a handler's is, or is derived from, and
-    the handler's name."""
+    the handler's name, level and number of filters."""
+    level = _PIECE.attribute_of(handler, "level", 0)
+    filters = len(_PIECE.attribute_of(handler, "filters", ()))
     for kind in type(handler).__mro__:
         if kind.__module__ in ("logging", "logging.handlers"):
-            return (kind.__module__[len("logging") :], kind.__name__), handler.name
-    return ("", "Handler"), None
+            described = kind.__module__[len("logging") :], kind.__name__
+            return described, handler.name, level, filters
+    return ("", "Handler"), None, level, filters
 
 
 def _caller_filters() -> Tuple[tuple, str]:

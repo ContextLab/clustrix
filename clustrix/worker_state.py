@@ -105,7 +105,7 @@ class ProcessState:
 
     def _noted(self, load: Callable[..., Any]) -> Callable[..., Any]:
         def find_and_load(name: str, import_: Any) -> Any:
-            if self._loading:
+            if self._loading or sys.modules.get(name) is not None:
                 return load(name, import_)
             self._loading = True
             before = self.changed()

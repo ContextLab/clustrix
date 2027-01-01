@@ -9,9 +9,12 @@ import collections
 import contextlib
 import datetime
 import importlib
+import io
 import itertools
+import logging
 import subprocess
 import sys
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -1036,3 +1039,223 @@ def test_a_pass_has_the_configuration_of_the_program(tmp_path):
     assert "('local', None, '3GB'), ('not-for-the-disk', (0, None))" in shown[0]
     assert "('local', None, '2GB')" in shown[1]
     assert shown[2] == "['script.py']"  # where the program says it
+
+
+# --------------------------------------------------------------------------
+# 8. What a pass sees of Python is what an ordinary loop sees
+# --------------------------------------------------------------------------
+
+
+def warned_in_its_own_way(n):
+    out = []
+    for i in range(n):
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            warnings.warn("always shown")
+        warnings.warn("as the caller says")
+        out.append(i)
+    return out
+
+
+def warned_about_the_caller(n):
+    out = []
+    for i in range(n):
+        warnings.warn("of the caller", stacklevel=2)
+        warnings.warn("of its caller", stacklevel=3)
+        out.append(i)
+    return out
+
+
+def warned_from_now_on(n):
+    out = []
+    for i in range(n):
+        warnings.simplefilter("always")
+        warnings.warn("from now on")
+        out.append(i)
+    return out
+
+
+def shown_warnings(function, policy):
+    with warnings.catch_warnings(record=True) as found:
+        warnings.resetwarnings()
+        warnings.simplefilter(policy)
+        try:
+            result = function(4)
+        except UserWarning as error:
+            result = repr(error)
+    return result, [(str(w.message), w.filename, w.lineno) for w in found]
+
+
+@pytest.mark.parametrize("policy", ["default", "ignore", "error", "always", "once"])
+@pytest.mark.parametrize(
+    "loop", [warned_in_its_own_way, warned_about_the_caller, warned_from_now_on]
+)
+def test_warnings_are_filtered_once_and_say_where(loop, policy):
+    plain, divided = [
+        shown_warnings(function, policy)
+        for function in (loop, cluster(parallel=True, cores=2)(loop))
+    ]
+    assert divided == plain
+    if loop is warned_in_its_own_way and policy != "error":
+        assert [text for text, *_ in plain[1]].count("always shown") == 4
+
+
+def parameters_of_each_pass(n, rate=0.1):
+    steps = 3
+    out = []
+    for i in range(n):
+        half = i / 2
+        seen = {k: v for k, v in locals().items() if isinstance(v, (int, float))}
+        out.append((list(seen), seen, half))
+    return out, steps
+
+
+def names_of_each_pass(n):
+    out = []
+    for i in range(n):
+        out.append((sorted(vars()), dir(), "{i} of {n}".format(**locals())))
+    return out
+
+
+def shown_with_what_is_collected(n):
+    out = []
+    for i in range(n):
+        out.append(str(locals()))
+    return out
+
+
+def test_locals_has_the_names_of_the_loop_only():
+    same(parameters_of_each_pass)
+    same(names_of_each_pass)
+    refused(shown_with_what_is_collected, 4, match=r"reaches it through `locals\(\)`")
+
+
+OFFSET = 5
+
+
+def evaluated(n):
+    out = []
+    for i in range(n):
+        space = {}
+        exec("found = i + OFFSET", {**globals(), "i": i}, space)
+        out.append(space["found"])
+        out.append(eval("OFFSET * i") + globals()["OFFSET"])
+    return out
+
+
+def test_a_global_variable_that_only_a_text_names():
+    same(evaluated)
+
+
+STREAMS = """
+import codecs, io, sys
+import streams_k
+
+@mark
+def looked_at(n):
+    out = []
+    for i in range(n):
+        stream = sys.stdout
+        try:
+            stream.write(i)
+        except TypeError as error:
+            print("bad", i, error)
+        try:
+            stream.read()
+        except OSError as error:
+            print(type(error).__name__, error)
+        out.append((stream.readable(), stream.writable(), stream.seekable()))
+        out.append((stream.write_through, stream.line_buffering, stream.mode))
+    return out
+
+@mark
+def changed(n):
+    out = []
+    for i in range(n):
+        sys.stdout.reconfigure(errors="replace", line_buffering=True)
+        print(streams_k.word, i)
+        out.append((sys.stdout.errors, sys.stdout.line_buffering))
+    return out
+
+@mark
+def wrapped(n):
+    out = []
+    for i in range(n):
+        writer = codecs.getwriter("utf-8")(sys.stdout.buffer)
+        writer.write(f"na\\u00efve {i}\\n")
+        text = io.TextIOWrapper(sys.stdout.buffer, "utf-8", write_through=True)
+        text.write(f"text {i}\\n")
+        text.detach()
+        out.append(i)
+    return out
+
+if __name__ == "__main__":
+    print(looked_at(3), flush=True)
+    print(changed(3), flush=True)
+    print(wrapped(3))
+"""
+
+
+@pytest.mark.parametrize("options", [(), ("-u",)])
+def test_the_output_streams_are_as_in_the_program(tmp_path, options):
+    (tmp_path / "streams_k.py").write_text(
+        "import sys\nsys.stdout.reconfigure(encoding='utf-8')\nword = 'word'\n"
+    )
+    same_script(tmp_path, STREAMS, *options)
+
+
+class WithoutOnes(logging.Filter):
+    def filter(self, record):
+        return "1" not in record.getMessage()
+
+
+def looked_at_the_logger(n):
+    out = []
+    logger = logging.getLogger("review_k")
+    for i in range(n):
+        handler = logger.handlers[0]
+        logger.warning("message %d", i)
+        out.append((handler.level, len(handler.filters), len(logger.filters)))
+    return out
+
+
+def test_handlers_have_their_levels_and_filters():
+    logger = logging.getLogger("review_k")
+    text = io.StringIO()
+    handler = logging.StreamHandler(text)
+    handler.setLevel(30)
+    handler.addFilter(WithoutOnes())
+    logger.addHandler(handler)
+    logger.addFilter(WithoutOnes())
+    try:
+        found = same(looked_at_the_logger)
+    finally:
+        logger.removeHandler(handler)
+        logger.filters.clear()
+    assert "30, 1, 1" in repr(found)
+    assert text.getvalue() == "message 0\nmessage 2\nmessage 3\n" * 4
+
+
+def lines_at(path, places, newline):
+    out = []
+    file = open(path, encoding="utf-8", newline=newline)
+    for place in places:
+        file.seek(place)
+        out.append(file.readline())
+    file.close()
+    return out
+
+
+@pytest.mark.filterwarnings("ignore:.*the loop changed `file`")
+@pytest.mark.parametrize("newline", [None, ""])
+def test_a_place_in_a_text_file(tmp_path, newline):
+    path = tmp_path / "words.txt"
+    path.write_bytes("a\u00e9\r\nna\u00efve\r\n\u00fc\u00fc\r\n".encode())
+    with open(path, encoding="utf-8", newline=newline) as file:
+        places = [file.tell()]
+        while file.readline():
+            places.append(file.tell())
+    expected = lines_at(path, places, newline)
+    for cores in (1, 2):
+        divided = cluster(parallel=True, cores=cores)(lines_at)
+        assert divided(path, places, newline) == expected
