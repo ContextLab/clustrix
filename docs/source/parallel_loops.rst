@@ -100,10 +100,11 @@ order, on your own objects:
    * - ``total += v``, ``out[k] += v``
      - Any operator: ``-=``, ``*=`` and so on. The additions are made in loop
        order.
-   * - ``log.info(...)``, and ``debug``, ``warning``, ``error``, ``critical``
-     - Written in the loop itself, not in a function it calls.
 
-Printed output and warnings come back too, in loop order.
+Printed output, warnings and log records come back too, in loop order, also
+from the functions the loop calls. Your own log handlers and filters get the
+records, with the message and the traceback as text: a formatter that reads
+``record.args`` or ``record.exc_info`` finds nothing there.
 
 The loop must not read what it collects into. ``if len(out) < 10:`` and
 ``table[i] = 2 * table[i]`` are errors, because a pass cannot see what other
@@ -111,7 +112,10 @@ passes collected. For the second, write to a new array.
 
 *What is written.* A pass may change a value after it has written it. The
 result is the one an ordinary loop gives: an array keeps the numbers it was
-given, and a list keeps the object. For ``out[k][j] = v`` clustrix often cannot
+given, and a list keeps the object. ``out.extend(v)`` goes through ``v`` in
+the pass. If ``v`` raises an error part-way, what it gave before is in ``out``,
+as in an ordinary loop. For ``out[k][j] = v``, and for a data frame with a column
+of the type ``object``, clustrix often cannot
 know which of the two applies. If ``v`` is then changed in the same pass, that
 is an error: write a copy, such as ``v.copy()``.
 
@@ -149,7 +153,7 @@ In the same way, counting with ``try: counts[w] += 1`` and
 a ``defaultdict(int)`` made before the loop.
 
 The value is computed before the place to write it is looked up. If both
-fail, you see the error of the value. ``out[k] = v = ...``, which collects and
+fail, you see the error of the value. ``out[k], v = ...``, which collects and
 sets a variable in one statement, is an error: use two statements.
 
 Random numbers
@@ -194,7 +198,13 @@ These are errors:
 * drawing from the global generator of ``random``, NumPy or PyTorch (CPU)
   without seeding it in the same pass;
 * drawing from a generator made before the loop, also when it is in a helper
-  function's module, a default argument or an object the loop uses.
+  function's module, a default argument, or an object the loop uses or goes
+  over, such as a frozen SciPy distribution or a ``scipy.stats.qmc.Sobol``.
+
+Seed the global generators with ``random.seed``, ``np.random.seed`` and
+``torch.manual_seed``. Seeding through the generator object itself, as in
+``torch.default_generator.manual_seed(i)``, is not noticed, and drawing after it
+is an error.
 
 PyTorch's GPU generators, and generators that an installed package keeps for
 itself, are not checked. ``secrets``, ``os.urandom`` and ``uuid.uuid4`` have no
@@ -216,14 +226,7 @@ Clustrix does not fall back to running the loop in order.
   under an ``if`` is checked while the loop runs;
 * the loop does not read what it collects into;
 * the loop variable, and names given a value in the loop, are not used after
-  the loop;
-* the loop does not change the list of folders that ``os.walk`` gives it. The
-  walk is finished before the first pass, so that would have no effect.
-
-*When the loop begins*:
-
-* the thing looped over does not yield one object again and again with other
-  content, as a reader that fills one buffer does. Yield a copy each time.
+  the loop.
 
 *While the loop runs*, in each piece:
 
@@ -235,6 +238,10 @@ Clustrix does not fall back to running the loop in order.
   was used;
 * arrays, data frames, tensors, lists, dictionaries, sets and
   generators the loop was given are the same after the piece as before it;
+* the loop does not change the list of folders that ``os.walk`` gives it. The
+  walk is finished before the first pass, so that would have no effect;
+* in a loop over the rows of the array it writes to, no pass has changed a row
+  before that row's own pass;
 * everything the loop needs can be sent, and everything it collected can be
   sent back. A tensor that still has its gradient history cannot: collect
   ``loss.item()`` or ``x.detach()``.
@@ -284,6 +291,11 @@ If your loop does one of these, the result can be wrong and nothing says so:
   counter or a list at its top level that one of its functions changes. (A
   random generator there is checked.)
 * an object that leaves out part of itself when it is pickled;
+* ``isinstance(x, list)``, or ``x is None``, for an ``x`` that is what the loop
+  collects into, reached in another way;
+* a function that reads the loop variable as a global name;
+* an iterator of your own that changes what it yields next because a pass
+  changed an item (``os.walk`` is checked);
 * a ``try`` in the loop that catches the error clustrix would have reported,
   such as ``except Exception: pass`` around a name that has no value yet;
 * a random generator or a counter in a module that is first imported in the
@@ -314,8 +326,16 @@ Differences from an ordinary call
 
 *Copies.* Each piece works on copies of what the loop reads, and what it
 collects comes back as copies. Two results that were the same object
-(``a is b``) are two objects afterwards. A collected view of an array is an
-array of its own. The ``.grad`` of a model made before the loop is lost.
+(``a is b``) are two objects afterwards. ``np.nan`` and markers made with
+``object()`` stay the same object. A collected view of an array or a tensor is an
+array or a tensor of its own. The ``.grad`` of a model made before the loop is
+lost.
+
+*Caches.* A function of your script with ``functools.lru_cache`` starts each
+piece with an empty cache of the same size.
+
+*Progress bars.* ``for x in tqdm(xs)`` shows how the items were listed, not how
+far the passes are. ``bar.update()`` on a bar made before the loop is an error.
 
 *Last digits.* Results of numerical libraries can differ in the last digits.
 Each worker uses fewer threads, and arrays can lie differently in memory.
@@ -326,7 +346,7 @@ matplotlib's current figure: make a figure in the pass and save it.
 
 *Settings.* The pieces run in other processes. Settings made before the loop
 are not in force there: ``np.seterr``, ``decimal`` precision, pandas options,
-matplotlib ``rcParams``, ``torch.no_grad()``. Make them inside the loop. Two
+matplotlib ``rcParams``, ``torch.no_grad()``, ``sys.setrecursionlimit``. Make them inside the loop. Two
 things are passed on: your warning filters, and on your own machine the
 environment variables as they are when the function is called. A library that
 read a variable when it was imported does not read it again. ``sys.argv`` is
@@ -335,7 +355,8 @@ piece imports is in the state its import leaves it in, whatever your program
 changed in it later.
 
 *Order.* The things to loop over are listed first, so a generator is used up
-before the first pass. Printed output appears when a piece has finished. The
+before the first pass. Each pass gets its item as it was when the generator
+gave it, also if the generator fills the same array again. Printed output appears when a piece has finished. The
 passes of different pieces run at the same time, so files are written in no
 fixed order.
 
@@ -363,10 +384,17 @@ before and after it. An 800 MB array read by 4 workers added about 9 seconds
 on the development machine. Load large data inside the loop, from a file, if
 that is too slow.
 
+*Short passes.* On the development machine, dividing a loop added about 2
+microseconds to each pass, and more to send the item and the result: about 15
+microseconds for an array of 32 numbers. With 4 workers, 10,000 passes of 0.1
+milliseconds took less than half the time of an ordinary loop, and 10,000 passes
+of 0.02 milliseconds took longer.
+
 When a pass fails
 -----------------
 
-The exception is raised in your program, with its own type. What the passes
+The exception is raised in your program, with its own type. An attribute of it
+that cannot be sent, such as a lock, is left out, and a note says so. What the passes
 before it collected is in place, and their output has been shown, as in an
 ordinary loop. A note names the pass (Python 3.11 and later show it):
 

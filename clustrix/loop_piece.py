@@ -15,6 +15,7 @@ import array
 import collections
 import contextlib
 import copyreg
+import ctypes
 import functools
 import gc
 import hashlib
@@ -48,7 +49,9 @@ _DICTS = (
     collections.defaultdict,
 )
 _CODE = (type, types.ModuleType, types.FunctionType, types.BuiltinFunctionType)
-_CHECKED_PACKAGES = frozenset({"builtins", "numpy", "torch", "random", "collections"})
+_CHECKED_PACKAGES = frozenset(
+    {"builtins", "numpy", "torch", "random", "collections", "itertools"}
+)
 _FRAMES = frozenset({"DataFrame", "Series", "Index"})
 
 
@@ -107,15 +110,44 @@ def exception_links(error):  # type: ignore[no-untyped-def]
 class _Stream(io.StringIO):
     """``sys.stdout`` or ``sys.stderr`` of a pass: text becomes an event."""
 
+    encoding = "utf-8"
+    errors = "backslashreplace"
+
     def __init__(self, name, events):
         super().__init__()
         self._name = name
         self._events = events
+        self.buffer = _Bytes(self)
 
     def write(self, text):
         if text:
             self._events.append((self._name, text))
         return len(text)
+
+    def fileno(self):
+        """Of the process: ``subprocess`` can write to it, past the loop."""
+        return getattr(sys, f"__{self._name}__").fileno()
+
+
+class _Bytes:
+    """``sys.stdout.buffer``. (Not an ``io`` class: those are abstract, and a
+    job's key cannot be made of one.)"""
+
+    closed = False
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        text = bytes(data).decode(self._stream.encoding, "backslashreplace")
+        self._stream.write(text)
+        return len(data)
+
+    def flush(self):
+        pass
 
 
 def _joined(events, ends):
@@ -157,6 +189,12 @@ class _Standard:
 
     def __iter__(self):
         return iter(getattr(sys, self._name))
+
+    def write(self, text):  # also when ``sys.stdout.write`` itself is held
+        return getattr(sys, self._name).write(text)
+
+    def flush(self):
+        getattr(sys, self._name).flush()
 
 
 class _Named(type):
@@ -292,23 +330,59 @@ def _captured(events, filters):
 # --------------------------------------------------------------------------
 
 
+def _python_state(module):
+    """What reads the state of ``random``. Its memory is compared and not
+    ``getstate()``, which makes a tuple of 625 numbers after every pass."""
+    generator = module.random.__self__
+    start = id(generator) + object.__basicsize__
+    size = type(generator).__base__.__basicsize__ - object.__basicsize__
+    return lambda: (ctypes.string_at(start, size), generator.gauss_next)
+
+
 def _numpy_state(module):
-    state = module.random.get_state(legacy=False)
-    inner = state.get("state")
-    key = inner.get("key") if isinstance(inner, dict) else None
-    return (
-        repr(inner) if key is None else (key.tobytes(), inner["pos"]),
-        state.get("has_gauss"),
-        state.get("gauss"),
-    )
+    """What reads the state of ``numpy.random``."""
+    last = [None, None, None]  # the generator's memory, its normal number, state
+
+    def read():
+        bits = module.random.mtrand._rand._bit_generator
+        raw = None
+        if type(bits).__name__ == "MT19937":
+            # 624 numbers and a position. A draw that only takes the second
+            # normal number of a pair leaves them as they are.
+            raw = id(bits), ctypes.string_at(address(bits), 2500)
+            if raw == last[0] and not last[1]:
+                return last[2]
+        state = module.random.get_state(legacy=False)
+        last[:] = raw, state.get("has_gauss"), repr(state.get("gauss"))
+        key = state["state"].get("key") if raw is None else raw
+        last[2] = (
+            repr(state["state"]) if key is None else key,
+            state.get("has_gauss"),
+            state.get("gauss"),
+        )
+        return last[2]
+
+    addresses = {}
+
+    def address(bits):
+        if id(bits) not in addresses:
+            addresses[id(bits)] = bits, bits.ctypes.state_address
+        return addresses[id(bits)][1]
+
+    return read
 
 
-#: module -> (the package that holds the generator, its state, the functions
-#: that seed it, what to write instead).
+def _torch_state(module):
+    generator = module.default_generator
+    return lambda: generator.get_state().numpy().tobytes()
+
+
+#: module -> (the package that holds the generator, what makes a function that
+#: reads its state, the functions that seed it, what to write instead).
 _GENERATORS = {
     "random": (
         "random",
-        lambda module: module.getstate(),
+        _python_state,
         ("seed", "setstate"),
         "random.Random(seed), or random.seed(seed)",
     ),
@@ -320,7 +394,7 @@ _GENERATORS = {
     ),
     "torch": (
         "torch",
-        lambda module: module.get_rng_state().numpy().tobytes(),
+        _torch_state,
         ("manual_seed", "set_rng_state", "seed"),
         "torch.manual_seed(seed)",
     ),
@@ -342,16 +416,16 @@ def _seeder(package, name):
     """``random.seed`` or the like, which says when it was called."""
     place = importlib.import_module(_GENERATORS[package][0])
     function = getattr(place, name)
-    if hasattr(function, "called"):
+    if hasattr(function, "cx_called"):
         return function  # made for an earlier piece in this process
 
     @functools.wraps(function)
     def seed(*args, **kwargs):
-        if seed.called is not None:
-            seed.called(package)
+        if seed.cx_called is not None:
+            seed.cx_called(package)
         return function(*args, **kwargs)
 
-    seed.called = None
+    seed.cx_called = None
     return seed
 
 
@@ -367,7 +441,7 @@ class _GlobalGenerators:
         loaded = {"numpy": "numpy" in sys.modules, "torch": "torch" in sys.modules}
         self._before = {}
         self._seeded = {}
-        self._modules = {}
+        self._states = {}
         self._undo = []
         seeders = {}
         for name, (holder, state, functions, _) in _GENERATORS.items():
@@ -377,15 +451,17 @@ class _GlobalGenerators:
                 importlib.import_module(holder)
             except ImportError:
                 continue
-            self._modules[name] = module = importlib.import_module(name)
+            self._states[name] = state(importlib.import_module(name))
             place = importlib.import_module(holder)
             for function in functions:
                 self._set(vars(place), function, carried.seeder(name, function))
                 seeder = getattr(place, function)
-                self._set(vars(seeder), "called", self._note)
+                self._set(vars(seeder), "cx_called", self._note)
                 seeders[id(seeder.__wrapped__)] = seeder
-            self._before[name] = state(module)
+            self._before[name] = self._states[name]()
         # ``from random import seed``: the function itself, not its module.
+        more = ("torch.random", "numpy.random.mtrand")
+        spaces = [*spaces, *(vars(sys.modules[m]) for m in more if m in sys.modules)]
         for space in spaces:
             for name, value in list(space.items()):
                 if id(value) in seeders:
@@ -400,18 +476,15 @@ class _GlobalGenerators:
         for space, name, value in reversed(self._undo):
             space[name] = value
 
-    def _state(self, name):
-        return _GENERATORS[name][1](self._modules[name])
-
     def _note(self, name):
         # Seeding after drawing does not make the draw repeatable.
         if name not in self._seeded:
-            self._seeded[name] = self._state(name) == self._before[name]
+            self._seeded[name] = self._states[name]() == self._before[name]
 
     def check(self):
         """Called after each pass."""
-        for name in self._modules:
-            now = self._state(name)
+        for name, state in self._states.items():
+            now = state()
             if now != self._before[name] and not self._seeded.get(name, False):
                 raise _Refused(
                     f"the loop draws random numbers from the global generator "
@@ -459,7 +532,8 @@ class _Digest(cloudpickle.Pickler):
 
     Unless ``whole``, objects of other types are left out and kept in
     ``others``, to be digested on their own: a list of models whose caches
-    were filled in is not a changed list.
+    were filled in is not a changed list. Random generators always are, in
+    ``generators``, whatever holds them.
     """
 
     def __init__(self, whole=False):
@@ -468,7 +542,9 @@ class _Digest(cloudpickle.Pickler):
         self._whole = whole
         self._seen = set()
         self._global = {id(value) for value in _global_generators().values()}
+        self._top = None
         self.others = []
+        self.generators = []
 
     def persistent_id(self, value):
         kind = type(value)
@@ -478,6 +554,11 @@ class _Digest(cloudpickle.Pickler):
             return None
         if id(value) in self._global or kind is _Standard:
             return "global"  # watched by _GlobalGenerators, or has no state
+        if value is not self._top and _is_generator(value):
+            if id(value) not in self._seen:
+                self._seen.add(id(value))
+                self.generators.append(value)
+            return "generator"
         package = str(kind.__module__).partition(".")[0]
         if package == "pandas" and not _FRAMES.isdisjoint(
             base.__name__ for base in kind.__mro__
@@ -496,6 +577,7 @@ class _Digest(cloudpickle.Pickler):
         return ("other", kind.__qualname__)
 
     def of(self, value):
+        self._top = value
         self.dump(value)
         return self._sink.digest()
 
@@ -524,14 +606,18 @@ def _frame_digest(value):
 
 def _state_of(value):
     """``(digest, digest of the objects of other types in it, the type of the
-    first of those)``, or None for a value that cannot be pickled again."""
+    first of those, digests of the random generators in it)``, or None for a
+    value that cannot be pickled again."""
     try:
         pickler = _Digest()
-        digest = pickler.of(value)
-        others = pickler.others
-        if not others:
-            return digest, None, None
-        return digest, _Digest(whole=True).of(others), type(others[0]).__name__
+        digest, others, kind = pickler.of(value), None, None
+        generators = pickler.generators
+        if pickler.others:
+            inner = _Digest(whole=True)
+            others, kind = inner.of(pickler.others), type(pickler.others[0]).__name__
+            generators = generators + inner.generators
+        drawn = [_Digest(whole=True).of(generator) for generator in generators]
+        return digest, others, kind, drawn
     except Exception:  # noqa: BLE001 - it arrived; that it does not leave is no change
         return None
 
@@ -546,8 +632,10 @@ def _values_to_watch(body, inputs):
     ]
     watched = []
     for name, value in found:
+        if isinstance(value, functools.partial):  # ``partial(out.append)``
+            found += [(name, part) for part in (value.func, *value.args)]
         if isinstance(value, types.FunctionType):
-            if hasattr(value, "called"):
+            if hasattr(value, "cx_called"):
                 continue  # _seeder's
             for variable, cell in zip(
                 value.__code__.co_freevars, value.__closure__ or ()
@@ -565,9 +653,14 @@ def _values_to_watch(body, inputs):
 
 
 def _is_generator(value):
-    kind = type(value)
+    return _is_generator_type(type(value))
+
+
+def _is_generator_type(kind):
     package = str(kind.__module__).partition(".")[0]
-    return isinstance(value, random.Random) or (
+    if package == "scipy":  # a sequence of scipy.stats.qmc, as Sobol
+        return any(base.__name__ == "QMCEngine" for base in kind.__mro__)
+    return issubclass(kind, random.Random) or (
         package in ("numpy", "torch") and kind.__name__ in ("Generator", "RandomState")
     )
 
@@ -679,6 +772,16 @@ def _check_unchanged(watched, before, events):
         new = _state_of(value) if old is not None else None
         if old is None or new is None:
             continue
+        itself = _is_generator(value)
+        if new[3] != old[3] or (itself and new != old):
+            where = name if itself else f"a generator in {name}"
+            raise _Refused(
+                f"the loop draws random numbers from {where} (a "
+                f"{type(value).__name__}), which was made before the loop. Each "
+                f"piece of the loop has its own copy of it, so the pieces would "
+                f"repeat each other's numbers. Make one in every pass, from the "
+                f"loop variable: rng = numpy.random.default_rng(i)."
+            )
         if new[0] != old[0]:
             raise _Refused(
                 f"the loop changes {name} (a {type(value).__name__}), which "
@@ -686,12 +789,6 @@ def _check_unchanged(watched, before, events):
                 f"copy, so the change would be lost. Make the object inside "
                 f"the loop, or collect the new values: append them to a list, "
                 f"or write them to a new array."
-                + (
-                    " A random generator can be made in every pass, from the "
-                    "loop variable: rng = numpy.random.default_rng(i)."
-                    if _is_generator(value)
-                    else ""
-                )
             )
         if new[1] != old[1]:
             events.append(
@@ -859,7 +956,10 @@ def _as_array(value):
     if _is_tensor(value):
         if value.device.type != "cpu" or value.is_sparse:
             return None
-        return value.detach().resolve_conj().resolve_neg().numpy()
+        value = value.detach().resolve_conj().resolve_neg()
+        if str(value.dtype) == "torch.bfloat16":  # which NumPy does not have
+            value = value.view(sys.modules["torch"].int16)
+        return value.numpy()
     if issubclass(type(value), (numpy.ndarray, memoryview)):
         return numpy.asarray(value)
     return None
@@ -917,10 +1017,15 @@ class Carried:
         self._modules = 0
         #: id -> the persistent id of an object that had no state, and those.
         self._marked = {}
+        #: The random generators and iterators in the items that something
+        #: else holds too.
+        self.shared = []
+        self._alone = None
         self._kept = []
         self._seeders = {}
         self._name(_made_error, "piece", "_made_error")
         self._name(_with_attributes, "piece", "_with_attributes")
+        self._name(_cached, "piece", "_cached")
         if in_caller:
             self._one_in_a_process()
 
@@ -967,6 +1072,8 @@ class Carried:
             return self._float
         if kind is _GROUP:
             return self._group
+        if self.in_caller and (_is_generator_type(kind) or hasattr(kind, "__next__")):
+            return self._drawn_from
         if kind is Captured:
             return lambda item: ("captured", item.data, item.buffers, item.refs)
         if self.collectors and self.in_caller:
@@ -987,6 +1094,16 @@ class Carried:
             if getattr(sys.modules.get(name), "nan", None) is value:
                 return self._name(value, "attribute", name, "nan")
         return self._number(value, float)
+
+    def _drawn_from(self, value):
+        """Note a random generator or an iterator that more than one object
+        refers to: the passes of an ordinary loop would use it in turn."""
+        if self._alone is None:
+            self._alone = _references_while_pickled()
+        if sys.getrefcount(value) > self._alone:
+            if not any(value is one for one in self.shared):
+                self.shared.append(value)
+        return None
 
     def _group(self, value):
         return self._name(value, "group", list(value))
@@ -1110,6 +1227,7 @@ class Captured:
         self.buffers = buffers
         self.refs = refs
         self.reaches = None
+        self.generators = False
 
     def __eq__(self, other):
         return vars(self) == vars(other)
@@ -1135,6 +1253,21 @@ def _with_attributes(value, attributes):
     for name, attribute in attributes.items():
         # Past a ``__setattr__`` of its own that refuses attributes.
         object.__setattr__(value, name, attribute)
+
+
+def _cached(function, parameters):
+    return functools.lru_cache(**parameters)(function)
+
+
+def _sent_by_value(function):
+    """Whether no other process can import ``function``."""
+    module = function.__module__
+    if module == "__main__" or module in cloudpickle.list_registry_pickle_by_value():
+        return True
+    found = sys.modules.get(module)
+    for name in function.__qualname__.split("."):
+        found = getattr(found, name, None)
+    return found is not function
 
 
 _OWN_WAYS = ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__")
@@ -1209,6 +1342,14 @@ class Sender(cloudpickle.Pickler):
         if isinstance(value, BaseException):
             return self._reduced_error(value)
         kind = type(value)
+        if kind is functools._lru_cache_wrapper and _sent_by_value(value):
+            return _cached, (value.__wrapped__, value.cache_parameters())
+        if kind is types.BuiltinFunctionType:
+            owner = self._ids.get(id(value.__self__))
+            if owner is not None and owner[1] and owner[1][0] == "stream":
+                return getattr, (value.__self__, value.__name__)
+        if self._carried.in_caller and kind.__module__.startswith("tqdm."):
+            raise TypeError("processes cannot share a progress bar")
         if kind not in self._slots:
             self._slots[kind] = not isinstance(value, type) and _has_slots(kind)
         if self._slots[kind]:
@@ -1271,6 +1412,20 @@ class Sender(cloudpickle.Pickler):
             return None
         except Exception as error:  # noqa: BLE001 - any failure is the answer
             return f"{type(error).__name__}: {error}"
+
+
+def _references_while_pickled():
+    """What ``Carried._drawn_from`` counts of an object in one list."""
+
+    class Counts(pickle.Pickler):
+        def persistent_id(self, value):
+            if isinstance(value, random.Random):
+                counts.append((lambda inner: sys.getrefcount(inner))(value))
+            return None
+
+    counts = []
+    Counts(io.BytesIO()).dump([random.Random()])
+    return counts[0]
 
 
 def sent(value, carried, careful=False, links=True):
@@ -1558,7 +1713,18 @@ def run_piece(data):
 
 
 def _run(
-    carried, body, names, inputs, missing, items, held, assigned, sites, filters, logs
+    carried,
+    body,
+    names,
+    inputs,
+    missing,
+    items,
+    held,
+    assigned,
+    sites,
+    filters,
+    logs,
+    shared,
 ):
     """Run ``body`` over ``items``; return ``(events, writes, failure, seconds)``.
 
@@ -1575,6 +1741,7 @@ def _run(
         assigned: The names the body gives a value.
         sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
+        shared: The random generators and iterators that several items have.
         logs: The levels of the caller's loggers, for :func:`_logs_to`.
 
     Returns:
@@ -1611,6 +1778,7 @@ def _run(
                 for index in path:
                     part = part[index]
                 watched.append((name, part))
+            watched += [("an item the loop goes over", one) for one in shared]
             before = [_state_of(value) for _, value in watched]
             generators = _GlobalGenerators(body, reached.spaces, carried)
             undo.callback(generators.restore)

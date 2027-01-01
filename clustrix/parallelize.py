@@ -1063,12 +1063,16 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
 
 
 def _imported_modules(definition: ast.FunctionDef) -> Set[str]:
-    """The names the function's own import statements give to modules."""
+    """The names that only the function's own import statements set."""
     found = set()
     for node in ast.walk(definition):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             found |= {a.asname or a.name.split(".")[0] for a in node.names}
-    return found
+    return found - {
+        node.id
+        for node in ast.walk(definition)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
 
 
 def _set_outside(body: Iterable[ast.AST], have: Set[str]) -> Set[str]:
@@ -1263,10 +1267,15 @@ def _inputs_of(
                 marked |= set(re.findall(r"@([^\W\d]\w*)", node.value))
             elif isinstance(node, ast.Attribute):
                 evaluates = evaluates or node.attr in ("eval", "evaluate")
-            elif isinstance(node, ast.Call) and node.args:
+            elif isinstance(node, ast.Call):
                 # ``df.query(expr)``: which names it reads is not known.
                 called = getattr(node.func, "attr", None)
-                if called in _EVALUATES and not isinstance(node.args[0], ast.Constant):
+                texts = node.args[:1] + [
+                    k.value for k in node.keywords if k.arg in (None, "expr", "ex")
+                ]
+                if called in _EVALUATES and not all(
+                    isinstance(text, ast.Constant) for text in texts
+                ):
                     words |= local | free
     if named & {"eval", "exec"} or evaluates:
         marked = words
@@ -1401,6 +1410,12 @@ def _as_yielded(iterable: Iterable[Any], carried: Any) -> List[Any]:
     for place, before in captured:
         if capture.of(items[place]) != before:
             items[place] = before
+            if before.generators:
+                raise LoopError(
+                    "an item the loop goes over has a random generator, and what "
+                    "gives the items changes the item afterwards. Give each item a "
+                    "copy of its own."
+                )
             if before.reaches is not None:
                 raise LoopError(_PIECE._reads_a_collector(before.reaches, _AN_ITEM))
     return items
@@ -1426,7 +1441,7 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
         self._sink.seek(0)
         self._sink.truncate()
         self._refs, self._buffers, self._groups = {}, [], {}
-        self._reaches = None
+        self._reaches, self._generators = None, False
         try:
             self.dump(item)
         except Exception as error:  # noqa: BLE001 - whatever pickling raises
@@ -1435,7 +1450,7 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
             self.clear_memo()  # which holds the item
         refs = tuple(value for _, value in self._refs.values())
         made = _PIECE.Captured(self._sink.getvalue(), tuple(self._buffers), refs)
-        made.reaches = self._reaches
+        made.reaches, made.generators = self._reaches, self._generators
         return made
 
     def persistent_id(self, value: Any) -> Any:
@@ -1449,7 +1464,10 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
             if id(value) not in self._groups:
                 self._groups[id(value)] = "group", list(value)
             return self._groups[id(value)]
-        pid: Any = super().persistent_id(value)
+        if _PIECE._is_generator(value) and id(value) not in self._ids:
+            self._generators = True
+            return None
+        pid = super().persistent_id(value)
         if pid is not None and pid[0] == "collector":
             self._reaches = pid[1]
         return pid
@@ -1530,6 +1548,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_Held]:
     outside = alone + (unheld and container)
     grouped = type(iterable).__module__.startswith("pandas.core.groupby")
     views: Dict[int, List[Any]] = {}  # id of an array -> it, and its views
+    tensors: Dict[int, List[Any]] = {}  # the same by the address of the memory
     held: List[_Held] = []
     for position in range(len(items)):
         kind = type(items[position])
@@ -1542,7 +1561,9 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_Held]:
             for i in range(len(row)):
                 if not isinstance(row[i], _ATOMS) and (
                     sys.getrefcount(row[i]) > alone
-                    or _is_view(row[i], (position, (i,), _AN_ITEM), views, grouped)
+                    or _is_view(
+                        row[i], (position, (i,), _AN_ITEM), views, tensors, grouped
+                    )
                 ):
                     held.append((position, (i,), _AN_ITEM))
             del row
@@ -1550,7 +1571,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_Held]:
             if container and sys.getrefcount(items[position]) > outside:
                 held.append((position, (), _AN_ITEM))
         elif sys.getrefcount(items[position]) > outside or _is_view(
-            items[position], (position, (), _AN_ITEM), views, grouped
+            items[position], (position, (), _AN_ITEM), views, tensors, grouped
         ):
             held.append((position, (), _AN_ITEM))
     # An array that only the items are views of was made for the loop.
@@ -1560,14 +1581,26 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_Held]:
             others -= _UNHELD if iterable is owner else iterable.base is owner
         if others > 0:
             held += places
+    for entry in tensors.values():
+        storage, seen, places, base = entry
+        others = _references(entry[3]) - _references_to_a_base()
+        others -= _UNHELD if unheld and iterable is base else 0
+        # Tensors: the views, what they are views of, and ``storage``.
+        count = sys.modules["torch"]._C._storage_Use_Count(storage._cdata)
+        if others > 1 or count > seen + 2:  # 1: ``base``
+            held += places
     return held
 
 
 def _is_view(
-    value: Any, place: _Held, views: Dict[int, List[Any]], grouped: bool
+    value: Any,
+    place: _Held,
+    views: Dict[int, List[Any]],
+    tensors: Dict[int, List[Any]],
+    grouped: bool,
 ) -> bool:
     """Whether changing ``value`` changes something the caller has. For a view
-    of an array that is not known yet: it is added to ``views``. ``grouped``:
+    of an array that is not known yet: it is added to ``views`` or ``tensors``. ``grouped``:
     it is a group of a data frame, which views a copy pandas made."""
     base = getattr(value, "base", None)
     if hasattr(value, "__array_interface__") and base is not None:
@@ -1577,9 +1610,27 @@ def _is_view(
         entry[1] += 1
         entry[2].append(place)
         return False
+    if _PIECE._is_tensor(value) and value._is_view():
+        torch: Any = sys.modules["torch"]
+        if not hasattr(torch._C, "_storage_Use_Count"):
+            return True
+        storage = value.untyped_storage()
+        entry = tensors.setdefault(
+            storage.data_ptr(), [storage, 0, [], getattr(value, "_base")]
+        )
+        entry[1] += 1
+        entry[2].append(place)
+        return False
     # A method of a tensor; before pandas 3, a property of a data frame.
     view = not grouped and getattr(value, "_is_view", False)
     return bool(view() if callable(view) else view)
+
+
+def _references_to_a_base() -> int:
+    """What ``_references`` says of a tensor that only its views keep."""
+    view = sys.modules["torch"].ones(2)[:1]
+    entry = [view._base]
+    return _references(entry[0])
 
 
 def _viewed() -> int:
@@ -1675,6 +1726,7 @@ class _Run:
                     sites or (None,),  # a comprehension
                     filters,
                     logs,
+                    self.carried.shared,  # filled in while the items are pickled
                 ),
                 self.carried,
             )
@@ -1691,14 +1743,14 @@ class _Run:
                 found = self.carried.collected(part)
                 if found and part is not self.collectors[found[1]]:
                     self.carried.ids[id(part)] = part, None  # sent as it is
-                    self.shared.append((place, part, _PIECE._state_of(part)))
+                    self.shared.append((place, part, _content(part)))
 
     def _check_shared(self, last: int) -> None:
         """Refuse the loop if a row that a pass up to ``last`` was given is not
         what an ordinary loop would find now, when that pass's turn comes."""
         while self.shared and self.shared[0][0] <= last:
             _, part, before = self.shared.pop(0)
-            if _PIECE._state_of(part) != before:
+            if _content(part) != before:
                 name = self.carried.collected(part)[1]
                 raise LoopError(
                     f"{_PIECE._reads_a_collector(name, 'an item the loop goes over')} "
@@ -1957,6 +2009,13 @@ def _caller_filters() -> Tuple[tuple, str]:
     return filters, text(default) if isinstance(default, str) else "default"
 
 
+def _content(row: Any) -> Any:
+    """The numbers in an array or tensor, and not in what it is a view of."""
+    if _PIECE._is_tensor(row):
+        row = _PIECE._as_array(row.detach().cpu())
+    return _PIECE._state_of(row)
+
+
 def _carried() -> Any:
     return _PIECE.Carried(in_caller=True)
 
@@ -2013,6 +2072,12 @@ class PieceArguments(tuple):
 
 
 def _not_sent(name: str, value: Any, reason: BaseException) -> LoopError:
+    if type(value).__module__.partition(".")[0] == "tqdm":
+        return LoopError(
+            f"the loop uses {name}, a progress bar made before the loop, which "
+            f"the pieces of the loop cannot share. Put it around what the loop "
+            f"goes over, `for x in tqdm(xs)`, or make it in every pass."
+        )
     return LoopError(
         f"the loop uses {name} (a {type(value).__name__}), which cannot be sent "
         f"to where a piece runs ({type(reason).__name__}: {reason}). Files open "

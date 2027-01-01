@@ -4,9 +4,11 @@ import array
 import collections
 import contextlib
 import dataclasses
+import functools
 import itertools
 import logging
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -1128,8 +1130,29 @@ def only_through_a_bound_method(n):
     return out
 
 
+def only_through_a_partial(n):
+    out = []
+    push = functools.partial(out.append)
+    for i in range(n):
+        push(i)
+    return out
+
+
 def test_collecting_through_a_bound_method_alone():
     refused(only_through_a_bound_method, 4, match="changes `push` .a list.")
+    refused(only_through_a_partial, 4, match="changes `push` .a list.")
+
+
+def parts_of_one_iterator(n):
+    source, out = iter(range(2 * n)), []
+    for part in [itertools.islice(source, 2) for _ in range(n)]:
+        out.append(list(part))
+    return out
+
+
+def test_items_that_read_one_iterator():
+    """Before Python 3.14 an ``islice`` can be pickled, with its source."""
+    refused(parts_of_one_iterator, 4, match="changes an item|cannot be sent")
 
 
 def tensor_view(torch, n):
@@ -1179,6 +1202,10 @@ def reversed_rows(table):
 def test_rows_of_the_array_that_is_written():
     """Right as long as every pass reads its own row before it is written."""
     same(normalised, lambda: (np.arange(1.0, 9).reshape(4, 2),))
+    torch = pytest.importorskip("torch")
+    for dtype in (torch.float32, torch.bfloat16):
+        table = torch.arange(1.0, 9).reshape(4, 2).to(dtype)
+        same(normalised, lambda: (table.clone(),))
     for cores in (1, 2):
         with pytest.raises(LoopError, match="An earlier pass has changed this item"):
             cluster(parallel=True, cores=cores)(reversed_rows)(np.zeros((4, 1)))
@@ -1210,3 +1237,354 @@ def updates_attributes(frame, n):
 def test_a_frame_with_a_column_named_called():
     frame = pd.DataFrame({"called": [1, 2], "x": [3, 4]})
     refused(updates_attributes, frame, 4, match="the loop changes `frame`")
+
+
+# --------------------------------------------------------------------------
+# Random generators, wherever they are
+# --------------------------------------------------------------------------
+
+
+class Agent:
+    def __init__(self, rng):
+        self.rng = rng
+
+    def step(self):
+        return float(self.rng.random())
+
+
+class Policy:
+    def __init__(self, rng):
+        self.agents = {"first": [Agent(rng)]}
+
+
+def drawn_by(draw, *held):
+    def loop(n):
+        out = []
+        for _ in range(n):
+            out.append(draw(*held))
+        return out
+
+    return loop
+
+
+def frozen_distribution():
+    stats = pytest.importorskip("scipy.stats")
+    found = stats.norm(loc=1)
+    found.random_state = np.random.default_rng(0)
+    return drawn_by(lambda d: float(d.rvs()), found)
+
+
+def multivariate():
+    stats = pytest.importorskip("scipy.stats")
+    found = stats.multivariate_normal([0, 0], seed=np.random.default_rng(0))
+    return drawn_by(lambda d: float(d.rvs()[0]), found)
+
+
+def sobol():
+    stats = pytest.importorskip("scipy.stats")
+    return drawn_by(lambda d: float(d.random(1)[0, 0]), stats.qmc.Sobol(1))
+
+
+def held_deep():
+    policy = Policy(random.Random(3))
+    return drawn_by(lambda p: p.agents["first"][0].step(), policy)
+
+
+@pytest.mark.parametrize("make", [frozen_distribution, multivariate, sobol, held_deep])
+def test_a_generator_inside_an_object_is_refused_if_drawn_from(make):
+    refused(make(), 4, match="draws random numbers from")
+
+
+def steps(agents):
+    out = []
+    for agent in agents:
+        out.append(agent.step())
+    return out
+
+
+def steps_of_new_agents(n, shared):
+    rng = np.random.default_rng(0) if shared else None
+    out = []
+    for agent in [Agent(rng or np.random.default_rng(i)) for i in range(n)]:
+        out.append(agent.step())
+    return out
+
+
+def test_items_that_share_a_generator():
+    """And items the caller has, whose generators an ordinary loop moves on."""
+
+    def shared():
+        rng = np.random.default_rng(0)
+        return [Agent(rng) for _ in range(4)]
+
+    def own():
+        return [Agent(np.random.default_rng(i)) for i in range(4)]
+
+    for cores in (1, 4):
+        divided = cluster(parallel=True, cores=cores)(steps)
+        for made in (
+            shared,
+            own,
+            lambda: iter(shared()),
+            lambda: (a for a in shared()),
+        ):
+            with pytest.raises(LoopError, match="draws random numbers from"):
+                divided(made())
+    same(steps_of_new_agents, lambda: (4, False))
+    refused(steps_of_new_agents, 4, True, match="draws random numbers from")
+
+
+def distribution_with_a_seed(stats, n):
+    found = stats.norm(loc=1)
+    out = []
+    for i in range(n):
+        out.append(float(found.rvs(random_state=i)) + found.cdf(i))
+    return out
+
+
+def seeds_through_another_module(n):
+    out = []
+    for i in range(n):
+        np.random.mtrand.seed(i)
+        out.append(float(np.random.normal() + np.random.normal()))
+    return out
+
+
+def takes_the_second_of_a_pair(n):
+    """The second normal number is drawn without the bits changing."""
+    np.random.seed(0)
+    np.random.normal()
+    out = []
+    for _ in range(n):
+        out.append(float(np.random.normal()))
+    return out
+
+
+def draws_from(draw, n):
+    out = []
+    for _ in range(n):
+        out.append(draw())
+    return out
+
+
+def test_seeding_and_drawing_are_seen():
+    stats = pytest.importorskip("scipy.stats")
+    same(distribution_with_a_seed, lambda: (stats, 4))
+    same(seeds_through_another_module)
+    refused(takes_the_second_of_a_pair, 1, match="global generator")
+    for draw in (random.random, lambda: random.gauss(0, 1), np.random.rand):
+        refused(draws_from, draw, 2, match="global generator")
+        state = random.getstate()
+        random.gauss(0, 1)  # the next only takes the second of a pair
+        refused(draws_from, lambda: random.gauss(0, 1), 1, match="global generator")
+        random.setstate(state)
+
+
+def seeds_torch(torch, n):
+    out = []
+    for i in range(n):
+        torch.random.manual_seed(i)
+        out.append(float(torch.randn(1, generator=None)))
+    return out
+
+
+def fills_rows(rows):
+    out = []
+    for i, row in enumerate(rows):
+        row += i
+        out.append(float(row.sum()))
+    return out
+
+
+def fills_rows_of_a_copy(table):
+    out = []
+    for i, row in enumerate(table.clone()):
+        row += i
+        out.append(float(row.sum()))
+    for row, k in zip(table.clone(), range(9)):
+        out.append(float(row.sum()) + k)
+    return out
+
+
+def test_torch_seeds_and_disposable_tensors():
+    torch = pytest.importorskip("torch")
+    table = torch.ones((4, 3))
+    same(seeds_torch, lambda: (torch, 4))
+    same(fills_rows_of_a_copy, lambda: (table,))
+    held = table.clone()
+    other = held[:]
+    refused(fills_rows, table, match="an item the loop goes over")
+    with pytest.raises(LoopError, match="an item the loop goes over"):
+        cluster(parallel=True, cores=1)(fills_rows)(iter(held))
+    del held
+    assert other.sum() == 12
+    refused(draws_from, functools.partial(torch.rand, 2), 2, match="global generator")
+
+
+# --------------------------------------------------------------------------
+# The smaller findings
+# --------------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=32)
+def fibonacci(n):
+    return n if n < 2 else fibonacci(n - 1) + fibonacci(n - 2)
+
+
+def uses_a_cache(n, function):
+    out = []
+    for i in range(n):
+        out.append(function(i + 10))
+    return out
+
+
+CACHED_IN_A_SCRIPT = """
+import functools, warnings
+from clustrix import cluster
+
+@functools.lru_cache(maxsize=4)
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+class Model:
+    @functools.lru_cache
+    def twice(self, x):
+        return 2 * x
+
+@cluster(parallel=True, cores=2)
+def work(n, model):
+    return [(fib(i), fib.cache_parameters()["maxsize"], model.twice(i)) for i in range(n)]
+
+if __name__ == "__main__":
+    warnings.simplefilter("error")
+    print(work(5, Model()))
+"""
+
+
+def run_script(tmp_path, text):
+    script = tmp_path / "script.py"
+    script.write_text(text)
+    done = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=120
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_functions_with_a_cache(tmp_path):
+    @functools.cache
+    def squared(x):
+        return x * x
+
+    same(uses_a_cache, lambda: (4, fibonacci))
+    same(uses_a_cache, lambda: (4, squared))
+    expected = [(f, 4, 2 * i) for i, f in enumerate([0, 1, 1, 2, 3])]
+    assert run_script(tmp_path, CACHED_IN_A_SCRIPT) == f"{expected}\n"
+
+
+NESTED_POOL = """
+import multiprocessing
+from clustrix import cluster
+
+class Fit:
+    def __init__(self, x):
+        self.x = x
+
+def fit(x):
+    return Fit(x)
+
+@cluster(parallel=True, cores=2)
+def work(n):
+    out = []
+    for i in range(n):
+        with multiprocessing.get_context("spawn").Pool(1) as pool:
+            out.extend(pool.map(fit, [i, i + 10]))
+    return out
+
+if __name__ == "__main__":
+    found = work(2)
+    print([f.x for f in found], all(type(f) is Fit for f in found))
+"""
+
+
+def test_a_pool_in_a_pass_that_returns_objects_of_the_script(tmp_path):
+    assert run_script(tmp_path, NESTED_POOL) == "[0, 10, 1, 11] True\n"
+
+
+def updates_a_bar(n):
+    bar = tqdm.tqdm(total=n, file=sys.stderr)
+    out = []
+    for i in range(n):
+        out.append(i)
+        bar.update()
+    return out
+
+
+def test_a_progress_bar_made_before_the_loop():
+    refused(updates_a_bar, 3, match="progress bar made before the loop.*tqdm.xs.")
+
+
+def writes_in_many_ways(n, write):
+    for i in range(n):
+        write(f"held {i}\n")
+        sys.stdout.buffer.write(f"bytes é {i}\n".encode())
+        sys.stdout.buffer.flush()
+        if sys.stdout.isatty() or not sys.stdout.encoding or not sys.stdout.errors:
+            print("no")
+        print(type(sys.stdout.fileno()).__name__)
+
+
+def test_standard_output_in_a_pass(capfd):
+    seen = []
+    for function in (writes_in_many_ways, cluster(parallel=True)(writes_in_many_ways)):
+        function(3, sys.stdout.write)
+        sys.stdout.flush()
+        seen.append(sorted(capfd.readouterr().out.split("\n")))
+    assert seen[0] == seen[1]
+    assert "bytes é 2" in seen[1]
+
+
+def reuses_an_imported_name(n):
+    from statistics import mean
+
+    middle = mean([1, 3])
+    mean = []  # noqa: F811
+    for i in range(n):
+        mean.append(i * middle)
+    return mean
+
+
+def queries(frame, expression, n):
+    limit, out = 1, []
+    for i in range(n):
+        out.append(len(frame.query(expr=expression)) + i)
+    return out, limit
+
+
+def evaluates(frame, expression, n):
+    factor, out = 3, []
+    for i in range(n):
+        out.append(float(frame.eval(expr=expression).sum()) + i)
+    return out, factor
+
+
+def test_names_that_only_look_otherwise():
+    same(reuses_an_imported_name)
+    frame = pd.DataFrame({"a": [0, 1, 2, 3]})
+    same(queries, lambda: (frame, "a > @limit", 3))
+    same(evaluates, lambda: (frame, "a * @factor", 3))
+
+
+def counted_calls(x):
+    return x + 1
+
+
+counted_calls.called = 0
+
+
+def calls_it(n, function):
+    return [function(i) for i in range(n)]
+
+
+def test_a_function_with_an_attribute_of_its_own():
+    same(calls_it, lambda: (3, counted_calls))

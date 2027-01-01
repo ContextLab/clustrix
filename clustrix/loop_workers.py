@@ -203,6 +203,8 @@ def _defined_in_main(name: str, code: bytes) -> Any:
     # bandit B301: from the worker that started this process.
     made = cloudpickle.loads(code)  # nosec B301
     setattr(__main__, name, made)
+    # What this process sends back may be of such a class too.
+    _send_script_code_to_child_processes()
     return made
 
 
