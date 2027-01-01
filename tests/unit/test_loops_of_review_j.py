@@ -8,6 +8,7 @@ import functools
 import itertools
 import linecache
 import os
+import random
 import subprocess
 import sys
 import traceback
@@ -1833,3 +1834,42 @@ def test_an_ordered_dict_keeps_what_it_is_given():
         return out
 
     same(kept, lambda: (4,))
+
+
+def test_a_generator_in_a_data_frame():
+    def frame(n):
+        data = pd.DataFrame({"draws": [np.random.default_rng(3)]})
+        out = []
+        for _ in range(n):
+            out.append(data.draws.iloc[0].integers(0, 100))
+        return out
+
+    def series(n):
+        data = pd.Series([random.Random(3)])
+        return [data[0].random() for _ in range(n)]
+
+    refused(frame, 4, match="draws random numbers from a generator in `data`")
+    refused(series, 4, match="draws random numbers from a generator in `data`")
+
+
+def test_memory_that_a_generator_fills_again():
+    def chunks(n):
+        chunk = bytearray(10)
+        for i in range(n):
+            chunk[:] = bytes([i]) * 10
+            yield memoryview(chunk)[1:-2]
+
+    def sums(n):
+        return [(sum(part), part.shape) for part in chunks(n)]
+
+    def kept(n):
+        table = memoryview(np.arange(6.0).reshape(2, 3))
+        out = []
+        for i in range(n):
+            part = memoryview(bytearray([i, 2]))
+            part[1] = 9
+            out.append((part, memoryview(b""), table, memoryview(b"ab")))
+        return [(v.format, v.shape, v.readonly, v.tolist()) for p in out for v in p]
+
+    same(kept, lambda: (5,))
+    same(sums, lambda: (5,))

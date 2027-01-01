@@ -707,7 +707,9 @@ class _Digest(cloudpickle.Pickler):
         if package == "pandas" and not _FRAMES.isdisjoint(
             base.__name__ for base in kind.__mro__
         ):
-            return ("frame", _frame_digest(value))
+            digest, generators = _frame_digest(value)
+            self.generators += generators
+            return ("frame", digest)
         if (
             self._whole
             or isinstance(value, _CONTAINERS + (random.Random, pickle.PickleBuffer))
@@ -732,7 +734,7 @@ class _Digest(cloudpickle.Pickler):
 
 
 def _frame_digest(value):
-    """A digest of a pandas object's values.
+    """A digest of a pandas object's values, and the generators among them.
 
     Its pickle also says how its columns lie in memory, which reading it can
     change.
@@ -750,7 +752,8 @@ def _frame_digest(value):
         part.to_numpy().copy() if type(part).__name__ == "NumpyExtensionArray" else part
         for part in parts
     ]
-    return _Digest(whole=True).of(plain)
+    pickler = _Digest(whole=True)
+    return pickler.of(plain), pickler.generators
 
 
 def _state_of(value):
@@ -1191,6 +1194,8 @@ def _layout(value):
         size = value.element_size()
         strides = tuple([stride * size for stride in value.stride()])
         return value.data_ptr(), tuple(value.shape), strides, size
+    if type(value) is memoryview:
+        value = _as_array(value)
     kind = type(value)
     if hasattr(kind, "__array_interface__") and hasattr(kind, "strides"):
         address = value.__array_interface__["data"][0]
@@ -1200,8 +1205,6 @@ def _layout(value):
 
 def _extent(value):
     """Where the memory of an array or a tensor begins and ends, or None."""
-    if type(value) is memoryview:
-        value = _as_array(value)
     layout = _layout(value)
     if layout is None or 0 in layout[1]:
         return None
@@ -1602,6 +1605,11 @@ def _as_tensor(data, dtype, shape, requires_grad):
     return flat.to(dtype).reshape(shape).requires_grad_(requires_grad)
 
 
+def _as_view(data, format, shape):
+    view = memoryview(data)
+    return view.cast(format, shape) if shape else view.cast(format)
+
+
 def _as_record(array):
     return array[0]
 
@@ -1660,6 +1668,10 @@ def _made_by_statement(kind):
     return [c for c in kind.__mro__ if c.__flags__ & 1 << 9]
 
 
+#: The formats that ``memoryview.cast`` can make.
+_NATIVE = frozenset("cbB?hHiIlLqQnNfd")
+
+
 class Sender(cloudpickle.Pickler):
     """Pickles what goes to a piece, and what it sends back.
 
@@ -1716,6 +1728,11 @@ class Sender(cloudpickle.Pickler):
                 return getattr, (value.__self__, value.__name__)
         if kind is _Bare:
             return self._dynamic_function_reduce(value.function)
+        if kind is memoryview and value.format.strip("@") in _NATIVE:
+            # Cloudpickle makes it ``bytes``.
+            data = value.tobytes() if value.readonly else bytearray(value.tobytes())
+            shape = value.shape if value.nbytes and value.ndim != 1 else ()
+            return _as_view, (data, value.format, shape)
         if kind is types.CodeType:
             make, given = self.dispatch_table[kind](value)
             # Cloudpickle leaves out the name of the file.

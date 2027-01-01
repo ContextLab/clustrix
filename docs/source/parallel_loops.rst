@@ -114,10 +114,14 @@ passes collected. For the second, write to a new array.
 result is the one an ordinary loop gives: an array keeps the numbers it was
 given, and a list keeps the object. ``out.extend(v)`` goes through ``v`` in
 the pass. If ``v`` raises an error part-way, what it gave before is in ``out``,
-as in an ordinary loop. For ``out[k][j] = v``, and for a data frame with a column
-of the type ``object``, clustrix often cannot
-know which of the two applies. If ``v`` is then changed in the same pass, that
-is an error: write a copy, such as ``v.copy()``.
+as in an ordinary loop. For a data frame with a column of the type ``object``,
+and in some nested collections, clustrix cannot know which of the two applies.
+If ``v`` is then changed in the same pass, that is an error: write a copy, such
+as ``v.copy()``.
+
+*Lists and arrays.* With NumPy, ``out += an_array`` turns the list ``out`` into
+an array. If other statements in the loop add to ``out`` too, that is an error.
+``out.extend(an_array)`` keeps the list.
 
 *When it is written.* The statements are carried out after the passes of a
 piece have run, outside any ``try`` in the loop. A ``try`` around
@@ -223,7 +227,9 @@ Clustrix does not fall back to running the loop in order.
 * the function has a loop that can be divided (`Which loop is divided`_);
 * no name is read in a pass before the pass gives it a value, which would
   mean that it is carried from one pass to the next. A name that is set only
-  under an ``if`` is checked while the loop runs;
+  under an ``if`` is checked while the loop runs, also inside a ``try``;
+* a function made before the loop reads no variable that the loop sets, except
+  the loop variable itself;
 * the loop does not read what it collects into;
 * the loop variable, and names given a value in the loop, are not used after
   the loop.
@@ -287,22 +293,21 @@ If your loop does one of these, the result can be wrong and nothing says so:
 
 * passes that share something outside Python's memory: a pass that reads a
   file, a database row or a web page another pass wrote;
-* a value kept on a class (``Model.count += 1``), or by a module you import: a
-  counter or a list at its top level that one of its functions changes. (A
-  random generator there is checked.)
+* a value kept by a module you import: a counter or a list at its top level, or
+  on one of its classes, that one of its functions changes. (A random generator
+  there is checked, and so are the classes of your own file.)
 * an object that leaves out part of itself when it is pickled;
 * ``isinstance(x, list)``, or ``x is None``, for an ``x`` that is what the loop
   collects into, reached in another way;
 * a function that reads the loop variable as a global name;
 * an iterator of your own that changes what it yields next because a pass
   changed an item (``os.walk`` is checked);
-* a ``try`` in the loop that catches the error clustrix would have reported,
-  such as ``except Exception: pass`` around a name that has no value yet;
 * a random generator or a counter in a module that is first imported in the
   pass. Import it at the top of your file;
 * a collector that is reached through a class or an imported module;
-* the order of a set of strings, and ``hash()`` of a string, which differ
-  between Python processes.
+* the order of a set. A set that is sent to a piece or back can have another
+  order, whatever is in it: use ``sorted(names)`` where the order matters.
+  ``hash()`` of a string also differs between Python processes.
 
 A quick test for a new loop: compare a small run with and without
 ``parallel=True``.
@@ -325,11 +330,13 @@ Differences from an ordinary call
 ---------------------------------
 
 *Copies.* Each piece works on copies of what the loop reads, and what it
-collects comes back as copies. Two results that were the same object
-(``a is b``) are two objects afterwards. ``np.nan`` and markers made with
-``object()`` stay the same object. A collected view of an array or a tensor is an
-array or a tensor of its own. The ``.grad`` of a model made before the loop is
-lost.
+collects comes back as copies. What one pass collects twice stays one object.
+Something made before the loop and collected by passes of two pieces becomes two
+objects, and neither is the one you have. ``np.nan``, markers made with
+``object()`` and functions of your script stay the same object. A collected view
+of an array or a tensor is an array or a tensor of its own. The ``.grad`` of a
+tensor or a model is not copied, to a piece or back: collect
+``p.grad.clone()`` if you need it.
 
 An object of your own class that is used as a key comes back as a new key,
 unless the class defines ``__eq__`` and ``__hash__``. If ``out`` already has
@@ -355,15 +362,21 @@ matplotlib ``rcParams``, ``torch.no_grad()``, ``sys.setrecursionlimit``. Make th
 things are passed on: your warning filters, and on your own machine the
 environment variables as they are when the function is called. A library that
 read a variable when it was imported does not read it again. ``sys.argv`` is
-also different. A module that a
-piece imports is in the state its import leaves it in, whatever your program
-changed in it later.
+also different.
+
+*Modules.* A piece imports your modules itself. Each is in the state its import
+leaves it in, whatever your program changed in it later. If you edit a module
+after you have imported it, the pieces may run the new code while your program
+still has the old: restart Python, or the notebook's kernel.
 
 *Order.* The things to loop over are listed first, so a generator is used up
 before the first pass. Each pass gets its item as it was when the generator
-gave it, also if the generator fills the same array again. Printed output appears when a piece has finished. The
-passes of different pieces run at the same time, so files are written in no
-fixed order.
+gave it, also if the generator fills the same array again. If the passes collect
+that array itself, an ordinary loop ends with its last numbers in every place,
+and a divided loop with the numbers of each pass. The same holds for the groups
+of ``itertools.groupby``, which an ordinary loop finds empty afterwards. Printed
+output appears when a piece has finished. The passes of different pieces run at
+the same time, so files are written in no fixed order.
 
 *Other programs.* What a program started by the loop prints, for example with
 ``subprocess.run``, goes to standard error in no fixed order. Capture it with

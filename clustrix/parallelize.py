@@ -1820,8 +1820,10 @@ class _Graph:
         self._views: Set[int] = set()
         done = 0
         while done < len(self.nodes):
-            kind = type(self.nodes[done])
-            if hasattr(kind, "strides") and self.nodes[done].base is not None:
+            if (
+                hasattr(type(self.nodes[done]), "__array_interface__")
+                and getattr(self.nodes[done], "base", None) is not None
+            ):
                 self._views.add(done)
             found = _PIECE.parts_of(self.nodes[done])
             numbers = [self._number(p) for p in found if not _PIECE.is_constant(p)]

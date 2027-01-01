@@ -157,6 +157,20 @@ VALUES = {
         "{v}.mul_(3)|{v}[0] = 99",
     ),
     "scalar": ("torch.tensor(x * 1.0)", "{v}.add_(1)"),
+    # Of something that the pass has too, by the name ``base``.
+    "view": (
+        "base = np.arange(6.0).reshape(3, 2); {v} = base[x % 3]"
+        "|base = np.arange(4.0) + x; {v} = base[::2]"
+        "|base = np.ones((2, 3)) * x; {v} = base.T[1]",
+        "base[:] = 3|base += 1|{v}[0] = 99|{v} *= 2",
+    ),
+    "tensor view": (
+        "base = torch.arange(6.0).reshape(3, 2); {v} = base[x % 3]"
+        "|base = torch.ones(2, 3) * x; {v} = base.t()[1]",
+        "base.zero_()|{v}.add_(1)",
+    ),
+    "part": ("base = [[x], [x, 1]]; {v} = base[1]", "base[1].append(2)|base.clear()"),
+    "inner": ("base = {{'k': [x, 2]}}; {v} = base['k']", "base['k'][0] = -1"),
 }
 
 #: Writes that take a value of any kind.
@@ -253,6 +267,10 @@ TAKES = {
     "series": ("PAIR", "SEQUENCE"),
     "tensor": ("PAIR", "SEQUENCE"),
     "scalar": ("NUMBER", "SEQUENCE"),
+    "view": ("SEQUENCE", "PAIR"),
+    "tensor view": ("SEQUENCE", "PAIR"),
+    "part": ("SEQUENCE", "PAIR"),
+    "inner": ("SEQUENCE", "PAIR"),
 }
 
 #: What the loop goes over -> the loop variables, and what a pass may do to
@@ -327,7 +345,7 @@ def program(seed, attempt=0):
     def value(name):
         names[name] = draw.choice(kinds)
         made = draw.choice(VALUES[names[name]][0].split("|"))
-        return f"{name} = {made}"
+        return made.format(v=name) if "{v}" in made else f"{name} = {made}"
 
     def statement(depth):
         roll = draw.random()
@@ -367,10 +385,18 @@ def program(seed, attempt=0):
             return [head, *inner, "except Exception as e:", f"    {after}"]
         return [head, *inner]
 
+    if draw.random() < 0.08:
+        return _comprehension(draw, kinds, over, target, changes)
     lines.append(value("v"))
+    if draw.random() < 0.15:  # by way of a function from before the loop
+        lines.append(draw.choice(HELPED))
     lines.append(write("v"))
     for _ in range(draw.randint(1, 6)):
         lines += statement(0)
+    held = None
+    if draw.random() < 0.05:
+        held, use = draw.choice(HOLDERS)
+        lines += [use, write("v")]
     if draw.random() < 0.1:
         lines.insert(draw.randint(2, len(lines)), None)
         place = lines.index(None)
@@ -387,6 +413,12 @@ def program(seed, attempt=0):
         and (torch or name not in NEEDS)
     ]
     first = [f"    {name} = {COLLECTORS[name]}" for name in used]
+    if held:
+        first.append("    " + held)
+    if held:
+        first.append("    " + held)
+    if "twice()" in text:
+        first.append("    def twice():\n        return [x, x]")
     return "\n".join(
         [
             "def f(n, NUMBERS, TABLE, SHARED, RECORDS, FRAME):",
@@ -396,6 +428,76 @@ def program(seed, attempt=0):
             f"    return ({''.join(name + ', ' for name in used)})",
             "",
         ]
+    )
+
+
+#: Something from before the loop that each pass changes or draws from, and how.
+#: A divided loop cannot do this: it has to say so.
+HOLDERS = [
+    (f"H = {first}", f"v = {use.format(way)}")
+    for held, way in [
+        ("[{}]", "H[0]"),
+        ("{{'r': ({}, 1)}}", "H['r'][0]"),
+        ("np.array([{}, None], object)", "H[0]"),
+        ("pd.DataFrame({{'r': [{}]}})", "H.r.iloc[0]"),
+        ("pd.Series([{}])", "H[0]"),
+        ("types.SimpleNamespace(r={})", "H.r"),
+        ("(lambda one: lambda: one)({})", "H()"),
+        ("functools.partial(same, {})", "H()"),
+        ("collections.deque([{}])", "H[0]"),
+        ("Slotted({})", "H.parts[0]"),
+        ("itertools.repeat({})", "next(H)"),
+        ("{{1: [[{}]]}}.values()", "[*H][0][0][0]"),
+    ]
+    for made, use in [
+        ("random.Random(3)", "{}.random()"),
+        ("np.random.default_rng(3)", "{}.integers(9)"),
+        ("np.random.RandomState(3)", "{}.rand()"),
+        ("[1]", "{0}.append(x) or len({0})"),
+        ("np.zeros(2)", "{0}.__iadd__(1).sum()"),
+        ("torch.zeros(2)", "{0}.add_(1).sum().item()"),
+        ("iter(range(99))", "next({})"),
+        ("{{1}}", "{0}.add(x + 5) or len({0})"),
+    ]
+    for first in [held.format(made.format())]
+]
+
+
+#: What a pass does with the functions ``SPACE`` and ``first`` give it.
+HELPED = [
+    "v = same(v)",
+    "u = pair(v); L.append(u)",
+    "D[i] = pair(v); v = D[i][0]",
+    "L.append(twice())",
+    "u = [twice()]; LN[i] = u; u.append(1)",
+    "each([1, 2], lambda y: L.append(y + x))",
+    "S.update([])",
+    "L.append([same(y) for y in (x, v)])",
+]
+
+
+def _comprehension(draw, kinds, over, target, changes):
+    """A loop that is an expression."""
+    made = [m for k in kinds for m in VALUES[k][0].split("|") if "{v}" not in m]
+    value = draw.choice(made)
+    if changes and "buffer" not in over and "itertools.groupby" not in over:
+        value = draw.choice([value, "(x, o)", "[o, x]", "pair(o)"])
+    value = draw.choice(
+        [value, f"pair({value})", f"(w := {value}, w)", f"[{value}] * 2"]
+    )
+    only = draw.choice(["", "", " if x % 2", " if x if x < 3"])
+    loop = f"for {target} in {over}{only}"
+    whole = draw.choice(
+        [
+            f"[{value} {loop}]",
+            f"{{x: {value} {loop}}}",
+            f"{{type({value}).__name__ + str(x) {loop}}}",
+        ]
+    )
+    return (
+        f"def f(n, NUMBERS, TABLE, SHARED, RECORDS, FRAME):\n"
+        f"    out = {whole}\n"
+        f"    return (out, )\n"
     )
 
 
@@ -410,6 +512,19 @@ def _apart(line):
 # --------------------------------------------------------------------------
 
 
+def same(value):
+    return value
+
+
+def pair(value):
+    return [value, value]
+
+
+def each(values, call):
+    for value in values:
+        call(value)
+
+
 class Position:
     def __init__(self, at):
         self.at = at
@@ -421,8 +536,9 @@ class Position:
 POSITION = [Position(at) for at in range(9)]
 SPACE = {
     **{one.__name__: one for one in (array, collections, functools, itertools)},
+    **{one.__name__: one for one in (random, types)},
     **{one.__name__: one for one in (Slotted, Extended, Record, Trouble)},
-    **{one.__name__: one for one in (buffer, counter)},
+    **{one.__name__: one for one in (buffer, counter, same, pair, each)},
     **{"np": np, "pd": pd, "torch": torch, "POSITION": POSITION, "THIS": __file__},
     "__name__": __name__,
 }
@@ -569,7 +685,7 @@ def run(seed, n=4, cores=2):
     )
 
 
-_KEEPS_ITEM = re.compile(r"append\(o\)|= \[?o\b")
+_KEEPS_ITEM = re.compile(r"append\(o\)|= \[?o\b|out = (?:(?! for ).)*\bo\b")
 
 
 def kind_of(message):
