@@ -101,6 +101,44 @@ def test_the_order_of_a_set_is_not_in_a_digest():
     assert digest("abc") == digest("cba") == digest("bac")
 
 
+def test_what_the_items_of_a_set_share_is_in_a_digest():
+    """Equal parts are not the same part: a loop can tell, so a key must."""
+    digest = job_records.canonical_digest
+
+    def pair(shared):
+        held = [3, 4]
+        return {
+            Collides("a", held),
+            Collides("b", held if shared else list(held)),
+        }
+
+    assert digest(pair(True)) == digest(pair(True)) != digest(pair(False))
+
+    def crossed(turned):
+        one, two = [0], [0]
+        return {
+            Collides("a", (one, two)),
+            Collides("b", (two, one) if turned else (one, two)),
+        }
+
+    assert digest(crossed(False)) != digest(crossed(True))
+
+    def with_a_set_inside(shared):
+        held = [3, 4]
+        return {
+            Collides("a", {Collides("in", held)}),
+            Collides("b", held if shared else list(held)),
+        }
+
+    assert digest(with_a_set_inside(True)) != digest(with_a_set_inside(False))
+
+    def followed_by(shared):
+        held = [3, 4]
+        return {Collides("a", held)}, held if shared else list(held)
+
+    assert digest(followed_by(True)) != digest(followed_by(False))
+
+
 PIECES = """
 from clustrix import job_records
 from clustrix.config import ClusterConfig

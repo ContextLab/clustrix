@@ -85,7 +85,7 @@ import sysconfig
 import time
 import types
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from .config import (
     config_dir_is_default,
@@ -313,11 +313,12 @@ class _Digester:
 
     ``seen`` maps ``id`` to the position an object was first met at, so a
     cycle (a recursive function, a self-referencing list) is named by that
-    position instead of being walked for ever.
+    position instead of being walked for ever. An object met inside a set has
+    a digest of the places it has there, for a set has no positions.
     """
 
     def __init__(self) -> None:
-        self.seen: Dict[int, int] = {}
+        self.seen: Dict[int, Union[int, bytes]] = {}
         self.keep: List[Any] = []  # keeps ids valid while digesting
 
     def digest(self, obj: Any) -> bytes:
@@ -347,7 +348,9 @@ class _Digester:
 
         marker = self.seen.get(id(obj))
         if marker is not None:
-            yield f"seen:{marker}".encode()
+            yield b"seen:" + (
+                marker if isinstance(marker, bytes) else str(marker).encode()
+            )
             return
         self.seen[id(obj)] = len(self.seen)
         self.keep.append(obj)
@@ -357,14 +360,28 @@ class _Digester:
         elif isinstance(obj, (list, tuple)):
             yield from (self.digest(item) for item in obj)
         elif isinstance(obj, (set, frozenset)):
-            # A set of classes has another order in every process. So what one
-            # item's digest noted as seen is not in the next one's.
+            # A set of classes has another order in every process. So one
+            # item's digest does not depend on what the others have seen, and
+            # what they share is told apart after them, in no order either.
             digests, known = [], len(self.seen)
+            reached: Dict[int, List[bytes]] = {}
             for item in obj:
-                digests.append(self.digest(item))
+                digest = self.digest(item)
+                digests.append(digest)
                 while len(self.seen) > known:
-                    self.seen.popitem()
+                    which, place = self.seen.popitem()
+                    if isinstance(place, int):
+                        place = str(place - known).encode()
+                    found = hashlib.sha256(digest + place).digest()
+                    reached.setdefault(which, []).append(found)
             yield from sorted(digests)
+            for which, places in reached.items():
+                self.seen[which] = hashlib.sha256(b"".join(sorted(places))).digest()
+            yield from sorted(
+                hashlib.sha256(b"".join(sorted(places))).digest()
+                for places in reached.values()
+                if len(places) > 1
+            )
         elif isinstance(obj, (dict, types.MappingProxyType)):
             # A mappingproxy (a dataclass field's ``metadata``) as the
             # mapping it shows; its type is already part of the digest.
