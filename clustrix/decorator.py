@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import functools
 import inspect
 import logging
@@ -22,7 +23,7 @@ from typing import (
     Tuple,
 )
 
-from .config import default_cores_were_given, get_config
+from .config import ClusterConfig, default_cores_were_given, get_config
 from .executor import ClusterExecutor
 from .executor_core import JobWaitTimeout
 from .async_executor_simple import AsyncClusterExecutor
@@ -164,7 +165,10 @@ def cluster(
     A call of the decorated function goes through one more Python frame. A
     recursive function that calls itself through its decorated name therefore
     reaches Python's recursion limit at half the depth, and a warning raised
-    with ``stacklevel=2`` names clustrix's file as the caller.
+    with ``stacklevel=2`` names clustrix's file as the caller. ``__code__`` is
+    that of the frame. ``inspect.isgeneratorfunction`` is false of a decorated
+    generator function: a call checks its arguments at once, and may return the
+    handle of an asynchronous call, which no generator function does.
 
     Returns:
         Decorated function that executes on cluster
@@ -400,7 +404,12 @@ def cluster(
                     call, call_args, call_kwargs = (
                         _divide_locally,
                         (loop_plan, args, func_kwargs, job_config),
-                        dict(gpu_devices=gpu_devices, assign_gpus=gpus is None),
+                        dict(
+                            gpu_devices=gpu_devices,
+                            assign_gpus=gpus is None,
+                            # What the caller sets later is for later calls.
+                            settings=copy.deepcopy(config) if use_async else None,
+                        ),
                     )
                 if use_async:
                     return _shared_async_executor(config).submit_job_async(
@@ -527,7 +536,7 @@ def cluster(
         }
         cluster_config.update(kwargs)
         setattr(wrapper, "_cluster_config", cluster_config)
-        return _described_as(func, wrapper, bool(async_submit))
+        return _described_as(func, wrapper)
 
     # Handle both @cluster and @cluster() usage
     if _func is None:
@@ -538,51 +547,15 @@ def cluster(
         return decorator(_func)
 
 
-def _described_as(func: Callable, wrapper: Any, async_submit: bool) -> Callable:
-    """``wrapper`` such that ``inspect`` says of it what it says of ``func``."""
+def _described_as(func: Callable, wrapper: Any) -> Callable:
+    """``wrapper`` with the signature and the defaults of ``func``."""
     if inspect.iscoroutinefunction(func):
         wrapper = _marked_as_coroutine_function(wrapper)
     for name in ("__defaults__", "__kwdefaults__"):
         setattr(wrapper, name, getattr(func, name, None))
     with contextlib.suppress(TypeError, ValueError):  # not every callable has one
         wrapper.__signature__ = inspect.signature(func)
-    if inspect.iscoroutinefunction(func):
-        return wrapper
-    if async_submit:  # a call gives a future
-        return wrapper
-    if inspect.isgeneratorfunction(func):
-
-        @functools.wraps(wrapper)
-        def call(*args, **kwargs):
-            return (yield from wrapper(*args, **kwargs))
-
-    elif inspect.isasyncgenfunction(func):
-
-        @functools.wraps(wrapper)
-        async def call(*args, **kwargs):
-            inner = wrapper(*args, **kwargs)
-            try:
-                item = await inner.asend(None)
-                while True:
-                    try:
-                        sent = yield item
-                    except GeneratorExit:
-                        raise
-                    except BaseException as error:  # noqa: BLE001 - it is thrown on
-                        item = await inner.athrow(error)
-                    else:
-                        item = await inner.asend(sent)
-            except StopAsyncIteration:
-                return
-            finally:
-                await inner.aclose()
-
-    else:
-        return wrapper
-    for name in ("__defaults__", "__kwdefaults__"):
-        setattr(call, name, getattr(func, name, None))
-    setattr(call, "__wrapped__", func)
-    return call
+    return wrapper
 
 
 def _marked_as_coroutine_function(wrapper: Any) -> Callable:
@@ -1485,6 +1458,7 @@ def _divide_locally(
     job_config: dict,
     gpu_devices: Optional[List[str]] = None,
     assign_gpus: bool = False,
+    settings: Optional[ClusterConfig] = None,
 ) -> Any:
     """Call the function here, with the pieces of its loop in worker processes.
 
@@ -1497,6 +1471,9 @@ def _divide_locally(
     one of the GPUs this process may use, in turn, when there are any
     (:func:`clustrix.utils.one_gpu_per_worker`); the number of workers is
     still the number of CPUs.
+
+    ``settings`` are what a pass finds as clustrix's configuration, if not
+    those in force when the loop starts.
     """
     from .parallelize import run_here
 
@@ -1536,7 +1513,7 @@ def _divide_locally(
     ) -> Generator[Any, None, None]:
         logger.info("%s: running its loop as %d pieces.", plan.name, len(calls))
         with contextlib.closing(
-            pool.imap(function, calls, workers, dumps=calls[0].dumps)
+            pool.imap(function, calls, workers, calls[0].dumps, settings)
         ) as outcomes:
             try:
                 for events, writes, failure, _ in outcomes:

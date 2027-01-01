@@ -5,7 +5,10 @@ Loop parallelisation
 
 A loop is divided only where you ask for it, with ``@cluster(parallel=True)``.
 Without it, the function runs whole, exactly as you wrote it: clustrix does
-not read or change its code.
+not read or change its code. A call does go through a function of clustrix's.
+So a function that calls itself reaches Python's recursion limit sooner,
+``stacklevel=2`` in a warning names clustrix's file, and ``f.__code__`` and
+``inspect.isgeneratorfunction(f)`` tell of clustrix's function and not of yours.
 
 ``parallel=True`` is a statement you make about your loop: *no pass depends
 on another pass*. Clustrix checks what it can and stops with an error when it
@@ -403,8 +406,9 @@ matplotlib ``rcParams``, ``torch.no_grad()``, ``sys.setrecursionlimit``. Make
 them inside the loop, at the top of every pass: a setting that one pass makes may
 or may not be there in the next. These are passed on: your warning filters, and
 on your own machine the environment variables and clustrix's own settings
-(``configure``) as they are when the function is called. A library that read a
-variable when it was imported does not read it again. ``sys.argv`` is also
+(``configure``) as they are when the loop starts. With ``async_submit=True``
+clustrix's settings are those of when you called the function. A library that
+read a variable when it was imported does not read it again. ``sys.argv`` is also
 different, and ``input()`` and ``breakpoint()`` do not work in a pass.
 
 *Modules.* A piece imports your modules itself. At the start of a call each is in
@@ -416,7 +420,9 @@ still has the old: restart Python, or the notebook's kernel.
 *Order.* The things to loop over are listed first, so a generator is used up
 before the first pass. Each pass gets its item as it was when the generator
 gave it, with everything in it, also if the generator fills the same array or
-the same list again. If the passes collect
+the same list again. Only a class is not copied: if a generator gives the same
+class again and again and changes its attributes in between, every pass sees the
+last ones. If the passes collect
 that array itself, an ordinary loop ends with its last numbers in every place,
 and a divided loop with the numbers of each pass. The same holds for the groups
 of ``itertools.groupby``, which an ordinary loop finds empty afterwards. Printed
@@ -554,8 +560,9 @@ Locally
   ``if __name__ == "__main__":`` guard is not run again in them.
 * If a pass changes a setting of its worker, that worker is not used for another
   call: a new one is started. This is noticed for the variables of your own
-  modules and of their classes (numbers, texts, lists, dictionaries, sets and
-  your own objects); for the numbers, texts and ``True``/``False`` at the top
+  modules and of their classes (numbers, texts, lists, dictionaries, sets, and
+  objects of the classes that the same module defines, unless a class has
+  ``__slots__``); for the numbers, texts and ``True``/``False`` at the top
   level of an installed module; for Python's recursion limit, locale, garbage
   collector and root logger; for the pandas options and the ``rcParams``; and for
   PyTorch's default type and device, gradient mode, number of threads and

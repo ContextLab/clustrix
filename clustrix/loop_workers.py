@@ -61,6 +61,7 @@ of the piece (``clustrix.loop_piece``); this module does not look at it.
 import atexit
 import contextlib
 import contextvars
+import copy
 import importlib
 import io
 import itertools
@@ -1049,6 +1050,7 @@ class WorkerPool:
         argument_lists: Sequence[Sequence[Any]],
         limit: Optional[int] = None,
         dumps: Callable[[Any], bytes] = cloudpickle.dumps,
+        config: Optional[ClusterConfig] = None,
     ) -> Generator[Any, None, None]:
         """Call ``function(*arguments)`` for each list, in parallel, and yield
         the results in the order of ``argument_lists``, each as soon as it
@@ -1057,7 +1059,8 @@ class WorkerPool:
         At most ``limit`` run at once (the pool's size when omitted): the
         shared pool may be larger than one caller asked for. Each task runs
         in the working directory and environment this process has when the
-        first result is asked for (see the module docstring).
+        first result is asked for (see the module docstring), and with
+        ``config``, or the configuration that is in force then.
 
         If the iterator is closed, or the caller is interrupted while it
         waits, the workers running the remaining tasks are stopped.
@@ -1082,7 +1085,7 @@ class WorkerPool:
         with self._lock:
             self._active += 1
         try:
-            yield from self._imap(payloads, limit)
+            yield from self._imap(payloads, limit, config)
         finally:
             with self._lock:
                 self._active -= 1
@@ -1091,14 +1094,18 @@ class WorkerPool:
                 self.close()
 
     def _imap(
-        self, payloads: List[bytes], limit: Optional[int]
+        self,
+        payloads: List[bytes],
+        limit: Optional[int],
+        config: Optional[ClusterConfig],
     ) -> Generator[Any, None, None]:
         try:
             directory: Optional[str] = os.getcwd()
         except OSError:  # the working directory has been removed
             directory = None
         call = next(_CALLS)
-        batch = _Batch(call, directory, dict(os.environ), get_config(), list(sys.path))
+        config = config or copy.deepcopy(get_config())
+        batch = _Batch(call, directory, dict(os.environ), config, list(sys.path))
         width = max(1, min(limit or self.size, self.size, len(payloads)))
         with ThreadPoolExecutor(max_workers=width) as threads:
             futures: List[Future] = []

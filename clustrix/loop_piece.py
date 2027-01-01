@@ -157,6 +157,7 @@ class _Stream(io.StringIO):
 
     def _reconfigure(self, **options):
         """Of the caller's too, which writes the text in the end."""
+        io.TextIOWrapper(io.BytesIO()).reconfigure(**options)  # may raise
         for name in ("encoding", "errors"):
             if options.get(name) is not None:
                 setattr(self, name, options[name])
@@ -186,7 +187,10 @@ class _Bytes:
     def readable(self):
         return False
 
-    seekable = isatty = readable
+    isatty = readable
+
+    def seekable(self):
+        return self._stream.seekable()
 
     def fileno(self):
         return self._stream.fileno()
@@ -238,7 +242,10 @@ def _streams_to(events, like):
             vars(stream).update(old)
 
 
-_OF_A_STREAM = ("encoding", "errors", "line_buffering", "write_through", "mode")
+_OF_A_STREAM = (
+    *("name", "mode", "encoding", "errors"),
+    *("line_buffering", "write_through"),
+)
 
 
 def streams_like():
@@ -444,7 +451,6 @@ def _captured(events, filters, carried, body):
     as ``stacklevel=2`` says.
     """
     registry = {}  # where Python notes what it has shown, until filters are set
-    shown = ("", _Probe, 0)
     set_since = False
 
     def look(ours=False):
@@ -454,8 +460,8 @@ def _captured(events, filters, carried, body):
             warnings.warn_explicit("", _Probe, "", 0, registry=registry)
         except _Probe:
             pass
-        if shown not in registry:
-            registry[shown] = True
+        if "seen" not in registry:
+            registry["seen"] = True
             set_since = set_since or not ours
 
     def moved():
@@ -634,6 +640,10 @@ def _seeder(package, name):
     return seed
 
 
+def _is_seeder(value):
+    return type(value) is types.FunctionType and "cx_called" in vars(value)
+
+
 class _GlobalGenerators:
     """Whether a pass drew from a global generator it had not seeded."""
 
@@ -791,6 +801,8 @@ class _Digest(cloudpickle.Pickler):
         kind = type(value)
         if _is_collector(value):
             return "collector"
+        if _is_seeder(value):
+            return "global"
         if kind in _ATOMS or isinstance(value, _CODE):
             return None
         if id(value) in self._global or kind in _OUTPUT:
@@ -922,9 +934,7 @@ def _values_to_watch(body, inputs, reached):
     found = [(f"`{name}`", value) for name, value in inputs]
     watched = []
     for name, value in body.__globals__.items():
-        if not name.startswith("__") and "cx_called" not in (
-            vars(value) if type(value) is types.FunctionType else ()
-        ):
+        if not name.startswith("__") and not _is_seeder(value):
             watched.append(
                 (f"the global `{name}`", functools.partial(body.__globals__.get, name))
             )
@@ -1534,6 +1544,7 @@ class Carried:
         #: number -> the object; a piece has numbers of its own.
         self.known = {}
         self._numbers = itertools.count() if in_caller else itertools.count(-1, -1)
+        self._numbered = {}  # of the functions and classes in ``known``, by id
         #: What is collected into, by name; in a piece, the stand-ins.
         self.collectors = {}
         #: The cells of the variables they are in, by name.
@@ -1697,7 +1708,7 @@ class Carried:
         one that comes back is then the caller's own, and not a copy that takes
         the place of what the caller's class has."""
         make, given, state, *_, fill = reduced
-        number = next(self._numbers)
+        number = self._numbered.setdefault(id(value), next(self._numbers))
         self.known[number] = value
         space = None
         if type(value) is types.FunctionType:
@@ -2030,7 +2041,12 @@ class Sender(cloudpickle.Pickler):
         if kind is types.CellType:
             return _reduced_cell(value)
         if kind is functools._lru_cache_wrapper and _sent_by_value(value):
-            return _cached, (value.__wrapped__, value.cache_parameters())
+            reduced = _cached, (value.__wrapped__, value.cache_parameters())
+            if not self._carried.in_caller:
+                return reduced
+            return self._carried.sent_definition(
+                value, (*reduced, {}, _with_attributes)
+            )
         if kind is types.BuiltinFunctionType:
             owner = self._ids.get(id(value.__self__))
             if owner is not None and owner[1] and owner[1][0] == "stream":
@@ -2205,7 +2221,9 @@ def _reduced_tensor(value):
             else:
                 strides = packed
                 flat = torch.zeros(span, dtype=value.dtype)
-                flat.as_strided(value.shape, strides).copy_(numbers)
+                # Once, where every row of an expanded tensor is the same one.
+                once = numbers[tuple([slice(None if s else 1) for s in strides])]
+                flat.as_strided(once.shape, strides).copy_(once)
         data = pickle.PickleBuffer(flat.view(torch.uint8).numpy())
         signs = value.is_conj(), value.is_neg()
         given = data, value.dtype, value.shape, strides, *signs, value.requires_grad
@@ -2332,24 +2350,37 @@ def _reduced_by_parts(value):
 
 
 def _reduced_file(file):
-    """An open text file, with its bytes: ``tell()`` counts those, so the
-    ``StringIO`` that cloudpickle makes of it is wrong about a place."""
-    make, (text,) = cloudpickle.cloudpickle._file_reduce(file)
-    place = text.tell()
+    """An open text file, with its bytes: ``tell()`` counts those, and the
+    ``StringIO`` that cloudpickle makes of it counts characters.
+
+    All is read from ``file`` itself. Its name may be another file's by now, or
+    the number of a descriptor."""
+    if (
+        file is sys.stdin
+        or file.isatty()
+        or not (file.readable() and file.seekable() and hasattr(file, "mode"))
+    ):
+        raise pickle.PicklingError(f"{file} cannot be read from its beginning")
+    place = file.tell()
     try:
-        with open(file.name, "rb") as raw:
-            data = raw.read()
-    except (OSError, TypeError):  # it is not there any more, or has no name
-        return make, (text,)
-    as_written = "\r" in text.getvalue()  # it was opened with ``newline=""``
-    given = data, file.name, file.mode, file.encoding, file.errors, as_written, place
-    return _as_file, given
+        file.seek(0)
+        lines = file.readlines()
+        file.buffer.seek(0)
+        data = file.buffer.read()
+    finally:
+        file.seek(place)
+    given = data, file.name, file.mode, file.encoding, file.errors
+    # A file does not say what ``newline`` it was opened with. One that gives
+    # the same lines is as good.
+    for newline in (None, "", "\n", "\r", "\r\n"):
+        if _as_file(*given, newline, 0).readlines() == lines:
+            return _as_file, (*given, newline, place)
+    raise pickle.PicklingError(f"the file {file.name} is being changed")
 
 
-def _as_file(data, name, mode, encoding, errors, as_written, place):
+def _as_file(data, name, mode, encoding, errors, newline, place):
     raw = io.BytesIO(data)
     raw.name = name
-    newline = "" if as_written else None
     file = io.TextIOWrapper(raw, encoding, errors, newline)
     file.mode = mode
     file.seek(place)
@@ -2496,10 +2527,26 @@ def _is_position(index, kind="objects"):
     return True
 
 
+def _is_scalar(value):
+    """Whether it is a number, a text or a date, of Python or of NumPy."""
+    numpy = importlib.import_module("numpy")
+    if isinstance(value, numpy.generic):
+        return value.dtype.kind != "V"
+    return is_constant(value)
+
+
 def _adds_itself(value):
     """Whether ``a_list += value`` is an addition by the class of ``value``, and
     not the list's own, which takes its elements."""
-    return hasattr(type(value), "__radd__") and not _is_tensor(value)
+    kind = type(value)
+    if not hasattr(kind, "__radd__") or _is_tensor(value):
+        return False
+    if _package(kind) in ("numpy", "pandas"):
+        return True
+    try:
+        return kind.__radd__(value, []) is not NotImplemented
+    except Exception:  # noqa: BLE001 - the statement raises it again, in the caller
+        return True
 
 
 class _Writes:
@@ -2627,14 +2674,15 @@ class _Writes:
                 parts = index if type(index) is tuple else (index,)
                 if len(parts) == len(size) and all(map(_is_position, parts)):
                     return value
-                if type(value) in (list, tuple) and _ATOMS.issuperset(map(type, value)):
+                if type(value) in (list, tuple) and all(map(_is_scalar, value)):
                     return value[:]  # a row of numbers or texts
             if kind == "list":
                 try:
-                    iter(value)
+                    elements = iter(value)  # once: it may count, or open a file
                 except TypeError:
                     [][index] = value  # says so as a list does
-                return self._gone_through(value)
+                is_array = hasattr(type(value), "setflags")
+                return self._gone_through(value if is_array else elements)
         elif how in ("append", "add"):
             if kind in ("list", "set"):
                 return value
@@ -3188,7 +3236,7 @@ def _run(
                     name = unset(error)
                     if name is not None:
                         raise _Refused(_has_no_value(name)) from None
-                    writes.raise_refused()
+                    writes.check()
                     failure = (*failure_of(error, carried), position)
                     break
                 _check_not_used(stand_ins, body, given)

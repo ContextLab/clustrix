@@ -1328,8 +1328,6 @@ def test_inspect_says_the_same_of_a_marked_function(function):
     for look in (
         inspect.signature,
         inspect.getfullargspec,
-        inspect.isgeneratorfunction,
-        inspect.isasyncgenfunction,
         inspect.iscoroutinefunction,
         lambda of: (of.__defaults__, of.__kwdefaults__, of.__name__, of.__doc__),
     ):
@@ -1337,7 +1335,7 @@ def test_inspect_says_the_same_of_a_marked_function(function):
     assert marked.__wrapped__ is function
 
 
-def test_a_marked_generator_function_is_one():
+def test_a_marked_generator_function_answers_as_one():
     assert spoken_to(cluster()(answering)) == spoken_to(answering) == [5, 8, "told", 6]
     plain, marked = [
         asyncio.run(spoken_to_later(function))
