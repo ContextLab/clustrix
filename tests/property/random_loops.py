@@ -344,7 +344,12 @@ def program(seed, attempt=0):
             return [draw.choice(WRITES["OWN"])]
         if roll < 0.76 and changes:
             return [draw.choice(changes.split("|"))]
-        if roll < 0.79 and changes:
+        # The guide says what happens to an item that its iterator takes back.
+        if (
+            roll < 0.79
+            and changes
+            and not re.search(r"buffer|itertools\.groupby", over)
+        ):
             return [draw.choice(["L.append(o)", "D[i] = o", "LN[i] = [o]"])]
         if roll < 0.83:
             name = draw.choice(list(names))
@@ -511,7 +516,7 @@ def outcome(function, n):
     told = [str(one.message) for one in w]
     # A failed comparison is the error, so no message may hide in one.
     known = {}
-    told.append(seen(result, _Always()))
+    told.append(seen((result, given[1:]), _Always()))
     return seen(result, known), printed.getvalue(), seen(given[1:], known), told
 
 
@@ -558,9 +563,7 @@ def run(seed, n=4, cores=2):
     # came from a write, which no ``try`` in the loop can catch.
     warned = [one for one in told if "the loop changed" in one or "outside any" in one]
     # An object from before the loop that is collected comes back as a copy.
-    copied = (
-        values == plain and ordinary[1:] == divided[1:] and _KEEPS_ITEM.search(text)
-    )
+    copied = values == plain and ordinary[1] == divided[1] and _KEEPS_ITEM.search(text)
     return Found(
         seed, text, ordinary, divided, copied=bool(copied), warned=" ".join(warned)
     )
@@ -590,13 +593,15 @@ def main():
         found = run(seed)
         if found.refused:
             tally["refused"] += 1
-            kinds[kind_of(found.refused)].append(seed)
+            kinds["refused: " + kind_of(found.refused)].append(seed)
         elif found.same:
             raised = found.ordinary[0][0] == "raised"
             tally["the same error" if raised else "the same result"] += 1
         elif found.copied:
             tally["the same, with a copy of an item"] += 1
         else:
+            if found.warned:
+                kinds["said: " + kind_of(found.warned)].append(seed)
             word = "different, and says so" if found.warned else "DIFFERENT"
             tally[word] += 1
             if not found.warned and shown < options.show:
@@ -608,7 +613,7 @@ def main():
     for word, count in tally.most_common():
         print(f"{count:7} {word}")
     for kind, seeds in sorted(kinds.items(), key=lambda pair: -len(pair[1])):
-        print(f"{len(seeds):7} refused, as in {seeds[0]}: {kind}")
+        print(f"{len(seeds):7} as in {seeds[0]}: {kind}")
     return int(tally["DIFFERENT"] > 0)
 
 

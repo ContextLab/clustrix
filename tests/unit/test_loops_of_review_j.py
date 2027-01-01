@@ -2,6 +2,7 @@
 
 import array
 import collections
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -1521,3 +1522,302 @@ def test_a_traceback_of_a_function_without_a_file():
     space = {"traceback": traceback, "__name__": __name__}
     exec(compile(source, name, "exec"), space)
     assert "1 / (i - i)" in same(space["caught"])[1]
+
+
+# --------------------------------------------------------------------------
+# 5. Loops that were refused and need not be
+# --------------------------------------------------------------------------
+
+
+def test_a_helper_that_reads_the_loop_variable():
+    def doubled(n):
+        def value():
+            return 2 * i, [i]
+
+        out = []
+        for i in range(n):
+            out.append(value())
+        return out
+
+    def moved(pairs):
+        def both():
+            nonlocal k
+            k += 1
+            return k, v, len(pairs)
+
+        out = {}
+        for k, v in pairs:
+            first = both()
+            v = -v
+            out[k] = first, both(), (lambda: (k, v))()
+        return out
+
+    def initial(n):
+        i = "before"
+        read = lambda: i  # noqa: E731
+        out = [read()]
+        for i in range(n):
+            out.append(read())
+        return out
+
+    same(doubled, lambda: (5,))
+    same(moved, lambda: ([(1, 2), (5, 6), (9, 3)],))
+    same(initial, lambda: (4,))
+
+
+def test_a_helper_that_reads_what_a_pass_sets_later():
+    def stale(n):
+        def value():
+            return j
+
+        out = []
+        j = -1
+        for i in range(n):
+            out.append(value())
+            j = i
+        return out
+
+    def after(n):
+        def value():
+            return i
+
+        out = []
+        for i in range(n):
+            out.append(i)
+        return out, value()
+
+    def kept(n):
+        functions = [lambda: i]
+        out = []
+        for i in range(n):
+            out.append(i)
+        return out, functions[0]()
+
+    for function in (stale, after, kept):
+        refused(
+            function, lambda: (4,), match="a function defined before the loop reads"
+        )
+
+
+def test_rows_of_the_collector_in_a_dict():
+    def centered(n):
+        table = np.arange(2.0 * n).reshape(n, 2)
+        for row in ({"at": j, "of": [v]} for j, v in enumerate(table)):
+            table[row["at"]] = row["of"][0] - row["of"][0].mean()
+        return table
+
+    def shifted(n):
+        table = np.arange(2.0 * n).reshape(n, 2)
+        for row in ({"at": j, "of": [v]} for j, v in enumerate(table)):
+            table[(row["at"] + 1) % n] = row["of"][0] * 2
+        return table
+
+    same(centered, lambda: (5,))
+    refused(shifted, 5, match="An earlier pass has changed this item")
+
+
+def test_a_query_by_another_name():
+    pd = pytest.importorskip("pandas")
+
+    def chosen(n):
+        df = pd.DataFrame({"x": range(n)})
+        cap, text, query = 3, "x < @cap", df.query
+        out = []
+        for i in range(n):
+            out.append(query(text, engine="python").x.tolist() + [i])
+        return out
+
+    same(chosen, lambda: (5,))
+
+
+def test_a_cell_under_a_magic(tmp_path):
+    pytest.importorskip("IPython")
+    out, _ = run_script(
+        tmp_path,
+        '''
+from IPython.core.interactiveshell import InteractiveShell
+
+CELL = """%%time
+from clustrix import cluster
+
+@cluster(parallel=True, cores=2)
+def squares(n):
+    out = []
+    for i in range(n):
+        out.append(i ** 2)
+    return out
+print(squares(4))
+"""
+
+if __name__ == "__main__":
+    shell = InteractiveShell.instance()
+    for cell in (CELL, CELL.replace("** 2", "** 3"), "squares(3)"):
+        result = shell.run_cell(cell, store_history=True)
+        result.raise_error()
+    print(result.result)
+''',
+    )
+    assert "[0, 1, 4, 9]" in out and "[0, 1, 8, 27]" in out and "[0, 1, 8]" in out
+
+
+# --------------------------------------------------------------------------
+# 6. Found by tests/property/random_loops.py
+# --------------------------------------------------------------------------
+
+
+def test_a_dict_of_different_collectors():
+    def kept(n):
+        out = {"rows": [], "names": set(), "count": 0, "sums": np.zeros(2)}
+        for i in range(n):
+            row, part = [i], np.ones(2)
+            out["rows"].append(row)
+            out["names"].add(str(i))
+            out["count"] += i
+            out["sums"] += part
+            row.append(-1)
+            part *= 0
+        return out
+
+    same(kept, lambda: (4,))
+
+
+def test_the_order_in_which_a_set_is_added_to_a_list():
+    def added(n):
+        out = []
+        for i in range(n):
+            found = {i, i + 1}
+            out += found
+            found.add(100)
+            out += found
+            out.extend(found)
+        return out
+
+    same(added, lambda: (6,))
+
+
+def test_a_column_of_objects_keeps_an_array():
+    pd = pytest.importorskip("pandas")
+
+    def kept(n):
+        frame = pd.DataFrame({"a": [None] * n}, dtype=object)
+        out = []
+        for i in range(n):
+            value = np.array(i * 1.0)
+            frame.at[i, "a"] = value
+            out.append(value)
+        return [one is other for one, other in zip(frame["a"], out)]
+
+    def changed(n):
+        frame = pd.DataFrame({"a": [None] * n}, dtype=object)
+        for i in range(n):
+            value = np.array(i * 1.0)
+            frame.at[i, "a"] = value
+            value += 1
+        return frame
+
+    same(kept, lambda: (4,))
+    refused(changed, 4, match="the same pass changes afterwards")
+
+
+def test_a_value_that_a_slice_does_not_take():
+    def assigned(n):
+        out, failed = [0] * n, []
+        for i in range(n):
+            try:
+                out[i : i + 1] = np.array(1.0)
+            except TypeError as error:
+                failed.append(str(error))
+        return out, failed
+
+    same(assigned, lambda: (4,))
+
+
+def test_an_array_added_to_a_tuple():
+    def added(n):
+        out = ()
+        for i in range(n):
+            out += np.ones((2, 1)) * i
+        return out
+
+    refused(added, 4, match="adds an array to a list or a tuple")
+
+
+def test_an_array_added_to_a_list_that_is_also_appended_to():
+    """``a_list += an_array`` makes an array: NumPy's addition."""
+
+    def added(n):
+        out = [[0.0, 0.0]]
+        for i in range(n):
+            out += np.ones((1, 2))
+            out.append(i)
+        return out
+
+    refused(added, 4, match="use a list and extend")
+
+
+def test_a_refusal_that_the_pass_catches():
+    def caught(n):
+        out = ()
+        for i in range(n):
+            try:
+                out += np.ones(1)
+            except Exception:
+                pass
+        return out
+
+    refused(caught, 4, match="adds an array to a list or a tuple")
+
+
+def test_what_a_failed_extend_leaves():
+    def left(n):
+        out = collections.defaultdict(list)
+        for i in range(n):
+            try:
+                out[i].extend(i)
+            except TypeError:
+                pass
+        return out
+
+    same(left, lambda: (4,))
+
+
+def test_a_variable_of_an_earlier_pass_under_a_try():
+    def differences(xs):
+        out = []
+        for x in xs:
+            if x == 3:
+                previous = 0
+            try:
+                out.append(x - previous)
+            except Exception:
+                out.append(0)
+            if x:
+                previous = x
+        return out
+
+    def suppressed(xs):
+        out = []
+        for x in xs:
+            if x == 3:
+                previous = 0
+            with contextlib.suppress(Exception):
+                out.append(x - previous)
+            if x:
+                previous = x
+        return out
+
+    def own(xs):
+        out = []
+        for x in xs:
+            try:
+                half = 1 / x
+            except ZeroDivisionError as error:
+                half = str(error)
+            with contextlib.suppress(AttributeError):
+                out.append(half)
+                half.missing  # noqa: B018
+        return out
+
+    refused(differences, [3, 5, 4], match="`previous` has no value in this pass")
+    refused(suppressed, [3, 5, 4], match="`previous` has no value in this pass")
+    same(own, lambda: ([0, 2, 4],))

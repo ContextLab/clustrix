@@ -28,6 +28,7 @@ import contextvars
 import dis
 import gc
 import importlib.util
+import functools
 import inspect
 import io
 import itertools
@@ -37,6 +38,7 @@ import os
 import pickle
 import re
 import sys
+import tokenize
 import types
 import warnings
 from dataclasses import dataclass, field
@@ -339,8 +341,9 @@ class _Flow:
 # --------------------------------------------------------------------------
 
 
-def _source_of(func: Any) -> ast.FunctionDef:
-    """The ``def`` statement ``func`` was made from, with its line numbers."""
+def _source_of(func: Any) -> Tuple[ast.FunctionDef, int, List[str]]:
+    """The ``def`` statement ``func`` was made from, with its line numbers, and
+    the number of its first line and its lines."""
     name = getattr(func, "__name__", repr(func))
     if not isinstance(func, types.FunctionType) or name == "<lambda>":
         raise LoopError(
@@ -362,14 +365,49 @@ def _source_of(func: Any) -> ast.FunctionDef:
             f"{name} is a generator or an async function, whose loop cannot be "
             f"divided. Collect the values in a list and return it."
         )
+    found = None
+    for lines, first in _source_lines(func):
+        found = _definition_in(lines, first, func)
+        if found is not None:
+            return found, first, lines
+    raise LoopError(
+        f"{name}: the source found for it is not the code that is running; the "
+        f"file has probably been edited since it was imported. Import it again."
+    )
+
+
+def _source_lines(func: Any) -> Iterator[Tuple[List[str], int]]:
+    """The lines of ``func``, and the number of the first."""
     try:
-        lines, first = inspect.getsourcelines(func)
+        yield inspect.getsourcelines(func)
+        return
     except (OSError, TypeError) as error:
+        why = error
+    # IPython runs the text under ``%%time`` without leaving it anywhere but
+    # in the history.
+    cells = []
+    shell: Any = getattr(sys.modules.get("IPython"), "get_ipython", lambda: None)()
+    for cell in reversed(shell.history_manager.input_hist_raw if shell else ()):
+        magic, _, text = cell.partition("\n")
+        if magic.startswith("%%"):
+            cells.append(shell.transform_cell(text).splitlines(True))
+    first = func.__code__.co_firstlineno
+    for lines in cells:
+        if len(lines) >= first:
+            with contextlib.suppress(tokenize.TokenError, SyntaxError):
+                yield inspect.getblock(lines[first - 1 :]), first
+    if not cells:
         raise LoopError(
-            f"{name}: Python has no source for it ({error}), and the loop is "
-            f"found by reading the source. Define the function in a file or a "
+            f"{func.__name__}: Python has no source for it ({why}), and the loop "
+            f"is found by reading the source. Define the function in a file or a "
             f"notebook cell."
-        ) from None
+        )
+
+
+def _definition_in(
+    lines: List[str], first: int, func: types.FunctionType
+) -> Optional[ast.FunctionDef]:
+    """The statement in ``lines`` that ``func`` was made from."""
     source = "".join(lines)
     # Under ``if 1:`` rather than dedented, which would change the text of a
     # string that goes over several lines.
@@ -384,10 +422,7 @@ def _source_of(func: Any) -> ast.FunctionDef:
             node.decorator_list = []
             if _same_code(_compiled(func, node), func.__code__):
                 return node
-    raise LoopError(
-        f"{name}: the source found for it is not the code that is running; the "
-        f"file has probably been edited since it was imported. Import it again."
-    )
+    return None
 
 
 def _class_of(func: types.FunctionType) -> Optional[str]:
@@ -398,9 +433,13 @@ def _class_of(func: types.FunctionType) -> Optional[str]:
     return None
 
 
-def _compiled(func: types.FunctionType, definition: ast.FunctionDef) -> types.CodeType:
-    """The code of ``definition``, compiled in the scopes ``func`` was in."""
+def _compiled(
+    func: types.FunctionType, definition: ast.FunctionDef, more: Sequence[str] = ()
+) -> types.CodeType:
+    """The code of ``definition``, compiled in the scopes ``func`` was in.
+    ``more``: names it also has from around it."""
     free = [name for name in func.__code__.co_freevars if name != "__class__"]
+    free += more
     owner = _class_of(func)
     template = f"def {_SCOPE}({', '.join(free)}):\n"
     # A function that names itself, or its class, reads a global.
@@ -551,6 +590,37 @@ def _as_statements(loop: Any) -> List[ast.stmt]:
 def _log_call(site: int, values: List[ast.expr]) -> ast.Expr:
     arguments: List[ast.expr] = [ast.Constant(site), *values]
     return ast.Expr(ast.Call(ast.Name(_LOG, ast.Load()), arguments, []))
+
+
+class _Caught(ast.NodeTransformer):
+    """Makes each handler in the body look whether what it caught says that a
+    variable has no value: an earlier pass may have set it."""
+
+    def _as_it_is(self, node: Any) -> Any:
+        return node
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _as_it_is
+    visit_Lambda = _as_it_is
+
+    @staticmethod
+    def _look(at: ast.AST) -> ast.stmt:
+        made = ast.parse(f"{_LOG}.__self__.caught()").body[0]
+        for node in ast.walk(made):
+            ast.copy_location(node, at)
+        return made
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.AST:
+        self.generic_visit(node)
+        node.body = [self._look(node), *node.body]
+        return node
+
+    def visit_With(self, node: ast.With) -> ast.AST:
+        """``with suppress(...)``, or another that hides an exception."""
+        self.generic_visit(node)
+        handler = ast.ExceptHandler(None, None, [self._look(node), ast.Raise()])
+        node.body = [ast.Try(node.body, [handler], [], [])]
+        ast.copy_location(node.body[0], node)
+        return ast.fix_missing_locations(node)
 
 
 class _Body(ast.NodeTransformer):
@@ -790,8 +860,12 @@ class _Site:
     place: _Place
 
     def described(
-        self, collectors: Dict[str, Any], followed: Set[str], grown: Set[str]
-    ) -> Optional[Tuple[str, str, str, int, tuple, bool]]:
+        self,
+        collectors: Dict[str, Any],
+        followed: Set[str],
+        grown: Set[str],
+        several: bool,
+    ) -> Optional[Tuple[str, str, str, int, tuple, bool, bool, bool]]:
         """The statement as ``loop_piece._Writes`` wants it."""
         root, depth = self.place.root, self.place.depth
         into = _described(collectors.get(root), depth + 1, root in grown)
@@ -799,12 +873,13 @@ class _Site:
         level, keys = into, True
         for _ in range(depth - (self.how == "assign")):
             keys = keys and level[0] == "dict"
-            level = level[2] or _PIECE._ANYTHING
+            level = _any_of(level[2]) or _PIECE._ANYTHING
         keeps = ("dict",) if self.how == "assign" else ("list", "set")
         stores = self.how in ("assign", "append", "add") and level[0] in keeps
         if stores and keys and not follow:
             return None
-        return self.text, self.how, root, depth, into, follow
+        takes_elements = level[0] == "list" and self.how in ("extend", "iadd")
+        return self.text, self.how, root, depth, into, follow, several, takes_elements
 
 
 def _changed_where_stored(sites: Sequence[_Site]) -> Set[str]:
@@ -852,7 +927,8 @@ def _described(value: Any, depth: int, grown: bool = True) -> tuple:
     ``objects`` is an array of objects, ``frame`` from pandas, ``fixed`` a
     tuple or a string; of ``other`` nothing is known. The size is the length of
     a list that is not ``grown``, the shape of an array of objects, or whether
-    a ``frame`` has columns.
+    a ``frame`` has columns and whether it has objects. If the values of a
+    short dictionary differ in kind, each key has its own description.
     """
     kind = type(value)
     package = _PIECE._package(kind)
@@ -868,7 +944,9 @@ def _described(value: Any, depth: int, grown: bool = True) -> tuple:
     ):
         return "numbers", None, None
     if package == "pandas" and hasattr(value, "iloc"):
-        return "frame", hasattr(value, "columns"), None
+        table = hasattr(value, "columns")
+        kinds = value.dtypes if table else [value.dtype]
+        return "frame", (table, any(kind == object for kind in kinds)), None
     if hasattr(value, "__array_finalize__"):
         if not value.dtype.hasobject:
             return "numbers", None, None
@@ -887,7 +965,15 @@ def _described(value: Any, depth: int, grown: bool = True) -> tuple:
             extra = [factory()] if factory and factory in _FACTORIES else []
             if factory is not None and not extra:
                 return name, size, None  # made by a function of the user's
-            return name, size, _elements([*found, *extra] if depth else (), depth)
+            inner: Any = _elements([*found, *extra] if depth else (), depth)
+            few = name == "dict" and not extra and len(value) <= 100
+            if (
+                inner == _PIECE._ANYTHING
+                and few
+                and all(type(key) in _ATOMS for key in value)
+            ):
+                inner = {k: _described(v, depth - 1) for k, v in value.items()}
+            return name, size, inner
     return _PIECE._ANYTHING
 
 
@@ -899,7 +985,15 @@ def _elements(found: Iterable[Any], depth: int) -> Optional[tuple]:
     return described
 
 
-def _merged(one: Optional[tuple], other: Optional[tuple]) -> Optional[tuple]:
+def _any_of(inner: Any) -> Optional[tuple]:
+    """One description for all the elements."""
+    if type(inner) is dict:
+        return functools.reduce(_merged, inner.values(), None)
+    return inner
+
+
+def _merged(one: Any, other: Any) -> Optional[tuple]:
+    one, other = _any_of(one), _any_of(other)
     if one is None or other is None or one == other:
         return other if one is None else one
     if one[:2] == other[:2]:
@@ -1000,14 +1094,18 @@ class LoopPlan:
 def plan(func: Callable) -> LoopPlan:
     """Find the loop of ``func`` and build what divides it, or raise
     :class:`LoopError`."""
-    definition = _source_of(func)
+    definition, first, lines = _source_of(func)
     try:
-        return _planned(func, definition)  # type: ignore[arg-type]
+        return _planned(func, definition, (first, lines))  # type: ignore[arg-type]
     except LoopError as error:
         raise LoopError(f"{func.__name__} ({_file_of(func)}): {error}") from None
 
 
-def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
+def _planned(
+    func: types.FunctionType,
+    definition: ast.FunctionDef,
+    source: Tuple[int, List[str]],
+) -> LoopPlan:
     position, loop = _find_loop(definition.body)
     statement = definition.body[position]
     before, after = definition.body[:position], definition.body[position + 1 :]
@@ -1066,7 +1164,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
         body = transformer.visited(body)
     _check_reads(loop, iterable, body, transformer)
     _check_writes(body, transformer)
-    _check_names(own, target, body, before, after, is_statement, loop)
+    joint = _check_names(own, target, body, before, after, is_statement, loop)
 
     owner = _class_of(func)
     free = set(func.__code__.co_freevars)
@@ -1078,6 +1176,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
         owner,
         shared,
         func.__globals__,
+        before,
     )
 
     template: Any = ast.parse(
@@ -1090,17 +1189,21 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
     ]
     unpack = ast.Assign([target], ast.Name(_ITEM, ast.Load()))
     ast.fix_missing_locations(ast.copy_location(unpack, target))
+    body = [_Caught().visit(part) for part in body]
     template.body = [*unset, unpack, *body]
+    if joint:
+        template.body.insert(0, ast.Nonlocal(joint))
     for node in [template, *unset]:
         for inner in ast.walk(node) if node is not template else [node]:
             ast.copy_location(inner, loop)
     ast.fix_missing_locations(template)
-    body_code = _compiled(func, template)
+    body_code = _compiled(func, template, joint)
 
     definition.body = [
+        *_kept(joint),
         *before,
         *hoisted,
-        *_replay(loop, statement, iterable, inputs, transformer),
+        *_replay(loop, statement, iterable, inputs, transformer, body_code),
         *after,
     ]
     caller_code = _compiled(func, definition)
@@ -1124,7 +1227,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
     return LoopPlan(
         name=func.__name__,
         line=loop.lineno,
-        body=types.FunctionType(body_code, func.__globals__, _BODY),
+        body=_with_cells(body_code, func.__globals__),
         caller=caller,
         inputs=tuple(inputs),
         mentioned=frozenset(mentioned),
@@ -1132,7 +1235,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
         sites=tuple(transformer.sites),
         builds=kind or None,
         grown=transformer.grown,
-        source=(func.__code__.co_firstlineno, inspect.getsourcelines(func)[0]),
+        source=source,
         target=target.id if isinstance(target, ast.Name) else None,
     )
 
@@ -1266,8 +1369,9 @@ def _check_names(
     after: List[ast.stmt],
     is_statement: bool,
     loop: Any,
-) -> None:
-    """Refuse a name carried from pass to pass, or out of the loop."""
+) -> List[str]:
+    """Refuse a name carried from pass to pass, or out of the loop. Returns the
+    loop variables that functions defined before the loop read."""
     if is_statement:
         flow = _Flow(own, certain=True)
         flow.block(body, _Bound([target]).names)
@@ -1284,14 +1388,32 @@ def _check_names(
     flow = _Flow(own, certain=False, loops_run=True)
     flow.block(after, set())
     earlier = [
-        name
+        (node, name)
         for part in before
         for node in ast.walk(part)
         if isinstance(node, _FUNCTIONS)
         for name in _reads(node)
         if name.id in own
     ]
-    for name in earlier:
+    # The loop variable is set before a pass does anything else. After the loop
+    # it has no value, so the function may not be used there.
+    always = _Bound([target]).names if is_statement else set()
+    read_after = {name.id for part in after for name in _reads(part)}
+    called: Dict[ast.AST, str] = {
+        node.value: node.targets[0].id
+        for part in before
+        for node in ast.walk(part)
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+    }
+    joint = {
+        name.id
+        for node, name in earlier
+        if name.id in always
+        and getattr(node, "name", called.get(node)) not in {None, *read_after}
+    }
+    for _, name in earlier:
+        if name.id in joint:
+            continue
         raise LoopError(
             f"line {name.lineno}: a function defined before the loop reads "
             f"`{name.id}`, which the loop sets. A pass has variables of its "
@@ -1304,6 +1426,26 @@ def _check_names(
             f"outside it. A divided loop leaves no variables behind. Collect "
             f"the value (`last.append({name.id})`), or compute it after the loop."
         )
+    return sorted(joint)
+
+
+def _kept(names: List[str]) -> List[ast.stmt]:
+    """What makes ``names`` variables of the caller's copy, which sets none."""
+    if not names:
+        return []
+    return ast.parse(f"if False: {' = '.join(names)} = None").body
+
+
+def _with_cells(
+    code: types.CodeType, space: Dict[str, Any], like: Any = None
+) -> types.FunctionType:
+    """The body of a pass. ``like``: a function with the variables that the body
+    shares with a function from before the loop."""
+    found = {}
+    if like is not None:
+        found = dict(zip(like.__code__.co_freevars, like.__closure__))
+    cells = tuple(found.get(name) or types.CellType() for name in code.co_freevars)
+    return types.FunctionType(code, space, _BODY, None, cells)
 
 
 def _inputs_of(
@@ -1314,6 +1456,7 @@ def _inputs_of(
     owner: Optional[str],
     shared: Set[str],
     outside: Dict[str, Any],
+    before: List[ast.stmt],
 ) -> Tuple[List[str], Set[str]]:
     """The function's variables a pass is given.
 
@@ -1352,6 +1495,14 @@ def _inputs_of(
                     isinstance(text, ast.Constant) for text in texts
                 ):
                     words |= local | free
+    called_later = {
+        node.attr
+        for part in before
+        for node in ast.walk(part)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load)
+    }
+    if called_later & _EVALUATES:  # ``query = df.query``
+        words |= local | free
     if named & {"eval", "exec"} or evaluates:
         marked = words
     if named & _SEES_EVERY_NAME:
@@ -1369,9 +1520,12 @@ def _replay(
     iterable: ast.expr,
     inputs: List[str],
     found: _Body,
+    code: types.CodeType,
 ) -> List[ast.stmt]:
     """The statements that stand where the loop stood."""
     lines = [f"{_LOOP} = {_BEGIN!r}()"]
+    if code.co_freevars:
+        lines.append(f"{_LOOP}.share(lambda: ({', '.join(code.co_freevars)},))")
     for name in inputs:
         lines.append(f"try: {_LOOP}.give({name!r}, {name})\nexcept: pass")
     for name in found.collectors:
@@ -1933,6 +2087,8 @@ class _Run:
     #: The items that are views of what is collected into: which pass, the
     #: view, and a digest of what the pass is given.
     shared: List[Tuple[int, Any, Any]] = field(default_factory=list)
+    #: The body, if it shares variables with a function from before the loop.
+    sharing: Any = None
     outcomes: Optional[Generator[Any, None, None]] = None
     #: Whether the caller's copy is carrying out a write; how many writes it
     #: has been given of the piece that starts at ``first``, and how many
@@ -1944,6 +2100,10 @@ class _Run:
 
     def give(self, name: str, value: Any) -> None:
         self.given[name] = value
+
+    def share(self, like: Callable) -> None:
+        body = self.plan.body
+        self.sharing = _with_cells(body.__code__, body.__globals__, like)
 
     def close(self) -> None:
         """Stop the pieces nobody will read."""
@@ -1987,15 +2147,19 @@ class _Run:
             self._share_rows(items)
         plan = self.plan
         followed = _changed_where_stored(plan.sites)
+        roots = [site.place.root for site in plan.sites]
         sites = tuple(
-            site.described(self.collectors, followed, plan.grown) for site in plan.sites
+            site.described(
+                self.collectors, followed, plan.grown, roots.count(site.place.root) > 1
+            )
+            for site in plan.sites
         )
         filters, logs = _caller_filters(), _caller_loggers()
         written = (plan.name, plan.body.__code__.co_filename, *plan.source)
         return [
             PieceArguments(
                 (
-                    self.plan.body,
+                    self.sharing or self.plan.body,
                     written,
                     names,
                     inputs,
@@ -2022,9 +2186,7 @@ class _Run:
         """Let ``for i, row in enumerate(X): X[i] = row / row.sum()`` have its
         rows, and remember what they held: see :meth:`_check_shared`."""
         for place, item in enumerate(items):
-            if type(item) in _ATOMS:
-                continue
-            for part in item if type(item) is tuple else (item,):
+            for part in _leaves_of(item):
                 found = self.carried.collected(part)
                 if found and part is not self.collectors[found[1]]:
                     self.carried.ids[id(part)] = part, None  # sent as it is
@@ -2298,6 +2460,17 @@ def _caller_filters() -> Tuple[tuple, str]:
     )
     default = warnings.defaultaction  # type: ignore[attr-defined]
     return filters, text(default) if isinstance(default, str) else "default"
+
+
+def _leaves_of(item: Any, depth: int = 4) -> List[Any]:
+    """``item``, or what is in it if it is a tuple, a list or a dict."""
+    kind = type(item)
+    if kind in _ATOMS:
+        return []
+    if kind not in (tuple, list, dict) or not depth:
+        return [item]
+    parts = item.values() if kind is dict else item
+    return [leaf for part in parts for leaf in _leaves_of(part, depth - 1)]
 
 
 def _content(row: Any) -> Any:

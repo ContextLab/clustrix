@@ -789,6 +789,8 @@ def _values_to_watch(body, inputs, reached):
         if not isinstance(value, _CODE):
             watched.append((name, functools.partial(_itself, value)))
     for name, holder, attribute in reached.held:
+        if any(holder is cell for cell in body.__closure__ or ()):
+            continue  # the loop variable, which a helper reads
         give = functools.partial(getattr, holder, attribute, None)
         watched.append((name, give))
     return watched
@@ -1921,7 +1923,9 @@ def _is_numbers(value, single):
     if hasattr(value, "dtype") or hasattr(value, "dtypes"):
         kinds = getattr(value, "dtypes", None)
         kinds = [value.dtype] if kinds is None or hasattr(kinds, "kind") else kinds
-        return not (single and value.ndim) and all(k.kind != "O" for k in kinds)
+        return not (single and value.ndim) and all(
+            getattr(k, "kind", "") != "O" for k in kinds
+        )
     parts = value.values() if type(value) is dict else value
     return (
         not single
@@ -1953,6 +1957,8 @@ def _below(into, index):
         left = size[len(parts) :]
         if left or not all(map(_is_position, parts)):
             return kind, left, inner
+    if type(inner) is dict:
+        inner = inner.get(index) if type(index) in _ATOMS else None
     return _ANYTHING if inner is None or kind == "frame" else inner
 
 
@@ -1969,6 +1975,10 @@ def _is_one_label(columns, index):
 
 def _is_position(index):
     return hasattr(type(index), "__index__") and not getattr(index, "shape", ())
+
+
+#: What ``a_list += value`` takes the elements of, in the order they are in.
+_GONE_THROUGH = (list, tuple, set, frozenset, dict, collections.deque)
 
 
 class _Writes:
@@ -1991,16 +2001,21 @@ class _Writes:
     ``sites`` describes each statement: None if it keeps every value, and
     otherwise its text, the method or operator, the variable it writes to, how
     many indices it has, what ``parallelize._described`` says of the variable,
-    and whether another statement may change what this one stored. A change of
+    whether another statement may change what this one stored, whether another
+    one writes to the variable, and whether the elements of the value are added
+    to a list. A change of
     an object that the same pass stored is made at once, on that object.
     """
 
     index = _Index()
 
-    def __init__(self, events, sites):
+    def __init__(self, events, sites, unset):
         self._events = events
+        #: Of an exception, the variable that it says has no value, or None.
+        self._unset = unset
         self._sites = sites
         self._watched = []
+        self._refused = None
         #: What an iterator gave before it raised.
         self._part = None
         #: What this pass stored, by variable: path -> ``(holder, key)``, with
@@ -2016,8 +2031,12 @@ class _Writes:
         if spec is None:
             self._events.append((site, values))
             return
-        text, how, root, depth, into, followed = spec
-        if not followed and _SIMPLE.issuperset(map(type, values)):
+        text, how, root, depth, into, followed, several, takes_elements = spec
+        if (
+            not followed
+            and not takes_elements
+            and _SIMPLE.issuperset(map(type, values))
+        ):
             self._events.append((site, values))
             return
         if how == "assign":
@@ -2039,9 +2058,11 @@ class _Writes:
         try:
             last = indices[-1] if indices else None
             target = levels[depth - (how == "assign")]
-            kept = self._taken(text, how, target, last, value)
+            kept = self._taken(text, how, target, last, value, several)
         except BaseException:
-            if self._part and how != "assign":  # it has added what came before
+            # It has added what came before. (Of nothing, ``counts[key]``.)
+            part = self._part
+            if how != "assign" and (part or part == [] and target[0] == "list"):
                 taken.insert(place, self._part)
                 self._events.append((site, taken))
             raise
@@ -2052,11 +2073,15 @@ class _Writes:
         if followed:
             self._remember(how, root, path, levels, taken, place)
 
-    def _taken(self, text, how, into, index, value):
+    def _taken(self, text, how, into, index, value, several):
         """What is sent of ``value``, which ``how`` writes to an object that
-        ``into`` describes."""
+        ``into`` describes. ``several``: other statements write there too."""
         kind, size, _ = into
         if type(value) in _SIMPLE:
+            if kind == "list" and how == "extend":
+                self._gone_through(value)  # a number has no elements
+            elif kind == "list" and how == "iadd":
+                operator.iadd([], value)
             return value
         if how == "assign":
             if kind == "dict" or (kind == "list" and type(index) is not slice):
@@ -2066,6 +2091,10 @@ class _Writes:
                 if len(parts) == len(size) and all(map(_is_position, parts)):
                     return value
             if kind == "list":
+                try:
+                    iter(value)
+                except TypeError:
+                    [][index] = value  # says so as a list does
                 return self._gone_through(value)
         elif how in ("append", "add"):
             if kind in ("list", "set"):
@@ -2077,14 +2106,23 @@ class _Writes:
                 value = self._gone_through(value)
         elif hasattr(type(value), "__next__"):
             return iter(self._gone_through(value))
+        elif (kind == "fixed" or kind == "list" and several) and hasattr(
+            value, "__array__"
+        ):
+            self._refuse(
+                f"{text} adds an array to a list or a tuple, which makes an "
+                f"array of both. Begin with an array, or use a list and extend()."
+            )
         elif kind in ("list", "set", "dict", "fixed"):
             shallow = self._shallow(kind, how, value)
             if shallow is not None:
                 return shallow
             kind = "numbers"
         if kind == "frame":
-            cell = _is_one_label(size, index)
-            kind = "numbers" if _is_numbers(value, cell) else "other"
+            columns, objects = size
+            cell = _is_one_label(columns, index)
+            stored = cell and objects  # a column of objects takes it as it is
+            kind = "other" if stored or not _is_numbers(value, cell) else "numbers"
         if kind == "objects" and _package(type(value)) == "numpy":
             return value.copy()  # its elements are kept
         if kind in ("numbers", "number"):
@@ -2094,7 +2132,7 @@ class _Writes:
 
     def _shallow(self, kind, how, value):
         """``value`` for an operator that keeps its elements, or None."""
-        if kind == "list" and how == "iadd" and isinstance(value, (list, tuple)):
+        if kind == "list" and how == "iadd" and isinstance(value, _GONE_THROUGH):
             return list(value)
         if isinstance(value, tuple):
             return value
@@ -2138,8 +2176,21 @@ class _Writes:
         self._watched.append((text, value, _state_of(value)))
         return value
 
+    def caught(self):
+        """Called first in each ``except`` of the body."""
+        name = self._unset(sys.exc_info()[1])
+        if name is not None:
+            self._refuse(_has_no_value(name))
+
+    def _refuse(self, why):
+        """The pass may catch this exception: :meth:`check` raises it again."""
+        self._refused = _Refused(why)
+        raise self._refused
+
     def check(self):
         """Called after each pass."""
+        if self._refused is not None:
+            raise self._refused
         for text, value, before in self._watched:
             if before is not None and _state_of(value) != before:
                 raise _Refused(
@@ -2215,7 +2266,7 @@ class _Writes:
         for stored, holder, key in self._loose[root]:
             if len(stored) <= len(edited) and _may_be(stored, edited):
                 if _in_use(holder, key, indices[len(stored) :]):
-                    raise _Refused(
+                    self._refuse(
                         f"{text} may change an object that the same pass has "
                         f"stored there and uses by another name. Which object "
                         f"it is depends on the other passes. Change the object "
@@ -2337,6 +2388,15 @@ def failure_of(error, carried=None):
 _UNSET = re.compile(r"variable '([^']+)'")
 
 
+def _has_no_value(name):
+    return (
+        f"`{name}` has no value in this pass of the loop. Each pass starts "
+        f"afresh: a value left by an earlier pass, or set before a loop that "
+        f"also assigns it, is not carried into the next one. Give it a value in "
+        f"every pass before it is read."
+    )
+
+
 def carried_name(error, body, assigned):
     """The body's own name an ``UnboundLocalError`` is about, or None."""
     if not isinstance(error, NameError) or error.__traceback__ is None:
@@ -2417,7 +2477,8 @@ def _named_as_written(body, name, file, first, lines):
         ]
         return code.replace(co_filename=file, co_consts=tuple(inner), **more)
 
-    return types.FunctionType(renamed(body.__code__, **names), body.__globals__, name)
+    code = renamed(body.__code__, **names)
+    return types.FunctionType(code, body.__globals__, name, None, body.__closure__)
 
 
 def _run(
@@ -2472,7 +2533,8 @@ def _run(
     ends = []
     failure = None
     seconds = 0.0
-    writes = _Writes(events, sites)
+    unset = functools.partial(carried_name, body=body, assigned=assigned)
+    writes = _Writes(events, sites, unset)
     log = writes.log
     stand_ins = list(carried.collectors.values())
     try:
@@ -2513,15 +2575,9 @@ def _run(
                     _check_not_used(stand_ins, body, given)
                     if isinstance(error, _Refused):
                         raise  # by a stand-in of a loop around this one
-                    name = carried_name(error, body, assigned)
+                    name = unset(error)
                     if name is not None:
-                        raise _Refused(
-                            f"`{name}` has no value in this pass of the loop. "
-                            f"Each pass starts afresh: a value left by an "
-                            f"earlier pass, or set before a loop that also "
-                            f"assigns it, is not carried into the next one. "
-                            f"Give it a value in every pass before it is read."
-                        ) from None
+                        raise _Refused(_has_no_value(name)) from None
                     failure = (*failure_of(error, carried), position)
                     break
                 _check_not_used(stand_ins, body, given)

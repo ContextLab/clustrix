@@ -1616,12 +1616,15 @@ def helper_reads_the_loop_variable(xs):
     [
         (changes_a_count_outside, "the loop sets `count`"),
         (changes_a_global_count, "the loop sets `COUNT`"),
-        (helper_reads_the_loop_variable, "Give it `x` as an argument"),
     ],
 )
 def test_a_function_that_reaches_out_of_the_pass_is_refused(function, why):
     with pytest.raises(LoopError, match=why):
         cluster(parallel=True)(function)
+
+
+def test_a_helper_reads_the_loop_variable():
+    assert same(helper_reads_the_loop_variable, one_to_four) == [2, 4, 6, 8]
 
 
 def maybe_set_again(xs, ys):
