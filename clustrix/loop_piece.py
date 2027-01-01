@@ -241,30 +241,8 @@ def _joined(events, ends):
     return joined, writes
 
 
-class _Standard:
-    """The caller's ``sys.stdout``, ``sys.stderr`` or ``sys.stdin`` where the
-    piece runs: whatever has that name there when it is used."""
-
-    def __init__(self, name):
-        self._name = name
-
-    def __getattr__(self, attribute):
-        if attribute.startswith("__"):  # asked by pickle, before __init__
-            raise AttributeError(attribute)
-        return getattr(getattr(sys, self._name), attribute)
-
-    def __iter__(self):
-        return iter(getattr(sys, self._name))
-
-    def write(self, text):  # also when ``sys.stdout.write`` itself is held
-        return getattr(sys, self._name).write(text)
-
-    def flush(self):
-        getattr(sys, self._name).flush()
-
-
 #: They have no state that a pass could change.
-_OUTPUT = (_Standard, _Stream, _Bytes)
+_OUTPUT = (_Stream, _Bytes)
 
 
 class _Named(type):
@@ -1316,25 +1294,25 @@ class Carried:
         self._memory = []
         self._kept = []
         self._seeders = {}
+        #: The standard streams that there were when it was made.
+        self._streams = {}
         # Each is named here: a job has only the functions this code names.
         ours = (_made_error, _with_attributes, _cached, _as_tensor, _as_record)
-        ours += (_filled, _dressed, _with_parts, self._arrived)
+        ours += (_as_view, _filled, _dressed, _with_parts, self._arrived)
         self._ours = {f.__name__: f for f in ours}
         for name, function in self._ours.items():
             self._name(function, "piece", name)
+        for name in ("stdin", "stdout", "stderr"):
+            self._streams[name] = getattr(sys, name)
+            for stream in (getattr(sys, name), getattr(sys, f"__{name}__")):
+                if stream is not None:
+                    self._name(stream, "stream", name)
         if in_caller:
-            self.name_streams()
             self._one_in_a_process()
 
     def _name(self, value, *pid):
         self.ids[id(value)] = value, pid
         return pid
-
-    def name_streams(self):
-        for name in ("stdin", "stdout", "stderr"):
-            for stream in (getattr(sys, name), getattr(sys, f"__{name}__")):
-                if stream is not None:
-                    self._name(stream, "stream", name)
 
     def _one_in_a_process(self):
         for name, generator in _global_generators().items():
@@ -1479,7 +1457,7 @@ class Carried:
         if word == "attribute":
             found = getattr(importlib.import_module(what[0]), what[1])
         elif word == "stream":
-            found = getattr(sys, what[0]) if self.in_caller else _Standard(what[0])
+            found = self._streams[what[0]]
         elif word == "seeder":
             found = self.seeder(*what)
         else:
@@ -2459,9 +2437,7 @@ def run_piece(data, streams):
     """Run the piece that ``parallelize.PieceArguments`` wrote in ``data``."""
     events = []
     with _streams_to(events, streams):
-        carried = Carried(in_caller=False)
-        carried.name_streams()
-        return _opened_and_run(carried, data, events)
+        return _opened_and_run(Carried(in_caller=False), data, events)
 
 
 def _opened_and_run(carried, data, events):

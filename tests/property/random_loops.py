@@ -632,7 +632,10 @@ def outcome(function, n):
     told = [str(one.message) for one in w]
     # A failed comparison is the error, so no message may hide in one.
     known = {}
-    told.append(seen((result, given[1:]), _Always()))
+    try:
+        told.append(seen((result, given[1:]), _Always()))
+    except RecursionError:
+        told.append("something that holds itself")
     return seen(result, known), printed.getvalue(), seen(given[1:], known), told
 
 

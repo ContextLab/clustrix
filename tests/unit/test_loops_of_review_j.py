@@ -5,6 +5,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import io
 import itertools
 import linecache
 import os
@@ -1873,3 +1874,38 @@ def test_memory_that_a_generator_fills_again():
 
     same(kept, lambda: (5,))
     same(sums, lambda: (5,))
+
+
+def test_the_stream_from_before_the_loop_is_the_one_of_the_passes(capsys):
+    """``log`` is where the program prints, also while ``sys.stdout`` is not."""
+
+    def kept(n):
+        log = sys.stdout
+        out = []
+        for i in range(n):
+            text = io.StringIO()
+            with contextlib.redirect_stdout(text):
+                print("hidden", i)
+                print("shown", i, file=log)
+                log.write("also\n")
+            out.append((text.getvalue(), log is sys.stdout, log is sys.stderr))
+        return out
+
+    def swapped(n):
+        before = sys.stdout
+        out = []
+        for i in range(n):
+            sys.stdout = text = io.StringIO()
+            try:
+                print("hidden", i)
+            finally:
+                sys.stdout = before
+            print("shown", i)
+            out.append(text.getvalue())
+        return out
+
+    for loop in (kept, swapped):
+        same(loop, lambda: (4,))
+        printed = capsys.readouterr().out.splitlines()
+        assert printed == printed[: len(printed) // 4] * 4
+        assert sum(line.startswith("shown") for line in printed) == 16

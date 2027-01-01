@@ -663,7 +663,8 @@ WITHOUT_CLUSTRIX = """
 import sys
 sys.modules["clustrix"] = None
 import cloudpickle, numpy, random
-carried, sent = cloudpickle.load(sys.stdin.buffer)
+Carried, sent = cloudpickle.load(sys.stdin.buffer)
+carried = Carried(in_caller=False)
 norm, draw, seed, out = carried.opened(sent)
 seed(3)
 assert norm.random_state is numpy.random.mtrand._rand
@@ -676,8 +677,8 @@ print(numpy.random.rand(), file=out)
 def test_what_is_sent_by_name_is_found_where_clustrix_is_not_installed():
     """A cluster job has no clustrix."""
     arguments = PieceArguments((NORMAL, python_random, np.random.seed, sys.stdout))
-    there = _PIECE.Carried(in_caller=False)
-    sent = cloudpickle.dumps((there, _PIECE.sent(tuple(arguments), arguments.carried)))
+    data = _PIECE.sent(tuple(arguments), arguments.carried)
+    sent = cloudpickle.dumps((_PIECE.Carried, data))
     done = subprocess.run(
         [sys.executable, "-c", WITHOUT_CLUSTRIX], input=sent, capture_output=True
     )

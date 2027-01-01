@@ -4274,6 +4274,8 @@ REFUSED = {
     "user_cm": "has no value in this pass",
     "with_return_cm": "has no value in this pass",
     "parse_supp": "has no value in this pass",
+    "supp_swallow": "has no value in this pass",
+    "supp_swallow2": "has no value in this pass",
     "old_value": "which was made before the loop",
 }
 
@@ -4314,7 +4316,7 @@ DIFFERENT = {
     """.split(),
     "rule 1 broken: a pass uses what an earlier one changed": """
         colglob colglob3 colset coliadd colfile ctxcol colcache
-        so_inter supp_swallow supp_swallow2 ckpt_skip warning_list old_key
+        so_inter ckpt_skip warning_list old_key
         old_final new_logical
     """.split(),
     "rule 2 broken: the pass changes something it was given, or its process": """

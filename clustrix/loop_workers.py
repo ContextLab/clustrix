@@ -577,10 +577,11 @@ def worker_main(at_exit: List[Callable[[], None]]) -> None:
             if interrupted:
                 raise KeyboardInterrupt  # the task caught the first one
             packed = cloudpickle.dumps(reply)
+            # Here, because an interrupt can still arrive until it is done.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
         except BaseException as error:  # noqa: BLE001 - shipped to the parent
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             packed = cloudpickle.dumps(("error", failure_of(error)))
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
         _note_loaded_modules(loaded)
         _send(replies, packed)
         busy.clear()
