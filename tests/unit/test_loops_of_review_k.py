@@ -15,8 +15,10 @@ import sys
 import numpy as np
 import pandas as pd
 import pytest
+import scipy.sparse
 
 import clustrix.loop_workers
+from clustrix import cluster
 from clustrix.config import configure
 from tests.unit.loop_outcomes import refused, same
 
@@ -677,3 +679,216 @@ if __name__ == "__main__":
 
 def test_named_tuples_enums_and_dicts_with_attributes(tmp_path):
     same_script(tmp_path, KINDS)
+
+
+# --------------------------------------------------------------------------
+# 7. Checks that missed, or that spoke where nothing was wrong
+# --------------------------------------------------------------------------
+
+
+def by_labels(dtype=None):
+    labels = pd.MultiIndex.from_product([["s1", "s2"], ["a", "b"]])
+    return pd.DataFrame({"v": [0, 1, 2, 3]}, index=labels, dtype=dtype)
+
+
+def changed_through_a_helper(frame):
+    def bump(i):
+        frame.iat[i, 0] = i + 5
+
+    done = []
+    for i in range(len(frame)):
+        bump(i)
+        done.append(i)
+    return done
+
+
+def columns_added_through_a_helper(frame):
+    def add(i):
+        frame.insert(1, ("x", str(i)), i)
+
+    done = []
+    for i in range(3):
+        add(i)
+        done.append(i)
+    return done
+
+
+def test_a_change_of_a_frame_with_a_multiindex_is_seen():
+    refused(changed_through_a_helper, by_labels(), match="the loop changes `frame`")
+    refused(
+        columns_added_through_a_helper, by_labels().T, match="the loop changes `frame`"
+    )
+
+
+def drawn_from_a_cell(frame):
+    out = []
+    for _ in range(4):
+        out.append(int(frame.iloc[0, 0].integers(1000)))
+    return out
+
+
+def test_a_generator_in_a_cell_of_a_frame_is_seen():
+    frame = by_labels(object)
+    frame.iat[0, 0] = np.random.default_rng(3)
+    refused(drawn_from_a_cell, frame, match="draws random numbers")
+
+
+class SentOnce:
+    """Its state can be taken once: what arrives cannot be sent again."""
+
+    def __init__(self):
+        self.counts = [0]
+        self.arrived = False
+
+    def __getstate__(self):
+        if self.arrived:
+            raise TypeError("already sent")
+        return self.counts
+
+    def __setstate__(self, counts):
+        self.counts = counts
+        self.arrived = True
+
+
+def counted_in_an_object(counter):
+    def count(i):
+        counter.counts[0] += i
+
+    out = []
+    for i in range(4):
+        count(i)
+        out.append(i)
+    return out
+
+
+def only_read(counter):
+    out = []
+    for i in range(4):
+        out.append(counter.counts[0] + i)
+    return out
+
+
+def test_a_change_of_what_cannot_be_sent_again_is_seen():
+    divided = cluster(parallel=True, cores=2)(counted_in_an_object)
+    with pytest.warns(UserWarning, match=r"the loop changed `counter`.* is lost"):
+        divided(SentOnce())
+    same(only_read, lambda: (SentOnce(),))
+
+
+def through_a_column(n):
+    frame = pd.DataFrame({"a": np.ones(n), "b": 1.0})
+    column = frame.a.to_numpy()
+    for i in range(n):
+        frame.iat[i, 0] = column.sum() + 1
+    return frame
+
+
+def through_the_data_of_a_sparse_matrix(n):
+    matrix = scipy.sparse.csr_matrix(np.eye(n))
+    data = matrix.data
+    for i in range(n):
+        matrix[i, i] = data.sum() + 1
+    return matrix.toarray()
+
+
+def through_an_array_of_numbers(n):
+    numbers = array.array("d", [1.0] * n)
+    view = np.frombuffer(numbers)
+    for i in range(n):
+        numbers[i] = view.sum() + 1
+    return list(numbers)
+
+
+def through_a_memoryview(n):
+    numbers = bytearray([1] * n)
+    view = memoryview(numbers)
+    for i in range(n):
+        numbers[i] = sum(view) + 1
+    return numbers
+
+
+def through_what_is_under_an_array(n):
+    numbers = bytearray([1] * n)
+    view = np.frombuffer(numbers, dtype="u1")
+    for i in range(n):
+        view[i] = sum(numbers) + 1
+    return numbers
+
+
+def through_a_frame_around_an_array(n):
+    numbers = np.ones((n, 2))
+    frame = pd.DataFrame(numbers, copy=False)
+    for i in range(n):
+        numbers[i] = frame.iloc[:, 0].sum() + 1
+    return numbers
+
+
+@pytest.mark.parametrize(
+    "loop",
+    [
+        through_a_column,
+        through_the_data_of_a_sparse_matrix,
+        through_an_array_of_numbers,
+        through_a_memoryview,
+        through_what_is_under_an_array,
+        through_a_frame_around_an_array,
+    ],
+)
+def test_a_view_of_what_is_collected_into(loop):
+    refused(loop, 4, match="also reaches it through")
+
+
+def another_column(n):
+    frame = pd.DataFrame({"a": np.arange(n) * 1.0, "b": 1.0})
+    column = frame["a"].to_numpy()
+    for i in range(n):
+        frame.loc[i, "b"] = column.sum() + frame_part(column, i)
+    return frame
+
+
+def frame_part(column, i):
+    return column[i] * 2
+
+
+def each_of_another_column(n):
+    frame = pd.DataFrame({"a": np.arange(n) * 1.0, "b": 1.0})
+    for i, value in enumerate(frame["a"].to_numpy()):
+        frame.loc[i, "b"] = value * 2
+    return frame
+
+
+def groups_of_the_frame(n):
+    frame = pd.DataFrame({"a": np.arange(2 * n) * 1.0, "b": 1.0})
+    frame["g"] = frame.index % n
+    for i, (_, part) in enumerate(frame.groupby("g")):
+        frame.loc[i, "b"] = part["a"].sum()
+    return frame
+
+
+@pytest.mark.parametrize(
+    "loop", [another_column, each_of_another_column, groups_of_the_frame]
+)
+def test_a_view_of_what_the_loop_does_not_write_to(loop):
+    same(loop)
+
+
+SEEDED_IN_A_HELPER = """
+@mark
+def drawn(n):
+    def one(i):
+        import numpy as np
+        from numpy.random import seed
+        seed(i)
+        return float(np.random.rand())
+    out = []
+    for i in range(n):
+        out.append(one(i))
+    return out
+
+if __name__ == "__main__":
+    print(drawn(4))
+"""
+
+
+def test_a_library_that_a_helper_imports_and_seeds(tmp_path):
+    same_script(tmp_path, SEEDED_IN_A_HELPER)

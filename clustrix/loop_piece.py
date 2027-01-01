@@ -529,32 +529,13 @@ class _GlobalGenerators:
         self._seeded = {}
         self._states = {}
         self._undo = []
-        seeders = {}
-        for name, (holder, state, functions, _) in _GENERATORS.items():
-            if name not in used and not loaded.get(name, True):
-                continue
-            try:
-                importlib.import_module(holder)
-            except ImportError:
-                continue
-            self._states[name] = state(importlib.import_module(name))
-            place = importlib.import_module(holder)
-            for function in functions:
-                self._set(vars(place), function, carried.seeder(name, function))
-                seeder = getattr(place, function)
-                self._set(vars(seeder), "cx_called", self._note)
-                seeders[id(seeder.__wrapped__)] = seeder
-            self._before[name] = self._states[name]()
-        # ``from random import seed``: the function itself, not its module.
-        spaces = list(spaces)
-        if loaded["torch"]:
-            spaces.append(vars(importlib.import_module("torch.random")))
-        if loaded["numpy"]:
-            spaces.append(vars(importlib.import_module("numpy.random.mtrand")))
-        for space in spaces:
-            for name, value in list(space.items()):
-                if id(value) in seeders:
-                    self._set(space, name, seeders[id(value)])
+        self._carried = carried
+        self._spaces = list(spaces)
+        for name, (holder, *_) in _GENERATORS.items():
+            if name in used or loaded.get(name, True):
+                with contextlib.suppress(ImportError):
+                    importlib.import_module(holder)
+                    self._watch(name)
         # What every import statement calls for a module that is not loaded.
         space = vars(importlib._bootstrap)
         self._set(space, "_find_and_load", self._loader(space["_find_and_load"]))
@@ -583,12 +564,29 @@ class _GlobalGenerators:
         return find_and_load
 
     def _watch(self, name):
-        module = importlib.import_module(name)
+        """Look at this package's generator after each pass, and hear when it is
+        seeded."""
+        holder, state, functions, _ = _GENERATORS[name]
         try:
-            self._states[name] = _GENERATORS[name][1](module)
+            self._states[name] = state(sys.modules[name])
             self._before[name] = self._states[name]()
         except AttributeError:  # its import failed half way
             self._states.pop(name, None)
+            return
+        place = sys.modules[holder]  # which looking at the state has imported
+        seeders = {}
+        for function in functions:
+            self._set(vars(place), function, self._carried.seeder(name, function))
+            seeder = getattr(place, function)
+            self._set(vars(seeder), "cx_called", self._note)
+            seeders[id(seeder.__wrapped__)] = seeder
+        # ``from random import seed``: the function itself, not its module.
+        also = {"torch": "torch.random", "numpy": "numpy.random.mtrand"}.get(name)
+        spaces = [*self._spaces, *([vars(sys.modules[also])] if also else [])]
+        for space in spaces:
+            for known, value in list(space.items()):
+                if id(value) in seeders:
+                    self._set(space, known, seeders[id(value)])
 
     def _set(self, space, name, value):
         self._undo.append((space, name, space[name]))
@@ -723,12 +721,11 @@ def _frame_digest(value):
     """
     if hasattr(value, "columns"):
         parts = [value.iloc[:, i].array for i in range(value.shape[1])]
-        parts += [value.index.array, value.index.names]
-        parts += [value.columns.array, value.columns.names]
+        parts += _labels(value.index) + _labels(value.columns)
     elif hasattr(value, "index") and hasattr(value, "array"):
-        parts = [value.array, value.name, value.index.array, value.index.names]
+        parts = [value.array, value.name, *_labels(value.index)]
     else:
-        parts = [value.array, value.names]
+        parts = _labels(value)
     parts.append(getattr(value, "attrs", None))
     plain = [
         part.to_numpy().copy() if type(part).__name__ == "NumpyExtensionArray" else part
@@ -738,10 +735,18 @@ def _frame_digest(value):
     return pickler.of(plain), pickler.generators
 
 
-def _state_of(value):
+def _labels(index):
+    """What a pandas index holds. A MultiIndex has no single array."""
+    if hasattr(index, "levels"):
+        levels = [level.array for level in index.levels]
+        return [*levels, *index.codes, list(index.names)]
+    return [index.array, list(index.names)]
+
+
+def _state_of(value, depth=3):
     """``(digest, digest of the objects of other types in it, the type of the
-    first of those, digests of the random generators in it)``, or None for a
-    value that cannot be pickled again."""
+    first of those, digests of the random generators in it)``. Of a value that
+    cannot be pickled again, the same of its parts, ``depth`` levels down."""
     try:
         pickler = _Digest()
         digest, others, kind = pickler.of(value), None, None
@@ -753,7 +758,37 @@ def _state_of(value):
         drawn = [_Digest(whole=True).of(generator) for generator in generators]
         return digest, others, kind, drawn
     except Exception:  # noqa: BLE001 - it arrived; that it does not leave is no change
-        return None
+        return _state_by_parts(value, depth)
+
+
+def _state_by_parts(value, depth):
+    if isinstance(value, dict):
+        parts = [part for item in value.items() for part in item]
+    elif isinstance(value, _CONTAINERS):
+        parts = list(value)
+    else:
+        parts = [part for item in _attributes(value) for part in item]
+    if not depth or _is_generator(value):
+        return id(value), None, None, []
+    found, others, drawn = [], [], []
+    for part in parts:
+        own, other, _, generators = _state_of(part, depth - 1)
+        found.append(own)
+        others.append(other)
+        drawn += generators
+    kind = type(value).__name__
+    if isinstance(value, _CONTAINERS):
+        return tuple(found), tuple(others), kind, drawn
+    return kind, (tuple(found), tuple(others)), kind, drawn
+
+
+def _attributes(value):
+    """``[(name, value)]`` of an object of any class."""
+    found = list(attribute_of(value, "__dict__", {}).items())
+    for slot in copyreg._slotnames(type(value)):
+        with contextlib.suppress(AttributeError):
+            found.append((slot, object.__getattribute__(value, slot)))
+    return found
 
 
 def _values_to_watch(body, inputs, reached):
@@ -905,10 +940,7 @@ class _Reached:
             held = value.values() if isinstance(value, dict) else value
             name = name.removeprefix("a generator in ")
             return [(f"a generator in {name}", v) for v in held]
-        held = list(attribute_of(value, "__dict__", {}).items())
-        for slot in copyreg._slotnames(kind) if kind not in _ATOMS else ():
-            with contextlib.suppress(AttributeError):
-                held.append((slot, object.__getattribute__(value, slot)))
+        held = _attributes(value) if kind not in _ATOMS else []
         if held:
             if _installed(str(kind.__module__)):
                 # Given by the user: ``ShuffleSplit(random_state=generator)``.
@@ -971,8 +1003,6 @@ def _states(watched):
 def _check_unchanged(watched, before, events):
     for (name, give), old, new in zip(watched, before, _states(watched)):
         value = give()
-        if old is None or new is None:
-            continue
         itself = _is_generator(value)
         if new[3] != old[3] or (itself and new != old):
             where = name if itself else f"a generator in {name}"
@@ -1253,6 +1283,26 @@ def _extent(value):
     return low, high
 
 
+def _memory_of(value):
+    """Where the memory is of a data frame, a sparse matrix, an ``array.array``
+    or a bytearray."""
+    kind = type(value)
+    if kind is array.array or kind is bytearray:
+        size = len(value) * getattr(value, "itemsize", 1)
+        if not size:
+            return []
+        start = ctypes.addressof(ctypes.c_char.from_buffer(value))
+        return [(start, start + size)]
+    if _package(kind) == "pandas" and hasattr(value, "_mgr"):
+        arrays = value._mgr.arrays
+        parts = [attribute_of(part, "_ndarray", part) for part in arrays]
+    elif _package(kind) == "scipy" and hasattr(kind, "nnz"):
+        parts = list(vars(value).values())
+    else:
+        return []
+    return [extent for extent in map(_extent, parts) if extent is not None]
+
+
 def _elements(value):
     """What is in a dict, a list, an array of objects or an object."""
     if isinstance(value, dict):
@@ -1372,6 +1422,9 @@ class Carried:
         self._marked = {}
         #: The arrays and tensors collected into, with the name of each.
         self._memory = []
+        #: The name of each object collected into that has memory, such as a
+        #: column of a data frame, and where that is.
+        self._stores = []
         self._kept = []
         self._seeders = {}
         #: id -> the number of the global variables of a function.
@@ -1418,7 +1471,9 @@ class Carried:
                 if is_constant(one):
                     continue
                 self.ids.setdefault(id(one), (one, ("collector", name)))
+                self._stores += [(name, *part) for part in _memory_of(one)]
                 if _extent(one) is not None:
+                    self._stores.append((name, *_extent(one)))
                     self._memory.append((name, one, *_extent(one)))
                 elif level < depth:
                     held += _elements(one)
@@ -1440,6 +1495,19 @@ class Carried:
             for name, into, low, high in self._memory:
                 if extent[0] < high and low < extent[1] and shares_memory(value, into):
                     return "collector", name
+        return None
+
+    def stored(self, value):
+        """The name of the object collected into that may show in ``value``, such
+        as a data frame in a column of it, or None; for two arrays,
+        :meth:`collected` says it exactly."""
+        if not self._stores or self.collected(value):
+            return None
+        own = _extent(value)
+        for low, high in [own] if own else _memory_of(value):
+            for name, start, end in self._stores:
+                if low < end and start < high:
+                    return name
         return None
 
     # What is to be done with the values of a type. Each gives a persistent
@@ -2430,7 +2498,7 @@ class _Writes:
         if self._refused is not None:
             raise self._refused
         for text, value, before in self._watched:
-            if before is not None and _state_of(value) != before:
+            if _state_of(value) != before:
                 raise _Refused(
                     f"{text} writes a {type(value).__name__} that "
                     f"the same pass changes afterwards. Whether the change "

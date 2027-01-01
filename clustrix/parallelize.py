@@ -1633,7 +1633,7 @@ _IN_FULL = frozenset({"builtins", "collections", "numpy", "pandas", "torch"})
 
 
 def _advance(iterator: Any) -> Any:
-    """How far an iterator is, as something to compare; None if unknown."""
+    """How far an iterator is, as something to compare."""
     return _PIECE._without_warnings(_PIECE._state_of, iterator)
 
 
@@ -2140,9 +2140,10 @@ class _Run:
     collectors: Dict[str, Any] = field(default_factory=dict)
     #: What keeps its identity on the way to the pieces and back.
     carried: Any = field(default_factory=lambda: _carried())
-    #: The items that are views of what is collected into: which pass, the
-    #: view, and a digest of what the pass is given.
-    shared: List[Tuple[int, Any, Any]] = field(default_factory=list)
+    #: The values that are views of what is collected into: the last pass that
+    #: has it, the view, a digest of what the pass is given, the name of what is
+    #: collected into, and what to call the view.
+    shared: List[Tuple[int, Any, Any, str, str]] = field(default_factory=list)
     #: The body, if it shares variables with a function from before the loop.
     sharing: Any = None
     outcomes: Optional[Generator[Any, None, None]] = None
@@ -2215,6 +2216,7 @@ class _Run:
         missing = [i for i, name in enumerate(names) if name not in given]
         if any(_PIECE._as_array(into) is not None for into in self.collectors.values()):
             self._share_rows(items)
+        self._share_views(items)
         plan = self.plan
         followed = _changed_where_stored(plan.sites)
         roots = [site.place.root for site in plan.sites]
@@ -2266,18 +2268,44 @@ class _Run:
                 found = self.carried.collected(part)
                 if found and part is not self.collectors[found[1]]:
                     self.carried.ids[id(part)] = part, None  # sent as it is
-                    self.shared.append((place, part, _content(part)))
+                    held = part, _content(part), found[1], _AN_ITEM
+                    self.shared.append((place, *held))
+
+    def _share_views(self, items: Sequence[Any]) -> None:
+        """The same for views of a data frame, a sparse matrix or the like, in
+        the items or in what every pass is given. ``w = df["w"].to_numpy()`` is
+        harmless while the loop writes to another column."""
+        if not self.carried._stores:
+            return
+        for place, item in enumerate(items):
+            self._note_views(place, item, _AN_ITEM)
+        body = self.plan.body
+        used = [(name, body.__globals__.get(name)) for name in body.__code__.co_names]
+        for name, value in [*self.given.items(), *used]:
+            self._note_views(len(items) - 1, value, f"`{name}`")
+        self.shared.sort(key=lambda found: found[0])
+
+    def _note_views(self, place: int, value: Any, route: str) -> None:
+        for part in _leaves_of(value):
+            name = self.carried.stored(part)
+            if not name or part is self.collectors[name]:
+                continue
+            arrays = [known for known, *_ in self.carried._memory]
+            if name in arrays and hasattr(type(part), "loc"):
+                # A data frame around an array that is collected into.
+                raise LoopError(_PIECE._reads_a_collector(name, route))
+            self.shared.append((place, part, _content(part), name, route))
 
     def _check_shared(self, last: int) -> None:
         """Refuse the loop if a row that a pass up to ``last`` was given is not
         what an ordinary loop would find now, when that pass's turn comes."""
         while self.shared and self.shared[0][0] <= last:
-            _, part, before = self.shared.pop(0)
+            _, part, before, name, route = self.shared.pop(0)
             if _content(part) != before:
-                name = self.carried.collected(part)[1]
                 raise LoopError(
-                    f"{_PIECE._reads_a_collector(name, 'an item the loop goes over')} "
-                    f"An earlier pass has changed this item."
+                    f"{_PIECE._reads_a_collector(name, route)} "
+                    "An earlier pass has changed "
+                    f"{'this item' if route == _AN_ITEM else 'it'}."
                 )
 
     def events(self) -> Iterator[Tuple[int, Any]]:
