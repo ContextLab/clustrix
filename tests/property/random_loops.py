@@ -439,9 +439,15 @@ def arguments(n):
     return n, numbers, np.arange(2.0 * n).reshape(n, 2), shared, records, frame
 
 
+_GROUP = type(next(itertools.groupby("a"))[1])
+
+
 def seen(value, known):
     """``value`` as plain text and tuples, with which parts are one object."""
     kind = type(value)
+    if kind is _GROUP:  # a piece is given a list iterator
+        value = iter(list(value))
+        kind = type(value)
     if isinstance(value, (int, float, complex, str, bytes, type(None), np.generic)):
         if not isinstance(value, np.void):
             return kind.__name__, repr(value)
@@ -500,11 +506,22 @@ def outcome(function, n):
         except Exception as error:  # noqa: BLE001 - compared
             # What was collected and printed until then is another question: a
             # write is made when the passes of its piece have run.
-            return ("raised", type(error).__name__, str(error)), None, None, []
+            notes = " ".join(getattr(error, "__notes__", ()))
+            return ("raised", type(error).__name__, str(error)), None, None, [notes, ""]
     told = [str(one.message) for one in w]
     # A failed comparison is the error, so no message may hide in one.
     known = {}
+    told.append(seen(result, _Always()))
     return seen(result, known), printed.getvalue(), seen(given[1:], known), told
+
+
+class _Always(dict):
+    """In the place of ``known``: no object is said to be one seen before."""
+
+    def __setitem__(self, key, value):
+        if len(self) > 5000:
+            raise RecursionError
+        super().__setitem__(len(self), value)
 
 
 @dataclasses.dataclass
@@ -514,6 +531,7 @@ class Found:
     ordinary: object
     divided: object
     refused: str = ""
+    copied: bool = False
     warned: str = ""
 
     @property
@@ -527,15 +545,28 @@ def run(seed, n=4, cores=2):
     for attempt in range(6 if seed % 8 else 1):
         text = program(seed, attempt)
         function = compiled(seed, text)
-        *ordinary, _ = outcome(function, n)
+        *ordinary, (*_, plain) = outcome(function, n)
         if ordinary[0][0] != "raised":
             break
     try:
-        *divided, told = outcome(cluster(parallel=True, cores=cores)(function), n)
+        *divided, (*told, values) = outcome(
+            cluster(parallel=True, cores=cores)(function), n
+        )
     except LoopError as error:
         return Found(seed, text, ordinary, None, refused=str(error))
-    warned = [one for one in told if one.startswith("f: the loop changed")]
-    return Found(seed, text, ordinary, divided, warned=" ".join(warned))
+    # What a divided loop says: of a change that it loses, and of an error that
+    # came from a write, which no ``try`` in the loop can catch.
+    warned = [one for one in told if "the loop changed" in one or "outside any" in one]
+    # An object from before the loop that is collected comes back as a copy.
+    copied = (
+        values == plain and ordinary[1:] == divided[1:] and _KEEPS_ITEM.search(text)
+    )
+    return Found(
+        seed, text, ordinary, divided, copied=bool(copied), warned=" ".join(warned)
+    )
+
+
+_KEEPS_ITEM = re.compile(r"append\(o\)|= \[?o\b")
 
 
 def kind_of(message):
@@ -563,8 +594,10 @@ def main():
         elif found.same:
             raised = found.ordinary[0][0] == "raised"
             tally["the same error" if raised else "the same result"] += 1
+        elif found.copied:
+            tally["the same, with a copy of an item"] += 1
         else:
-            word = "different, with a warning" if found.warned else "DIFFERENT"
+            word = "different, and says so" if found.warned else "DIFFERENT"
             tally[word] += 1
             if not found.warned and shown < options.show:
                 shown += 1

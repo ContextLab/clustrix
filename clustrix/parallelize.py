@@ -31,7 +31,6 @@ import importlib.util
 import inspect
 import io
 import itertools
-import linecache
 import logging
 import numbers
 import os
@@ -958,6 +957,8 @@ class LoopPlan:
     builds: Optional[str]
     #: What a statement makes longer or adds to as a whole.
     grown: Set[str] = field(default_factory=set)
+    #: The function's first line, and its source, for tracebacks.
+    source: Tuple[int, List[str]] = (1, [])
     #: The loop variable, when it is a single name.
     target: Optional[str] = None
 
@@ -1131,6 +1132,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
         sites=tuple(transformer.sites),
         builds=kind or None,
         grown=transformer.grown,
+        source=(func.__code__.co_firstlineno, inspect.getsourcelines(func)[0]),
         target=target.id if isinstance(target, ast.Name) else None,
     )
 
@@ -1988,11 +1990,13 @@ class _Run:
         sites = tuple(
             site.described(self.collectors, followed, plan.grown) for site in plan.sites
         )
-        filters, logs = _caller_filters(), _caller_levels()
+        filters, logs = _caller_filters(), _caller_loggers()
+        written = (plan.name, plan.body.__code__.co_filename, *plan.source)
         return [
             PieceArguments(
                 (
                     self.plan.body,
+                    written,
                     names,
                     inputs,
                     missing,
@@ -2117,14 +2121,14 @@ class _Run:
                     self.writing = True
                     yield kind, value
                     self.writing = False
-                elif kind == "stdout":
-                    sys.stdout.write(value)
-                elif kind == "stderr":
-                    sys.stderr.write(value)
+                elif kind in ("stdout", "stderr"):
+                    _write_to(getattr(sys, kind), value)
                 elif kind == "warning":
                     self._warn(modules, *value)
                 elif kind == "log":
                     self._log(*value)
+                elif kind == "configure":
+                    logging.basicConfig(**value)
                 elif kind == "lost":
                     if value not in told:
                         told.add(value)
@@ -2150,7 +2154,6 @@ class _Run:
         self, first: int, kind: str, sent: bytes, trace: str, position: int
     ) -> BaseException:
         """A pass's exception, with a note of which pass and where."""
-        trace = self._in_the_source(trace)
         where = (
             f"In pass {first + position + 1} of {len(self.items)} of the loop at "
             f"line {self.plan.line} of {self.plan.name}."
@@ -2180,44 +2183,20 @@ class _Run:
                 (result.append if kind == "list" else result.add)(values[0])
         return result
 
-    def _log(self, found: Dict[str, Any], configures: bool) -> None:
-        """Give a pass's log record to the caller's handlers."""
-        code = self.plan.caller.__code__
+    def _log(self, found: Dict[str, Any], handled: bool) -> None:
+        """Give a pass's log record to the caller's handlers. ``handled``: a
+        handler that the pass added has shown it."""
         here: Any = logging.makeLogRecord({})  # this process, thread and clock
         started = here.created * 1000 - here.relativeCreated
-        text = found["exc_text"]
         found = {
             **found,
             **{name: getattr(here, name, None) for name in _WHO_LOGS},
             "relativeCreated": found["created"] * 1000 - started,
             "levelname": logging.getLevelName(found["levelno"]),
-            "exc_text": text and self._in_the_source(text),
         }
-        if found["pathname"] == _SENT_CODE:
-            path = code.co_filename
-            found["pathname"], found["filename"] = path, os.path.basename(path)
-            found["module"] = os.path.splitext(found["filename"])[0]
-        if found["funcName"] == _BODY:
-            found["funcName"] = code.co_name
-        if configures and not logging.getLogger().handlers:
-            logging.basicConfig()
-        logging.getLogger(found["name"]).handle(logging.makeLogRecord(found))
-
-    def _in_the_source(self, trace: str) -> str:
-        """``trace`` with the loop's own file, function and source: cloudpickle
-        leaves out the file name of a function sent by value."""
-        file, name = self.plan.body.__code__.co_filename, self.plan.name
-
-        def place(found: Any) -> str:
-            text = linecache.getline(file, int(found[1])).strip()
-            where = f'File "{file}", line {found[1]}, in {name}'
-            return f"{where}\n    {text}" if text else where
-
-        return re.sub(
-            r'File "[^"\n]*", line (\d+), in __cx_body__',
-            place,
-            trace,
-        )
+        logger = logging.getLogger(found["name"])
+        if not handled or logger.hasHandlers():
+            logger.handle(logging.makeLogRecord(found))
 
     def _warn(
         self,
@@ -2229,8 +2208,6 @@ class _Run:
         """Issue a pass's warning as from the module that raised it, so the
         filters and the once-per-line rule apply as in an ordinary call."""
         own = self.plan.caller.__code__.co_filename
-        if filename == _SENT_CODE:
-            filename = own
         if filename not in modules:
             space = self.plan.caller.__globals__
             if filename != own:
@@ -2254,23 +2231,40 @@ class _Run:
         )
 
 
-#: The name cloudpickle gives the file of a function it sends.
-_SENT_CODE = "<dynamic-code>"
 _WHO_LOGS = ("process", "processName", "thread", "threadName", "taskName")
 
 
-def _caller_levels() -> Tuple[Dict[str, int], int]:
-    """The levels of the loggers that have one of their own, and the level
-    that ``logging.disable`` was given."""
+def _write_to(stream: Any, value: Any) -> None:
+    if isinstance(value, bytes):
+        stream.flush()  # the text before it
+        stream.buffer.write(value)
+        stream.buffer.flush()
+    else:
+        stream.write(value)
+
+
+def _caller_loggers() -> Tuple[Dict[str, tuple], int]:
+    """What ``loop_piece._logs_to`` is told of each logger, and the level that
+    ``logging.disable`` was given."""
     root = logging.getLogger()
-    levels = {"": root.level}
-    for name, found in list(root.manager.loggerDict.items()):
-        if isinstance(found, logging.Logger):
-            if found.disabled:
-                levels[name] = sys.maxsize
-            elif found.level:
-                levels[name] = found.level
-    return levels, root.manager.disable
+    found = {"": root, **root.manager.loggerDict}
+    loggers = {}
+    for name, one in found.items():
+        if isinstance(one, logging.Logger):
+            handlers = tuple(map(_class_of_handler, one.handlers))
+            said = one.level, one.propagate, one.disabled, handlers
+            if said != (0, True, False, ()):
+                loggers[name] = said
+    return loggers, root.manager.disable
+
+
+def _class_of_handler(handler: Any) -> Tuple[Tuple[str, str], Optional[str]]:
+    """The class of ``logging`` that a handler's is, or is derived from, and
+    the handler's name."""
+    for kind in type(handler).__mro__:
+        if kind.__module__ in ("logging", "logging.handlers"):
+            return (kind.__module__[len("logging") :], kind.__name__), handler.name
+    return ("", "Handler"), None
 
 
 def _caller_filters() -> Tuple[tuple, str]:
@@ -2341,15 +2335,17 @@ class PieceArguments(tuple):
         these are one pickle inside the other, for ``loop_piece.run_piece``."""
         if value is self:
             return cloudpickle.dumps(
-                (_PIECE.sent(tuple(self), self.carried),), protocol
+                (_PIECE.sent(tuple(self), self.carried), _PIECE.streams_like()),
+                protocol,
             )
         function, arguments = value
         data = _PIECE.sent(tuple(arguments), self.carried)
-        return cloudpickle.dumps((function, (data,)), protocol)
+        given = data, _PIECE.streams_like()
+        return cloudpickle.dumps((function, given), protocol)
 
     def why_not_sent(self, error: BaseException) -> LoopError:
         """The error for a piece that could not be pickled."""
-        body, names, inputs, _, items = self[:5]
+        body, _, names, inputs, _, items = self[:6]
         values = [(f"`{name}`", value) for name, value in zip(names, inputs)]
         values += [("an item the loop goes over", item) for item in items]
         values += [

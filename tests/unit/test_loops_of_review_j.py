@@ -5,8 +5,11 @@ import collections
 import dataclasses
 import functools
 import itertools
+import linecache
 import os
+import subprocess
 import sys
+import traceback
 import warnings
 
 import cloudpickle
@@ -1258,3 +1261,263 @@ def test_functions_defined_before_the_loop_that_share_a_variable():
 
 def test_a_record_of_a_recarray_can_be_written():
     same(doubled_records(lambda n: records(n).view(np.recarray)))
+
+
+# --------------------------------------------------------------------------
+# 4. A pass runs where nothing was imported yet
+# --------------------------------------------------------------------------
+
+
+def run_script(tmp_path, text, *arguments):
+    """What a script prints and writes to stderr, in a process of its own."""
+    path = tmp_path / "script.py"
+    path.write_text(text)
+    done = subprocess.run(
+        [sys.executable, str(path), *arguments],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])},
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    return done.stdout, done.stderr
+
+
+def same_script(tmp_path, text):
+    """The script prints the same with its loop divided; returns that."""
+    marked = "@cluster(parallel=True, cores=2)"
+    assert marked in text
+    plain = run_script(tmp_path, text.replace(marked, ""))
+    assert run_script(tmp_path, text) == plain
+    return plain
+
+
+def test_a_module_that_draws_numbers_when_it_is_imported(tmp_path):
+    (tmp_path / "draws_at_import.py").write_text(
+        "import random\nimport numpy as np\n"
+        "TOKEN = random.random(), np.random.rand()\n"
+        "def value(i): return i\n"
+    )
+    out, _ = same_script(
+        tmp_path,
+        """
+import random
+import numpy as np
+from clustrix import cluster
+import draws_at_import
+
+@cluster(parallel=True, cores=2)
+def seeded(n):
+    out = []
+    for i in range(n):
+        random.seed(i)
+        np.random.seed(i)
+        import draws_at_import
+        out.append((draws_at_import.value(i), random.random(), np.random.rand()))
+    return out
+
+@cluster(parallel=True, cores=2)
+def without_numbers(n):
+    out = []
+    for i in range(n):
+        import draws_at_import
+        out.append(draws_at_import.value(i))
+    return out
+
+if __name__ == "__main__":
+    print(without_numbers(4), seeded(4))
+""",
+    )
+    assert out.startswith("[0, 1, 2, 3]")
+
+
+def test_a_draw_beside_an_import_is_still_seen(tmp_path):
+    (tmp_path / "draws_at_import.py").write_text("import random\nrandom.random()\n")
+    run_script(
+        tmp_path,
+        """
+import random
+from clustrix import LoopError, cluster
+
+@cluster(parallel=True, cores=2)
+def drawn(n):
+    out = []
+    for i in range(n):
+        import draws_at_import
+        out.append(random.random())
+    return out
+
+if __name__ == "__main__":
+    try:
+        drawn(4)
+    except LoopError as error:
+        assert "global generator" in str(error)
+    else:
+        raise SystemExit("not refused")
+""",
+    )
+
+
+def test_a_module_that_keeps_the_stream(tmp_path):
+    (tmp_path / "keeps_stdout.py").write_text(
+        "import sys\n"
+        "OUT = sys.stdout\n"
+        "def say(text, file=sys.stdout):\n"
+        "    print(text, file=file)\n"
+        "    OUT.write(text + '\\n')\n"
+        "print('imported')\n"
+    )
+    out, _ = same_script(
+        tmp_path,
+        """
+from clustrix import cluster
+import keeps_stdout
+
+@cluster(parallel=True, cores=2)
+def said(n):
+    for i in range(n):
+        keeps_stdout.say(f"pass {i}")
+        print("and", i)
+
+if __name__ == "__main__":
+    said(3)
+    said(3)
+    print("end")
+""",
+    )
+    assert out.count("pass 1") == 4 and out.count("imported") == 1
+
+
+def test_bytes_and_encodings(tmp_path):
+    out, _ = same_script(
+        tmp_path,
+        """
+import sys
+from clustrix import cluster
+
+@cluster(parallel=True, cores=2)
+def written(n):
+    failed = []
+    for i in range(n):
+        print("text", i, end=" ")
+        sys.stdout.flush()
+        for byte in "h\\u00e9 \\u4f60\\n".encode():
+            sys.stdout.buffer.write(bytes([byte]))
+        try:
+            print("\\udc80")
+        except UnicodeEncodeError as error:
+            failed.append(error.reason)
+        failed.append((sys.stdout.encoding, sys.stdout.errors, sys.stdout.isatty()))
+        failed.append((sys.stderr.encoding, sys.stderr.errors))
+    return failed
+
+if __name__ == "__main__":
+    print(written(3))
+""",
+    )
+    assert "h\u00e9 \u4f60" in out
+
+
+LOGGING = """
+import logging, sys
+from clustrix import cluster
+
+{before}
+
+@cluster(parallel=True, cores=2)
+def logged(n):
+    for i in range(n):
+        {body}
+
+if __name__ == "__main__":
+    logged(4)
+    logging.getLogger("other").warning("after the loop")
+"""
+
+
+@pytest.mark.parametrize(
+    "before, body",
+    [
+        # A handler added once, where there is none yet.
+        (
+            "log = logging.getLogger('mine')",
+            """if not log.handlers:
+            handler = logging.StreamHandler(sys.stdout)
+            handler.setFormatter(logging.Formatter("%(name)s %(message)s"))
+            log.addHandler(handler)
+        log.warning("pass %d", i)""",
+        ),
+        # There is one.
+        (
+            "log = logging.getLogger('mine')\n"
+            "log.addHandler(logging.StreamHandler(sys.stdout))\nlog.propagate = False",
+            """if not any(isinstance(h, logging.StreamHandler) for h in log.handlers):
+            log.addHandler(logging.StreamHandler(sys.stdout))
+        log.warning("pass %d", i)""",
+        ),
+        (
+            "log = logging.getLogger('mine')",
+            """logging.basicConfig(level=logging.INFO, format="%(message)s")
+        log.info("pass %d", i)""",
+        ),
+        (
+            "log = logging.getLogger('mine')",
+            """logging.basicConfig(
+            level=logging.INFO, format="%(funcName)s %(lineno)d %(message)s",
+            stream=sys.stdout)
+        log.info("pass %d", i)""",
+        ),
+        ("log = None", """logging.info("no"); logging.warning("pass %d", i)"""),
+        ("log = logging.getLogger('mine')", """log.warning("pass %d", i)"""),
+        (
+            # Clustrix itself says at this level what it does.
+            "logging.getLogger('clustrix').setLevel('WARNING')\n"
+            "logging.basicConfig(level=logging.DEBUG, stream=sys.stdout,"
+            " format='%(filename)s %(funcName)s %(message)s')",
+            """logging.getLogger("a.b").debug("pass %d", i)
+        print(len(logging.getLogger().handlers))""",
+        ),
+    ],
+)
+def test_logging_as_in_an_ordinary_loop(tmp_path, before, body):
+    out, error = same_script(tmp_path, LOGGING.format(before=before, body=body))
+    assert "pass 3" in out + error
+
+
+def test_a_traceback_that_a_pass_makes():
+    def helper(x):
+        return 1 / x
+
+    def caught(n):
+        out = []
+        for i in range(n):
+            try:
+                helper(0 * i)
+            except ZeroDivisionError:
+                out.append(traceback.format_exc())
+            frame = sys._getframe()
+            out.append((frame.f_code.co_name, frame.f_lineno, frame.f_code.co_filename))
+        return out
+
+    found = same(caught)
+    assert "return 1 / x" in found[1] and "in caught" in found[1]
+
+
+def test_a_traceback_of_a_function_without_a_file():
+    """As in a notebook cell, which the process of a piece cannot read."""
+    source = (
+        "def caught(n):\n"
+        "    out = []\n"
+        "    for i in range(n):\n"
+        "        try:\n"
+        "            1 / (i - i)\n"
+        "        except ZeroDivisionError:\n"
+        "            out.append(traceback.format_exc())\n"
+        "    return out\n"
+    )
+    name = "<a cell of test_loops_of_review_j>"
+    linecache.cache[name] = (len(source), None, source.splitlines(True), name)
+    space = {"traceback": traceback, "__name__": __name__}
+    exec(compile(source, name, "exec"), space)
+    assert "1 / (i - i)" in same(space["caught"])[1]

@@ -117,6 +117,10 @@ INVENTORY = {
     ("hf_jobs.py", "HFJobsManager._read_folder"): "a result the job's key decrypted",
     ("hf_jobs.py", "_open_file"): "an encrypted result, downloaded a moment ago",
     ("hf_jobs.py", "_seal_file"): "nothing: it writes the encrypted payload",
+    (
+        "loop_piece.py",
+        "_GlobalGenerators._loader.find_and_load",
+    ): "a module, by the import machinery",
     ("loop_piece.py", "_loaded"): "a piece's arguments, items and results",
     ("loop_workers.py", "_defined_in_main"): "the script's code, from the worker",
     ("loop_workers.py", "_lead_a_group.let_go"): "the null device",

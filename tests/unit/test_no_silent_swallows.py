@@ -718,7 +718,7 @@ JUSTIFIED_SWALLOWS = {
         "Python 3.12 and 3.13 warn whenever an itertools object is pickled or "
         "read back. Only that DeprecationWarning is off, for that one call."
     ),
-    ("loop_piece.py", "run_piece"): (
+    ("loop_piece.py", "_opened_and_run"): (
         "What the caller's modules print and warn about when they are imported "
         "was shown when the caller imported them."
     ),
