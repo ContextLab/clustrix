@@ -2695,6 +2695,8 @@ def _not_sent(name: str, value: Any, reason: BaseException) -> LoopError:
             f"the pieces of the loop cannot share. Put it around what the loop "
             f"goes over, `for x in tqdm(xs)`, or make it in every pass."
         )
+    if isinstance(reason, _PIECE._Refused):
+        return LoopError(f"the loop uses {name} (a {type(value).__name__}): {reason}")
     return LoopError(
         f"the loop uses {name} (a {type(value).__name__}), which cannot be sent "
         f"to where a piece runs ({type(reason).__name__}: {reason}). Files open "

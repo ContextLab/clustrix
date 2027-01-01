@@ -1,0 +1,368 @@
+"""Loops that the fourth review found to differ, by cause.
+
+Each is run as it is and divided, and the two are compared; or it breaks a rule,
+and has to be refused.
+"""
+
+import array
+import collections
+import importlib
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import clustrix.loop_workers
+from clustrix.config import configure
+from tests.unit.loop_outcomes import refused, same
+
+
+@pytest.fixture(autouse=True)
+def local_backend(monkeypatch):
+    configure(cluster_type="local", cluster_host=None)
+    for name in clustrix.loop_workers.THREAD_COUNT_VARIABLES:
+        monkeypatch.setenv(name, "1")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def no_workers_left():
+    yield
+    clustrix.loop_workers._close_shared_pool()
+
+
+def same_script(tmp_path, source, *options):
+    """Run a script whose functions are marked ``@mark``, as they are and
+    divided; what it prints has to agree. Returns that."""
+    marks = (
+        "def mark(function): return function\n",
+        "from clustrix import cluster; mark = cluster(parallel=True, cores=2)\n",
+    )
+    shown = []
+    for mark in marks:
+        script = tmp_path / "script.py"
+        script.write_text(mark + source)
+        done = subprocess.run(
+            [sys.executable, *options, str(script)], capture_output=True, text=True
+        )
+        assert done.returncode == 0, done.stderr
+        shown.append((done.stdout, done.stderr))
+    assert shown[1] == shown[0]
+    return shown[0][0]
+
+
+# --------------------------------------------------------------------------
+# 1. Tensors arrive as they were
+# --------------------------------------------------------------------------
+
+
+def _flattens(tensor):
+    try:
+        tensor.view(-1)
+    except RuntimeError:
+        return False
+    return True
+
+
+def _layout(tensor):
+    return [
+        tensor.tolist(),
+        str(tensor.dtype),
+        tensor.is_contiguous(),
+        tensor.is_conj(),
+        tensor.is_neg(),
+        tensor.is_leaf,
+        tensor.requires_grad,
+        _flattens(tensor),
+    ]
+
+
+TENSORS = {
+    "owned": lambda t: t.arange(12.0).reshape(3, 4).T.clone(),
+    "row": lambda t: t.arange(60.0).reshape(5, 12)[2],
+    "column": lambda t: t.arange(60.0).reshape(5, 12)[:, 3],
+    "part": lambda t: t.arange(60.0).reshape(5, 12)[1:4, 2:5],
+    "steps": lambda t: t.arange(60.0).reshape(5, 12)[::2, ::3],
+    "expanded": lambda t: t.ones(3, 1).expand(3, 4),
+    "windows": lambda t: t.arange(6.0).unfold(0, 3, 1),
+    "empty": lambda t: t.empty(0, 3),
+    "number": lambda t: t.arange(4.0)[1],
+    "conjugate": lambda t: t.tensor([1 + 2j, 3 - 4j]).conj(),
+    "imaginary": lambda t: t.tensor([1 + 2j, 3 - 4j]).conj().imag,
+    "bytes": lambda t: t.arange(6, dtype=t.int8).reshape(2, 3).T,
+    "half": lambda t: t.ones(3, dtype=t.bfloat16),
+    "channels": lambda t: t.ones(2, 3, 4, 5).to(memory_format=t.channels_last),
+    "leaf": lambda t: t.ones(2, requires_grad=True),
+}
+
+
+@pytest.mark.parametrize("kind", TENSORS)
+def test_a_tensor_keeps_its_layout(kind):
+    torch = pytest.importorskip("torch")
+
+    def both_ways(given, n):
+        out = []
+        for i in range(n):
+            out.append((given, _layout(given)))
+        return [(_layout(value), seen) for value, seen in out]
+
+    def as_item(items):
+        out = []
+        for value in items:
+            out.append(_layout(value))
+        return out
+
+    given = TENSORS[kind](torch)
+    found = same(both_ways, lambda: (given, 2))
+    assert found[1][1] == found[1][2], found
+    same(as_item, lambda: ((TENSORS[kind](torch) for _ in range(3)),))
+
+
+def test_a_view_that_fails_in_the_second_pass():
+    torch = pytest.importorskip("torch")
+
+    def stride(n, out):
+        a = torch.arange(12.0).reshape(3, 4).T.clone()
+        for i in range(n):
+            out.append(i)
+            if i == 1:
+                a.view(-1)
+        return out
+
+    assert same(stride, lambda: (4, []))[0] is RuntimeError
+
+
+def test_a_tensor_that_comes_back_can_be_resized():
+    torch = pytest.importorskip("torch")
+
+    def after_resize(n):
+        out = []
+        for i in range(n):
+            out.append(torch.ones(2) * i)
+        return [value.resize_(1).sum().item() for value in out]
+
+    def in_the_pass(given, n):
+        out = []
+        for i in range(n):
+            out.append(given.clone().resize_(3).shape[0])
+        return out
+
+    same(after_resize)
+    same(in_the_pass, lambda: (torch.ones(2), 3))
+
+
+def test_a_row_does_not_send_its_table():
+    torch = pytest.importorskip("torch")
+    piece = importlib.import_module("clustrix.parallelize")._PIECE
+    table = torch.ones(1000, 1000)
+    for part in (table[3], table[:, 3], table[:, 2:4]):
+        sent = piece.sent(part, piece.Carried(in_caller=True))
+        assert len(sent) < 20_000, part.shape
+
+
+def test_a_tensor_with_a_history_is_not_sent():
+    torch = pytest.importorskip("torch")
+
+    def captured(n):
+        weight = torch.tensor(2.0, requires_grad=True)
+        square = weight * weight
+        out = []
+        for i in range(n):
+            out.append((square + i).item())
+        return out
+
+    def items(rows):
+        out = []
+        for row in rows:
+            out.append(row.sum().item())
+        return out
+
+    def detached(n):
+        weight = torch.tensor(2.0, requires_grad=True)
+        square = (weight * weight).detach()
+        out = []
+        for i in range(n):
+            out.append((square + i).item())
+        return out
+
+    weight = torch.ones(3, 2, requires_grad=True)
+    refused(captured, 3, match="`square`.*part of an autograd graph.*detach")
+    refused(items, weight * 2, match="an item .*part of an autograd graph")
+    same(detached)
+
+
+# --------------------------------------------------------------------------
+# 2. A list takes what iterating gives, at that moment
+# --------------------------------------------------------------------------
+
+RECORD = [("x", int)]
+STARTS = {
+    "list": lambda: [0, 0],
+    "deque": lambda: collections.deque([1]),
+    "bytes": bytearray,
+    "array": lambda: np.zeros(2, int),
+}
+
+
+@pytest.mark.parametrize("start", STARTS)
+@pytest.mark.parametrize("how", ["numbers", "bytes", "array"])
+def test_a_memoryview_is_added(start, how):
+    def added(n, out):
+        for i in range(n):
+            if how == "numbers":
+                part = memoryview(np.array([i + 1, 10]))
+            elif how == "bytes":
+                part = memoryview(bytes([i + 1, 10]))
+            else:
+                part = memoryview(array.array("l", [i + 1, 10]))
+            out += part
+        return out
+
+    assert type(STARTS[start]()).__name__ in str(
+        same(added, lambda: (4, STARTS[start]()))
+    )
+
+
+def test_a_record_that_changes_after_it_was_added():
+    def extended(n):
+        out = []
+        for i in range(n):
+            record = np.zeros(1, dtype=RECORD)
+            record["x"] = i
+            out.extend(record)
+            record["x"] += 10
+        return [int(v["x"]) for v in out]
+
+    def into_a_slice(n):
+        out = [0] * n
+        for i in range(n):
+            record = np.zeros(1, dtype=RECORD)
+            record["x"] = i
+            out[i : i + 1] = record
+            record["x"] += 10
+        return [int(v["x"]) for v in out]
+
+    def through_an_iterator(n):
+        out = []
+        for i in range(n):
+            record = np.rec.array([(i,)], dtype=RECORD)
+            out += iter(record)
+            record.x += 10
+        return [int(v["x"]) for v in out]
+
+    assert same(extended) == ["list", 10, 11, 12, 13]
+    same(into_a_slice)
+    same(through_an_iterator)
+
+
+@pytest.mark.parametrize("kind", ["csr_array", "csr_matrix"])
+def test_rows_of_a_sparse_matrix(kind):
+    sparse = pytest.importorskip("scipy.sparse")
+
+    def rows(n):
+        out = []
+        for i in range(n):
+            matrix = getattr(sparse, kind)([[i, i + 1]])
+            out.extend(matrix)
+            matrix.data[:] = -1
+        return [row.toarray() for row in out]
+
+    same(rows)
+
+
+def test_rows_of_a_tensor_or_an_array_whose_shape_changes():
+    torch = pytest.importorskip("torch")
+
+    def transposed(n):
+        out = []
+        for i in range(n):
+            table = torch.ones(2, 3) * i
+            out.extend(table)
+            table.t_()
+        return out
+
+    def scaled(n):
+        out = []
+        for i in range(n):
+            table = torch.ones(2, 3) * i
+            out += table
+            table.mul_(2)
+        return out
+
+    def resized(n):
+        out = []
+        for i in range(n):
+            table = np.ones((2, 2)) * i
+            out.extend(table)
+            table.resize(4, refcheck=False)
+        return out
+
+    for function in (transposed, scaled, resized):
+        assert len(same(function)) == 9
+
+
+def test_a_value_without_elements_is_an_error_in_the_pass():
+    torch = pytest.importorskip("torch")
+
+    def caught(n):
+        out = []
+        for i in range(n):
+            try:
+                out.extend(torch.tensor(i))
+            except TypeError:
+                out.append(i)
+        return out
+
+    assert same(caught) == ["list", 0, 1, 2, 3]
+
+
+def test_the_items_of_a_dict_that_is_cleared():
+    def items(n):
+        out = []
+        for i in range(n):
+            found = {i: []}
+            out += found.items()
+            found[i].append(i)
+            found.clear()
+        return out
+
+    same(items)
+
+
+def test_a_row_of_objects():
+    def rows(n):
+        table = np.empty((n, 2), object)
+        for i in range(n):
+            row = [i, "text"]
+            table[i, :] = row
+            row[0] = -1
+        return table
+
+    same(rows)
+
+
+class NoNumber:
+    def __index__(self):
+        return self.missing
+
+
+def test_an_index_that_is_no_number():
+    """Each kind of container says so with an error of its own."""
+
+    def write(out, n):
+        for i in range(n):
+            out[NoNumber()] = i
+
+    assert same(write, lambda: (np.zeros(3), 2))[0] is IndexError
+    assert same(write, lambda: ([1, 2], 2))[0] is AttributeError
+
+
+def test_true_is_not_the_second_place_of_an_array():
+    def write(n):
+        out = np.empty(n, object)
+        for i in range(n):
+            out[bool(i)] = {i}
+            out[bool(i)].add(3)
+        return out
+
+    refused(write, 1, match="may change an object that the same pass has stored")

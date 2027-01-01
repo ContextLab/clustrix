@@ -1151,6 +1151,15 @@ def _is_tensor(value):
     return hasattr(type(value), "untyped_storage")
 
 
+def _in_memory(tensor):
+    """The numbers of a tensor as they are in memory. ``x.conj()`` and the
+    imaginary part of it are views that only say that a sign is another."""
+    value = tensor.detach()
+    if value.is_conj():
+        value = value.conj()
+    return value._neg_view() if value.is_neg() else value
+
+
 def _as_array(value):
     """A NumPy view of the memory of an array or a CPU tensor, or None."""
     numpy = sys.modules.get("numpy")
@@ -1159,11 +1168,7 @@ def _as_array(value):
     if _is_tensor(value):
         if value.device.type != "cpu" or value.is_sparse:
             return None
-        value = value.detach()
-        if value.is_conj():  # a view that says so; these are its bytes
-            value = value.conj()
-        if value.is_neg():
-            value = value._neg_view()
+        value = _in_memory(value)
         if str(value.dtype) == "torch.bfloat16":  # which NumPy does not have
             value = value.view(importlib.import_module("torch").int16)
         return value.numpy()
@@ -1617,10 +1622,21 @@ def _with_attributes(value, attributes):
             object.__setattr__(value, name, attribute)
 
 
-def _as_tensor(data, dtype, shape, requires_grad):
+def _as_tensor(data, dtype, shape, strides, conjugate, negative, requires_grad):
     torch = importlib.import_module("torch")
-    flat = torch.frombuffer(data, dtype=dtype) if len(data) else torch.empty(0)
-    return flat.to(dtype).reshape(shape).requires_grad_(requires_grad)
+    if len(data):
+        # A copy, or its storage could not be resized.
+        flat = torch.frombuffer(data, dtype=dtype).clone()
+    else:
+        flat = torch.empty(0, dtype=dtype)
+    value = flat.as_strided(shape, strides) if flat.numel() else flat.reshape(shape)
+    if negative:
+        value = value._neg_view()
+    if conjugate:
+        value = value.conj()
+    if value._is_view():
+        value = value.detach()  # from ``flat``, which nobody has
+    return value.requires_grad_(requires_grad)
 
 
 def _as_view(data, format, shape):
@@ -1690,6 +1706,15 @@ def _made_by_statement(kind):
 _NATIVE = frozenset("cbB?hHiIlLqQnNfd")
 
 
+def _reduced_view(view):
+    """A memoryview of a copy of these bytes. (Cloudpickle makes it ``bytes``.)"""
+    if view.format.strip("@") not in _NATIVE:
+        raise _Unknown
+    data = view.tobytes() if view.readonly else bytearray(view.tobytes())
+    shape = view.shape if view.nbytes and view.ndim != 1 else ()
+    return _as_view, (data, view.format, shape)
+
+
 class Sender(cloudpickle.Pickler):
     """Pickles what goes to a piece, and what it sends back.
 
@@ -1724,11 +1749,14 @@ class Sender(cloudpickle.Pickler):
             state = object.__getattribute__(value, "_state")
             return type(value), (state["name"],)
         if _is_tensor(value):
-            if value.grad_fn is not None and not self._carried.in_caller:
+            if value.grad_fn is not None:
                 raise _Refused(
-                    "a collected tensor is part of an autograd graph, which cannot "
-                    "leave the piece. Collect tensor.detach(), or tensor.item() "
-                    "for a number."
+                    "it is part of an autograd graph, which stays in this process. "
+                    "Compute it inside the loop, or give the loop tensor.detach()."
+                    if self._carried.in_caller
+                    else "a collected tensor is part of an autograd graph, which "
+                    "cannot leave the piece. Collect tensor.detach(), or "
+                    "tensor.item() for a number."
                 )
             return _reduced_tensor(value)
         if isinstance(value, BaseException):
@@ -1746,11 +1774,9 @@ class Sender(cloudpickle.Pickler):
                 return getattr, (value.__self__, value.__name__)
         if kind is _Bare:
             return self._dynamic_function_reduce(value.function)
-        if kind is memoryview and value.format.strip("@") in _NATIVE:
-            # Cloudpickle makes it ``bytes``.
-            data = value.tobytes() if value.readonly else bytearray(value.tobytes())
-            shape = value.shape if value.nbytes and value.ndim != 1 else ()
-            return _as_view, (data, value.format, shape)
+        if kind is memoryview:
+            with contextlib.suppress(_Unknown):
+                return _reduced_view(value)
         if kind is types.CodeType:
             make, given = self.dispatch_table[kind](value)
             # Cloudpickle leaves out the name of the file.
@@ -1849,9 +1875,35 @@ def _fields(builtin, error):
     return found
 
 
+def _packed_strides(value):
+    """Strides for a tensor of this shape with less between its elements, and
+    how many elements it then spans.
+
+    Which of its dimensions follow on one another is as it was: ``view(-1)``
+    works, or raises, as it did. A gap becomes one element.
+    """
+    shape, strides = value.shape, list(value.stride())
+    order = sorted(
+        (i for i, length in enumerate(shape) if length > 1 and strides[i]),
+        key=lambda i: strides[i],
+    )
+    end = packed_end = span = 1
+    packed = list(strides)
+    for i in order:
+        if strides[i] < end:  # windows, which have elements in common
+            last = [(length - 1) * s for length, s in zip(shape, strides)]
+            return strides, sum(last) + 1
+        packed[i] = packed_end if strides[i] == end else packed_end + 1
+        end = strides[i] * shape[i]
+        packed_end = packed[i] * shape[i]
+        span += packed[i] * (shape[i] - 1)
+    return packed, span
+
+
 def _reduced_tensor(value):
-    """A tensor on the CPU by its own numbers. Torch would send all the memory
-    that a view is a view of, with every row of a table."""
+    """A tensor on the CPU by its own numbers, in the order they have in memory.
+    Torch would send all the memory that a view is a view of, with every row of
+    a table."""
     plain = (
         type(value).__name__ == "Tensor"
         and value.device.type == "cpu"
@@ -1861,11 +1913,21 @@ def _reduced_tensor(value):
     )
     if plain:
         torch = importlib.import_module("torch")
-        flat = value.detach().resolve_conj().resolve_neg().reshape(-1)
-        if flat.stride(0) != 1:  # also of a single number, which is contiguous
-            flat = flat.clone(memory_format=torch.contiguous_format)
+        numbers, strides = _in_memory(value), value.stride()
+        if not value.numel():
+            flat = torch.empty(0, dtype=value.dtype)
+        else:
+            packed, span = _packed_strides(value)
+            if packed == list(strides):
+                flat = numbers.as_strided((span,), (1,), value.storage_offset())
+            else:
+                strides = packed
+                flat = torch.zeros(span, dtype=value.dtype)
+                flat.as_strided(value.shape, strides).copy_(numbers)
         data = pickle.PickleBuffer(flat.view(torch.uint8).numpy())
-        return _as_tensor, (data, value.dtype, value.shape, value.requires_grad)
+        signs = value.is_conj(), value.is_neg()
+        given = data, value.dtype, value.shape, strides, *signs, value.requires_grad
+        return _as_tensor, given
     return value.__reduce_ex__(5)
 
 
@@ -1939,9 +2001,8 @@ def _copied(value):
     if kind is array.array:
         return value[:]
     if kind is memoryview:
-        # Sent as it is, it would arrive as bytes, without its format.
-        numpy = sys.modules.get("numpy")
-        return bytes(value) if numpy is None else numpy.array(value)
+        make, given = _reduced_view(value)
+        return make(*given)
     package = _package(kind)
     if package == "numpy" and hasattr(value, "dtype"):
         if value.dtype.hasobject:
@@ -2016,12 +2077,17 @@ def _is_one_label(columns, index):
     )
 
 
-def _is_position(index):
+def _is_position(index, kind="objects"):
+    """Whether ``index`` is a number. ``an_array[True]`` is all of the array."""
+    if type(index) is bool:
+        return kind == "list"
     return hasattr(type(index), "__index__") and not getattr(index, "shape", ())
 
 
-#: What ``a_list += value`` takes the elements of, in the order they are in.
-_GONE_THROUGH = (list, tuple, set, frozenset, dict, collections.deque)
+def _adds_itself(value):
+    """Whether ``a_list += value`` is an addition by the class of ``value``, and
+    not the list's own, which takes its elements."""
+    return hasattr(type(value), "__radd__") and not _is_tensor(value)
 
 
 class _Writes:
@@ -2039,7 +2105,9 @@ class _Writes:
     * Where it is not known which of these holds, a later change of the value
       in the same pass is an error (:meth:`check`).
 
-    The value keeps its type: ``a_list += an_array`` is NumPy's addition.
+    * ``+=`` and ``extend`` of a list go through the value now, as Python does,
+      unless the value's own class adds: ``a_list += an_array`` is NumPy's
+      addition, and the value keeps its type.
 
     ``sites`` describes each statement: None if it keeps every value, and
     otherwise its text, the method or operator, the variable it writes to, how
@@ -2136,6 +2204,8 @@ class _Writes:
                 parts = index if type(index) is tuple else (index,)
                 if len(parts) == len(size) and all(map(_is_position, parts)):
                     return value
+                if type(value) in (list, tuple) and _ATOMS.issuperset(map(type, value)):
+                    return value[:]  # a row of numbers or texts
             if kind == "list":
                 try:
                     iter(value)
@@ -2150,6 +2220,8 @@ class _Writes:
                 return self._gone_through(value)
             if hasattr(type(value), "__next__"):
                 value = self._gone_through(value)
+        elif kind == "list" and how == "iadd" and not _adds_itself(value):
+            return self._gone_through(value)
         elif hasattr(type(value), "__next__"):
             return iter(self._gone_through(value))
         elif (kind == "fixed" or kind == "list" and several) and hasattr(
@@ -2178,25 +2250,23 @@ class _Writes:
 
     def _shallow(self, kind, how, value):
         """``value`` for an operator that keeps its elements, or None."""
-        if kind == "list" and how == "iadd" and isinstance(value, _GONE_THROUGH):
-            return list(value)
         if isinstance(value, tuple):
             return value
         if isinstance(value, (list, set, dict, collections.deque)):
             return value.copy()
-        if _is_tensor(value) and kind == "list":
-            return value  # a list takes its rows, which are views of it
         if _package(type(value)) == "numpy" and hasattr(value, "setflags"):
             return value.copy()
         return None
 
     def _gone_through(self, value):
         """The elements of ``value``, which a list takes one after the other."""
-        rows = _is_tensor(value) or getattr(value, "ndim", 0) > 1
-        if rows and not hasattr(value, "columns"):
-            return value  # views of it: what they hold at the end counts
-        if hasattr(value, "setflags") and not value.dtype.hasobject and value.ndim:
-            return value.copy()
+        if (
+            hasattr(type(value), "setflags")
+            and type(value).__name__ == "ndarray"
+            and value.ndim == 1
+            and value.dtype.kind not in "OV"
+        ):
+            return value.copy()  # its numbers, which nothing changes
         self._part = part = []
         part.extend(value)
         self._part = None
@@ -2212,8 +2282,12 @@ class _Writes:
             bounds = (index.start, index.stop, index.step)
             return slice(*[self._index(text, kind, bound) for bound in bounds])
         if hasattr(type(index), "__index__") and not hasattr(index, "dtype"):
-            if kind in ("list", "numbers", "objects"):
+            if kind == "list":
                 return operator.index(index)
+            if kind in ("numbers", "objects"):
+                # An array says with an error of its own that it has no number.
+                with contextlib.suppress(Exception):
+                    return operator.index(index)
         with contextlib.suppress(_Unknown):
             return _copied(index)
         return self._watch(text, index)
@@ -2274,7 +2348,7 @@ class _Writes:
                         else _SOMEWHERE
                     ),
                 )
-            elif kind == "list" and _is_position(index):
+            elif kind == "list" and _is_position(index, kind):
                 number = operator.index(index)
                 if number < 0 and size is not None:
                     number += size
