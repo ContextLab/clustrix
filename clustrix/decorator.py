@@ -540,12 +540,14 @@ def cluster(
 
 def _described_as(func: Callable, wrapper: Any, async_submit: bool) -> Callable:
     """``wrapper`` such that ``inspect`` says of it what it says of ``func``."""
+    if inspect.iscoroutinefunction(func):
+        wrapper = _marked_as_coroutine_function(wrapper)
     for name in ("__defaults__", "__kwdefaults__"):
         setattr(wrapper, name, getattr(func, name, None))
     with contextlib.suppress(TypeError, ValueError):  # not every callable has one
         wrapper.__signature__ = inspect.signature(func)
     if inspect.iscoroutinefunction(func):
-        return _marked_as_coroutine_function(wrapper)
+        return wrapper
     if async_submit:  # a call gives a future
         return wrapper
     if inspect.isgeneratorfunction(func):

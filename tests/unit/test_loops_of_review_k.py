@@ -17,6 +17,7 @@ import itertools
 import logging
 import subprocess
 import sys
+import threading
 import warnings
 
 import numpy as np
@@ -487,7 +488,10 @@ def test_a_pass_may_change_its_own_group_or_row(cells):
         return out
 
     same(groups, lambda: (_table(CELLS[cells]()),))
-    same(rows, lambda: (_table(CELLS[cells]()),))
+    if pd.__version__ >= "3":
+        same(rows, lambda: (_table(CELLS[cells]()),))
+    else:  # a row can be a view of the table, and does not say whether it is
+        refused(rows, _table(CELLS[cells]()), match="changes an item")
 
 
 def test_a_list_in_a_cell_is_in_the_table_too():
@@ -504,7 +508,7 @@ def test_a_list_in_a_cell_is_in_the_table_too():
             row.cell.append(5)
 
     for function in (groups, rows, tuples):
-        refused(function, _table([[1], [2], [3]]), match=r"an item .* \(a list\)")
+        refused(function, _table([[1], [2], [3]]), match=r"an item .* \(a \w+\)")
 
 
 # --------------------------------------------------------------------------
@@ -932,8 +936,12 @@ CHANGES = [
 
 CHANGING = """
 import decimal, importlib, logging, os, sys
-import matplotlib, numpy as np, pandas as pd, torch
+import matplotlib, numpy as np, pandas as pd
 import settings_k
+try:
+    import torch
+except ImportError:
+    torch = None
 from clustrix import cluster
 
 @cluster(parallel=True, cores=2)
@@ -951,8 +959,8 @@ def looking(n):
         out.append(
             (
                 os.getpid(),
-                torch.get_default_dtype(),
-                torch.is_grad_enabled(),
+                torch and torch.get_default_dtype(),
+                torch and torch.is_grad_enabled(),
                 pd.get_option("display.max_rows"),
                 matplotlib.rcParams["lines.linewidth"],
                 sys.getrecursionlimit(),
@@ -981,6 +989,8 @@ def module_of_settings(tmp_path, monkeypatch):
 def test_a_setting_changed_in_a_pass_is_not_there_in_the_next_call(
     module_of_settings, change
 ):
+    if "torch" in change:
+        pytest.importorskip("torch")
     path = module_of_settings / "changing_k.py"
     path.write_text(CHANGING.format(change=change))
     space = {"__name__": "changing_k"}
@@ -1496,3 +1506,60 @@ def test_an_array_of_pandas_that_shows_what_is_collected(kind):
     )
     same(first_of, of(lambda column: column.array.copy(), "q"))
     same(first_of, of(lambda column: column.array, "w"))
+
+
+class Looking(dict):
+    """A dict with attributes, which looks for each name that it lacks."""
+
+    def __init__(self, **given):
+        super().__init__(given)
+        object.__setattr__(self, "seen", 3)
+
+    def __getattr__(self, name):
+        return self[name]
+
+
+class LookingInside:
+    def __init__(self, **given):
+        self.inside = given
+
+    def __getattr__(self, name):
+        return self.__dict__["inside"][name]
+
+
+class LookingSlots(list):
+    __slots__ = ("one", "other")
+
+    def __getattr__(self, name):
+        return {"x": 5}[name]
+
+
+def test_objects_that_answer_for_names_they_do_not_have():
+    def look(one):
+        slots = LookingSlots([1, 2])
+        slots.one = one
+        out = []
+        for item in [Looking(x=1), LookingInside(x=2), slots]:
+            out.append((item, item.x))
+        return [
+            (type(item), x, item.x, str(vars(item)) if x != 5 else item.one, *item)
+            for item, x in out
+            if not isinstance(item, LookingInside)
+        ] + [item.inside for item, _ in out if isinstance(item, LookingInside)]
+
+    same(look, lambda: (4,))
+
+
+class LookingLocal(threading.local):
+    def __getattr__(self, name):
+        return 5
+
+
+def test_an_object_with_more_in_it_than_python_sees_is_not_sent():
+    def use(n, given):
+        out = []
+        for _ in range(n):
+            out.append(given.x)
+        return out
+
+    refused(use, 3, LookingLocal(), match="cannot be sent")

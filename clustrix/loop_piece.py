@@ -2055,6 +2055,8 @@ class Sender(cloudpickle.Pickler):
             # NumPy's own way makes one that ignores what is written to it.
             numpy = importlib.import_module("numpy")
             return _as_record, (numpy.array([value], value.dtype),)
+        if _answers_for_itself(kind):
+            return _reduced_by_parts(value)
         if _goes_its_own_way(kind):
             return _reduced_container(value)
         reduced = super().reducer_override(value)
@@ -2295,6 +2297,38 @@ def _reduced_container(value):
     if pairs is not None:
         pairs = iter(dict.items(value))
     return make, given, state, items, pairs
+
+
+def _answers_for_itself(kind):
+    """Whether pickle would ask a ``__getattr__`` of the user's for names such
+    as ``__setstate__``. One that looks in a dict raises a KeyError."""
+    made = _made_by_statement(kind)
+    own = {"__reduce__", "__reduce_ex__", "__getstate__", "__setstate__"}
+    own |= {"__getnewargs__", "__getnewargs_ex__"}
+    builtin = next(c for c in kind.__mro__ if c not in made)
+    if (
+        builtin not in (object, list, dict)
+        or not any("__getattr__" in vars(one) for one in made)
+        or any(own & vars(one).keys() for one in made)
+    ):
+        return False
+    # Python checks this too: an object with more in it, in C, is not sent.
+    places = len(copyreg._slotnames(kind)) + 2  # and its dict and weak references
+    return kind.__basicsize__ <= builtin.__basicsize__ + places * tuple.__itemsize__
+
+
+def _reduced_by_parts(value):
+    """As Python does, without asking ``value`` for anything."""
+    attributes = {}
+    for name in copyreg._slotnames(type(value)):
+        with contextlib.suppress(AttributeError):
+            attributes[name] = object.__getattribute__(value, name)
+    with contextlib.suppress(AttributeError):  # one with only slots has none
+        attributes.update(object.__getattribute__(value, "__dict__"))
+    items = list.__iter__(value) if isinstance(value, list) else None
+    pairs = iter(dict.items(value)) if isinstance(value, dict) else None
+    given = copyreg.__newobj__, (type(value),)
+    return *given, attributes, items, pairs, _with_attributes
 
 
 def _reduced_file(file):
