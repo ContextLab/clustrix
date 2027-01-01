@@ -658,7 +658,7 @@ def test_a_value_the_passes_share_is_an_error_not_an_answer(backend):
             out.append(bump(value))
         return out
 
-    with pytest.raises(LoopError, match="changed"):
+    with pytest.raises(LoopError, match="the loop changes `counter`"):
         cluster(parallel=True, **RESOURCES)(tallied)([1, 2, 3, 4], {"total": 10})
 
 

@@ -75,6 +75,52 @@ def test_same_call_same_key_in_different_processes(tmp_path):
     assert len(key) == 64
 
 
+class Collides:
+    """A set has these in the order in which they were added."""
+
+    def __init__(self, name, held):
+        self.name = name
+        self.held = held
+
+    def __hash__(self):
+        return 0
+
+
+def test_the_order_of_a_set_is_not_in_a_digest():
+    """A set of classes has another order in every process. What was met in one
+    of them counted as seen for the next, and for all that came after the set."""
+
+    def digest(names):
+        held = ["the same list"]
+        items = {name: Collides(name, held) for name in "abc"}
+        found = {items[name] for name in names}
+        assert [item.name for item in found] == list(names)
+        return job_records.canonical_digest((found, items["b"], held))
+
+    assert digest("abc") == digest("cba") == digest("bac")
+
+
+def test_the_pieces_of_a_loop_have_the_same_digest_in_every_process():
+    """Or what an interrupted loop had finished is not found again."""
+    source = (
+        "from clustrix.job_records import canonical_digest\n"
+        "from clustrix.parallelize import _piece_runner\n"
+        "print(canonical_digest(_piece_runner('squares')))\n"
+    )
+    root = str(Path(__file__).resolve().parents[2])
+    digests = {
+        subprocess.run(
+            [sys.executable, "-c", source],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, PYTHONPATH=root),
+            check=True,
+        ).stdout
+        for _ in range(6)
+    }
+    assert len(digests) == 1
+
+
 @requires_job_records
 def test_changed_argument_or_code_gives_a_new_key(tmp_path):
     base = _key_in_new_process(tmp_path, "1")

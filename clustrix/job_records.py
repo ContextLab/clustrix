@@ -357,7 +357,14 @@ class _Digester:
         elif isinstance(obj, (list, tuple)):
             yield from (self.digest(item) for item in obj)
         elif isinstance(obj, (set, frozenset)):
-            yield from sorted(self.digest(item) for item in obj)
+            # A set of classes has another order in every process. So what one
+            # item's digest noted as seen is not in the next one's.
+            digests, known = [], len(self.seen)
+            for item in obj:
+                digests.append(self.digest(item))
+                while len(self.seen) > known:
+                    self.seen.popitem()
+            yield from sorted(digests)
         elif isinstance(obj, (dict, types.MappingProxyType)):
             # A mappingproxy (a dataclass field's ``metadata``) as the
             # mapping it shows; its type is already part of the digest.
