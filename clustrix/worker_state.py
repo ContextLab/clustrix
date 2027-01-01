@@ -89,8 +89,11 @@ class ProcessState:
     def __init__(self, installed: Tuple[str, ...]):
         self._installed = installed
         self._known: Dict[str, types.ModuleType] = {}
-        #: ``[variables of the module, name, value]``
-        self._plain: List[List[Any]] = []
+        #: Of each number and text: the variables of its module, its name, and
+        #: what it was. Three lists, which are quick to compare.
+        self._spaces: List[Dict[str, Any]] = []
+        self._names: List[str] = []
+        self._values: List[Any] = []
         #: name -> contents, for the modules of the user's own
         self._own: Dict[str, Any] = {}
         self._settings: Dict[str, Any] = {}
@@ -139,11 +142,11 @@ class ProcessState:
             if isinstance(path, str) and not self._is_installed(path):
                 self._own[name] = _contents(module)
                 continue
-            self._plain += [
-                [space, known, value]
-                for known, value in list(space.items())
-                if type(value) in _PLAIN
-            ]
+            for known, value in list(space.items()):
+                if type(value) in _PLAIN and not known.startswith("__"):
+                    self._spaces.append(space)
+                    self._names.append(known)
+                    self._values.append(value)
 
     def _is_installed(self, path: str) -> bool:
         directory = os.path.dirname(path)
@@ -153,12 +156,14 @@ class ProcessState:
         return self._places[directory]
 
     def changed(self) -> Set[Tuple[str, str]]:
-        """What is not as it was: the module and what of it."""
-        found = {
-            (str(space.get("__name__")), name)
-            for space, name, value in self._plain
-            if space.get(name) is not value and space.get(name) != value
-        }
+        """What is not as it was: the module, or the place in the lists of
+        numbers and texts, and what of it."""
+        found = set()
+        values = list(map(dict.get, self._spaces, self._names))
+        if values != self._values:
+            for place, (now, before) in enumerate(zip(values, self._values)):
+                if now is not before and now != before:
+                    found.add((str(place), "a number or a text"))
         for name, before in self._own.items():
             if _contents(self._known[name]) != before:
                 found.add((name, "its variables"))
@@ -175,9 +180,8 @@ class ProcessState:
             elif what == "its settings":
                 self._settings[module] = _SETTINGS[module](self._known[module])
             else:
-                for entry in self._plain:
-                    if entry[1] == what and entry[0].get("__name__") == module:
-                        entry[2] = entry[0].get(what)
+                place = int(module)
+                self._values[place] = self._spaces[place].get(self._names[place])
 
 
 def _contents(module: types.ModuleType) -> Any:
