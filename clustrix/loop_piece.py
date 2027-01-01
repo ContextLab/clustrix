@@ -702,7 +702,10 @@ class _Digest(cloudpickle.Pickler):
 
     def reducer_override(self, value):
         if _is_tensor(value):
-            return _reduced_tensor(value)
+            reduced = _reduced_tensor(value)
+            # Which a pickle leaves out, and ``backward()`` adds to.
+            grad = value.grad if value.is_leaf else None
+            return reduced if grad is None else (list, ((reduced, grad),))
         return super().reducer_override(value)
 
     def of(self, value):

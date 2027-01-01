@@ -1613,6 +1613,11 @@ _DONE_WITH = _in_a_loop()
 _IN_FULL = frozenset({"builtins", "collections", "numpy", "pandas", "torch"})
 
 
+def _advance(iterator: Any) -> Any:
+    """How far an iterator is, as something to compare; None if unknown."""
+    return _PIECE._without_warnings(_PIECE._state_of, iterator)
+
+
 def _as_yielded(
     iterable: Iterable[Any], carried: Any
 ) -> Tuple[List[Any], List[Tuple[int, Any]], List[Any]]:
@@ -2254,6 +2259,9 @@ class _Run:
         if kind is range:
             self.items = iterable
             return
+        # ``for line in lines: value = next(lines)``
+        iterators = {n: v for n, v in self.given.items() if isinstance(v, Iterator)}
+        before = {name: _advance(value) for name, value in iterators.items()}
         in_full = kind.__module__ in _IN_FULL or kind.__module__.startswith("pandas.")
         changed: List[Tuple[int, Any]] = []
         folders: List[Any] = []
@@ -2261,6 +2269,14 @@ class _Run:
             self.items = list(iterable)
         else:
             self.items, changed, folders = _as_yielded(iterable, self.carried)
+        for name, value in iterators.items():
+            if _advance(value) != before[name]:
+                raise LoopError(
+                    f"the loop uses `{name}`, and what the loop goes over takes its "
+                    f"items from `{name}` too. All of them are listed before the "
+                    f"first pass, so a pass finds none left. To take two at a time, "
+                    f"go over `zip({name}, {name})`."
+                )
         if kind in (str, bytes) or _PIECE._ATOMS.issuperset(map(type, self.items)):
             return
         del iterable

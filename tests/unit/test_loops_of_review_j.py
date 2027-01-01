@@ -1909,3 +1909,56 @@ def test_the_stream_from_before_the_loop_is_the_one_of_the_passes(capsys):
         printed = capsys.readouterr().out.splitlines()
         assert printed == printed[: len(printed) // 4] * 4
         assert sum(line.startswith("shown") for line in printed) == 16
+
+
+def test_a_gradient_that_passes_add_to_is_a_change():
+    torch = pytest.importorskip("torch")
+
+    def of_a_tensor(n):
+        weight = torch.ones(2, requires_grad=True)
+        out = []
+        for i in range(n):
+            (weight * i).sum().backward()
+            out.append(weight.grad.tolist())
+        return out
+
+    def of_a_model(model, n):
+        out = []
+        for i in range(n):
+            model(torch.ones(1, 2) * i).sum().backward()
+            out.append(model.weight.grad.tolist())
+        return out
+
+    def own(n):
+        weight = torch.ones(2, requires_grad=True)
+        out = []
+        for i in range(n):
+            (grad,) = torch.autograd.grad((weight * i).sum(), weight)
+            out.append(grad.tolist())
+        return out
+
+    refused(of_a_tensor, 4, match="the loop changes `weight`")
+    with pytest.warns(UserWarning, match="the loop changed `model`"):
+        cluster(parallel=True, cores=2)(of_a_model)(torch.nn.Linear(2, 1), 4)
+    same(own, lambda: (4,))
+
+
+def test_a_pass_that_takes_an_item_of_the_loop():
+    def pairs(lines):
+        lines = iter(lines)
+        out = []
+        for name in lines:
+            out.append((name, next(lines, None)))
+        return out
+
+    def numbered(lines):
+        lines = iter(lines)
+        return [(i, name, next(lines, None)) for i, name in enumerate(lines)]
+
+    def zipped(lines):
+        lines = iter(lines)
+        return [(name, value) for name, value in zip(lines, lines)]
+
+    refused(pairs, "abcd", match=r"`lines` too.*go over `zip\(lines, lines\)`")
+    refused(numbered, "abcd", match="`lines` too")
+    same(zipped, lambda: ("abcdef",))

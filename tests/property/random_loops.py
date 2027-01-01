@@ -456,6 +456,10 @@ HOLDERS = [
         ("[1]", "{0}.append(x) or len({0})"),
         ("np.zeros(2)", "{0}.__iadd__(1).sum()"),
         ("torch.zeros(2)", "{0}.add_(1).sum().item()"),
+        (
+            "torch.ones(2, requires_grad=True)",
+            "{0}.sum().backward() or {0}.grad.sum().item()",
+        ),
         ("iter(range(99))", "next({})"),
         ("{{1}}", "{0}.add(x + 5) or len({0})"),
     ]

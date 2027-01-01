@@ -228,6 +228,8 @@ Clustrix does not fall back to running the loop in order.
 * no name is read in a pass before the pass gives it a value, which would
   mean that it is carried from one pass to the next. A name that is set only
   under an ``if`` is checked while the loop runs, also inside a ``try``;
+* a pass takes no item from what the loop goes over: for
+  ``for name in lines: value = next(lines)``, go over ``zip(lines, lines)``;
 * a function made before the loop reads no variable that the loop sets, except
   the loop variable itself;
 * the loop does not read what it collects into;
@@ -335,8 +337,9 @@ Something made before the loop and collected by passes of two pieces becomes two
 objects, and neither is the one you have. ``np.nan``, markers made with
 ``object()`` and functions of your script stay the same object. A collected view
 of an array or a tensor is an array or a tensor of its own. The ``.grad`` of a
-tensor or a model is not copied, to a piece or back: collect
-``p.grad.clone()`` if you need it.
+tensor or a model is not copied, to a piece or back. Collect
+``p.grad.clone()`` if you need it. A ``backward()`` that adds to the ``.grad``
+of a tensor from before the loop is an error, and of a model a warning.
 
 An object of your own class that is used as a key comes back as a new key,
 unless the class defines ``__eq__`` and ``__hash__``. If ``out`` already has

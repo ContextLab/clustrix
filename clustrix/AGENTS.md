@@ -71,6 +71,7 @@ Moved here from `CLAUDE.md`, which keeps the rules and points at this section. E
 |-|-|-|
 | 1 | A name read in a pass before the pass gives it a value | `plan` when it is certain; `carried_name` for the rest, also in each `except` and `with` of the body (`_Caught`) |
 | 2 | `break`, `return`, `yield` | `plan` |
+| 2 | A pass that takes an item from the iterator of the loop | `_Run._list_items`: an iterator among the inputs that moved while the items were listed |
 | 3 | A collection the loop also reads | `plan`; by another route (alias, closure, attribute, partial, view), a stand-in is sent (`_Collector`) and a use of it is refused |
 | 4 | An unseeded global generator (`random`, NumPy, torch CPU) | `_GlobalGenerators`, after each pass |
 | 5, 6 | Something the loop was given is changed: arrays, frames, tensors, containers, iterators are an error; other objects a warning, because a cache filled in is harmless | `_state_of` before and after the piece |
