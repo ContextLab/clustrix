@@ -307,6 +307,9 @@ class ClusterConfig:
     # into hours; set it to None to restore the unbounded wait.
     job_wait_timeout: Optional[int] = 86400
     cleanup_on_success: bool = True
+    # Print short messages while a remote call is sent, waits and runs
+    # (clustrix.progress).
+    show_progress: bool = True
     # Find the local files a call names and stage them on the cluster
     # (clustrix.auto_stage; ssh and slurm). Off means a job sees only what
     # is already on the cluster or declared with data_package().

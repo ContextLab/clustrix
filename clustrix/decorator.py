@@ -32,6 +32,7 @@ from .loop_workers import (
     shared_pool,
     timed_call,
 )
+from .progress import Progress
 from .utils import (
     gpu_device_groups,
     local_gpu_devices,
@@ -396,7 +397,10 @@ def cluster(
                     )
                 return call(*call_args, **call_kwargs)
             else:
-                # Remote execution
+                # Remote execution. Said before anything is packed or sent:
+                # that is when a call looks as if it had hung.
+                progress = Progress(config, getattr(func, "__name__", repr(func)))
+                progress.called()
                 if use_async:
                     # Async execution
                     async_executor = _shared_async_executor(config)
@@ -421,7 +425,7 @@ def cluster(
                             )
 
                     return async_executor.submit_job_async(
-                        func, args, func_kwargs, job_config
+                        func, args, func_kwargs, job_config, messages=progress
                     )
                 else:
                     # Synchronous execution. The executor's connection is
@@ -435,7 +439,7 @@ def cluster(
                     data_plan = auto_stage.DataPlan()
                     try:
                         with (
-                            ClusterExecutor(config) as executor,
+                            ClusterExecutor(config, progress) as executor,
                             _sigterm_stops_the_call(),
                         ):
                             if config.auto_stage and config.cluster_type in (
@@ -453,7 +457,7 @@ def cluster(
                                     exclude=kwargs.get("no_data", ()),
                                 )
                                 job_config["data_links"] = data_plan.links
-                            return _run_remotely(
+                            result = _run_remotely(
                                 executor,
                                 func,
                                 args,
@@ -462,6 +466,8 @@ def cluster(
                                 should_parallelize,
                                 gpu_devices,
                             )
+                            progress.finished()
+                            return result
                     except PermissionError as error:
                         note = auto_stage.staged_read_only(error, data_plan)
                         if note is None:
@@ -735,6 +741,8 @@ def _submit_or_adopt(
                 record = key = None
             elif record is not None:
                 job_id = executor.adopt(record, reuse=reuse)
+                if job_id is not None:
+                    executor.progress.taken_back(job_id)
             if job_id is None and key is not None:
                 now = job_records.JobRecord.load(key, executor.config)
                 if now is not None and _belongs_to_a_live_client(now):
@@ -826,7 +834,8 @@ def resume(key: str) -> Any:
             "which is still waiting for it; it delivers the result. Resume "
             "it once that process has ended."
         )
-    with ClusterExecutor(config) as executor, _sigterm_stops_the_call():
+    progress = Progress(config, f"resume {key}")
+    with ClusterExecutor(config, progress) as executor, _sigterm_stops_the_call():
         job_id = executor.adopt(record)
         if job_id is None:
             raise RuntimeError(
@@ -834,6 +843,7 @@ def resume(key: str) -> Any:
                 "failed, or its directory is gone. Call the function again "
                 "to run it."
             )
+        progress.taken_back(job_id)
         return executor.wait_for_result(job_id)
 
 
@@ -1051,6 +1061,7 @@ def _run_split_remotely(
             len(chunks),
             max(len(chunk) for chunk in chunks),
         )
+        executor.progress.divided(len(chunks))
         job_ids: List[str] = []
         results: list = []
         # Keyed with the records secret, so only where records are kept.

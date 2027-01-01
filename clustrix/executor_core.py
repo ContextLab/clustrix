@@ -29,6 +29,7 @@ from .job_records import (
     owner_name,
     recorded_ids_problem,
 )
+from .progress import Progress
 from .utils import (
     JOB_STDOUT_NAME,
     ResultTooLargeError,
@@ -91,17 +92,21 @@ class ClusterExecutor:
     all, so it is not a substitute for the ``with``.
     """
 
-    def __init__(self, config):
+    def __init__(self, config, progress: Optional[Progress] = None):
         """Initialize the cluster executor.
 
         Args:
             config: ClusterConfig instance with execution settings
+            progress: What tells the user how the call is going; without
+                one, nothing is printed.
         """
         self.config = config
+        self.progress = progress or Progress()
 
         # Initialize sub-managers
         self.connection_manager = ConnectionManager(config)
         self.scheduler_manager = SchedulerManager(config, self.connection_manager)
+        self.scheduler_manager.progress = self.progress
         self.hf_jobs_manager = HFJobsManager(config)
 
         # Combined active jobs tracking
@@ -157,6 +162,7 @@ class ClusterExecutor:
             job_id = self.hf_jobs_manager.submit_job(func_data, job_config, record)
             self._track_record(job_id, record)
             self.active_jobs[job_id] = {"manager": "huggingface", "job_id": job_id}
+            self.progress.submitted(job_id, self.hf_jobs_manager.job_url(job_id))
             return job_id
 
         # Checked before connect(): a cluster type this executor cannot
@@ -173,6 +179,7 @@ class ClusterExecutor:
             )
             self._track_record(job_id, record)
             self.active_jobs[job_id] = {"manager": "scheduler", "job_id": job_id}
+            self.progress.submitted(job_id)
             return job_id
         elif self.config.cluster_type == "ssh":
             job_id = self.scheduler_manager.submit_ssh_job(
@@ -180,6 +187,7 @@ class ClusterExecutor:
             )
             self._track_record(job_id, record)
             self.active_jobs[job_id] = {"manager": "scheduler", "job_id": job_id}
+            self.progress.submitted(job_id)
             return job_id
         else:
             raise ValueError(f"Unsupported cluster type: {self.config.cluster_type}")
@@ -419,7 +427,9 @@ class ClusterExecutor:
 
             if manager_type == "huggingface":
                 try:
-                    result = self.hf_jobs_manager.wait_for_result(job_id)
+                    result = self.hf_jobs_manager.wait_for_result(
+                        job_id, self.progress.status
+                    )
                 except ResultTooLargeError as too_large:
                     # Its result stays where the job put it, and its record
                     # submitted: resume collects it under a larger limit.
@@ -688,6 +698,7 @@ class ClusterExecutor:
 
         while True:
             status = self.scheduler_manager.check_job_status(job_id)
+            self.progress.status(job_id, status)
 
             if status == "completed":
                 # SSH-based job result collection
