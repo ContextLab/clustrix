@@ -832,6 +832,9 @@ class Carried:
         #: there were when they were looked for.
         self._markers = {}
         self._modules = 0
+        #: id -> the persistent id of an object that had no state, and those.
+        self._marked = {}
+        self._kept = []
         self._seeders = {}
         self._name(_made_error, "piece", "_made_error")
         self._name(_with_attributes, "piece", "_with_attributes")
@@ -905,27 +908,36 @@ class Carried:
 
     def _marker(self, value):
         if not _has_no_state(value):
-            return None
+            return None  # also one that has been given attributes since
+        if id(value) in self._marked:
+            return self._marked[id(value)]
         if self._modules != len(sys.modules):
             self._modules = len(sys.modules)
             self._markers = _markers_of_modules()
         found = self._markers.get(id(value))
         if found is not None:
-            return self._name(value, "attribute", *found)
+            return self._mark(value, "attribute", *found)
         return self._number(value, type(value))
 
     def _number(self, value, kind):
         word = "known" if self.in_caller else "new"
         number = len(self.known)
         self.known[number] = value
-        return self._name(value, word, number, kind)
+        name = self._name if kind is float else self._mark
+        return name(value, word, number, kind)
+
+    def _mark(self, value, *pid):
+        self._marked[id(value)] = pid
+        self._kept.append(value)
+        return pid
 
     def find(self, pid, made):
         """The object with this persistent id. ``made``: those of one piece."""
         word, *what = pid
         if word == "known" and not self.in_caller and what[0] not in self.known:
             self.known[what[0]] = _another(what[1])
-            self._name(self.known[what[0]], *pid)
+            name = self._name if what[1] is float else self._mark
+            name(self.known[what[0]], *pid)
         if word == "known":
             return self.known[what[0]]
         if word == "new":
@@ -947,7 +959,8 @@ class Carried:
         else:
             importlib.import_module(what[0].split()[0])
             found = _global_generators()[what[0]]
-        self._name(found, *pid)
+        name = self._mark if _has_no_state(found) else self._name
+        name(found, *pid)
         return found
 
     def seeder(self, package, name):

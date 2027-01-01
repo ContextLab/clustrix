@@ -719,6 +719,10 @@ JUSTIFIED_SWALLOWS = {
         "can be rebuilt on the other side. What cannot is sent as its type's "
         "name, message and traceback."
     ),
+    ("loop_piece.py", "run_piece"): (
+        "What the caller's modules print and warn about when they are imported "
+        "was shown when the caller imported them."
+    ),
     ("loop_piece.py", "_check_not_used"): (
         "The loop is refused either way. Pickling an input only finds by which "
         "name the pass reached the collector; one that cannot be pickled is "
