@@ -1421,8 +1421,7 @@ _CURRENT: "contextvars.ContextVar[_Run]" = contextvars.ContextVar("clustrix_loop
 def _begin(iterable: Any) -> "_Run":
     """What the caller's copy calls where its loop begins."""
     run = _CURRENT.get()
-    unheld = sys.getrefcount(iterable) <= _UNHELD
-    run.iterable = [iterable, unheld]
+    run.iterable = [iterable]
     return run
 
 
@@ -1459,11 +1458,12 @@ _IN_FULL = frozenset({"builtins", "collections", "numpy", "pandas", "torch"})
 
 def _as_yielded(
     iterable: Iterable[Any], carried: Any
-) -> Tuple[List[Any], List[Tuple[int, Any]]]:
+) -> Tuple[List[Any], List[Tuple[int, Any]], List[Any]]:
     """What ``iterable`` yields, each item as it is when it is yielded.
 
-    Returns the items, and the place and the pickle of each that has changed
-    since: the caller puts those in once it knows who else has the items.
+    Returns the items; the place and the pickle of each that has changed
+    since: the caller puts those in once it knows who else has the items; and
+    the lists that tell ``os.walk`` where to go next.
 
     An ordinary loop is done with an item when it asks for the next, and an
     iterator may then fill the same buffer again. So each item is pickled
@@ -1474,8 +1474,11 @@ def _as_yielded(
     """
     items: List[Any] = []
     captured: List[Tuple[int, Any]] = []
+    folders: List[Any] = []
     capture = _Capture(carried)
-    for item in iterable:
+    iterator = iter(iterable)
+    walk = None
+    for item in iterator:
         if captured and captured[-1][0] == len(items) - 1 and _is_done_with(items[-1]):
             items[-1] = captured.pop()[1]
         if not (
@@ -1485,6 +1488,10 @@ def _as_yielded(
             captured.append((len(items), capture.of(item)))
         items.append(item)
         del item
+        if len(items) == 1 or (walk is not None and walk.gi_frame is None):
+            walk = _walk_under(iterator)
+        if walk is not None:
+            folders += _folders_to_walk(walk)
     changed = []
     for place, before in captured:
         if capture.of(items[place]) != before:
@@ -1497,7 +1504,7 @@ def _as_yielded(
                 )
             if before.reaches is not None:
                 raise LoopError(_PIECE._reads_a_collector(before.reaches, _AN_ITEM))
-    return items, changed
+    return items, changed, folders
 
 
 class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
@@ -1595,154 +1602,310 @@ _WALKS = {
 }
 
 
-def _walks(iterable: Any, depth: int = 4) -> bool:
-    """Whether ``os.walk`` is what goes on under ``iterable``, whatever it was
-    called by and wrapped in (``enumerate``, ``tqdm``)."""
-    if getattr(iterable, "gi_code", None) in _WALKS:
-        return True
-    return depth > 0 and any(
-        _walks(inner, depth - 1)
-        for inner in gc.get_referents(iterable)
-        if isinstance(inner, (Iterator, tuple, dict))
-    )
+def _walk_under(iterator: Any) -> Any:
+    """The running ``os.walk`` that ``iterator`` gets its items from, whatever
+    it is wrapped in (``enumerate``, ``tqdm``, a generator), or None."""
+    pending, seen = [iterator], {id(None)}
+    while pending and len(seen) < 1000:
+        value = pending.pop(0)
+        if id(value) in seen or isinstance(value, (type, types.ModuleType)):
+            continue
+        seen.add(id(value))
+        if getattr(value, "gi_code", None) in _WALKS:
+            return value
+        if isinstance(value, (Iterator, tuple, list, dict, types.FrameType)) or hasattr(
+            value, "__iter__"
+        ):
+            pending += gc.get_referents(value)
+    return None
 
 
-def _folders_to_walk(items: List[Any]) -> List["_Held"]:
-    """Where the lists are that tell ``os.walk`` where to go."""
-    found: List[_Held] = []
-    for place, item in enumerate(items):
-        path: Tuple[int, ...] = ()
-        while isinstance(item, tuple) and item:
-            if len(item) >= 3 and isinstance(item[1], list):
-                why = "the folders that os.walk goes to next"
-                found.append((place, (*path, 1), why))
-                break
-            path, item = (*path, len(item) - 1), item[-1]
-    return found
-
-
-def _references(value: Any) -> int:
-    return sys.getrefcount(value)
-
-
-#: What ``sys.getrefcount`` says of an argument nobody else holds.
-_UNHELD = _references([])
-
-
-#: Which item, which part of it (``(1, 0)``: ``item[1][0]``), and its name.
-_Held = Tuple[int, Tuple[int, ...], str]
+def _folders_to_walk(walk: Any) -> List[Any]:
+    """The list in what it has just yielded that says where it goes next."""
+    while getattr(walk.gi_yieldfrom, "gi_frame", None) is not None:
+        walk = walk.gi_yieldfrom
+    if walk.gi_frame is None:
+        return []
+    names = walk.gi_frame.f_locals
+    down = names.get("topdown", names.get("top_down", True))
+    return [names[n] for n in ("dirs", "dirnames") if down and n in names]
 
 
 _AN_ITEM = "an item the loop goes over"
+#: An object, what to call it, and the places of the items that have it.
+_Held = Tuple[Any, str, List[int]]
 
 
-def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_Held]:
-    """The items, or parts of one, that the caller can reach after the loop.
+class _Graph:
+    """What the items lead to, and how many references each object has from
+    the others: one that has more is also held by the caller."""
 
-    A pass may change an object that was made for it alone (a group of
-    ``df.groupby``); a change to one the caller holds would be lost.
-    """
-    fresh: List[Any] = [[]]
-    alone = sys.getrefcount(fresh[0])
-    container = isinstance(iterable, (list, tuple, set, dict))
-    # A temporary container's own reference to each item does not count.
-    outside = alone + (unheld and container)
-    grouped = type(iterable).__module__.startswith("pandas.core.groupby")
-    views: Dict[int, List[Any]] = {}  # id of an array -> it, and its views
-    tensors: Dict[int, List[Any]] = {}  # the same by the address of the memory
-    held: List[_Held] = []
-    for position in range(len(items)):
-        kind = type(items[position])
-        if issubclass(kind, _ATOMS) or kind is _PIECE.Captured:
-            continue
-        if kind is tuple:
-            row = items[position]
-            if all(isinstance(value, _ATOMS) for value in row):
+    def __init__(self, source: List[Any], items: List[Any]):
+        #: A group of a data frame views a copy that pandas made.
+        self._grouped = type(source[0]).__module__.startswith("pandas.core.groupby")
+        #: Each object once, and nothing else here keeps a reference to one.
+        self.nodes: List[Any] = []
+        self.parts: List[List[int]] = []
+        self._numbers: Dict[int, int] = {}
+        self._inside: List[int] = []
+        self._number(source.pop())
+        self._inside[0] = 0  # no list has it
+        self.roots = [
+            (
+                None
+                if _PIECE.is_constant(item) or type(item) is _PIECE.Captured
+                # The list of the items has one.
+                else self._number(item)
+            )
+            for item in items
+        ]
+        done = 0
+        while done < len(self.nodes):
+            found = _PIECE.parts_of(self.nodes[done])
+            self.parts.append(
+                [self._number(part) for part in found if not _PIECE.is_constant(part)]
+            )
+            del found
+            done += 1
+
+    def _number(self, value: Any) -> int:
+        number = self._numbers.setdefault(id(value), len(self.nodes))
+        if number == len(self.nodes):
+            self.nodes.append(value)
+            self._inside.append(0)
+        self._inside[number] += 1
+        return number
+
+    def held(self, folders: List[Any]) -> List[_Held]:
+        """What the caller, or another item, can reach as well."""
+        steering = {id(folder) for folder in folders}
+        outside = self._outside(steering)
+        everywhere = self._places(outside)
+        several = {number for number, at in everywhere.items() if len(at) > 1}
+        several |= self._overlapping([n for n in everywhere if n not in outside])
+        # What holds one of them, and not also what is in it.
+        places = self._places(outside | several)
+        return [
+            (
+                self.nodes[number],
+                _WHERE_TO_GO if id(self.nodes[number]) in steering else _AN_ITEM,
+                places[number],
+            )
+            for number in places
+            if number in outside or number in several
+        ]
+
+    def _places(self, ends: Set[int]) -> Dict[int, List[int]]:
+        """Which items lead to each object, by way of none of ``ends``."""
+        places: Dict[int, List[int]] = {}
+        for place, root in enumerate(self.roots):
+            pending = [] if root is None else [root]
+            while pending:
+                number = pending.pop()
+                found = places.setdefault(number, [])
+                if not found or found[-1] != place:
+                    found.append(place)
+                    if number not in ends and not self._is_view(number):
+                        pending += self.parts[number]
+        return places
+
+    def _is_view(self, number: int) -> bool:
+        node = self.nodes[number]
+        return hasattr(type(node), "strides") and node.base is not None
+
+    def _outside(self, known: Set[int]) -> Set[int]:
+        """What the caller can reach."""
+        found = [
+            number
+            for number in range(len(self.nodes))
+            if sys.getrefcount(self.nodes[number]) - self._inside[number] > _ALONE
+            or id(self.nodes[number]) in known
+            or _is_a_view_of_more(self.nodes[number], self._grouped)
+        ]
+        found += self._tensors()
+        reached: Set[int] = set()
+        while found:
+            number = found.pop()
+            if number not in reached:
+                reached.add(number)
+                found += self.parts[number]
+        # A view of what the caller has is the caller's.
+        for number in range(len(self.nodes)):
+            base = number
+            while base not in reached and self._is_view(base) and self.parts[base]:
+                base = self.parts[base][0]
+            if base in reached:
+                reached.add(number)
+        return reached
+
+    def _tensors(self) -> List[int]:
+        """The tensors of which the caller has the memory."""
+        groups: Dict[int, List[int]] = {}
+        for number in range(len(self.nodes)):
+            if _PIECE._is_tensor(self.nodes[number]):
+                with contextlib.suppress(NotImplementedError, RuntimeError):
+                    start = self.nodes[number].untyped_storage().data_ptr()
+                    groups.setdefault(start, []).append(number)
+        found: List[int] = []
+        for members in groups.values():
+            torch: Any = importlib.import_module("torch")
+            storage = self.nodes[members[0]].untyped_storage()
+            bases: Dict[int, List[Any]] = {}
+            for number in members:
+                base = [self.nodes[number]._base]
+                if base[0] is not None:
+                    bases.setdefault(id(base[0]), base)
+            del base
+            own = {id(self.nodes[n]) for n in members}
+            count = getattr(torch._C, "_storage_Use_Count", lambda _: sys.maxsize)
+            if count(storage._cdata) > len(own | set(bases)) + 1:
+                found += members
                 continue
-            for i in range(len(row)):
-                if not isinstance(row[i], _ATOMS) and (
-                    sys.getrefcount(row[i]) > alone
-                    or _is_view(
-                        row[i], (position, (i,), _AN_ITEM), views, tensors, grouped
-                    )
-                ):
-                    held.append((position, (i,), _AN_ITEM))
-            del row
-            # ``enumerate`` and ``zip`` keep the tuple they made last.
-            if container and sys.getrefcount(items[position]) > outside:
-                held.append((position, (), _AN_ITEM))
-        elif sys.getrefcount(items[position]) > outside or _is_view(
-            items[position], (position, (), _AN_ITEM), views, tensors, grouped
-        ):
-            held.append((position, (), _AN_ITEM))
-    # An array that only the items are views of was made for the loop.
-    for owner, seen, places in views.values():
-        others = sys.getrefcount(owner) - _VIEWED - seen
-        if unheld and type(iterable).__name__ == "ndarray":
-            others -= _UNHELD if iterable is owner else iterable.base is owner
-        if others > 0:
-            held += places
-    for entry in tensors.values():
-        storage, seen, places, base = entry
-        others = _references(entry[3]) - _references_to_a_base()
-        others -= _UNHELD if unheld and iterable is base else 0
-        # Tensors: the views, what they are views of, and ``storage``.
-        count = importlib.import_module("torch")._C._storage_Use_Count(storage._cdata)
-        if others > 1 or count > seen + 2:  # 1: ``base``
-            held += places
-    return held
+            for key in bases:
+                inside = self._inside[self._numbers[key]] + 1 if key in own else 0
+                if sys.getrefcount(bases[key][0]) - inside > _base_alone():
+                    found += members
+                    break
+        return found
+
+    def _overlapping(self, numbers: List[int]) -> Set[int]:
+        """The arrays and tensors that have memory in common."""
+        extents = []
+        for number in numbers:
+            extent = _PIECE._extent(self.nodes[number])
+            if extent is not None:
+                extents.append((*extent, number))
+        extents.sort()
+        found: Set[int] = set()
+        group: List[int] = []
+        start = end = 0
+        for low, high, number in [*extents, (sys.maxsize, 0, -1)]:
+            if group and low >= end:
+                if len(group) > 1:
+                    found |= self._marked(group, start, end)
+                group = []
+            if not group:
+                start, end = low, high
+            group.append(number)
+            end = max(end, high)
+        return found
+
+    def _marked(self, group: List[int], start: int, end: int) -> Set[int]:
+        """Those of ``group`` that have a byte in common with another: the
+        columns of a table lie between each other, and have none."""
+        np: Any = sys.modules.get("numpy")
+        if np is None or end - start > 1 << 30:
+            return set(group)
+        owner = np.zeros(end - start, np.int32)
+        found: Set[int] = set()
+        for mark, number in enumerate(group, 1):
+            address, shape, strides, size = _PIECE._layout(self.nodes[number])
+            where = np.ndarray(
+                (*shape, size),
+                np.int32,
+                owner,
+                (address - start) * 4,
+                [*(stride * 4 for stride in strides), 4],
+            )
+            others = np.unique(where)
+            if others.any():
+                found.add(number)
+                found |= {group[other - 1] for other in others.tolist() if other}
+            where[...] = mark
+        return found
 
 
-def _is_view(
-    value: Any,
-    place: _Held,
-    views: Dict[int, List[Any]],
-    tensors: Dict[int, List[Any]],
-    grouped: bool,
-) -> bool:
-    """Whether changing ``value`` changes something the caller has. For a view
-    of an array that is not known yet: it is added to ``views`` or ``tensors``. ``grouped``:
-    it is a group of a data frame, which views a copy pandas made."""
-    base = getattr(value, "base", None)
-    if hasattr(value, "__array_interface__") and base is not None:
-        if not hasattr(base, "__array_interface__") or base.base is not None:
-            return True
-        entry = views.setdefault(id(base), [base, 0, []])
-        entry[1] += 1
-        entry[2].append(place)
-        return False
-    if _PIECE._is_tensor(value) and value._is_view():
-        torch: Any = importlib.import_module("torch")
-        if not hasattr(torch._C, "_storage_Use_Count"):
-            return True
-        storage = value.untyped_storage()
-        entry = tensors.setdefault(
-            storage.data_ptr(), [storage, 0, [], getattr(value, "_base")]
-        )
-        entry[1] += 1
-        entry[2].append(place)
-        return False
-    # A method of a tensor; before pandas 3, a property of a data frame.
-    view = not grouped and getattr(value, "_is_view", False)
-    return bool(view() if callable(view) else view)
+_WHERE_TO_GO = "the folders that os.walk goes to next"
 
 
-def _references_to_a_base() -> int:
-    """What ``_references`` says of a tensor that only its views keep."""
+def _alone() -> int:
+    """What ``_Graph._outside`` counts of an object only the graph has."""
+    nodes: List[Any] = [[]]
+    number = 0
+    return sys.getrefcount(nodes[number])
+
+
+_ALONE = _alone()
+
+
+def _base_alone() -> int:
+    """The same of a tensor that only its views keep."""
     view = importlib.import_module("torch").ones(2)[:1]
-    entry = [view._base]
-    return _references(entry[0])
-
-
-def _viewed() -> int:
-    """What ``_held_elsewhere`` counts of an array nothing refers to."""
-    views = {0: [[], 0, []]}
-    for owner, _, _ in views.values():
-        return sys.getrefcount(owner)
+    bases = {0: [view._base]}
+    for key in bases:
+        return sys.getrefcount(bases[key][0])
     raise AssertionError
 
 
-_VIEWED = _viewed()
+def _is_a_view_of_more(value: Any, grouped: bool) -> bool:
+    """Whether changing ``value`` changes memory that is not an object here:
+    a mapped file, or what a Series shares with its data frame."""
+    base = getattr(value, "base", None)
+    if hasattr(type(value), "__array_interface__") and base is not None:
+        return not hasattr(type(base), "__array_interface__")
+    if _PIECE._package(type(value)) != "pandas":
+        return False
+    view = not grouped and getattr(value, "_is_view", False)  # before pandas 3
+    return bool(view) or _holds_objects(value)
+
+
+def _holds_objects(frame: Any) -> bool:
+    """Whether a pandas object has lists or the like in its cells, which are
+    in the one it was made from too."""
+    columns = [frame]
+    if hasattr(frame, "columns"):
+        columns = [frame.iloc[:, i] for i in range(frame.shape[1])]
+    return any(
+        getattr(column, "dtype", None) == object
+        and not _PIECE._ATOMS.issuperset(map(type, column.array))
+        for column in columns
+    )
+
+
+def _only_lists(iterator: Any) -> bool:
+    """Whether the items come from lists, arrays and the like alone, by way of
+    ``enumerate``, ``zip`` or ``tqdm``: no code of anyone changes them then."""
+    pending = [iterator]
+    while pending:
+        value = pending.pop()
+        kind = type(value)
+        if kind in _PIECE._ATOMS or kind in _PASS_ON_FROM or _is_array(value):
+            continue
+        if _PIECE._package(kind) == "tqdm" and hasattr(value, "iterable"):
+            pending.append(value.iterable)
+        elif kind in _PASS_ON:
+            pending += gc.get_referents(value)
+        else:
+            return False
+    return True
+
+
+class _BySeveral:
+    def __getitem__(self, index: int) -> Any:
+        raise IndexError
+
+
+def _is_array(value: Any) -> bool:
+    return type(value) is getattr(sys.modules.get("numpy"), "ndarray", None)
+
+
+_PASS_ON = frozenset(
+    {
+        *(enumerate, zip, reversed, itertools.repeat, itertools.chain),
+        *(itertools.count, itertools.islice, itertools.product),
+        *(itertools.combinations, itertools.permutations, itertools.zip_longest),
+        *(type(iter(kind())) for kind in (list, tuple, dict, set, str, bytes)),
+        *(type(iter({}.items())), type(iter({}.values())), type(iter(range(0)))),
+        *(type(iter(range(1 << 70))), type(reversed([]))),
+        type(iter(collections.deque())),
+        type(iter(_BySeveral())),  # type: ignore[call-overload]
+        tuple,  # of iterators
+    }
+)
+_PASS_ON_FROM = frozenset(
+    {list, dict, set, frozenset, str, bytes, range, collections.deque}
+    | {type({}.items()), type({}.values()), type({}.keys()), type}
+)
 
 
 @dataclass
@@ -1753,10 +1916,13 @@ class _Run:
     pieces: int
     dispatch: "Dispatch"
     stage: Optional[Callable]
-    #: What the loop goes over, and whether it was made for the loop alone.
+    #: What the loop goes over.
     iterable: List[Any] = field(default_factory=list)
     items: Sequence[Any] = ()
+    #: What else has the objects in the items; and the places of items that
+    #: are pickled by themselves and have such an object.
     held: List[_Held] = field(default_factory=list)
+    whole: Set[int] = field(default_factory=set)
     given: Dict[str, Any] = field(default_factory=dict)
     #: What is collected into, by name.
     collectors: Dict[str, Any] = field(default_factory=dict)
@@ -1800,6 +1966,11 @@ class _Run:
         items, given = self.items, self.given
         if self.stage is not None:
             items, given = self.stage(items, given)
+            for place, one in enumerate(items if self.held else ()):
+                if one is not self.items[place]:
+                    self.whole.add(place)
+            for _, _, places in self.held:
+                places[:] = [place for place in places if place not in self.whole]
         # A word in a string may only happen to be a variable's name: one that
         # cannot be sent is left out, and is an error only if a pass uses it.
         given = {
@@ -1826,12 +1997,17 @@ class _Run:
                     inputs,
                     missing,
                     items[low:high],
-                    [(at - low, *rest) for at, *rest in self.held if low <= at < high],
+                    [
+                        (name, one)
+                        for one, name, places in self.held
+                        if (first := bisect.bisect_left(places, low)) < len(places)
+                        and places[first] < high
+                    ],
+                    {place - low for place in self.whole if low <= place < high},
                     self.plan.assigned,
                     sites or (None,),  # a comprehension
                     filters,
                     logs,
-                    self.carried.shared,  # filled in while the items are pickled
                 ),
                 self.carried,
             )
@@ -1884,23 +2060,36 @@ class _Run:
         for name, into in self.collectors.items():
             # ``total += v`` makes a new number: the old one is as it was.
             if not isinstance(into, (numbers.Number, *_ATOMS, tuple, frozenset)):
-                self.carried.collect(name, into)
-        unheld = self.iterable.pop()
-        iterable = self.iterable.pop()
+                depth = max(
+                    site.place.depth - (site.how == "assign")
+                    for site in self.plan.sites
+                    if site.place.root == name
+                )
+                self.carried.collect(name, into, depth)
+        iterable = self.iterable[0]
         kind = type(iterable)
         if kind is range:
             self.items = iterable
             return
         in_full = kind.__module__ in _IN_FULL or kind.__module__.startswith("pandas.")
         changed: List[Tuple[int, Any]] = []
-        if in_full and not isinstance(iterable, Iterator):
+        folders: List[Any] = []
+        if in_full and not isinstance(iterable, Iterator) or _only_lists(iterable):
             self.items = list(iterable)
         else:
-            prunes = _walks(iterable)
-            self.items, changed = _as_yielded(iterable, self.carried)
-            if prunes:
-                self.held = _folders_to_walk(self.items)
-        self.held += _held_elsewhere(self.items, iterable, unheld)
+            self.items, changed, folders = _as_yielded(iterable, self.carried)
+        if kind in (str, bytes) or _PIECE._ATOMS.issuperset(map(type, self.items)):
+            return
+        del iterable
+        self.held = _Graph(self.iterable, self.items).held(folders)
+        places = {place for place, _ in changed}
+        for _, _, at in self.held:
+            self.whole |= places.intersection(at)
+        self.held = [
+            (one, name, left)
+            for one, name, at in self.held
+            if (left := [place for place in at if place not in places])
+        ]
         for place, before in changed:
             self.items[place] = before
 
@@ -2150,8 +2339,6 @@ class PieceArguments(tuple):
     def dumps(self, value: Any, protocol: int = 5) -> bytes:
         """The call ``value``, ``(function, arguments)`` or only the arguments:
         these are one pickle inside the other, for ``loop_piece.run_piece``."""
-        self.carried.piece = id(self)
-        self.carried.met.clear()
         if value is self:
             return cloudpickle.dumps(
                 (_PIECE.sent(tuple(self), self.carried),), protocol

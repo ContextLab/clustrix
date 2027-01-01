@@ -627,34 +627,33 @@ def _state_of(value):
         return None
 
 
-def _values_to_watch(body, inputs):
-    """``[(what to call it, value)]`` for everything the body was given."""
+def _values_to_watch(body, inputs, reached):
+    """``[(what to call it, what gives it)]`` for everything the body was
+    given: a variable can also be given another value."""
+
     found = [(f"`{name}`", value) for name, value in inputs]
-    found += [
-        (f"the global `{name}`", value)
-        for name, value in body.__globals__.items()
-        if not name.startswith("__")
-    ]
     watched = []
+    for name, value in body.__globals__.items():
+        if not name.startswith("__") and not hasattr(value, "cx_called"):
+            watched.append(
+                (f"the global `{name}`", functools.partial(body.__globals__.get, name))
+            )
+            found.append((f"the global `{name}`", value))
     for name, value in found:
         if isinstance(value, functools.partial):  # ``partial(out.append)``
             found += [(name, part) for part in (value.func, *value.args)]
-        if isinstance(value, types.FunctionType):
-            if hasattr(value, "cx_called"):
-                continue  # _seeder's
-            for variable, cell in zip(
-                value.__code__.co_freevars, value.__closure__ or ()
-            ):
-                with contextlib.suppress(ValueError):
-                    watched.append(
-                        (f"`{variable}`, which {name} uses", cell.cell_contents)
-                    )
-        elif isinstance(value, types.BuiltinFunctionType):
-            if not isinstance(value.__self__, (type, types.ModuleType)):
-                watched.append((name, value.__self__))  # ``push = out.append``
-        elif not isinstance(value, _CODE):
-            watched.append((name, value))
+        if isinstance(value, (types.BuiltinFunctionType, types.MethodType)):
+            value = value.__self__  # ``push = out.append``
+        if not isinstance(value, _CODE):
+            watched.append((name, functools.partial(_itself, value)))
+    for name, holder, attribute in reached.held:
+        give = functools.partial(getattr, holder, attribute, None)
+        watched.append((name, give))
     return watched
+
+
+def _itself(value):
+    return value
 
 
 def _is_generator(value):
@@ -675,9 +674,17 @@ def _installed(name):
     file = getattr(sys.modules.get(name), "__file__", None) or ""
     return (
         name in sys.builtin_module_names
+        or name == __name__
         or "site-packages" in file
         or file.startswith(os.path.dirname(os.__file__))
     )
+
+
+_KEPT_BY_A_FUNCTION = {
+    "__defaults__": "a default argument",
+    "__kwdefaults__": "a default argument",
+    "__dict__": "an attribute",
+}
 
 
 class _Reached:
@@ -696,6 +703,8 @@ class _Reached:
         self.spaces = [body.__globals__]
         #: Functions and classes of the script or the notebook.
         self.defined = []
+        #: ``[(what to call it, holder, attribute)]``: what they keep.
+        self.held = []
         seen = {id(value) for value in _global_generators().values()}
         todo = [(body, "the loop", "")] + [(v, f"`{n}`", "") for n, v in inputs]
         while todo:
@@ -728,13 +737,21 @@ class _Reached:
             return self._used(value)
         if isinstance(value, type):
             held = list(vars(value).items())
+            for attribute, one in held:
+                special = attribute.startswith("_") and attribute.endswith("_")
+                if not (special or callable(one) or hasattr(type(one), "__get__")):
+                    called = f"`{attribute}` of the class `{value.__name__}`"
+                    self.held.append((called, value, attribute))
             held = [(n, getattr(v, "__func__", v)) for n, v in held]
             return [(f"`{n}`", v) for n, v in held] + [(name, value.__base__)]
         if isinstance(value, (list, tuple, dict)) and len(value) <= 100:
             held = value.values() if isinstance(value, dict) else value
             return [(f"a generator in {name}", v) for v in held]
-        if hasattr(value, "__dict__"):
-            held = list(vars(value).items())
+        held = list(getattr(value, "__dict__", {}).items())
+        for slot in copyreg._slotnames(kind) if kind not in _ATOMS else ():
+            with contextlib.suppress(AttributeError):
+                held.append((slot, object.__getattribute__(value, slot)))
+        if held:
             if _installed(str(kind.__module__)):
                 # Given by the user: ``ShuffleSplit(random_state=generator)``.
                 return [(f"`{n}`", v) for n, v in held if _is_generator(v)]
@@ -750,6 +767,10 @@ class _Reached:
             if isinstance(module, types.ModuleType) and not _installed(module.__name__):
                 self.spaces.append(vars(module))
                 used += [(n, vars(module)[n]) for n in names if n in vars(module)]
+        for attribute, what in _KEPT_BY_A_FUNCTION.items():
+            if getattr(function, attribute):
+                name = f"{what} of `{function.__name__}`"
+                self.held.append((name, function, attribute))
         used += (function.__kwdefaults__ or {}).items()
         used += [("a default argument", v) for v in function.__defaults__ or ()]
         for variable, cell in zip(
@@ -757,6 +778,9 @@ class _Reached:
         ):
             with contextlib.suppress(ValueError):
                 used.append((variable, cell.cell_contents))
+                user = function.__name__
+                name = f"`{variable}`, which `{user}` uses,"
+                self.held.append((name, cell, "cell_contents"))
         return [(n if " " in n else f"`{n}`", v) for n, v in used]
 
 
@@ -772,9 +796,23 @@ def _define_in_main(defined):
             setattr(main, value.__qualname__, value)
 
 
+def _states(watched):
+    """What :func:`_check_unchanged` compares. An object that has several
+    names is looked at once."""
+    found, states = {}, []
+    for name, give in watched:
+        value = give()
+        if isinstance(value, _CODE):  # which function or class it is, only
+            found[id(value)] = value, (id(value), None, None, [])
+        if id(value) not in found:
+            found[id(value)] = value, _state_of(value)
+        states.append(found[id(value)][1])
+    return states
+
+
 def _check_unchanged(watched, before, events):
-    for (name, value), old in zip(watched, before):
-        new = _state_of(value) if old is not None else None
+    for (name, give), old, new in zip(watched, before, _states(watched)):
+        value = give()
         if old is None or new is None:
             continue
         itself = _is_generator(value)
@@ -968,7 +1006,11 @@ def _as_array(value):
     if _is_tensor(value):
         if value.device.type != "cpu" or value.is_sparse:
             return None
-        value = value.detach().resolve_conj().resolve_neg()
+        value = value.detach()
+        if value.is_conj():  # a view that says so; these are its bytes
+            value = value.conj()
+        if value.is_neg():
+            value = value._neg_view()
         if str(value.dtype) == "torch.bfloat16":  # which NumPy does not have
             value = value.view(importlib.import_module("torch").int16)
         return value.numpy()
@@ -979,10 +1021,9 @@ def _as_array(value):
 
 def shares_memory(one, other):
     """Whether a write to one array or tensor can be seen in the other."""
-    if _is_tensor(one) and _is_tensor(other):
+    if _is_tensor(one) and _is_tensor(other) and one.device.type != "cpu":
         starts = [value.untyped_storage().data_ptr() for value in (one, other)]
-        if starts[0] != starts[1] or one.device.type != "cpu":
-            return starts[0] == starts[1]
+        return starts[0] == starts[1]
     one, other = _as_array(one), _as_array(other)
     if one is None or other is None:
         return False
@@ -993,6 +1034,94 @@ def shares_memory(one, other):
         return numpy.shares_memory(one, other, max_work=10_000)
     except RuntimeError:  # too many strides to tell
         return True
+
+
+def _layout(value):
+    """``(address, shape, strides in bytes, size of an element)`` of an array
+    or a tensor, or None."""
+    if _is_tensor(value):
+        if str(value.layout) != "torch.strided":
+            return None
+        size = value.element_size()
+        strides = tuple([stride * size for stride in value.stride()])
+        return value.data_ptr(), tuple(value.shape), strides, size
+    kind = type(value)
+    if hasattr(kind, "__array_interface__") and hasattr(kind, "strides"):
+        address = value.__array_interface__["data"][0]
+        return address, value.shape, value.strides, value.itemsize
+    return None
+
+
+def _extent(value):
+    """Where the memory of an array or a tensor begins and ends, or None."""
+    if type(value) is memoryview:
+        value = _as_array(value)
+    layout = _layout(value)
+    if layout is None or 0 in layout[1]:
+        return None
+    low, shape, strides, size = layout
+    high = low + size
+    for length, stride in zip(shape, strides):
+        if stride < 0:
+            low += stride * (length - 1)
+        else:
+            high += stride * (length - 1)
+    return low, high
+
+
+def _elements(value):
+    """What is in a dict, a list, an array of objects or an object."""
+    if isinstance(value, dict):
+        return list(value.values())
+    if isinstance(value, (list, tuple, collections.deque)):
+        return list(value)
+    if hasattr(type(value), "__array_interface__"):
+        return value.ravel().tolist() if value.dtype.hasobject else []
+    return [*getattr(value, "__dict__", {}).values()]
+
+
+#: Nothing in these can be changed, or leads to anything.
+_LEAVES = (type, types.ModuleType, types.CodeType, logging.Logger)
+
+
+#: Objects of these packages that nothing changes.
+_CONSTANT = frozenset({"datetime", "decimal", "fractions", "pathlib", "re"})
+
+
+def is_constant(value):
+    kind = type(value)
+    if kind in _ATOMS or isinstance(value, _LEAVES):
+        return True
+    if kind is types.FunctionType:
+        return not (
+            value.__closure__
+            or value.__defaults__
+            or value.__kwdefaults__
+            or value.__dict__
+        )
+    if _package(kind) == "numpy" and hasattr(kind, "item"):
+        return not hasattr(kind, "setflags") and not _is_record(value)
+    return _package(kind) in _CONSTANT
+
+
+def parts_of(value):
+    """What ``value`` refers to that can lead to data: its elements and
+    attributes, and the variables and defaults of a function. Of an array that
+    is a view, what it is a view of."""
+    kind = type(value)
+    if kind in _ATOMS or isinstance(value, _LEAVES) or kind is _GROUP:
+        return []
+    if kind is types.FunctionType:
+        found = [*(value.__closure__ or ()), *(value.__defaults__ or ())]
+        return found + [value.__kwdefaults__, value.__dict__]
+    if hasattr(kind, "__array_interface__") and hasattr(kind, "strides"):
+        if value.base is not None:
+            return [value.base]
+        return value.ravel().tolist() if value.dtype.hasobject else []
+    if _is_tensor(value) or _package(kind) == "pandas":
+        return []
+    found = gc.get_referents(value)
+    return [] if _ATOMS.issuperset(map(type, found)) else found
 
 
 class Carried:
@@ -1030,15 +1159,8 @@ class Carried:
         self._modules = 0
         #: id -> the persistent id of an object that had no state, and those.
         self._marked = {}
-        #: The random generators and iterators in the items that something
-        #: else holds too.
-        self.shared = []
-        #: How many references one that is in one list has while it is pickled;
-        #: which piece each was met in, and those met since ``piece`` was set.
-        self._alone = None
-        self._piece_of = {}
-        self.piece = None
-        self.met = set()
+        #: The arrays and tensors collected into, with the name of each.
+        self._memory = []
         self._kept = []
         self._seeders = {}
         # Each is named here: a job has only the functions this code names.
@@ -1067,18 +1189,35 @@ class Carried:
             for name in seeders if module is not None else ():
                 self._name(getattr(module, name), "seeder", package, name)
 
-    def collect(self, name, value):
-        """Say that the loop collects into ``value``, called ``name``."""
+    def collect(self, name, value, depth):
+        """Say that the loop collects into ``value``, called ``name``, and
+        changes what is in it down to ``depth``."""
         self.collectors[name] = value
-        self.ids.setdefault(id(value), (value, ("collector", name)))
         self.kinds.clear()
+        inside = [value]
+        for level in range(depth + 1):
+            held = []
+            for one in inside:
+                if is_constant(one):
+                    continue
+                self.ids.setdefault(id(one), (one, ("collector", name)))
+                if _extent(one) is not None:
+                    self._memory.append((name, one, *_extent(one)))
+                elif level < depth:
+                    held += _elements(one)
+            inside = held
 
     def collected(self, value):
         """The persistent id of the collector that ``value`` is, or whose
         memory it shares."""
-        for name, into in self.collectors.items():
-            if value is into or shares_memory(value, into):
-                return "collector", name
+        found = self.ids.get(id(value))
+        if found is not None and found[1] and found[1][0] == "collector":
+            return found[1]
+        extent = _extent(value) if self._memory else None
+        if extent is not None:
+            for name, into, low, high in self._memory:
+                if extent[0] < high and low < extent[1] and shares_memory(value, into):
+                    return "collector", name
         return None
 
     # What is to be done with the values of a type. Each gives a persistent
@@ -1093,8 +1232,6 @@ class Carried:
             return self._float
         if kind is _GROUP:
             return self._group
-        if self.in_caller and (_is_generator_type(kind) or hasattr(kind, "__next__")):
-            return self._drawn_from
         if kind is Captured:
             return lambda item: ("captured", item.data, item.buffers, item.refs)
         if self.collectors and self.in_caller:
@@ -1115,28 +1252,6 @@ class Carried:
             if getattr(sys.modules.get(name), "nan", None) is value:
                 return self._name(value, "attribute", name, "nan")
         return self._number(value, float)
-
-    def _drawn_from(self, value):
-        """Note a random generator or an iterator that more than one object
-        refers to: the passes of an ordinary loop would use it in turn."""
-        count = sys.getrefcount(value)
-        if self._alone == 0:  # the probe below
-            self._alone = count
-            return None
-        if self._alone is None:
-            probe = Carried(in_caller=True)
-            probe._alone = 0
-            sent([iter([])], probe)
-            self._alone = probe._alone
-        again = id(value) in self.met or (
-            self._piece_of.setdefault(id(value), self.piece) != self.piece
-        )
-        self.met.add(id(value))
-        if (again or count > self._alone) and not any(
-            value is one for one in self.shared
-        ):
-            self.shared.append(value)
-        return None
 
     def _group(self, value):
         return self._name(value, "group", list(value))
@@ -1225,7 +1340,7 @@ class Carried:
 
     def opened(self, data):
         """What :class:`Sender` wrote."""
-        return _Opener(data, self).load()
+        return _loaded(data, self)
 
     def copied(self, value, otherwise):
         """``value`` as it is now, for an event that is sent later; what
@@ -1277,6 +1392,18 @@ class _Opener(pickle.Unpickler):
         return self._carried.find(pid, self._made)
 
 
+def _loaded(data, *more):
+    load = _Opener(data, *more).load
+    return _without_warnings(load) if b"itertools" in data else load()
+
+
+def _without_warnings(function, *arguments):
+    """Python 3.12 and 3.13 warn that 3.14 cannot pickle ``itertools``."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return function(*arguments)
+
+
 class Captured:
     """An item of the loop, pickled when the iterator yielded it."""
 
@@ -1293,7 +1420,7 @@ class Captured:
 
     def opened(self, carried):
         buffers = map(bytearray, self.buffers)  # a pass may write to its array
-        return _Opener(self.data, carried, buffers, self.refs).load()
+        return _loaded(self.data, carried, buffers, self.refs)
 
 
 def _made_error(kind, builtin, given, arguments):
@@ -1334,7 +1461,10 @@ class _Bare:
     """A function without what it holds, which :func:`_dressed` adds."""
 
     def __init__(self, function):
-        self.function = function
+        code, space, name = function.__code__, function.__globals__, function.__name__
+        cells = tuple([types.CellType() for _ in code.co_freevars])
+        self.function = types.FunctionType(code, space, name, None, cells)
+        self.function.__module__ = function.__module__
 
 
 def _dressed(bare, closure):
@@ -1429,13 +1559,11 @@ class Sender(cloudpickle.Pickler):
             if owner is not None and owner[1] and owner[1][0] == "stream":
                 return getattr, (value.__self__, value.__name__)
         if kind is _Bare:
-            make, given, (_, state), *rest = self._dynamic_function_reduce(
-                value.function
-            )
-            empty = dict.fromkeys(("__closure__", "__defaults__", "__kwdefaults__"))
-            return make, given, ({}, {**state, **empty}), *rest
+            return self._dynamic_function_reduce(value.function)
         if self._carried.in_caller and _package(kind) == "tqdm":
             raise TypeError("processes cannot share a progress bar")
+        if kind.__module__ == "itertools":
+            return _without_warnings(value.__reduce_ex__, 5)
         if _is_record(value):
             # NumPy's own way makes one that ignores what is written to it.
             numpy = importlib.import_module("numpy")
@@ -2117,11 +2245,11 @@ def _run(
     missing,
     items,
     held,
+    whole,
     assigned,
     sites,
     filters,
     logs,
-    shared,
 ):
     """Run ``body`` over ``items``; return ``(events, writes, failure, seconds)``.
 
@@ -2133,12 +2261,13 @@ def _run(
         missing: The positions in ``inputs`` of variables that had no value
             when the loop began.
         items: This piece's share of what the loop goes over.
-        held: Where ``items`` has objects the caller also holds: the position,
-            the positions in the tuples there, and what to call it.
+        held: ``[(what to call it, object)]``: what in ``items`` the caller
+            or another item also has.
+        whole: The positions of items that have such an object, but were
+            pickled by themselves.
         assigned: The names the body gives a value.
         sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
-        shared: The random generators and iterators that several items have.
         logs: The levels of the caller's loggers, for :func:`_logs_to`.
 
     Returns:
@@ -2166,19 +2295,13 @@ def _run(
             ]
             reached = _Reached(body, given)
             _define_in_main(reached.defined)
-            values = _values_to_watch(body, given)
+            values = _values_to_watch(body, given, reached)
             # The message names the generator rather than what holds it.
-            watched = [found for found in values if _is_generator(found[1])]
-            watched += reached.generators + values
-            for at, path, name in held:
-                if type(items[at]) is Captured:
-                    items[at] = items[at].opened(carried)
-                part = items[at]
-                for index in path:
-                    part = part[index]
-                watched.append((name, part))
-            watched += [("an item the loop goes over", one) for one in shared]
-            before = [_state_of(value) for _, value in watched]
+            watched = [found for found in values if _is_generator(found[1]())]
+            for name, one in reached.generators + held:
+                watched.append((name, functools.partial(_itself, one)))
+            watched += values
+            before = _states(watched)
             generators = _GlobalGenerators(body, reached.spaces, carried)
             undo.callback(generators.restore)
             undo.enter_context(_logs_to(_Records(events, carried), *logs))
@@ -2190,6 +2313,11 @@ def _run(
             for position, item in enumerate(items):
                 if type(item) is Captured:
                     item = item.opened(carried)
+                own = []
+                if position in whole:
+                    item_is = functools.partial(_itself, item)
+                    own = [("an item the loop goes over", item_is)]
+                item_before = _states(own)
                 try:
                     body(item, log, *arguments)
                 except BaseException as error:  # noqa: BLE001 - raised in the caller
@@ -2210,6 +2338,7 @@ def _run(
                 _check_not_used(stand_ins, body, given)
                 generators.check()
                 writes.check()
+                _check_unchanged(own, item_before, events)
                 ends.append(len(events))
             seconds = time.perf_counter() - started
             _arm(stand_ins, False)

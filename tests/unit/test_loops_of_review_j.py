@@ -5,14 +5,18 @@ import collections
 import dataclasses
 import functools
 import itertools
+import os
+import sys
 import warnings
 
+import cloudpickle
 import numpy as np
 import pandas as pd
 import pytest
+import tqdm
 
 import clustrix.loop_workers
-from clustrix import cluster
+from clustrix import LoopError, cluster, parallelize
 from clustrix.config import configure
 from tests.unit.loop_outcomes import refused, same
 
@@ -242,8 +246,6 @@ def test_functions_of_the_script_as_keys():
 
 def test_rows_of_a_tensor_are_sent_without_the_rest():
     torch = pytest.importorskip("torch")
-    from clustrix import parallelize
-
     table = torch.arange(40_000.0).reshape(40, 1000)
     sent = parallelize._PIECE.sent(list(table), parallelize._carried())
     assert len(sent) < 2 * table.numel() * table.element_size()
@@ -790,3 +792,469 @@ def test_a_numeric_cell_beside_text():
         return frame
 
     same(filled, lambda: (["a", "b", "c"],))
+
+
+# --------------------------------------------------------------------------
+# 3. One object that two places hold
+# --------------------------------------------------------------------------
+
+
+def set_learning_rate(configurations):
+    seen = []
+    for configuration in configurations:
+        seen.append(configuration["opt"]["lr"])
+        configuration["opt"]["lr"] = configuration["l"]
+    return seen
+
+
+def test_a_part_that_every_item_shares():
+    base = {"opt": {"lr": 0}}
+    refused(
+        set_learning_rate,
+        [dict(base, l=rate) for rate in (1, 2)],
+        match="changes an item the loop goes over",
+    )
+    fresh = lambda: (
+        [{"opt": {"lr": 0}, "l": rate} for rate in (1, 2, 3)],
+    )  # noqa: E731
+    with pytest.raises(LoopError, match="changes an item"):
+        cluster(parallel=True, cores=2)(set_learning_rate)(*fresh())
+
+
+def scaled(items):
+    out = []
+    for item in items():
+        item["x"] *= 2
+        out.append(item["x"].sum())
+    return out
+
+
+def test_arrays_in_fresh_dicts():
+    table = np.ones((4, 3))
+    caller_s = [
+        lambda: [{"x": table, "k": k} for k in range(3)],
+        lambda: ({"x": row} for row in table),
+        lambda: [{"x": table[i:]} for i in range(3)],
+        lambda: [{"x": table[i : i + 1]} for i in range(3)],
+    ]
+    for items in caller_s:
+        refused(scaled, items, match="changes an item the loop goes over")
+
+    def parts_that_overlap():
+        whole = np.ones(6)
+        return [{"x": whole[i : i + 2]} for i in range(4)]
+
+    def parts_side_by_side():
+        whole = np.ones((3, 4))
+        return [{"x": whole[:, i]} for i in range(4)]
+
+    refused(scaled, parts_that_overlap, match="changes an item")
+    same(scaled, lambda: (parts_side_by_side,))
+    same(scaled, lambda: (lambda: [{"x": np.ones(2) * k} for k in range(4)],))
+
+
+def test_views_of_tensors():
+    torch = pytest.importorskip("torch")
+    table = torch.ones(4, 3)
+    for items in (
+        lambda: [{"x": row} for row in table],
+        lambda: [{"x": table[i:]} for i in range(3)],
+    ):
+        refused(scaled, items, match="changes an item the loop goes over")
+
+    def parts_that_overlap():
+        whole = torch.ones(6)
+        return [{"x": whole[i : i + 2]} for i in range(4)]
+
+    def rows():
+        return [{"x": row} for row in torch.ones(4, 3)]
+
+    refused(scaled, parts_that_overlap, match="changes an item")
+    same(scaled, lambda: (rows,))
+
+
+def test_two_parts_of_one_item_that_overlap():
+    def first_of_each(n):
+        out = []
+        for row, start in [(r, r[:1]) for r in np.ones((n, 3))]:
+            row += 1
+            out.append(float(start[0]))
+        return out
+
+    refused(first_of_each, 4, match="changes an item")
+
+
+def test_a_list_in_a_cell_of_a_data_frame():
+    def tagged(frame):
+        for _, row in frame.iterrows():
+            row["tags"].append("seen")
+        return frame["tags"].tolist()
+
+    frame = pd.DataFrame({"a": [1, 2], "tags": [["x"], ["y"]]})
+    refused(tagged, frame, match="changes an item the loop goes over")
+
+
+def kept_in_a_dict(n):
+    out = {"a": [], "b": []}
+    alias = out["a"]
+    lengths = []
+    for i in range(n):
+        out["a"].append(i)
+        lengths.append(len(alias))
+    return out, lengths
+
+
+def kept_in_a_list(n):
+    rows = [[0] * n for _ in range(n)]
+    first = {"row": rows[0]}
+    seen = []
+    for i in range(n):
+        rows[i][0] = i
+        seen.append(sum(first["row"]))
+    return rows, seen
+
+
+def test_another_name_of_what_is_collected_into():
+    refused(kept_in_a_dict, 4, match="reaches it through")
+    refused(kept_in_a_list, 4, match="reaches it through")
+
+
+def test_another_view_of_what_is_collected_into():
+    torch = pytest.importorskip("torch")
+
+    def conjugate(n):
+        out = torch.zeros(n, dtype=torch.complex64)
+        view, seen = out.conj(), []
+        for i in range(n):
+            out[i] = 1j * i
+            seen.append(complex(view[0]))
+        return out, seen
+
+    def imaginary(n):
+        out = torch.zeros(n, dtype=torch.complex64)
+        view, seen = out.conj().imag, []
+        for i in range(n):
+            out[i] = 1j * i
+            seen.append(float(view[0]))
+        return out, seen
+
+    def offset(n):
+        memory = torch.zeros(3 * n)
+        out, view, seen = memory[:n], memory[n - 1 :], []
+        for i in range(n):
+            out[i] = i
+            seen.append(float(view.sum()))
+        return out, seen
+
+    def apart(n):
+        memory = torch.zeros(3 * n)
+        out, view, seen = memory[:n], memory[n:], []
+        for i in range(n):
+            out[i] = i
+            seen.append(float(view.sum()))
+        return out, seen
+
+    for function in (conjugate, imaginary, offset):
+        refused(function, 4, match="reaches it through")
+    same(apart)
+
+
+def test_a_default_argument_that_is_collected_into():
+    def counted(n):
+        out = []
+
+        def helper(x, seen=out):
+            return len(seen) + x
+
+        def named(x, *, seen=out):
+            return len(seen) + x
+
+        for i in range(n):
+            out.append(named(i) if i % 2 else helper(i))
+        return out
+
+    refused(counted, 4, match="reaches it through")
+
+
+def test_what_a_helper_keeps():
+    def in_a_default(n):
+        out = []
+
+        def helper(x, seen=[]):  # noqa: B006
+            seen.append(x)
+            return len(seen)
+
+        for i in range(n):
+            out.append(helper(i))
+        return out
+
+    def in_an_attribute(n):
+        out = []
+
+        def helper(x):
+            helper.calls += 1
+            return helper.calls
+
+        helper.calls = 0
+        for i in range(n):
+            out.append(helper(i))
+        return out
+
+    class Counter:
+        __slots__ = ("seen",)
+
+        def __init__(self):
+            self.seen = []
+
+        def add(self, x):
+            self.seen.append(x)
+            return len(self.seen)
+
+    def in_a_slot(n):
+        out, counter = [], Counter()
+        add = counter.add
+        for i in range(n):
+            out.append(add(i))
+        return out
+
+    def in_a_list_of_functions(n):
+        count = 0
+
+        def add():
+            nonlocal count
+            count += 1
+            return count
+
+        out, steps = [], [add]
+        for i in range(n):
+            out.append(i + sum(step() for step in steps))
+        return out
+
+    for function in (in_a_default, in_an_attribute, in_a_list_of_functions):
+        refused(function, 4, match="changes")
+    with pytest.warns(UserWarning, match="the loop changed"):
+        cluster(parallel=True, cores=1)(in_a_slot)(4)
+
+
+CALLS = 0
+
+
+def count_calls():
+    global CALLS
+    CALLS += 1
+    return CALLS
+
+
+def test_a_global_that_a_helper_sets():
+    def counted(n):
+        out = []
+        for _ in range(n):
+            out.append(count_calls())
+        return out
+
+    cloudpickle.register_pickle_by_value(sys.modules[__name__])
+    try:
+        refused(counted, 4, match="`CALLS`")
+    finally:
+        cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
+
+
+def tree(tmp_path):
+    for folder in ("a/x", "b/skip/deep", "c/y"):
+        (tmp_path / folder).mkdir(parents=True)
+    return str(tmp_path)
+
+
+def walk_enumerated(path):
+    return enumerate(os.walk(path))
+
+
+def walk_with_a_bar(path):
+    return enumerate(tqdm.tqdm(os.walk(path), disable=True))
+
+
+def walk_filtered(path):
+    return ((1, entry) for entry in os.walk(path) if entry)
+
+
+def walk_zipped(path):
+    return ((1, entry) for entry, _ in zip(os.walk(path), itertools.count()))
+
+
+def walk_in_a_generator(path):
+    for entry in os.walk(path):
+        yield 0, entry
+
+
+def walk_two(path):
+    both = itertools.chain(os.walk(path + "/a"), os.walk(path + "/b"))
+    return enumerate(both)
+
+
+def walk_as_lists(path):
+    return enumerate(map(list, os.walk(path)))
+
+
+@pytest.mark.parametrize(
+    "walk",
+    [
+        walk_enumerated,
+        walk_with_a_bar,
+        walk_filtered,
+        walk_zipped,
+        walk_in_a_generator,
+        walk_two,
+        walk_as_lists,
+    ],
+)
+def test_folders_taken_out_of_a_walk(tmp_path, walk):
+    def visited(path):
+        out = []
+        for _, entry in walk(path):
+            folders = entry[1]
+            folders[:] = [name for name in folders if name != "skip"]
+            out.append(os.path.basename(entry[0]))
+        return out
+
+    def read(path):
+        out = []
+        for _, (folder, folders, files) in walk(path):
+            out.append((os.path.basename(folder), sorted(folders), files))
+        return sorted(out)
+
+    path = tree(tmp_path)
+    refused(visited, path, match="the folders that os.walk goes to next")
+    same(read, lambda: (path,))
+
+
+def consumed(iterators):
+    out = []
+    for values in iterators():
+        out.append(next(values))
+        out.append(sorted(values))
+    return out
+
+
+LISTS = [[3, 1, 2], [6, 5], [7]]
+
+
+def grouped_pairs():
+    pairs = [(1, 2), (1, 3), (2, 4)]
+    groups = itertools.groupby(pairs, lambda pair: pair[0])
+    return (map(lambda pair: pair[1], group) for _, group in groups)
+
+
+@pytest.mark.parametrize(
+    "iterators",
+    [
+        lambda: map(iter, LISTS),
+        lambda: [iter(values) for values in LISTS],
+        lambda: [map(str, values) for values in LISTS],
+        lambda: [filter(None, values) for values in LISTS],
+        lambda: [zip(values, "abc") for values in LISTS],
+        lambda: [enumerate(values) for values in LISTS],
+        lambda: [reversed(values) for values in LISTS],
+        grouped_pairs,
+    ],
+)
+def test_iterators_made_for_the_loop(iterators):
+    same(consumed, lambda: (iterators,))
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="itertools cannot be sent")
+def test_slices_of_lists_as_iterators():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        same(consumed, lambda: (lambda: [itertools.islice(v, 2) for v in LISTS],))
+
+
+def test_an_iterator_that_is_shared():
+    def first_two(iterators):
+        out = []
+        for values in iterators():
+            out.append((next(values), next(values)))
+        return out
+
+    numbers = iter(range(99))
+    refused(first_two, lambda: [numbers, numbers], match="changes an item")
+    refused(first_two, lambda: [numbers], match="changes an item")
+    refused(
+        first_two, lambda: [map(str, numbers), map(str, numbers)], match="changes an"
+    )
+
+
+def test_files_that_are_open():
+    def read(paths):
+        out = []
+        for file in [open(path) for path in paths]:  # noqa: SIM115
+            out.append(file.read())
+        return out
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        same(read, lambda: ([__file__, __file__],))
+
+
+def test_lists_need_no_copies(monkeypatch):
+    """Items that only pass through ``enumerate`` and ``zip`` are not pickled
+    one by one: nothing can change them on the way."""
+    rows = [[i] for i in range(4)]
+    plain = (
+        enumerate(rows),
+        zip(rows, itertools.repeat(rows)),
+        tqdm.tqdm(rows, disable=True),
+        iter(np.ones((2, 2))),
+    )
+    assert all(map(parallelize._only_lists, plain))
+    assert not parallelize._only_lists(map(list, rows))
+    assert not parallelize._only_lists(row for row in rows)
+
+
+def test_functions_of_an_item_that_share_a_variable():
+    def counter(count):
+        def add():
+            nonlocal count
+            count += 1
+
+        return add, lambda: count
+
+    def counted(counters):
+        out = []
+        for add, read in counters():
+            add()
+            add()
+            out.append(read())
+        return out
+
+    same(counted, lambda: (lambda: (counter(i) for i in range(4)),))
+    same(counted, lambda: (lambda: [counter(i) for i in range(4)],))
+    one = counter(0)
+    refused(counted, lambda: [one, one], match="changes an item")
+
+
+def test_functions_defined_before_the_loop_that_share_a_variable():
+    def counted(n):
+        count = 0
+
+        def reset():
+            nonlocal count
+            count = 0
+
+        def add():
+            nonlocal count
+            count += 1
+            return count
+
+        out = []
+        for i in range(n):
+            reset()
+            add()
+            out.append(add() + i)
+        reset()
+        return out
+
+    refused(counted, 4, match="`count`")
+
+
+def test_a_record_of_a_recarray_can_be_written():
+    same(doubled_records(lambda n: records(n).view(np.recarray)))

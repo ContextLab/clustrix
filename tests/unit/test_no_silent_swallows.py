@@ -714,6 +714,10 @@ JUSTIFIED_SWALLOWS = {
         "out. It did not change by being unpicklable, and a loop that uses it "
         "is right; the documentation says that no check is a proof."
     ),
+    ("loop_piece.py", "_without_warnings"): (
+        "Python 3.12 and 3.13 warn whenever an itertools object is pickled or "
+        "read back. Only that DeprecationWarning is off, for that one call."
+    ),
     ("loop_piece.py", "run_piece"): (
         "What the caller's modules print and warn about when they are imported "
         "was shown when the caller imported them."

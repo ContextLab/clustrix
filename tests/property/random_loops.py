@@ -1,0 +1,586 @@
+"""Random loops, run as they are and divided, and what differs.
+
+Each program is a function with one loop that collects into several things. Its
+statements are drawn from tables: values of many types, writes with every
+operator and kind of index, a second name of the value, and changes of the
+value, by either name, after it was written. What the loop goes over is drawn
+too: fresh and shared objects, views, iterators, functions, slotted records.
+
+A divided loop has to do what the ordinary one does, or be refused with a
+message. ``python -m tests.property.random_loops --count 20000 --seed 1`` runs
+as many as wanted; ``tests/property/test_random_loops.py`` runs a few.
+"""
+
+import argparse
+import array
+import collections
+import contextlib
+import dataclasses
+import functools
+import io
+import itertools
+import linecache
+import random
+import re
+import sys
+import types
+import warnings
+
+import numpy as np
+import pandas as pd
+
+from clustrix import LoopError, cluster
+from clustrix.config import configure
+
+try:
+    import torch
+except ImportError:  # the tests run without it too
+    torch = None
+
+
+class Slotted:
+    __slots__ = ("x", "parts")
+
+    def __init__(self, x):
+        self.x, self.parts = x, [x]
+
+
+class Extended(Slotted):
+    pass
+
+
+@dataclasses.dataclass
+class Record:
+    x: int
+    parts: list = dataclasses.field(default_factory=list)
+
+
+class Trouble(Exception):
+    def __init__(self, x):
+        super().__init__(f"trouble {x}")
+        self.x = x
+
+
+# --------------------------------------------------------------------------
+# The tables
+# --------------------------------------------------------------------------
+
+#: What is collected into -> how it is made. ``n`` is the number of passes.
+COLLECTORS = {
+    "L": "[]",
+    "L1": "[[0.0, 0.0]]",
+    "LN": "[None] * n",
+    "LL": "[[] for _ in range(n)]",
+    "LA": "[np.zeros(2) for _ in range(n)]",
+    "LD": "[{} for _ in range(n)]",
+    "M": "[[0, 0] for _ in range(n)]",
+    "D": "{}",
+    "D2": "{i: {} for i in range(n)}",
+    "DA": "{i: np.zeros(2) for i in range(3)}",
+    "DK": "{'a': [], 'b': set(), 'c': 0, 'd': (), 'e': np.zeros(2)}",
+    "DL": "collections.defaultdict(list)",
+    "DD": "collections.defaultdict(dict)",
+    "DI": "collections.defaultdict(int)",
+    "OD": "collections.OrderedDict()",
+    "C": "collections.Counter()",
+    "S": "set()",
+    "Q": "collections.deque(maxlen=5)",
+    "A": "np.zeros(n)",
+    "A2": "np.zeros((n, 2))",
+    "AI": "np.zeros((n, 2), int)",
+    "AO": "np.empty(n, object)",
+    "AO2": "np.empty((n, 2), object)",
+    "AR": "np.zeros(n, dtype=[('p', float), ('q', float, 2)])",
+    "AM": "np.ma.masked_all((n, 2))",
+    "AY": "array.array('q', [0] * n)",
+    "B": "bytearray()",
+    "F": "pd.DataFrame(np.zeros((n, 2)), columns=['p', 'q'])",
+    "FS": "pd.DataFrame({'name': ['a'] * n, 'p': 0.0, 'q': 0.0})",
+    "FO": "pd.DataFrame({'p': [None] * n, 'q': [0] * n}, dtype=object)",
+    "FE": "pd.DataFrame(columns=['p', 'q'])",
+    "R": "pd.Series(0.0, index=range(n))",
+    "RO": "pd.Series([None] * n, dtype=object)",
+    "T": "torch.zeros(n, 2)",
+    "TT": "torch.zeros(2)",
+    "TC": "torch.zeros(n, dtype=torch.complex64)",
+    "t": "0",
+    "tl": "[]",
+    "ts": "''",
+    "tt": "()",
+    "ta": "np.zeros(2)",
+}
+
+#: Kind of value -> how it is made from the number ``x``, and how it changes.
+VALUES = {
+    "list": ("[x, x + 1]", "{v}[0] = -7|{v}.append(9)|{v}.clear()|{v}.reverse()"),
+    "nest": ("[[x], x]", "{v}[0].append(9)|{v}[0][0] = -7|{v}[1] = -7"),
+    "rows": ("[[x, 1.5], [2, x]]", "{v}[0].append(9)|{v}.pop()"),
+    "array": (
+        "np.array([x, 1.5])|np.array([x, 1.5])[::-1]|np.arange(4.)[1:3] + x",
+        "{v} *= -3|{v}[0] = 99|{v}[:] = 0|{v}.sort()",
+    ),
+    "table": ("np.array([[x, 1.5]])|np.ones((2, 2)) * x", "{v} += 5|{v}[0] = 99"),
+    "zero": ("np.array(x * 1.0)", "{v}[...] = 77|{v} += 1"),
+    "objects": ("np.array([x, [x]], dtype=object)", "{v}[1].append(4)|{v}[0] = -7"),
+    "record": (
+        "np.array([(x, [1, x])], dtype=[('p', float), ('q', float, 2)])[0]",
+        "{v}['p'] = 5|{v}['q'][0] = 8",
+    ),
+    "dict": (
+        "{'p': x, 'q': [x]}",
+        "{v}['p'] = -7|{v}['q'].append(8)|{v}.pop('p', None)",
+    ),
+    "counter": ("collections.Counter({'a': x + 1})", "{v}['a'] += 5"),
+    "set": ("{x, x + 1}", "{v}.add(100)|{v}.discard(x)"),
+    "deque": ("collections.deque([x, x + 2])", "{v}.append(5)|{v}.popleft()"),
+    "tuple": ("(x, [x])", "{v}[1].append(4)"),
+    "iterator": (
+        "iter([x, x + 1])|map(abs, [x, -x])|(y for y in (x, x + 1))|zip([x], [2])",
+        "next({v}, None)",
+    ),
+    "number": ("x * 1.5|x|np.float64(x)|np.int64(x)|True", "{v} += 1"),
+    "text": ("f's{x}'", "{v} += 'z'"),
+    "bytes": ("bytearray([x % 200])|b'a'", "{v} = {v} + b'z'"),
+    "ints": ("array.array('q', [x, 3])", "{v}[0] = 9|{v}.append(1)"),
+    "series": (
+        "pd.Series([x, 2.0], index=['p', 'q'])",
+        "{v}.iloc[0] = 55|{v}['q'] = 5",
+    ),
+    "slotted": (
+        "Slotted(x)|Extended(x)|Record(x, [x])",
+        "{v}.x = -7|{v}.parts.append(3)",
+    ),
+    "error": ("Trouble(x)|ImportError('no', name=f'n{x}')", "{v}.more = [x]"),
+    "function": ("(lambda y=x: y)|functools.partial(max, x)", "{v} = None"),
+    "tensor": (
+        "torch.tensor([x, 2.0])|torch.ones(3)[1:] * x",
+        "{v}.mul_(3)|{v}[0] = 99",
+    ),
+    "scalar": ("torch.tensor(x * 1.0)", "{v}.add_(1)"),
+}
+
+#: Writes that take a value of any kind.
+ANY = """
+L.append({v})|L.append((i, {v}))|L.append([{v}] * 2)|L.append({{'v': {v}}})
+D[i] = {v}|D[i % 2] = {v}|D['k', i] = [{v}]|D[float(i)] = {v}|D[i] = LN[i] = {v}
+DL[i % 2].append({v})|DL['a'] += [{v}]|DD[i % 2][i] = {v}|DD[i]['r'] = {v}
+DK['a'].append({v})|DK['d'] += ({v},)|D2[i]['r'] = {v}|LD[i]['r'] = {v}|OD[x] = {v}
+LN[i] = {v}|LN[i - n] = {v}|LL[i].append({v})|LL[i] += [{v}]|LL[i][0:0] = [{v}]
+AO[i] = {v}|AO2[i, 0] = {v}|AO2[i, -1] = [{v}]|Q.append({v})|tt += ({v},)
+RO[i] = {v}|FO.at[i, 'p'] = {v}|LN[i], D[i] = {v}, {v}|D[i], L2 = {v}, 1
+L.append({v}); L.append({v})|tl += ({v},)|D |= {{i: {v}}}|LN[POSITION[i]] = {v}
+"""
+#: Those that go through it.
+SEQUENCE = """
+L.extend({v})|tl += {v}|L1 += {v}|LN[i:i + 1] = {v}|LL[i] += {v}|LL[i].extend({v})
+DL[i % 2].extend({v})|DL[i % 2] += {v}|DK['a'] += {v}|DK['b'] |= {v}|Q.extend({v})
+Q += {v}|M[i] = {v}|M[i][0:2] = {v}|s = slice(i, i + 1); LN[s] = {v}|S |= {v}
+L.extend([{v}])|tl += list({v})|tl += [{v}]|D |= {v}|C += {v}|tt += {v}|AO2[i] = {v}
+D[i], D[i + 50] = {v}|D[i], *LN[i:i + 1] = {v}|AO2[i, :] = {v}|DK['d'] += {v}
+"""
+#: Those that take two numbers.
+PAIR = """
+A2[i] = {v}|A2[i, :] = {v}|AI[i] = {v}|F.iloc[i] = {v}|F.loc[i] = {v}|A2[[i]] = {v}
+F.loc[i, ['p', 'q']] = {v}|FE.loc[i] = {v}|FS.loc[i, ['p', 'q']] = {v}|ta += {v}
+DA[i % 3] += {v}|DA[i % 3] = {v}|DK['e'] += {v}|DK['e'] = {v}|LA[i] += {v}
+LA[i][:] = {v}|LA[i] = {v}|A2[i] += {v}|A2[i] *= {v}|AR['q'][i] = {v}|AM[i] = {v}
+A2[i], AI[i] = {v}, {v}|A2[i, 0], A2[i, 1] = {v}|ta -= {v}|ta = ta|AY[i] = {v}[0]
+A2[i, [1, 0]] = {v}|A2[np.array([i])] = {v}|A2[i, ::-1] = {v}|A2[i, ...] = {v}
+T[i] = torch.as_tensor({v})|T[i] = {v}|TT += {v}|T[i, :] += {v}|T[i] = A2[i] = {v}
+L.append({v}[:1])|D[i] = {v}[::-1]|TC[i] = complex({v}[0], 1)
+"""
+#: Those that take one.
+NUMBER = """
+A[i] = {v}|A[i] += {v}|t += {v}|t *= {v}|t -= {v}|C[i % 2] += {v}|DI[i % 2] += {v}
+R[i] = {v}|R.loc[i] += {v}|F.at[i, 'p'] = {v}|F.iat[i, 1] = {v}|F.loc[i, 'q'] = {v}
+FS.at[i, 'p'] = {v}|FS.loc[i, 'q'] += {v}|AR[i] = ({v}, [{v}, {v}])|S.add({v})
+A2[i, i % 2] = {v}|T[i, 0] = {v}|M[i][1] += {v}|AM[i, 0] = {v}|A[i] = A2[i, 0] = {v}
+C['k'] = {v}|DK['c'] += {v}|tl *= {v}|A[POSITION[i]] = {v}|A[i:i + 1] = {v}|ta += {v}
+A[np.arange(n)[i:i + 1][0]] = {v}|A[np.arange(n) == i] = {v}|ts += str({v})
+L1 *= np.int64(1)|tl += [{v}, {v}]|AY[i] = int({v})|B.append(int({v}) % 200)
+"""
+BYTES = "B += {v}|B.extend({v})|L.append(bytes({v}))|AY[i] = {v}[0]"
+
+#: A change of what the same pass may have stored.
+OWN = """
+D[i]['s'] = i|D[i].append(i)|D[i] += [i]|D[i] += 1|D[i][0] = i|LN[i].append(5)
+LN[i] += [5]|LN[i][0] = 4|LN[i - n]['p'] = 3|L[-1].append(6)|L[-1][0] = 6|L[-1] += [1]
+AO[i][0] = 2|AO[i] += 1|D2[i]['r'].append(1)|D2[i]['r'] += [1]|DD[i]['r'][0] = 1
+DL['a'][-1].append(2)|DK['a'][-1][0] = 2|LL[i][-1].append(2)|LD[i]['r']['z'] = 1
+AO2[i, 0][0] = 7|AO2[i, 0] += [7]|DA[i % 3][0] = i|LA[i][0] += i|L[i].append(i)
+"""
+
+GROUPS = {
+    "ANY": ANY,
+    "SEQUENCE": SEQUENCE,
+    "PAIR": PAIR,
+    "NUMBER": NUMBER,
+    "BYTES": BYTES,
+    "OWN": OWN,
+}
+WRITES = {
+    name: [one for line in text.strip().splitlines() for one in line.split("|")]
+    for name, text in GROUPS.items()
+}
+#: ``|=`` was cut in two.
+for _name, _found in WRITES.items():
+    _whole = []
+    for _part in _found:
+        if _part.startswith("= ") or _part.startswith("= {{"):
+            _whole[-1] += "|" + _part
+        else:
+            _whole.append(_part)
+    WRITES[_name] = _whole
+
+TAKES = {
+    "list": ("SEQUENCE", "PAIR"),
+    "nest": ("SEQUENCE",),
+    "rows": ("SEQUENCE",),
+    "array": ("SEQUENCE", "PAIR"),
+    "table": ("SEQUENCE", "PAIR"),
+    "zero": ("NUMBER", "SEQUENCE"),
+    "objects": ("SEQUENCE",),
+    "dict": ("SEQUENCE",),
+    "counter": ("SEQUENCE",),
+    "set": ("SEQUENCE",),
+    "deque": ("SEQUENCE",),
+    "tuple": ("SEQUENCE",),
+    "iterator": ("SEQUENCE",),
+    "number": ("NUMBER",),
+    "text": ("SEQUENCE",),
+    "bytes": ("BYTES", "SEQUENCE"),
+    "ints": ("SEQUENCE", "PAIR"),
+    "series": ("PAIR", "SEQUENCE"),
+    "tensor": ("PAIR", "SEQUENCE"),
+    "scalar": ("NUMBER", "SEQUENCE"),
+}
+
+#: What the loop goes over -> the loop variables, and what a pass may do to
+#: the item. ``x`` is a number in each; ``o`` is an object.
+ITEMS = {
+    "range(n)": ("x", ""),
+    "NUMBERS": ("x", ""),
+    "enumerate(NUMBERS)": ("(_, x)", ""),
+    "(y for y in NUMBERS)": ("x", ""),
+    "zip(NUMBERS, np.ones((n, 2)))": ("(x, o)", "o[0] = 5|o *= 2"),
+    "zip(NUMBERS, TABLE)": ("(x, o)", "o[0] = 5"),
+    "zip(NUMBERS, itertools.repeat(SHARED))": ("(x, o)", "o['l'].append(1)"),
+    "[(y, {'y': y}) for y in NUMBERS]": ("(x, o)", "o['y'] = 5|o.clear()"),
+    "[(y, dict(SHARED, y=y)) for y in NUMBERS]": (
+        "(x, o)",
+        "o['y'] = 5|o['l'].append(1)",
+    ),
+    "[(y, [y, TABLE]) for y in NUMBERS]": ("(x, o)", "o[0] = 5|o[1][0] = 2"),
+    "((y, buffer(y)) for y in NUMBERS)": ("(x, o)", "o[0] = 5"),
+    "((y, np.full(3, y)) for y in NUMBERS)": ("(x, o)", "o[0] = 5|o += 1"),
+    "[(y, iter([y, 1, 2])) for y in NUMBERS]": ("(x, o)", "next(o)|list(o)"),
+    "((y, map(str, [y, 1])) for y in NUMBERS)": ("(x, o)", "next(o)"),
+    "[(y, Slotted(y)) for y in NUMBERS]": ("(x, o)", "o.x = 5|o.parts.append(1)"),
+    "[(y, Extended(y)) for y in NUMBERS]": ("(x, o)", "o.more = 5"),
+    "zip(NUMBERS, RECORDS)": ("(x, o)", "o['a'] = 5"),
+    "zip(NUMBERS, np.sort(RECORDS))": ("(x, o)", "o['a'] = 5"),
+    "zip(NUMBERS, (lambda: y for y in NUMBERS))": ("(x, o)", "o()"),
+    "[(y, counter(y)) for y in NUMBERS]": ("(x, o)", "o()"),
+    "zip(NUMBERS, FRAME.iterrows())": ("(x, o)", "o[1]['a'] = 5"),
+    "((k, g) for k, g in FRAME.groupby('k'))": ("(x, o)", "o['a'] = 5"),
+    "((k, g) for k, g in itertools.groupby(NUMBERS))": ("(x, o)", "next(o)"),
+    "zip(NUMBERS, torch.ones(n, 2))": ("(x, o)", "o[0] = 5|o.mul_(2)"),
+}
+
+NEEDS = ("T", "TT", "TC")
+
+
+def buffer(y, _made=np.zeros(3)):
+    """The same array each time, filled again."""
+    _made[:] = y
+    return _made
+
+
+def counter(y):
+    count = [y]
+
+    def add():
+        count[0] += 1
+        return count[0]
+
+    return add
+
+
+def program(seed, attempt=0):
+    """The source of ``f(n, NUMBERS, ...)`` number ``seed``."""
+    draw = random.Random(f"{seed} {attempt}")
+    kinds = [k for k in VALUES if torch or "torch" not in VALUES[k][0]]
+    over = draw.choice([k for k in ITEMS if torch or "torch" not in k])
+    if draw.random() < 0.5:
+        over = draw.choice(["range(n)", "NUMBERS", "enumerate(NUMBERS)"])
+    target, changes = ITEMS[over]
+    lines = ["i = x"]
+    if "groupby" in over:
+        lines = ["i = int(x) % n"]
+    names = {}  # variable -> kind
+
+    def write(name):
+        groups = ["ANY", *TAKES.get(names[name], ())]
+        found = draw.choice(WRITES[draw.choice(groups)])
+        return found.format(v=name)
+
+    def value(name):
+        names[name] = draw.choice(kinds)
+        made = draw.choice(VALUES[names[name]][0].split("|"))
+        return f"{name} = {made}"
+
+    def statement(depth):
+        roll = draw.random()
+        if roll < 0.35 or not names:
+            return [write(draw.choice(list(names)))] if names else [value("v")]
+        if roll < 0.55:
+            name = draw.choice(list(names))
+            return [draw.choice(VALUES[names[name]][1].split("|")).format(v=name)]
+        if roll < 0.63:
+            name = draw.choice(list(names))
+            names["w"] = names[name]
+            return [f"w = {name}"]
+        if roll < 0.72:
+            return [draw.choice(WRITES["OWN"])]
+        if roll < 0.76 and changes:
+            return [draw.choice(changes.split("|"))]
+        if roll < 0.79 and changes:
+            return [draw.choice(["L.append(o)", "D[i] = o", "LN[i] = [o]"])]
+        if roll < 0.83:
+            name = draw.choice(list(names))
+            return [draw.choice([f"print(i, type({name}).__name__)", "print('p', i)"])]
+        if roll < 0.87:
+            return [value(draw.choice(["v", "u"]))]
+        if depth > 1:
+            return [write(draw.choice(list(names)))]
+        inner = [f"    {line}" for _ in range(2) for line in statement(depth + 1)]
+        head = draw.choice(
+            ["if x % 2:", "try:", "for j in range(2):", "with open(THIS):"]
+        )
+        if head == "try:":
+            after = draw.choice(["pass", "L.append(type(e).__name__)", "D[i] = str(e)"])
+            return [head, *inner, "except Exception as e:", f"    {after}"]
+        return [head, *inner]
+
+    lines.append(value("v"))
+    lines.append(write("v"))
+    for _ in range(draw.randint(1, 6)):
+        lines += statement(0)
+    if draw.random() < 0.1:
+        lines.insert(draw.randint(2, len(lines)), None)
+        place = lines.index(None)
+        while lines[place + 1 :] and lines[place + 1].startswith((" ", "except")):
+            lines[place], lines[place + 1] = lines[place + 1], None
+            place += 1
+        lines[place] = "if x == 2: continue"
+    lines = [part for line in lines for part in _apart(line)]
+    text = "\n".join(lines)
+    used = [
+        name
+        for name in COLLECTORS
+        if re.search(rf"(?<![\w.'\"]){name}\b(?!['\"(])", text)
+        and (torch or name not in NEEDS)
+    ]
+    first = [f"    {name} = {COLLECTORS[name]}" for name in used]
+    return "\n".join(
+        [
+            "def f(n, NUMBERS, TABLE, SHARED, RECORDS, FRAME):",
+            *first,
+            f"    for {target} in {over}:",
+            *(f"        {line}" for line in lines),
+            f"    return ({''.join(name + ', ' for name in used)})",
+            "",
+        ]
+    )
+
+
+def _apart(line):
+    """``a; b`` as two lines."""
+    indent = line[: len(line) - len(line.lstrip())]
+    return [indent + part.strip() for part in line.split("; ")]
+
+
+# --------------------------------------------------------------------------
+# Running one
+# --------------------------------------------------------------------------
+
+
+class Position:
+    def __init__(self, at):
+        self.at = at
+
+    def __index__(self):
+        return self.at
+
+
+POSITION = [Position(at) for at in range(9)]
+SPACE = {
+    **{one.__name__: one for one in (array, collections, functools, itertools)},
+    **{one.__name__: one for one in (Slotted, Extended, Record, Trouble)},
+    **{one.__name__: one for one in (buffer, counter)},
+    **{"np": np, "pd": pd, "torch": torch, "POSITION": POSITION, "THIS": __file__},
+    "__name__": __name__,
+}
+
+
+def compiled(seed, text):
+    name = f"<random loop {seed}>"
+    linecache.cache[name] = (len(text), None, text.splitlines(True), name)
+    space = dict(SPACE)
+    exec(compile(text, name, "exec"), space)  # noqa: S102
+    return space["f"]
+
+
+def arguments(n):
+    numbers = [0, 1, 2, 3, 4, 5][:n]
+    frame = pd.DataFrame({"k": numbers, "a": [1.5] * n, "b": ["t"] * n})
+    records = np.array([(n - i, i) for i in numbers], dtype=[("a", int), ("b", float)])
+    shared = {"l": [1], "a": np.zeros(2)}
+    return n, numbers, np.arange(2.0 * n).reshape(n, 2), shared, records, frame
+
+
+def seen(value, known):
+    """``value`` as plain text and tuples, with which parts are one object."""
+    kind = type(value)
+    if isinstance(value, (int, float, complex, str, bytes, type(None), np.generic)):
+        if not isinstance(value, np.void):
+            return kind.__name__, repr(value)
+    if id(value) in known:
+        return "again", known[id(value)][0]
+    known[id(value)] = len(known), value
+    inner = functools.partial(seen, known=known)
+    if isinstance(value, np.ma.MaskedArray):
+        return "masked", str(value), str(value.dtype)
+    if isinstance(value, np.ndarray):
+        whole = (
+            value.tolist() if value.dtype != object else list(map(inner, value.flat))
+        )
+        return kind.__name__, str(value.dtype), value.shape, repr(whole)
+    if torch is not None and isinstance(value, torch.Tensor):
+        return "tensor", str(value.dtype), repr(value.tolist())
+    if isinstance(value, pd.DataFrame):
+        parts = [(str(name), inner(value[name])) for name in value.columns]
+        return "frame", inner(list(value.index)), parts
+    if isinstance(value, pd.Series):
+        return "series", str(value.dtype), str(value.name), list(map(inner, value))
+    if isinstance(value, dict):
+        return kind.__name__, [(inner(k), inner(v)) for k, v in value.items()]
+    if isinstance(value, (set, frozenset)):
+        return kind.__name__, sorted(map(repr, (inner(v) for v in value)))
+    if isinstance(value, BaseException):
+        fields = vars(value), value.args, getattr(value, "name", None)
+        return kind.__name__, str(value), inner(fields)
+    if isinstance(value, types.FunctionType):
+        return "function", value.__name__, inner(value.__defaults__)
+    if isinstance(value, functools.partial):
+        return "partial", inner(value.args)
+    if hasattr(kind, "__next__") and hasattr(kind, "gi_frame"):
+        return "generator"
+    if hasattr(kind, "__next__") or isinstance(
+        value, (list, tuple, collections.deque, array.array, bytearray)
+    ):
+        return kind.__name__, [inner(v) for v in value]
+    if isinstance(value, np.void):
+        return "record", repr(value)
+    slots = [getattr(value, name, "unset") for name in ("x", "parts")]
+    return kind.__name__, inner(slots), inner(getattr(value, "__dict__", {}))
+
+
+def outcome(function, n):
+    """``(what it returned or raised, what it printed, its arguments after)``."""
+    given = arguments(n)
+    printed = io.StringIO()
+    buffer(0)
+    with contextlib.redirect_stdout(printed), warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        try:
+            result = function(*given)
+        except LoopError:
+            raise
+        except Exception as error:  # noqa: BLE001 - compared
+            # What was collected and printed until then is another question: a
+            # write is made when the passes of its piece have run.
+            return ("raised", type(error).__name__, str(error)), None, None, []
+    told = [str(one.message) for one in w]
+    # A failed comparison is the error, so no message may hide in one.
+    known = {}
+    return seen(result, known), printed.getvalue(), seen(given[1:], known), told
+
+
+@dataclasses.dataclass
+class Found:
+    seed: int
+    text: str
+    ordinary: object
+    divided: object
+    refused: str = ""
+    warned: str = ""
+
+    @property
+    def same(self):
+        return self.ordinary == self.divided
+
+
+def run(seed, n=4, cores=2):
+    # Half of the programs raise an error at once, and are soon done with: of
+    # most seeds another is tried. One in eight is taken as it comes.
+    for attempt in range(6 if seed % 8 else 1):
+        text = program(seed, attempt)
+        function = compiled(seed, text)
+        *ordinary, _ = outcome(function, n)
+        if ordinary[0][0] != "raised":
+            break
+    try:
+        *divided, told = outcome(cluster(parallel=True, cores=cores)(function), n)
+    except LoopError as error:
+        return Found(seed, text, ordinary, None, refused=str(error))
+    warned = [one for one in told if one.startswith("f: the loop changed")]
+    return Found(seed, text, ordinary, divided, warned=" ".join(warned))
+
+
+def kind_of(message):
+    """A refusal without its names and numbers, to count the kinds."""
+    message = re.sub(r"^.*?the loop at line \d+: |^f \(.*?\): ", "", message)
+    message = re.sub(r"`[^`]*`|\d+", "_", message)
+    return re.sub(r"\(an? [^)]*\)", "(_)", message)[:110]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--count", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=0, help="of the first program")
+    parser.add_argument("--show", type=int, default=5, help="how many to print")
+    options = parser.parse_args()
+    configure(cluster_type="local", cluster_host=None)
+    tally = collections.Counter()
+    kinds = collections.defaultdict(list)
+    shown = 0
+    for seed in range(options.seed, options.seed + options.count):
+        found = run(seed)
+        if found.refused:
+            tally["refused"] += 1
+            kinds[kind_of(found.refused)].append(seed)
+        elif found.same:
+            raised = found.ordinary[0][0] == "raised"
+            tally["the same error" if raised else "the same result"] += 1
+        else:
+            word = "different, with a warning" if found.warned else "DIFFERENT"
+            tally[word] += 1
+            if not found.warned and shown < options.show:
+                shown += 1
+                print(f"--- seed {seed}\n{found.text}")
+                print(f"ordinary: {found.ordinary}\ndivided:  {found.divided}\n")
+            elif not found.warned:
+                print(f"--- seed {seed}")
+    for word, count in tally.most_common():
+        print(f"{count:7} {word}")
+    for kind, seeds in sorted(kinds.items(), key=lambda pair: -len(pair[1])):
+        print(f"{len(seeds):7} refused, as in {seeds[0]}: {kind}")
+    return int(tally["DIFFERENT"] > 0)
+
+
+if __name__ == "__main__":
+    # Under its own name, which a worker can import.
+    from tests.property import random_loops
+
+    sys.exit(random_loops.main())

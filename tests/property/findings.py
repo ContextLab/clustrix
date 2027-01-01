@@ -4259,6 +4259,7 @@ EQUAL = """
 
 #: Refused, and words of the message.
 REFUSED = {
+    "colglob2": "`n` of the class `C`",
     "train_losses": "autograd graph",
     "train_losses_arg": "autograd graph",
     "train_sum": "carried from one pass",
@@ -4312,7 +4313,7 @@ DIFFERENT = {
         caught_write silent_bad try_real try_builtin
     """.split(),
     "rule 1 broken: a pass uses what an earlier one changed": """
-        colglob colglob2 colglob3 colset coliadd colfile ctxcol colcache
+        colglob colglob3 colset coliadd colfile ctxcol colcache
         so_inter supp_swallow supp_swallow2 ckpt_skip warning_list old_key
         old_final new_logical
     """.split(),
