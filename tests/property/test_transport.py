@@ -5,6 +5,7 @@ fields of exceptions, a view without what it is a view of. None of that may
 lose anything. Each object of a broad collection is sent to a piece and back.
 """
 
+import argparse
 import array
 import collections
 import copy
@@ -155,7 +156,7 @@ def of_python():
     yield collections.ChainMap({"a": 1}, {"b": 2})
     yield collections.UserDict(a=1)
     yield from (Point(1, 2), Colour.RED, Plain(), Slots(), FrozenSlots(3))
-    yield types.SimpleNamespace(a=1)
+    yield argparse.Namespace(a=1)
     yield types.MappingProxyType({"a": 1})
     yield from (datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc),)
     yield datetime.timedelta(1, 2)

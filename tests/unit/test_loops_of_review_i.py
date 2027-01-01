@@ -403,9 +403,13 @@ def test_an_item_that_has_what_is_collected_into():
     refused(shares_the_list, 4, match="collects into `out`.*what the loop goes over")
 
 
+class Holder:
+    pass
+
+
 def shares_an_object_with_the_list(n):
     out = []
-    holder = types.SimpleNamespace()
+    holder = Holder()
     holder.results = out
 
     def pairs():
@@ -1588,7 +1592,7 @@ def counted_calls(x):
     return x + 1
 
 
-counted_calls.called = 0
+counted_calls.calls_so_far = 0
 
 
 def calls_it(n, function):

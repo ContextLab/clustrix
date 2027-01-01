@@ -233,6 +233,7 @@ LN[i] = {v}|LN[i - n] = {v}|LL[i].append({v})|LL[i] += [{v}]|LL[i][0:0] = [{v}]
 AO[i] = {v}|AO2[i, 0] = {v}|AO2[i, -1] = [{v}]|Q.append({v})|tt += ({v},)
 RO[i] = {v}|FO.at[i, 'p'] = {v}|LN[i], D[i] = {v}, {v}|D[i], L2 = {v}, 1
 L.append({v}); L.append({v})|tl += ({v},)|D |= {{i: {v}}}|LN[POSITION[i]] = {v}
+pair = [i, {v}]; D |= [pair]; pair[1] = 5
 """
 #: Those that go through it.
 SEQUENCE = """

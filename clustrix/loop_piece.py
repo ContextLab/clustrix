@@ -2372,7 +2372,15 @@ def _copied(value):
     if package == "torch" and hasattr(value, "requires_grad"):
         if value.grad_fn is not None:
             return value  # refused when the piece ends, with a better reason
-        return value.detach().clone().requires_grad_(value.requires_grad)
+        made = value.detach()
+        # A copy has the numbers computed that the tensor only marks.
+        conjugate, negative = made.is_conj(), made.is_neg()
+        made = made.conj() if conjugate else made
+        made = made._neg_view() if negative else made
+        made = made.clone()
+        made = made._neg_view() if negative else made
+        made = made.conj() if conjugate else made
+        return made.requires_grad_(value.requires_grad)
     if package == "pandas" and hasattr(value, "copy"):
         return value.copy()
     if package == "scipy" and hasattr(value, "nnz"):
@@ -2601,6 +2609,8 @@ class _Writes:
                 value = self._gone_through(value)
         elif kind == "list" and how == "iadd" and not _adds_itself(value):
             return self._gone_through(value)
+        elif kind == "dict" and how == "ior" and not hasattr(value, "keys"):
+            return self._pairs(value)
         elif hasattr(type(value), "__next__"):
             return iter(self._gone_through(value))
         elif (kind == "fixed" or kind == "list" and several) and hasattr(
@@ -2636,6 +2646,14 @@ class _Writes:
         if _package(type(value)) == "numpy" and hasattr(value, "setflags"):
             return value.copy()
         return None
+
+    def _pairs(self, value):
+        """The pairs in ``value``. A dict takes the two parts of each as it
+        gets it."""
+        # What has no parts is left: the dict says so, with an error of its own.
+        return self._gone_through(
+            tuple(pair) if hasattr(type(pair), "__iter__") else pair for pair in value
+        )
 
     def _gone_through(self, value):
         """The elements of ``value``, which a list takes one after the other."""

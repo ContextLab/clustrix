@@ -1385,3 +1385,57 @@ def test_an_array_says_itself_what_is_wrong_with_an_index():
         written_at_a_broken_index(3)
     with pytest.raises(IndexError, match="only integers"):
         cluster(parallel=True, cores=2)(written_at_a_broken_index)(3)
+
+
+def pairs_into_dictionaries(n):
+    given, yielded, rows = {}, {}, {}
+
+    def same_pair_again(i):
+        pair = [i, 0]
+        yield pair
+        pair[0] = i + 10
+        yield pair
+
+    for i in range(n):
+        pair = [i, 1]
+        given |= [pair]
+        pair[1] = 99
+        yielded |= same_pair_again(i)
+        rows |= np.full((2, 2), i)
+    return given, yielded, rows
+
+
+def updated_with(n, value):
+    out = {}
+    for _ in range(n):
+        out |= value
+    return out
+
+
+def test_a_dictionary_takes_the_parts_of_each_pair_at_once():
+    same(pairs_into_dictionaries, lambda: (4,))
+    for value in ([1], [[1]], 5, "ab", ["ab"], [(1, 2, 3)], {"a": 1}, pd.Series([1])):
+        same(updated_with, lambda: (2, value))
+
+
+def test_a_tensor_that_is_marked_as_conjugate_or_negative_keeps_the_mark():
+    torch = pytest.importorskip("torch")
+
+    def write(n, value):
+        out = np.zeros((n, 1))
+        for i in range(n):
+            out[i] = value
+        return out
+
+    conjugate = torch.tensor([1 + 1j]).conj()
+    same(write, lambda: (2, conjugate))
+    same(write, lambda: (2, conjugate.imag))
+
+    def add(n, value):
+        total = torch.zeros(1, dtype=value.dtype)
+        for _ in range(n):
+            total += value
+        return total
+
+    same(add, lambda: (3, conjugate))
+    same(add, lambda: (3, conjugate.imag))
