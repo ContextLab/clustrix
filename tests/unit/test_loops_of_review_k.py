@@ -1439,3 +1439,33 @@ def test_a_tensor_that_is_marked_as_conjugate_or_negative_keeps_the_mark():
 
     same(add, lambda: (3, conjugate))
     same(add, lambda: (3, conjugate.imag))
+
+
+@cluster(parallel=True)
+def marked_squares(n):
+    out = []
+    for i in range(n):
+        out.append(i * i)
+    return out
+
+
+@cluster(parallel=True)
+def marked_calls(n):
+    out = []
+    for function in (lambda: i for i in range(n)):  # noqa: B023
+        out.append(function())
+    return out
+
+
+def calls_two_marked_functions(n):
+    out = []
+    for i in range(n):
+        out.append((marked_squares(2), marked_calls(3)))
+    return out
+
+
+def test_two_marked_functions_in_one_pass():
+    """The first ran a piece in the process of the pass, and put copies of their
+    methods into clustrix's own classes: the second did not end."""
+    same(calls_two_marked_functions, lambda: (4,))
+    same(calls_two_marked_functions, lambda: (4,))

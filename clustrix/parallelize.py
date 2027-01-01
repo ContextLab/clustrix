@@ -2804,15 +2804,16 @@ def run_here(
     function: Callable, calls: List[PieceArguments]
 ) -> Generator[Any, None, None]:
     """Dispatch for a marked function called inside a piece of another loop:
-    in this process, on copies, one piece after the other."""
+    in this process, on copies, one piece after the other.
+
+    Only what the loop uses is copied. A copy of ``function``, read where it is
+    from, would put copies of their methods into the classes of ``loop_piece``."""
     for arguments in calls:
         try:
-            sent = arguments.dumps((function, arguments))
+            data = _PIECE.sent(tuple(arguments), arguments.carried)
         except Exception as error:  # noqa: BLE001 - whatever pickling raises
             raise arguments.why_not_sent(error) from error
-        # bandit B301: bytes this process has just written itself.
-        function, given = cloudpickle.loads(sent)  # nosec B301
-        events, writes, failure, _ = function(*given)
+        events, writes, failure, _ = function(data, _PIECE.streams_like())
         yield events, writes, failure
 
 

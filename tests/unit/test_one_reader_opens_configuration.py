@@ -130,7 +130,6 @@ INVENTORY = {
     ("loop_workers.py", "_lead_a_group.let_go"): "the null device",
     ("loop_workers.py", "_Worker.run"): "a chunk result from a worker",
     ("loop_workers.py", "worker_main"): "the parent's pickled task on a pipe",
-    ("parallelize.py", "run_here"): "a pickle round trip in memory",
     ("ssh_utils.py", "deploy_public_key"): "a public key file",
     ("ssh_utils.py", "find_ssh_keys"): "SSH key files",
     ("ssh_utils.py", "update_ssh_config"): "~/.ssh/config, rewritten",
