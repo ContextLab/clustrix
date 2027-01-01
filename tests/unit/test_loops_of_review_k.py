@@ -1217,6 +1217,34 @@ def test_the_output_streams_are_as_in_the_program(tmp_path, options):
     same_script(tmp_path, STREAMS, *options)
 
 
+def test_a_wrapper_around_output_that_goes_to_a_file(tmp_path):
+    """Such a stream can seek, so ``TextIOWrapper`` asks it where it is."""
+    shown = []
+    for mark in (
+        "def mark(function): return function\n",
+        "from clustrix import cluster; mark = cluster(parallel=True, cores=2)\n",
+    ):
+        (tmp_path / "script.py").write_text(
+            mark + "import io, sys\n"
+            "@mark\n"
+            "def wrapped(n):\n"
+            "    out = []\n"
+            "    for i in range(n):\n"
+            "        text = io.TextIOWrapper(sys.stdout.buffer, 'utf-8')\n"
+            "        text.write(f'text {i}\\n')\n"
+            "        text.detach()\n"
+            "        out.append(i)\n"
+            "    return out\n"
+            "if __name__ == '__main__': print(wrapped(3))\n"
+        )
+        with open(tmp_path / "out", "w") as out:
+            subprocess.run(
+                [sys.executable, tmp_path / "script.py"], stdout=out, check=True
+            )
+        shown.append((tmp_path / "out").read_text())
+    assert shown[0] == shown[1] == "text 0\ntext 1\ntext 2\n[0, 1, 2]\n"
+
+
 class WithoutOnes(logging.Filter):
     def filter(self, record):
         return "1" not in record.getMessage()

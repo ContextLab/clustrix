@@ -302,10 +302,11 @@ def test_a_sigint_a_job_receives_is_not_taken_for_the_loop_s_error(slurm, projec
 
 def test_a_loop_too_short_for_its_jobs_is_reported(slurm, project, caplog):
     """A simulated user's 1000 tiny iterations became 100 sbatch jobs and
-    took 207 s for 0.0005 s of work, with no word about it."""
-    configure(max_parallel_jobs=20)
+    took 207 s for 0.0005 s of work, with no word about it. (20 jobs now take
+    less time than the report is for.)"""
+    configure(max_parallel_jobs=100)
     with caplog.at_level(logging.WARNING, logger="clustrix.decorator"):
         result = cluster(parallel=True, cores=1)(project.tiny)(1000)
     print(caplog.text)
     assert result == [i * i % 7 for i in range(1000)]
-    assert "20 job(s)" in caplog.text
+    assert "100 job(s)" in caplog.text

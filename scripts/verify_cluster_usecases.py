@@ -476,7 +476,7 @@ def case_loop_divided(decorate):
     must have run in more than one process -- otherwise nothing was divided
     and the first half of this proves nothing new.
     """
-    _only_on("ssh", "slurm")
+    _only_on("ssh", "slurm", "hf")
 
     def squares_up_to_each(limits):
         import os

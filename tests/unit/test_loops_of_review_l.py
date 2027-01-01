@@ -121,7 +121,7 @@ def test_a_file_opened_by_its_descriptor(tmp_path):
 
 def test_a_temporary_file_and_what_is_not_written_yet():
     def written():
-        file = tempfile.TemporaryFile("w+", encoding="utf-8")
+        file = tempfile.TemporaryFile("w+", encoding="utf-8", newline="\n")
         file.write("one\ntwo\nthree\n")
         file.seek(4)
         return file

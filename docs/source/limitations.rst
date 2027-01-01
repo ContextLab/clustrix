@@ -49,8 +49,9 @@ Loop parallelisation
   as 4 pieces of two), with ``cluster_type="local"`` on it (``gpus=1``: 8
   pieces of one; ``gpus=2``: 4 pieces of two; ``gpus=9`` refused), and on
   the SLURM GPU partition (a function with no loop saw two MIG instances).
-  Not run: more than two GPUs per job, a divided loop with ``gpus=2`` on
-  SLURM, and any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does
+  ``gpus=3`` was run on the ``ssh`` host, and a divided loop with ``gpus=2``
+  on SLURM. Not run: more than three GPUs per job, more than two on SLURM, and
+  any other HuggingFace GPU flavor. ``auto_gpu_parallel`` does
   nothing.
 * Locally, a function that is not marked ``parallel=True`` runs once in the
   calling process whatever ``cores`` says, and a warning says so.

@@ -257,8 +257,10 @@ GPUs (`@cluster(gpus=N)`, per job):
   two; on the SLURM GPU partition, a function with no loop saw two
   `NVIDIA A100 80GB PCIe MIG 3g.40gb` instances. `gpus=9` on the 8-GPU host
   raised `ValueError`, over `ssh` and locally.
-- Not run: more than two GPUs per job, a divided loop with `gpus=2` on SLURM,
-  and any other HuggingFace GPU flavor.
+- Run with `gpus=3` on that `ssh` host, and with a divided loop of `gpus=2` on
+  SLURM.
+- Not run: more than three GPUs per job, more than two on SLURM, and any other
+  HuggingFace GPU flavor.
 - `auto_gpu_parallel` is accepted and does nothing.
 
 Files:

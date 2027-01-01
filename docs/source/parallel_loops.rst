@@ -541,8 +541,7 @@ every backend. Only the loop is sent elsewhere.
        job, not the total. ``cores=-1`` is an error for ``slurm``: a scheduler
        needs a number.
    * - ``huggingface``
-     - One HuggingFace job per piece. This has not been run on HuggingFace
-       Jobs (:ref:`backend-evidence`).
+     - One HuggingFace job per piece (:ref:`backend-evidence`).
 
 On ``ssh``, ``slurm`` and ``huggingface``, ``parallel=True`` together with
 ``async_submit=True`` is an error.
@@ -767,20 +766,18 @@ host the variable is read from the environment a job would start in.
 .. warning::
 
    How far this has been run. The output is in
-   ``docs/evidence/usecase-matrix.txt``. The runs with a divided loop were
-   made before ``parallel=True`` was needed to divide one.
+   ``docs/evidence/usecase-matrix.txt``.
 
-   On an ``ssh`` host with eight RTX A6000s, 24 of 24 cases returned the
-   correct answer. A function with ``gpus=1`` computed on ``NVIDIA RTX
-   A6000`` with PyTorch ``2.15.0+cu132``, and a divided loop with ``gpus=1``
+   On two ``ssh`` hosts with eight RTX A6000s each, 29 of 29 cases returned
+   the correct answer. A function with ``gpus=1`` computed on ``NVIDIA RTX
+   A6000`` with PyTorch ``2.16.0+cu132``, and a divided loop with ``gpus=1``
    ran as 4 pieces whose ``CUDA_VISIBLE_DEVICES`` were ``0``, ``1``, ``2``
    and ``3``.
 
-   On a GPU partition of a university SLURM cluster, 24 of 24 cases returned
-   the correct answer. The computation ran on ``NVIDIA A100 80GB PCIe MIG
-   3g.40gb``. The 4 pieces of the divided loop were separate jobs; between
-   them they reported two different MIG device ids, three reporting the
-   same one.
+   On a GPU partition of a university SLURM cluster, 26 of 26 cases returned
+   the correct answer. The computation ran on ``NVIDIA L40S``. The 4 pieces
+   of the divided loop were separate jobs on two machines, each given one
+   device.
 
    The SLURM path was also run against a scheduler configured with two
    placeholder resources of type ``gpu``, which are not graphics cards: the
@@ -798,7 +795,8 @@ host the variable is read from the environment a job would start in.
    ``CUDA_VISIBLE_DEVICES`` ``0,1``, PyTorch counted 2 devices, and the
    computation ran on each. A divided loop ran as 4 pieces whose devices
    were ``0,1``, ``2,3``, ``4,5`` and ``6,7``, PyTorch counting 2 in each.
-   ``gpus=9`` raised ``ValueError``.
+   With ``gpus=3``, a function computed on ``0,1,2``, and a divided loop ran
+   as 2 pieces, ``0,1,2`` and ``3,4,5``. ``gpus=9`` raised ``ValueError``.
 
    With ``cluster_type="local"``, run on that host: a divided loop with
    ``gpus=1`` ran as 8 pieces, one device each, ``0`` to ``7``; with
@@ -807,12 +805,13 @@ host the variable is read from the environment a job would start in.
 
    ``gpus=2`` on the SLURM GPU partition: a function with no loop was given
    two ``NVIDIA A100 80GB PCIe MIG 3g.40gb`` instances; PyTorch counted 2
-   and the computation ran on each.
+   and the computation ran on each. A divided loop ran as 8 jobs, PyTorch
+   counting 2 devices in each.
 
-   **Not run:** more than two GPUs per job (``gpus=3`` or more); a divided
-   loop with ``gpus=2`` on SLURM; and any HuggingFace GPU flavor other than
+   **Not run:** more than three GPUs per job; more than two on SLURM; and any
+   HuggingFace GPU flavor other than
    ``t4-small``, on which a computation ran on a ``Tesla T4`` with torch
-   ``2.15.0+cu132`` (there the flavor is the hardware and ``gpus`` has no
+   ``2.16.0+cu132`` (there the flavor is the hardware and ``gpus`` has no
    effect). Check ``CUDA_VISIBLE_DEVICES`` in your first job.
 
 The random state of a GPU is not checked. Seed it in each pass.

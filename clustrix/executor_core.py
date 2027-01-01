@@ -553,13 +553,15 @@ class ClusterExecutor:
         Files a job wrote beside its result -- checkpoints, plots -- used to
         go without a word. Best effort, and its own command: nothing it reads
         can stand between the caller and a result already verified. Links
-        are staged inputs; the names are the remote side's, so they are
+        are staged inputs, as is a directory that holds only links; the names are the remote side's, so they are
         shown escaped (``repr``).
         """
         try:
             stdout, _ = self.connection_manager.execute_remote_command(
                 f"cd {shlex.quote(remote_dir)} && for f in * .[!.]*; do "
-                '[ -e "$f" ] && [ ! -L "$f" ] && printf "%s\\n" "$f"; done',
+                '[ -e "$f" ] && [ ! -L "$f" ] && { [ ! -d "$f" ] || '
+                '[ -n "$(find "$f" ! -type d ! -type l | head -n 1)" ]; } && '
+                'printf "%s\\n" "$f"; done',
                 errors="backslashreplace",
             )
             written = sorted(

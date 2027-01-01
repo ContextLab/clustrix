@@ -147,10 +147,10 @@ settings and :doc:`tutorials/07_huggingface_jobs` walks through a job.
 What has been run
 -----------------
 
-``scripts/verify_cluster_usecases.py`` runs 24 cases (closures, module
+``scripts/verify_cluster_usecases.py`` runs 29 cases (closures, module
 globals, project-local modules, third-party imports, large arguments and
 returns, exceptions, a divided loop, a staged input file, environment
-variables, and three GPU cases) on each target, compares each answer with
+variables, and eight GPU cases) on each target, compares each answer with
 the one the same function gives locally, and reports a target or case it
 cannot run as skipped. Its last output is
 ``docs/evidence/usecase-matrix.txt``:
@@ -161,23 +161,23 @@ cannot run as skipped. Its last output is
 
    * - Target
      - Result
-   * - ``slurm``, university cluster, ``standard`` partition
-     - 21/21 correct; the 3 GPU cases not run
-   * - ``slurm``, same cluster, GPU partition
-     - 24/24 correct
-   * - ``ssh``, a host with eight RTX A6000s
-     - 24/24 correct
+   * - ``slurm``, two university clusters, ``standard`` partition
+     - 21/21 correct on each; the 8 GPU cases not run
+   * - ``slurm``, the first of them, GPU partition
+     - 26/26 correct; not run: the 2 cases with three GPUs and the one about
+       asking a host for more than it has
+   * - ``ssh``, two hosts with eight RTX A6000s each
+     - 29/29 correct on each
    * - ``huggingface``, ``cpu-basic``
-     - 18/18 correct; not run: the 4 cases written for ``ssh`` and
-       ``slurm`` only (divided loop, input file, environment variables, GPU
-       loop) and the 2 that need a GPU
+     - 18/18 correct, with a divided loop; not run: the input file and the
+       environment variables, which are for ``ssh`` and ``slurm``, the GPU
+       cases, and the exception
    * - ``huggingface``, ``t4-small``
-     - 20/20 correct; not run: the 4 cases written for ``ssh`` and ``slurm``
-       only
+     - 20/20 correct; not run: the same but for 2 GPU cases
 
 On the ``ssh`` and ``slurm`` targets every job ran under the Python clustrix
 built, ``python 3.12.16 at <remote_work_dir>/envs/<key>/venv2_execution/bin/python``,
-for a caller running Python 3.12.14. What was and was not run with GPUs is
+for a caller running Python 3.12.11. What was and was not run with GPUs is
 listed under :ref:`parallel-loops-gpus`.
 
 A failed case appears in that output, which is committed, as its exception

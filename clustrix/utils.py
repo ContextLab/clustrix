@@ -1303,6 +1303,7 @@ RESERVED_JOB_DIRECTORY_NAMES = frozenset(
         "clustrix_requirements.txt",
         "venv1_serialization",
         "venv2_execution",
+        "clustrix-data-packages",  # where ``staging`` unpacks a data package
     }
 )
 

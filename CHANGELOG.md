@@ -487,9 +487,10 @@ Remote jobs:
   counting 2 in each; on the SLURM GPU partition, a function with no loop
   was given two `NVIDIA A100 80GB PCIe MIG 3g.40gb` instances, torch
   counting 2 and computing on each. `gpus=9` on the 8-GPU host raised
-  `ValueError` over `ssh` and locally. **Not run: more than two GPUs per
-  job, a divided loop with `gpus=2` on SLURM, and any HuggingFace GPU flavor
-  other than `t4-small`.**
+  `ValueError` over `ssh` and locally. `gpus=3` was run on that host, and
+  a divided loop with `gpus=2` on SLURM. **Not run: more than three GPUs per
+  job, more than two on SLURM, and any HuggingFace GPU flavor other than
+  `t4-small`.**
 - **Automatic staging of input files** on `ssh` and `slurm`
   (`clustrix.auto_stage`; `ClusterConfig.auto_stage`, default on;
   `auto_stage_max_bytes`, default 1 GB; `@cluster(data=[...], no_data=[...])`).
@@ -564,12 +565,11 @@ Remote jobs:
   `scripts/cluster_test.env.example`; `hf-gpu` runs only when the hardware to
   rent is named. The guide is "On your own clusters" in
   `docs/REAL_WORLD_TESTING.md`. Results, in
-  `docs/evidence/usecase-matrix.txt`: an `ssh` host with eight RTX A6000s,
-  24/24 cases correct; a university SLURM cluster, 21/21 on its `standard`
-  partition (the 3 GPU cases not run) and 24/24 on a GPU partition;
-  HuggingFace Jobs `cpu-basic`, 18/18 (6 not run: 3 are for `ssh` and `slurm`
-  only, 3 need a GPU); HuggingFace Jobs `t4-small`, 20/20 (4 not run, all for
-  `ssh` and `slurm` only).
+  `docs/evidence/usecase-matrix.txt`: two `ssh` hosts with eight RTX A6000s,
+  29/29 cases correct on each; two university SLURM clusters, 21/21 on their
+  `standard` partitions (the 8 GPU cases not run) and 26/26 on a GPU
+  partition; HuggingFace Jobs `cpu-basic`, 18/18, and `t4-small`, 20/20, each
+  with a divided loop.
 - HuggingFace Jobs backend (`cluster_type="huggingface"`) — verified end to end.
 - `clustrix.config.SUPPORTED_CLUSTER_TYPES` as the single list of backends.
   The CLI's own list had drifted and omitted `huggingface` entirely, so a
@@ -1333,9 +1333,8 @@ The test suite and CI:
 
 ### Known limitations
 
-- **GPU paths not run:** more than two GPUs per job (`gpus=3` or more), a
-  divided loop with `gpus=2` on SLURM, and any HuggingFace GPU flavor other
-  than `t4-small`. What was run is under `@cluster(gpus=N)` in "Added".
+- **GPU paths not run:** more than three GPUs per job, more than two on
+  SLURM, and any HuggingFace GPU flavor other than `t4-small`. What was run is under `@cluster(gpus=N)` in "Added".
 - Only a loop at the top level of a function marked `parallel=True` is
   divided. Not every dependence between passes is noticed; see "What is not
   checked" in the parallel-loops guide.

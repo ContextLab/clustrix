@@ -1278,7 +1278,8 @@ def run_script(tmp_path, text, *arguments):
     done = subprocess.run(
         [sys.executable, str(path), *arguments],
         capture_output=True,
-        text=True,
+        encoding="utf-8",  # some write bytes, in this encoding or in none
+        errors="backslashreplace",
         cwd=tmp_path,
         env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])},
         timeout=120,

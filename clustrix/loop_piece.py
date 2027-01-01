@@ -180,6 +180,7 @@ class _Bytes:
 
     def __init__(self, stream):
         self._stream = stream
+        self._count = 0
 
     def writable(self):
         return True
@@ -192,11 +193,19 @@ class _Bytes:
     def seekable(self):
         return self._stream.seekable()
 
+    def tell(self):
+        """Of the bytes written here: what a ``TextIOWrapper`` around a stream
+        that can seek asks. Where the caller's file is, no piece knows."""
+        if not self.seekable():
+            raise OSError(29, "Illegal seek")
+        return self._count
+
     def fileno(self):
         return self._stream.fileno()
 
     def write(self, data):
         data = bytes(memoryview(data))
+        self._count += len(data)
         if self._stream.events is not None:
             self._stream.events.append((self._stream._name, data))
         return len(data)

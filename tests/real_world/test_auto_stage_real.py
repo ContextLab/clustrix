@@ -838,3 +838,30 @@ def test_a_job_that_writes_to_a_staged_input_is_told_why_it_could_not(backend, p
         return "wrote"
 
     assert write_unstaged("data/out.txt") == "wrote"
+
+
+def test_only_what_the_job_wrote_is_named_before_it_is_removed(
+    backend, project, caplog
+):
+    """``data/`` in the job directory holds the link to a staged input, and the
+    warning said that the job had written it."""
+    (project / "data").mkdir(exist_ok=True)
+    (project / "data" / "given.txt").write_text("given\n")
+
+    @cluster(parallel=False, **RESOURCES)
+    def reads():
+        with open("data/given.txt") as handle:
+            return handle.read()
+
+    @cluster(parallel=False, **RESOURCES)
+    def reads_and_writes():
+        with open("data/made.txt", "w") as made:
+            made.write("made")
+        with open("data/given.txt") as handle:
+            return handle.read()
+
+    with caplog.at_level("WARNING", logger="clustrix.executor_core"):
+        assert reads() == "given\n"
+        assert "in its directory" not in caplog.text
+        assert reads_and_writes() == "given\n"
+        assert "wrote 'data' in its directory" in caplog.text
