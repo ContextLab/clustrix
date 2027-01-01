@@ -18,6 +18,7 @@ in ``docs/source/parallel_loops.rst``. A function that is not marked never
 comes here.
 """
 
+import array
 import ast
 import bisect
 import builtins
@@ -82,7 +83,8 @@ _LOOP = "__cx_loop__"
 _ITEM = "__cx_item__"
 _LOG = "__cx_log__"
 _BODY = "__cx_body__"
-_VALUE = "__cx_value__"
+#: What ``a[i], b[i] = v`` gives each, before it is written.
+_VALUE = "__cx_value%d__"
 _SCOPE = "__cx_scope__"
 #: Stands in the caller's copy for :func:`_begin`, which is put into the
 #: code's constants: the function's globals and locals stay as they were.
@@ -94,6 +96,21 @@ _EVALUATES = frozenset({"query", "eval", "evaluate"})  # of pandas, numexpr
 _SEES_EVERY_NAME = frozenset({"locals", "vars", "eval", "exec", "dir"})
 _COMPREHENSIONS = {ast.ListComp: "list", ast.SetComp: "set", ast.DictComp: "dict"}
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_OPERATORS = {
+    ast.Add: "iadd",
+    ast.Sub: "isub",
+    ast.Mult: "imul",
+    ast.MatMult: "imatmul",
+    ast.Div: "itruediv",
+    ast.FloorDiv: "ifloordiv",
+    ast.Mod: "imod",
+    ast.Pow: "ipow",
+    ast.LShift: "ilshift",
+    ast.RShift: "irshift",
+    ast.BitOr: "ior",
+    ast.BitXor: "ixor",
+    ast.BitAnd: "iand",
+}
 _ATOMS = (int, float, complex, str, bytes, type(None))
 _FUTURE_FLAGS = 0
 for _name in __future__.all_feature_names:
@@ -615,16 +632,14 @@ class _Body(ast.NodeTransformer):
         """``C`` for ``C[k]``, ``C[k][j]`` and ``C.loc[k]``."""
         if not isinstance(node, ast.Subscript):
             return None
-        sliced = any(isinstance(n, ast.Slice) for n in ast.walk(node.slice))
         depth = 0
         while isinstance(node, ast.Subscript):
             node = node.value
             depth += 1
-        indexer = None
         if isinstance(node, ast.Attribute) and node.attr in _INDEXERS:
-            indexer, node = node.attr, node.value
+            node = node.value
         if isinstance(node, ast.Name) and node.id not in self.own | self.modules:
-            return _Place(node.id, depth, indexer, sliced)
+            return _Place(node.id, depth)
         return None
 
     def _site(
@@ -633,20 +648,16 @@ class _Body(ast.NodeTransformer):
         replayed: ast.stmt,
         how: str,
         values: List[ast.expr],
-        indices: int,
-        places: List["_Place"],
-        unpacked: Optional[int] = None,
+        place: "_Place",
     ) -> ast.stmt:
-        """``indices``: how many of ``values`` say where to write. They are in
-        the order Python computes them: those come first, but for ``=``."""
-        for place in places:
-            self.collectors.setdefault(place.root, original)
-            if how in ("append", "items", "add") and not place.depth:
-                self.grown.add(place.root)
+        """``values``: in the order Python computes them: the indices come
+        first, but for ``=``."""
+        self.collectors.setdefault(place.root, original)
+        if how != "assign" and not place.depth:
+            self.grown.add(place.root)
         ast.copy_location(replayed, original)
         text = f"line {original.lineno}: {_text(original)}"
-        others = len(values) - indices
-        self.sites.append(_Site(replayed, text, how, places, others, indices, unpacked))
+        self.sites.append(_Site(replayed, text, how, place))
         call = _log_call(len(self.sites) - 1, values)
         return ast.fix_missing_locations(ast.copy_location(call, original))
 
@@ -657,47 +668,59 @@ class _Body(ast.NodeTransformer):
         return self.visit_Assign(ast.copy_location(plain, node))
 
     def visit_Assign(self, node: ast.Assign) -> Any:
-        if len(node.targets) > 1:
-            return self._chained(node)
         target = node.targets[0]
-        unpacked = isinstance(target, (ast.Tuple, ast.List))
-        parts = target.elts if unpacked else [target]  # type: ignore[attr-defined]
-        parts = [p.value if isinstance(p, ast.Starred) else p for p in parts]
-        places = [self._collection(part) for part in parts]
-        found = [place for place in places if place is not None]
-        if not found:
+        if len(node.targets) > 1 or isinstance(target, (ast.Tuple, ast.List)):
+            return self._in_steps(node)
+        place = self._collection(target)
+        if place is None:
             return node
-        if len(found) < len(places):
-            self._refuse(
-                node,
-                f"{_text(node)} sets a variable and collects a value in one "
-                f"statement. Compute the value first, then write it in a "
-                f"statement of its own.",
-            )
         original = _copied(node)
         values: List[ast.expr] = []
         node.value = _hole(node.value, values)
-        for part in parts:
-            _fill_index(part, values)
-        count = None
-        if unpacked:
-            starred = any(isinstance(p, ast.Starred) for p in target.elts)  # type: ignore[attr-defined]
-            count = 0 if starred else len(parts)
-        indices = len(values) - (not isinstance(original.value, ast.Constant))
-        return self._site(original, node, "assign", values, indices, found, count)
+        _fill_index(target, values)
+        return self._site(original, node, "assign", values, place)
 
-    def _chained(self, node: ast.Assign) -> Any:
-        """``a[i] = b[i] = v``: ``v`` is computed once, then each is written."""
+    def _in_steps(self, node: ast.Assign) -> Any:
+        """``a[i], b[i] = v`` and ``a[i] = b[i] = v`` as Python does them: ``v``
+        is computed and unpacked, and then each is written."""
+        names: List[ast.expr] = []
+        steps: List[Tuple[ast.expr, ast.expr]] = []
+
+        def named(target: ast.expr) -> ast.expr:
+            if isinstance(target, (ast.Tuple, ast.List)):
+                return type(target)([named(part) for part in target.elts], ast.Store())
+            if isinstance(target, ast.Starred):
+                return ast.Starred(named(target.value), ast.Store())
+            name = _VALUE % len(names)
+            names.append(ast.Name(name, ast.Del()))
+            steps.append((target, ast.Name(name, ast.Load())))
+            return ast.Name(name, ast.Store())
+
+        whole, *others = node.targets
+        made: List[Any] = [ast.Assign([named(whole)], node.value)]
+        if others:
+            value = ast.Name(_VALUE % 0, ast.Store())
+            steps = [
+                (target, ast.Name(value.id, ast.Load())) for target in node.targets
+            ]
+            names = [ast.Name(value.id, ast.Del())]
+            made = [ast.Assign([value], node.value)]
+        if not any(self._collection(target) for target, _ in steps) and not (
+            others and any(isinstance(t, (ast.Tuple, ast.List)) for t, _ in steps)
+        ):
+            return node
         text = f"line {node.lineno}: {_text(node)}"
-        whole = ast.Assign([ast.Name(_VALUE, ast.Store())], node.value)
-        made: List[ast.stmt] = [ast.copy_location(whole, node)]
-        for target in node.targets:
-            one = ast.Assign([target], ast.Name(_VALUE, ast.Load()))
+        for target, source in steps:
             sites = len(self.sites)
-            made.append(self.visit_Assign(ast.copy_location(one, node)))
+            step = ast.copy_location(ast.Assign([target], source), node)
+            written = self.visit_Assign(step)
+            made += written if isinstance(written, list) else [written]
             for site in self.sites[sites:]:
                 site.text = text
-        return [ast.fix_missing_locations(statement) for statement in made]
+        made.append(ast.Delete(names))
+        for statement in made:
+            ast.fix_missing_locations(ast.copy_location(statement, node))
+        return made
 
     def visit_AugAssign(self, node: ast.AugAssign) -> ast.stmt:
         target = node.target
@@ -710,9 +733,9 @@ class _Body(ast.NodeTransformer):
         original = _copied(node)
         values: List[ast.expr] = []
         _fill_index(target, values)
-        indices = len(values)
         node.value = _hole(node.value, values)
-        return self._site(original, node, "add", values, indices, [place])
+        how = _OPERATORS[type(node.op)]
+        return self._site(original, node, how, values, place)
 
     def visit_Expr(self, node: ast.Expr) -> ast.stmt:
         call = node.value
@@ -744,10 +767,8 @@ class _Body(ast.NodeTransformer):
             original = _copied(node)
             if isinstance(base, ast.Subscript):
                 _fill_index(base, values)
-            indices = len(values)
             call.args = [_hole(call.args[0], values)]
-            how = "items" if method == "extend" else "append"
-            return self._site(original, node, how, values, indices, [place])
+            return self._site(original, node, method, values, place)
         return node
 
 
@@ -757,8 +778,6 @@ class _Place:
 
     root: str
     depth: int = 0
-    indexer: Optional[str] = None
-    sliced: bool = False
 
 
 @dataclass
@@ -768,70 +787,129 @@ class _Site:
     #: With the logged values in place of the expressions that computed them.
     statement: ast.stmt
     text: str
-    how: str  # append, items (extend), assign, add (+=)
-    places: List[_Place]
-    #: How many values are written, and how many say where.
-    values: int
-    indices: int
-    #: ``a[i], b[i] = v``: how many there are; 0 if one is starred.
-    unpacked: Optional[int]
+    how: str  # assign, the name of the method, or iadd, ior, ...
+    place: _Place
 
-    def uses(self, collectors: Dict[str, Any]) -> Optional[Tuple[List[str], str, bool]]:
-        """How the statement uses its values, in the words of
-        ``loop_piece._Writes``; None if it keeps every one."""
-        found = {_word(self.how, p, collectors.get(p.root)) for p in self.places}
-        word = found.pop() if len(found) == 1 else "watch"
-        if self.unpacked is not None:
-            word = f"unpack {self.unpacked} {word}"
-        words, index = [word] * self.values, ["index"] * self.indices
-        words = words + index if self.how == "assign" else index + words
-        extends = self.how in ("items", "add")
-        return None if set(words) <= {"keep"} else (words, self.text, extends)
+    def described(
+        self, collectors: Dict[str, Any], followed: Set[str], grown: Set[str]
+    ) -> Optional[Tuple[str, str, str, int, tuple, bool]]:
+        """The statement as ``loop_piece._Writes`` wants it."""
+        root, depth = self.place.root, self.place.depth
+        into = _described(collectors.get(root), depth + 1, root in grown)
+        follow = root in followed and into[0] not in ("numbers", "number", "frame")
+        level, keys = into, True
+        for _ in range(depth - (self.how == "assign")):
+            keys = keys and level[0] == "dict"
+            level = level[2] or _PIECE._ANYTHING
+        keeps = ("dict",) if self.how == "assign" else ("list", "set")
+        stores = self.how in ("assign", "append", "add") and level[0] in keeps
+        if stores and keys and not follow:
+            return None
+        return self.text, self.how, root, depth, into, follow
 
 
-def _word(how: str, place: _Place, into: Any) -> str:
-    """What becomes of a value that ``how`` writes to ``place`` of ``into``."""
-    package = _PIECE._package(type(into))
-    array = (package == "numpy" or hasattr(into, "__array_finalize__")) and not getattr(
-        getattr(into, "dtype", None), "hasobject", True
-    )
-    array = array or (package == "torch" and hasattr(into, "requires_grad"))
-    frame = package == "pandas" and hasattr(into, "iloc")
-    listed = isinstance(into, (list, collections.deque))
-    if how in ("append", "items"):
-        if place.depth or listed or isinstance(into, set):
-            return "keep" if how == "append" else "items"
-        return "watch"
-    if array:
-        return "copy"
-    if frame and place.depth < 2:
-        kinds = getattr(into, "dtypes", None)
-        kinds = [into.dtype] if kinds is None or hasattr(kinds, "kind") else kinds
-        if any(kind.kind == "O" for kind in kinds):
-            return "watch"  # it keeps what it is given
-        return "cell" if place.indexer in ("at", "iat") else "cells"
-    if how == "assign":
-        if place.depth == 1 and isinstance(into, dict):
-            return "keep"
-        if place.depth == 1 and listed:
-            return "items" if place.sliced else "slot"
-        return "watch"
-    if place.depth:
-        return "copy" if isinstance(into, collections.Counter) else "inner"
-    if listed:
-        return "items"
-    if isinstance(into, (tuple, str, bytes)):
-        return "keep"
-    if isinstance(into, (set, dict)):
-        return "inner"
-    return "copy" if isinstance(into, numbers.Number) else "watch"
+def _changed_where_stored(sites: Sequence[_Site]) -> Set[str]:
+    """The variables where one statement may change what another one stored:
+    ``out[k] = record`` and ``out[k]["score"] = 1``."""
+    found = set()
+    for changes in sites:
+        changed = changes.place.depth - (changes.how == "assign")
+        for stores in sites:
+            stored = stores.place.depth + (stores.how != "assign")
+            if stores.place.root == changes.place.root and 1 <= stored <= changed:
+                found.add(stores.place.root)
+    return found
+
+
+#: What holds its elements themselves, and the methods that say so.
+_KEEPERS: Tuple[Any, ...] = (
+    (list, "list", ("append", "extend", "__setitem__", "__iadd__")),
+    (collections.deque, "list", ("append", "extend", "__setitem__", "__iadd__")),
+    (set, "set", ("add", "__ior__")),
+    (collections.Counter, "dict", ("__setitem__", "__iadd__")),
+    (dict, "dict", ("__setitem__", "__ior__")),
+)
+_FACTORIES: Tuple[Any, ...] = (
+    list,
+    set,
+    dict,
+    tuple,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    bytearray,
+)
+_FACTORIES += (collections.deque, collections.Counter, collections.OrderedDict)
+
+
+def _described(value: Any, depth: int, grown: bool = True) -> tuple:
+    """What a statement does to a value it writes to ``value`` depends on:
+    ``(kind, size, what its elements are)``, for ``depth`` levels.
+
+    The kinds: ``list``, ``set`` and ``dict`` hold what they are given;
+    ``numbers`` (an array, a tensor) and ``number`` take its content;
+    ``objects`` is an array of objects, ``frame`` from pandas, ``fixed`` a
+    tuple or a string; of ``other`` nothing is known. The size is the length of
+    a list that is not ``grown``, the shape of an array of objects, or whether
+    a ``frame`` has columns.
+    """
+    kind = type(value)
+    package = _PIECE._package(kind)
+    if isinstance(value, (tuple, str, bytes, frozenset)):
+        return "fixed", None, None
+    if isinstance(
+        value, (numbers.Number, getattr(sys.modules.get("numpy"), "generic", ()))
+    ):
+        return "number", None, None
+    if isinstance(value, (array.array, bytearray, memoryview)) or (
+        (package == "torch" and hasattr(value, "requires_grad"))
+        or (package == "scipy" and hasattr(value, "nnz"))
+    ):
+        return "numbers", None, None
+    if package == "pandas" and hasattr(value, "iloc"):
+        return "frame", hasattr(value, "columns"), None
+    if hasattr(value, "__array_finalize__"):
+        if not value.dtype.hasobject:
+            return "numbers", None, None
+        return "objects", value.shape, _elements(value.flat, depth)
+    for base, name, ways in _KEEPERS:
+        if isinstance(value, base):
+            if any(getattr(kind, way) is not getattr(base, way) for way in ways):
+                break
+            if name == "set":
+                return name, None, None
+            size = None if grown or name == "dict" else len(value)
+            found = value.values() if name == "dict" else value
+            factory = getattr(value, "default_factory", None)
+            if base is collections.Counter:
+                factory = int
+            extra = [factory()] if factory and factory in _FACTORIES else []
+            if factory is not None and not extra:
+                return name, size, None  # made by a function of the user's
+            return name, size, _elements([*found, *extra] if depth else (), depth)
+    return _PIECE._ANYTHING
+
+
+def _elements(found: Iterable[Any], depth: int) -> Optional[tuple]:
+    """What all of ``found`` are; None if there are none."""
+    described = None
+    for value in found if depth > 0 else ():
+        described = _merged(described, _described(value, depth - 1))
+    return described
+
+
+def _merged(one: Optional[tuple], other: Optional[tuple]) -> Optional[tuple]:
+    if one is None or other is None or one == other:
+        return other if one is None else one
+    if one[:2] == other[:2]:
+        return (*one[:2], _merged(one[2], other[2]))
+    return _PIECE._ANYTHING
 
 
 def _hole(node: ast.expr, values: List[ast.expr]) -> ast.expr:
-    """What the replayed statement reads where ``node`` was: a logged value.
-    A constant stays where it is."""
-    if isinstance(node, ast.Constant):
-        return node
+    """What the replayed statement reads where ``node`` was: a logged value."""
     values.append(node)
     logged = ast.Subscript(ast.Name(_LOOP, ast.Load()), ast.Constant(1), ast.Load())
     hole = ast.Subscript(logged, ast.Constant(len(values) - 1), ast.Load())
@@ -845,22 +923,14 @@ def _fill_index(target: ast.AST, values: List[ast.expr]) -> None:
     if not isinstance(target, ast.Subscript):
         return
     _fill_index(target.value, values)
-
-    def filled(index: Any) -> Any:
-        if isinstance(index, ast.Slice):
-            for part in ("lower", "upper", "step"):
-                bound = getattr(index, part)
-                if bound is not None:
-                    setattr(index, part, _hole(bound, values))
-            return index
-        if isinstance(index, ast.Tuple) and not any(
-            isinstance(part, ast.Starred) for part in index.elts
-        ):
-            index.elts = [filled(part) for part in index.elts]
-            return index
-        return _hole(index, values)
-
-    target.slice = filled(target.slice)
+    index: Any = target.slice
+    parts = index.elts if isinstance(index, ast.Tuple) else [index]
+    if any(isinstance(part, ast.Slice) for part in parts):
+        # ``__cx_log__.__self__.index[a:b]`` is ``slice(a, b)``.
+        writes = ast.Attribute(ast.Name(_LOG, ast.Load()), "__self__", ast.Load())
+        index = ast.Subscript(ast.Attribute(writes, "index", ast.Load()), index)
+        index.ctx = ast.Load()
+    target.slice = _hole(index, values)
 
 
 # --------------------------------------------------------------------------
@@ -886,6 +956,8 @@ class LoopPlan:
     #: The collecting statements, and what a comprehension builds.
     sites: Tuple[_Site, ...]
     builds: Optional[str]
+    #: What a statement makes longer or adds to as a whole.
+    grown: Set[str] = field(default_factory=set)
     #: The loop variable, when it is a single name.
     target: Optional[str] = None
 
@@ -1058,6 +1130,7 @@ def _planned(func: types.FunctionType, definition: ast.FunctionDef) -> LoopPlan:
         assigned=tuple(sorted(own)),
         sites=tuple(transformer.sites),
         builds=kind or None,
+        grown=transformer.grown,
         target=target.id if isinstance(target, ast.Name) else None,
     )
 
@@ -1739,7 +1812,11 @@ class _Run:
         missing = [i for i, name in enumerate(names) if name not in given]
         if any(_PIECE._as_array(into) is not None for into in self.collectors.values()):
             self._share_rows(items)
-        sites = tuple(site.uses(self.collectors) for site in self.plan.sites)
+        plan = self.plan
+        followed = _changed_where_stored(plan.sites)
+        sites = tuple(
+            site.described(self.collectors, followed, plan.grown) for site in plan.sites
+        )
         filters, logs = _caller_filters(), _caller_levels()
         return [
             PieceArguments(

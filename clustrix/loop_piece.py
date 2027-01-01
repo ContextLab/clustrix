@@ -23,6 +23,7 @@ import importlib
 import io
 import itertools
 import logging
+import operator
 import os
 import pickle
 import random
@@ -1609,6 +1610,12 @@ def _copied(value):
         return made
     if kind in (set, frozenset, bytearray):
         return kind(value)
+    if kind is array.array:
+        return value[:]
+    if kind is memoryview:
+        # Sent as it is, it would arrive as bytes, without its format.
+        numpy = sys.modules.get("numpy")
+        return bytes(value) if numpy is None else numpy.array(value)
     package = _package(kind)
     if package == "numpy" and hasattr(value, "dtype"):
         if value.dtype.hasobject:
@@ -1620,12 +1627,14 @@ def _copied(value):
         return value.detach().clone().requires_grad_(value.requires_grad)
     if package == "pandas" and hasattr(value, "copy"):
         return value.copy()
+    if package == "scipy" and hasattr(value, "nnz"):
+        return value.copy()
     raise _Unknown
 
 
 def _is_numbers(value, single):
     """Whether a data frame takes the content of ``value``, and keeps nothing
-    of it. ``single``: one cell is written."""
+    of it. ``single``: one cell takes the whole value."""
     if hasattr(value, "dtype") or hasattr(value, "dtypes"):
         kinds = getattr(value, "dtypes", None)
         kinds = [value.dtype] if kinds is None or hasattr(kinds, "kind") else kinds
@@ -1638,28 +1647,72 @@ def _is_numbers(value, single):
     )
 
 
+class _Index:
+    """``_Index()[a:b, c]`` is what ``x[a:b, c]`` gives to ``x``."""
+
+    def __getitem__(self, index):
+        return index
+
+
+#: What is written to, when nothing is known of it: see ``parallelize._described``.
+_ANYTHING = ("other", None, None)
+#: In a path: an index that is not known.
+_SOMEWHERE = object()
+
+
+def _below(into, index):
+    """What is at ``index`` of something described by ``into``."""
+    kind, size, inner = into
+    if kind == "numbers" or type(index) is slice:
+        return into
+    if kind == "objects":
+        parts = index if type(index) is tuple else (index,)
+        left = size[len(parts) :]
+        if left or not all(map(_is_position, parts)):
+            return kind, left, inner
+    return _ANYTHING if inner is None or kind == "frame" else inner
+
+
+def _is_one_label(columns, index):
+    """Whether ``index`` names one cell of a pandas object."""
+    parts = index if columns and type(index) is tuple else (index,)
+    return len(parts) > bool(columns) and not any(
+        type(part) is slice
+        or hasattr(type(part), "__iter__")
+        and not isinstance(part, (str, bytes, tuple))
+        for part in parts
+    )
+
+
+def _is_position(index):
+    return hasattr(type(index), "__index__") and not getattr(index, "shape", ())
+
+
 class _Writes:
     """Turns the values of a collecting statement into what is sent back.
 
     An ordinary loop runs the statement at once. A divided one runs it when
-    the piece has ended, so a value the statement would have *used up* by then
-    is taken as it is now. ``sites`` says how each statement uses its values:
-    None if it keeps the object itself (``append``), and otherwise one word
-    for each value, the statement's text, and whether it makes longer what it
-    writes to (``extend``, ``+=``):
+    the piece has ended. What becomes of each value is decided here, for one
+    write at a time, from the operator, the type of what is written to, the
+    index and the value:
 
-    * ``keep``: the object itself is kept;
-    * ``copy``: its content is taken (``array[i] = v``, ``total += v``);
-    * ``items``: it is gone through (``extend``);
-    * ``index``: it says where to write;
-    * ``slot``: written to ``a_list[k]``: gone through if ``k`` is a slice, and
-      kept otherwise;
-    * ``cells``, ``cell``: written to a data frame without object columns,
-      which keeps what is not a number: to a selection, or with ``at``;
-    * ``watch``: cannot be known. A later change in the same pass is an error.
+    * What the statement copies out of the value is copied now.
+    * What it stores is kept, and sent as it is at the end of the pass: also
+      the elements of a list that ``+=`` or ``extend`` adds.
+    * An iterator is used up now.
+    * Where it is not known which of these holds, a later change of the value
+      in the same pass is an error (:meth:`check`).
 
-    ``unpack 2`` before a word: ``a[i], b[i] = v``; 0 if one is starred.
+    The value keeps its type: ``a_list += an_array`` is NumPy's addition.
+
+    ``sites`` describes each statement: None if it keeps every value, and
+    otherwise its text, the method or operator, the variable it writes to, how
+    many indices it has, what ``parallelize._described`` says of the variable,
+    and whether another statement may change what this one stored. A change of
+    an object that the same pass stored is made at once, on that object.
     """
+
+    index = _Index()
 
     def __init__(self, events, sites):
         self._events = events
@@ -1667,93 +1720,286 @@ class _Writes:
         self._watched = []
         #: What an iterator gave before it raised.
         self._part = None
+        #: What this pass stored, by variable: path -> ``(holder, key)``, with
+        #: the object at ``holder[key]`` of an event; ``_loose``: those of
+        #: which the path is not known exactly; ``_tails``: path of a list ->
+        #: what was added at its end.
+        self._own = collections.defaultdict(dict)
+        self._loose = collections.defaultdict(list)
+        self._tails = {}
 
     def log(self, site, *values):
-        words = self._sites[site]
-        if words is not None and not _SIMPLE.issuperset(map(type, values)):
-            sliced = any(type(value) is slice for value in values)
-            taken = []
-            try:
-                for word, value in zip(words[0], values, strict=True):
-                    taken.append(self._taken(site, word, value, sliced, words[2]))
-            except BaseException:
-                # ``extend`` has then added what came before.
-                if words[2] and self._part:
-                    self._events.append((site, (*taken, self._part)))
-                raise
-            finally:
-                self._part = None
-            values = tuple(taken)
-        self._events.append((site, values))
+        spec = self._sites[site]
+        if spec is None:
+            self._events.append((site, values))
+            return
+        text, how, root, depth, into, followed = spec
+        if not followed and _SIMPLE.issuperset(map(type, values)):
+            self._events.append((site, values))
+            return
+        if how == "assign":
+            value, *indices = values
+        else:
+            *indices, value = values
+        levels = [into]
+        for index in indices:
+            levels.append(_below(levels[-1], index))
+        path = ()
+        if followed:
+            path = self._path(root, levels, indices)
+            if self._done_now(text, how, root, path, indices, value):
+                return
+        taken = [
+            self._index(text, level[0], index) for level, index in zip(levels, indices)
+        ]
+        place = 0 if how == "assign" else depth
+        try:
+            last = indices[-1] if indices else None
+            target = levels[depth - (how == "assign")]
+            kept = self._taken(text, how, target, last, value)
+        except BaseException:
+            if self._part and how != "assign":  # it has added what came before
+                taken.insert(place, self._part)
+                self._events.append((site, taken))
+            raise
+        finally:
+            self._part = None
+        taken.insert(place, kept)
+        self._events.append((site, taken))
+        if followed:
+            self._remember(how, root, path, levels, taken, place)
 
-    def _taken(self, site, word, value, sliced=False, extends=False):
-        kind = type(value)
-        if word == "keep" or kind in _SIMPLE:
+    def _taken(self, text, how, into, index, value):
+        """What is sent of ``value``, which ``how`` writes to an object that
+        ``into`` describes."""
+        kind, size, _ = into
+        if type(value) in _SIMPLE:
             return value
-        if word.startswith("unpack "):
-            _, count, word = word.split(" ", 2)
-            try:
-                parts = iter(value)
-            except TypeError:
-                return value  # the statement will say so
-            if count != "0" and hasattr(kind, "__next__"):
-                parts = itertools.islice(parts, int(count) + 1)
-            return tuple([self._taken(site, word, part) for part in parts])
-        if word == "slot":
-            if not sliced:
+        if how == "assign":
+            if kind == "dict" or (kind == "list" and type(index) is not slice):
                 return value
-            word = "items"
-        if word == "items":
-            numbers = not getattr(getattr(value, "dtype", None), "hasobject", True)
-            if not numbers or value.ndim != 1:
-                return self._gone_through(value, extends)
-        if word == "index" and kind is tuple:
-            return tuple([self._taken(site, word, part) for part in value])
-        if word == "index" and kind is slice:
-            bounds = (value.start, value.stop, value.step)
-            return slice(*[self._taken(site, word, bound) for bound in bounds])
-        if extends and hasattr(kind, "__next__"):
-            return iter(self._gone_through(value, True))
-        if word == "inner" and kind in (list, set, collections.deque, *_DICTS):
-            # ``C[k] += v``: a list keeps the parts of v, an array does not.
-            for part in value.values() if kind in _DICTS else value:
-                self._taken(site, "watch", part)
-            return value.copy()
-        if word in ("cell", "cells"):
-            word = "copy" if _is_numbers(value, word == "cell") else "watch"
-        if word != "watch":
+            if kind == "objects":
+                parts = index if type(index) is tuple else (index,)
+                if len(parts) == len(size) and all(map(_is_position, parts)):
+                    return value
+            if kind == "list":
+                return self._gone_through(value)
+        elif how in ("append", "add"):
+            if kind in ("list", "set"):
+                return value
+        elif how == "extend":
+            if kind == "list":
+                return self._gone_through(value)
+            if hasattr(type(value), "__next__"):
+                value = self._gone_through(value)
+        elif hasattr(type(value), "__next__"):
+            return iter(self._gone_through(value))
+        elif kind in ("list", "set", "dict", "fixed"):
+            shallow = self._shallow(kind, how, value)
+            if shallow is not None:
+                return shallow
+            kind = "numbers"
+        if kind == "frame":
+            cell = _is_one_label(size, index)
+            kind = "numbers" if _is_numbers(value, cell) else "other"
+        if kind == "objects" and _package(type(value)) == "numpy":
+            return value.copy()  # its elements are kept
+        if kind in ("numbers", "number"):
             with contextlib.suppress(_Unknown):
                 return _copied(value)
-            if word == "index":
-                return value  # a dict keeps the key itself
-        self._watched.append((site, value, _state_of(value)))
-        return value
+        return self._watch(text, value)
 
-    def _gone_through(self, value, extends):
-        """The elements of ``value``, as a list."""
-        try:
-            elements = iter(value)
-        except TypeError:
-            if extends:
-                raise
-            return value  # the statement will say so
+    def _shallow(self, kind, how, value):
+        """``value`` for an operator that keeps its elements, or None."""
+        if kind == "list" and how == "iadd" and isinstance(value, (list, tuple)):
+            return list(value)
+        if isinstance(value, tuple):
+            return value
+        if isinstance(value, (list, set, dict, collections.deque)):
+            return value.copy()
+        if _is_tensor(value) and kind == "list":
+            return value  # a list takes its rows, which are views of it
+        if _package(type(value)) == "numpy" and hasattr(value, "setflags"):
+            return value.copy()
+        return None
+
+    def _gone_through(self, value):
+        """The elements of ``value``, which a list takes one after the other."""
+        rows = _is_tensor(value) or getattr(value, "ndim", 0) > 1
+        if rows and not hasattr(value, "columns"):
+            return value  # views of it: what they hold at the end counts
+        if hasattr(value, "setflags") and not value.dtype.hasobject and value.ndim:
+            return value.copy()
         self._part = part = []
-        part.extend(elements)
+        part.extend(value)
         self._part = None
         return part
 
+    def _index(self, text, kind, index):
+        """``index`` of an object of this kind, as it is now."""
+        if type(index) in _SIMPLE or kind == "dict":
+            return index  # a dict keeps the key itself
+        if type(index) is tuple:
+            return tuple([self._index(text, kind, part) for part in index])
+        if type(index) is slice:
+            bounds = (index.start, index.stop, index.step)
+            return slice(*[self._index(text, kind, bound) for bound in bounds])
+        if hasattr(type(index), "__index__") and not hasattr(index, "dtype"):
+            if kind in ("list", "numbers", "objects"):
+                return operator.index(index)
+        with contextlib.suppress(_Unknown):
+            return _copied(index)
+        return self._watch(text, index)
+
+    def _watch(self, text, value):
+        self._watched.append((text, value, _state_of(value)))
+        return value
+
     def check(self):
         """Called after each pass."""
-        for site, value, before in self._watched:
+        for text, value, before in self._watched:
             if before is not None and _state_of(value) != before:
                 raise _Refused(
-                    f"{self._sites[site][1]} writes a {type(value).__name__} that "
+                    f"{text} writes a {type(value).__name__} that "
                     f"the same pass changes afterwards. Whether the change "
                     f"should be in the result depends on what it is written "
                     f"to, which is not known here. Write a copy, for example "
                     f"`value.copy()`."
                 )
         self._watched.clear()
+        self._own.clear()
+        self._loose.clear()
+        self._tails.clear()
+
+    # What the same pass stored, and then changes
+
+    def _path(self, root, levels, indices):
+        """``indices`` in the one form each place has."""
+        path = ()
+        for (kind, size, _), index in zip(levels, indices):
+            if kind == "dict":
+                path += (index,)
+            elif kind == "objects":
+                parts = index if type(index) is tuple else (index,)
+                known = len(parts) <= len(size) and all(map(_is_position, parts))
+                path += (
+                    (
+                        tuple(
+                            [
+                                operator.index(part) % length if length else 0
+                                for part, length in zip(parts, size)
+                            ]
+                        )
+                        if known
+                        else _SOMEWHERE
+                    ),
+                )
+            elif kind == "list" and _is_position(index):
+                number = operator.index(index)
+                if number < 0 and size is not None:
+                    number += size
+                added = self._tails.get((root, path), ())
+                if size is None and -len(added) <= number < 0:
+                    path += (added[number],)
+                else:
+                    path += (number if number >= 0 else _SOMEWHERE,)
+            else:
+                path += (_SOMEWHERE,)
+        return path
+
+    def _done_now(self, text, how, root, path, indices, value):
+        """Change what this pass stored, if that is what is written to."""
+        edited = path[:-1] if how == "assign" else path
+        own = self._own[root]
+        for length in range(len(edited), 0, -1):
+            if _SOMEWHERE not in edited[:length] and edited[:length] in own:
+                holder, key = own[edited[:length]]
+                rest = indices[length:]
+                if not rest and how.startswith("i"):
+                    holder[key] = getattr(operator, how)(holder[key], value)
+                    return True
+                into = holder[key]
+                for index in rest[:-1]:
+                    into = into[index]
+                if how == "assign":
+                    into[rest[-1]] = value
+                elif how.startswith("i"):
+                    made = getattr(operator, how)(into[rest[-1]], value)
+                    into[rest[-1]] = made
+                else:
+                    getattr(into[rest[-1]] if rest else into, how)(value)
+                return True
+        for stored, holder, key in self._loose[root]:
+            if len(stored) <= len(edited) and _may_be(stored, edited):
+                if _in_use(holder, key, indices[len(stored) :]):
+                    raise _Refused(
+                        f"{text} may change an object that the same pass has "
+                        f"stored there and uses by another name. Which object "
+                        f"it is depends on the other passes. Change the object "
+                        f"first, and store it when it is ready."
+                    )
+        return False
+
+    def _remember(self, how, root, path, levels, taken, place):
+        """Note where the objects are that an event stores."""
+        own, loose = self._own[root], self._loose[root]
+        value = taken[place]
+        if how == "assign":
+            for known in [p for p in own if _may_be(p[: len(path)], path)]:
+                if _SOMEWHERE in path:
+                    loose.append((known, *own[known]))
+                del own[known]
+            if _SOMEWHERE not in path:
+                own[path] = taken, place
+            elif type(value) is list and type(taken[-1]) is slice:
+                loose.extend((path, value, i) for i in range(len(value)))
+            else:
+                loose.append((path, taken, place))
+            return
+        kind = levels[len(path)][0]
+        if kind == "dict" and type(value) in _DICTS:
+            for key in value:
+                own[path + (key,)] = value, key
+        elif kind == "list":
+            added = [(taken, place)]
+            if how != "append":
+                if type(value) is not list:
+                    return
+                added = [(value, i) for i in range(len(value))]
+            tail = self._tails.setdefault((root, path), [])
+            for holder, key in added:
+                # The one thing that is this place, and may be another number.
+                mark = _Added()
+                tail.append(mark)
+                own[path + (mark,)] = holder, key
+                loose.append(((*path, _SOMEWHERE), holder, key))
+
+
+class _Added:
+    """In a path: the place of something added to the end of a list."""
+
+
+def _may_be(one, other):
+    """Whether two paths may lead to the same place."""
+    return all(
+        a is b or a is _SOMEWHERE or b is _SOMEWHERE or a == b
+        for a, b in zip(one, other)
+    )
+
+
+def _in_use(holder, key, rest):
+    """Whether the pass has the object at ``holder[key]``, or what is inside
+    it at ``rest``, by another name."""
+    alone = [[]]
+    unused = sys.getrefcount(alone[0])
+    with contextlib.suppress(LookupError, TypeError, AttributeError):  # not there
+        for index in (key, *rest):
+            if type(holder[index]) not in _SIMPLE and (
+                sys.getrefcount(holder[index]) > unused
+            ):
+                return True
+            holder = holder[index]
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -1771,7 +2017,7 @@ def _packed(events, carried):
         except Exception as error:  # noqa: BLE001 - told below, with its name
             reason = error
     for _, values in events:
-        for value in values if isinstance(values, tuple) else (values,):
+        for value in values if isinstance(values, (tuple, list)) else (values,):
             try:
                 sent(value, carried, True)
             except Exception as error:  # noqa: BLE001

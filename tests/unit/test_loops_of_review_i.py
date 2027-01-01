@@ -27,8 +27,16 @@ from tests.unit.loop_outcomes import outcome, plain, refused, same
 
 
 @pytest.fixture(autouse=True)
-def local_backend():
+def local_backend(monkeypatch):
     configure(cluster_type="local", cluster_host=None)
+    # Or each worker is given its share of the CPUs, and another number of
+    # workers, as in :func:`same`, means new ones.
+    for name in clustrix.loop_workers.THREAD_COUNT_VARIABLES:
+        monkeypatch.setenv(name, "1")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def no_workers_left():
     yield
     clustrix.loop_workers._close_shared_pool()
 
@@ -340,7 +348,7 @@ def test_a_large_array_in_every_item_is_not_sent_with_every_item():
     """One that stays and one that changes, in a tuple that must be copied:
     once to each of two pieces, and once more in the last item, which has not
     changed."""
-    table, sizes = np.ones((400, 400)), []
+    table, sizes = np.ones((600, 600)), []
 
     def pairs(n):
         row = np.zeros(8)
@@ -760,12 +768,15 @@ def nested_in_an_object_array(n):
 @pytest.mark.parametrize(
     "function",
     [
-        *(nested_in_a_frame, nested_in_an_object_column),
-        *(nested_in_a_row, nested_in_an_object_array),
+        *(nested_in_a_frame, nested_in_an_object_column, nested_in_a_row),
     ],
 )
 def test_what_an_object_column_keeps_is_never_an_old_value(function):
     assert same_or_copy(function, 3) == "error"
+
+
+def test_what_an_object_array_keeps():
+    assert same_or_copy(nested_in_an_object_array, 3) == "same"
 
 
 def rows_of_a_frame(n):

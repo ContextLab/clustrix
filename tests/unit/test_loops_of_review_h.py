@@ -33,8 +33,16 @@ from clustrix.parallelize import _PIECE, PieceArguments, plan, run_here
 
 
 @pytest.fixture(autouse=True)
-def local_backend():
+def local_backend(monkeypatch):
     configure(cluster_type="local", cluster_host=None)
+    # Or each worker is given its share of the CPUs, and another number of
+    # workers, as in :func:`same`, means new ones.
+    for name in clustrix.loop_workers.THREAD_COUNT_VARIABLES:
+        monkeypatch.setenv(name, "1")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def no_workers_left():
     yield
     clustrix.loop_workers._close_shared_pool()
 
@@ -384,11 +392,36 @@ def into_an_array_in_a_dict(xs, changed):
     return out["a"]
 
 
+class Table:
+    """It copies what it is given, which nobody else can know."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def __setitem__(self, key, row):
+        self.rows[key] = row.copy()
+
+
+def into_a_table(xs, changed):
+    out = Table()
+    row = None
+    for x in xs:
+        row = np.array([x])
+        out[x] = row
+        if changed:
+            row += 1
+    return [int(row[0]) for row in out.rows.values()]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_an_array_in_a_dict_takes_the_content(changed):
+    same(into_an_array_in_a_dict, lambda: ([1, 2, 3, 4], changed))
+
+
 def test_a_place_of_unknown_type_is_an_error_only_if_the_value_changes():
-    divided = cluster(parallel=True, cores=2)(into_an_array_in_a_dict)
-    expected = into_an_array_in_a_dict([1, 2, 3, 4], False)
-    assert divided([1, 2, 3, 4], False).tolist() == expected.tolist()
-    with pytest.raises(LoopError, match=r"line \d+: `out\['a'\].*Write a copy"):
+    divided = cluster(parallel=True, cores=2)(into_a_table)
+    assert divided([1, 2, 3, 4], False) == [1, 2, 3, 4]
+    with pytest.raises(LoopError, match=r"line \d+: `out\[x\].*Write a copy"):
         divided([1, 2, 3, 4], True)
 
 
