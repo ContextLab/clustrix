@@ -6,6 +6,7 @@ and has to be refused.
 
 import array
 import collections
+import contextlib
 import datetime
 import importlib
 import itertools
@@ -20,6 +21,7 @@ import scipy.sparse
 import clustrix.loop_workers
 from clustrix import cluster
 from clustrix.config import configure
+from clustrix.parallelize import LoopError
 from tests.unit.loop_outcomes import refused, same
 
 
@@ -892,3 +894,99 @@ if __name__ == "__main__":
 
 def test_a_library_that_a_helper_imports_and_seeds(tmp_path):
     same_script(tmp_path, SEEDED_IN_A_HELPER)
+
+
+# --------------------------------------------------------------------------
+# 5. A kept worker does not carry a setting into the next call
+# --------------------------------------------------------------------------
+
+SETTINGS_OF_A_MODULE = """
+VERBOSE = False
+OPTIONS = {"solver": {"steps": 10}}
+
+class Solver:
+    tolerance = 0.1
+"""
+
+CHANGES = [
+    "torch.set_default_dtype(torch.float64)",
+    "torch.set_grad_enabled(False)",
+    "pd.set_option('display.max_rows', 3)",
+    "matplotlib.rcParams['lines.linewidth'] = 9",
+    "sys.setrecursionlimit(5000)",
+    "decimal.getcontext().prec = 5",
+    "np.seterr(divide='raise')",
+    "np.set_printoptions(precision=2)",
+    "logging.getLogger().setLevel(10)",
+    "settings_k.VERBOSE = True",
+    "settings_k.OPTIONS['solver']['steps'] = 20",
+    "setattr(importlib.import_module('settings_k').Solver, 'tolerance', 9)",
+    "pass",
+]
+
+CHANGING = """
+import decimal, importlib, logging, os, sys
+import matplotlib, numpy as np, pandas as pd, torch
+import settings_k
+from clustrix import cluster
+
+@cluster(parallel=True, cores=2)
+def changing(n):
+    out = []
+    for i in range(n):
+        {change}
+        out.append(os.getpid())
+    return out
+
+@cluster(parallel=True, cores=2)
+def looking(n):
+    out = []
+    for _ in range(n):
+        out.append(
+            (
+                os.getpid(),
+                torch.get_default_dtype(),
+                torch.is_grad_enabled(),
+                pd.get_option("display.max_rows"),
+                matplotlib.rcParams["lines.linewidth"],
+                sys.getrecursionlimit(),
+                decimal.getcontext().prec,
+                np.geterr()["divide"],
+                np.get_printoptions()["precision"],
+                logging.getLogger().level,
+                settings_k.VERBOSE,
+                settings_k.OPTIONS["solver"]["steps"],
+                settings_k.Solver.tolerance,
+            )
+        )
+    return out
+"""
+
+
+@pytest.fixture
+def module_of_settings(tmp_path, monkeypatch):
+    (tmp_path / "settings_k.py").write_text(SETTINGS_OF_A_MODULE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    yield tmp_path
+    sys.modules.pop("settings_k", None)
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_setting_changed_in_a_pass_is_not_there_in_the_next_call(
+    module_of_settings, change
+):
+    path = module_of_settings / "changing_k.py"
+    path.write_text(CHANGING.format(change=change))
+    space = {"__name__": "changing_k"}
+    exec(compile(path.read_text(), str(path), "exec"), space)
+    before = {found[1:] for found in space["looking"](8)}
+    if "Solver" in change:  # the next call is the one that would see it
+        with contextlib.suppress(LoopError):
+            space["changing"](8)
+        workers = set()
+    else:
+        workers = set(space["changing"](8))
+    after = space["looking"](8)
+    assert len(before) == 1 and {found[1:] for found in after} == before
+    if change == "pass":  # nothing changed, so the workers were kept
+        assert {found[0] for found in after} <= workers

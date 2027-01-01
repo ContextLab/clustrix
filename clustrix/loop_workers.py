@@ -40,6 +40,9 @@ with every task too. And a worker whose imported modules have changed on
 disk since it imported them (the caller edited and reloaded one) hands the
 task back and ends, and the task runs on a worker started then; modules of
 the standard library and of installed packages are not watched.
+In the same way a worker ends, instead of serving another call, when a pass
+changed a setting of the whole process: ``clustrix.worker_state`` says which
+are seen.
 
 How a worker ends
 -----------------
@@ -57,8 +60,10 @@ of the piece (``clustrix.loop_piece``); this module does not look at it.
 
 import atexit
 import contextlib
+import contextvars
 import importlib
 import io
+import itertools
 import os
 import pickle
 import select
@@ -515,6 +520,11 @@ def worker_main(at_exit: List[Callable[[], None]]) -> None:
     environment: Optional[Dict[str, str]] = None
     loaded: Dict[str, Optional[Tuple[int, int]]] = {}
     _note_loaded_modules(loaded)
+    from .worker_state import ProcessState
+
+    state = ProcessState(_INSTALLED)
+    #: The call the last task belonged to.
+    last_call: Optional[int] = None
     #: Set when SIGINT arrived during the task: the interrupt it raises is
     #: the signal's, not the loop's, whatever iteration it lands in.
     interrupted: List[int] = []
@@ -546,16 +556,19 @@ def worker_main(at_exit: List[Callable[[], None]]) -> None:
         try:
             signal.signal(signal.SIGINT, interrupt)
             # bandit B301: the parent process's request, over this worker's own pipe.
-            directory, sent_environment, path, task = pickle.loads(
+            call, directory, sent_environment, path, task = pickle.loads(
                 request
             )  # nosec B301
             if sent_environment is not None:
                 environment = sent_environment
-            if _out_of_date(loaded):
+            another = last_call is not None and call != last_call
+            last_call = call
+            if _out_of_date(loaded) or (another and state.changed()):
                 # A module this worker imported has changed on disk since:
                 # the caller may have reloaded it, and a fresh worker would
-                # import the new one. This one cannot unload the old, so it
-                # hands the task back and ends.
+                # import the new one. Or an earlier call changed a setting of
+                # this process, which is not this call's. This worker cannot
+                # unload a module, so it hands the task back and ends.
                 _send(replies, cloudpickle.dumps(("out of date", None)))
                 busy.clear()
                 return
@@ -573,7 +586,9 @@ def worker_main(at_exit: List[Callable[[], None]]) -> None:
             except Exception as unloadable:  # noqa: BLE001 - reported
                 reply = ("unloadable", unloadable_reason(unloadable))
             else:
-                reply = ("ok", function(*arguments))
+                # In a context of its own: see ``worker_state``.
+                context = contextvars.copy_context()
+                reply = ("ok", context.run(function, *arguments))
             if interrupted:
                 raise KeyboardInterrupt  # the task caught the first one
             packed = cloudpickle.dumps(reply)
@@ -718,13 +733,15 @@ class _Worker:
 
     def run(
         self,
+        call: int,
         payload: bytes,
         directory: Optional[str],
         callers: Dict[str, str],
         path: List[str],
     ) -> Tuple[str, Any]:
         """Run one task. Raises :class:`_OutOfDate`, and the worker is not
-        used again, when a module it imported has changed on disk since."""
+        used again, when a module it imported has changed on disk since, or
+        when a call other than ``call`` changed a setting of its process."""
         # bandit B101: type narrowing for mypy; Popen was given PIPE for both.
         assert (
             self.process.stdin is not None and self.process.stdout is not None
@@ -732,7 +749,7 @@ class _Worker:
         environment = self.environment_for(callers)
         changed = environment != self._sent_environment
         request = pickle.dumps(
-            (directory, environment if changed else None, path, payload)
+            (call, directory, environment if changed else None, path, payload)
         )
         try:
             _send(self.process.stdin, request)
@@ -816,6 +833,8 @@ def _close_all(workers: Sequence[_Worker]) -> None:
 class _Batch:
     """The tasks of one :meth:`WorkerPool.map` call, while they run."""
 
+    #: The number of the call, for :meth:`_Worker.run`.
+    call: int
     directory: Optional[str]
     environment: Dict[str, str]
     #: The caller's ``sys.path``: a worker started earlier adopts it, so a
@@ -825,6 +844,9 @@ class _Batch:
     busy: Set[_Worker] = field(default_factory=set)
     #: Set when the caller stopped waiting: nothing more is to be started.
     abandoned: bool = False
+
+
+_CALLS = itertools.count(1)
 
 
 def _interpreter_flags() -> List[str]:
@@ -968,6 +990,7 @@ class WorkerPool:
                         )
                     batch.busy.add(worker)
                 return worker.run(
+                    batch.call,
                     payload,
                     batch.directory,
                     batch.environment,
@@ -975,7 +998,8 @@ class WorkerPool:
                 )
             except _OutOfDate:
                 # It has ended; the task goes to a worker started now, which
-                # imports what is on disk, as the caller's reload did.
+                # imports what is on disk, as the caller's reload did, and
+                # has no setting of another call.
                 continue
             finally:
                 with self._lock:
@@ -1060,7 +1084,8 @@ class WorkerPool:
             directory: Optional[str] = os.getcwd()
         except OSError:  # the working directory has been removed
             directory = None
-        batch = _Batch(directory, dict(os.environ), list(sys.path))
+        call = next(_CALLS)
+        batch = _Batch(call, directory, dict(os.environ), list(sys.path))
         width = max(1, min(limit or self.size, self.size, len(payloads)))
         with ThreadPoolExecutor(max_workers=width) as threads:
             futures: List[Future] = []
