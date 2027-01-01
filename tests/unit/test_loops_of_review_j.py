@@ -1962,3 +1962,71 @@ def test_a_pass_that_takes_an_item_of_the_loop():
     refused(pairs, "abcd", match=r"`lines` too.*go over `zip\(lines, lines\)`")
     refused(numbered, "abcd", match="`lines` too")
     same(zipped, lambda: ("abcdef",))
+
+
+def test_a_row_that_was_added_is_written_to():
+    torch = pytest.importorskip("torch")
+
+    def rows(make, n):
+        out = []
+        for i in range(n):
+            table = make(i)
+            out.extend(table)
+            out[-1][0] = 6
+            table += 5
+        return [row.tolist() for row in out]
+
+    def parts(n):
+        out = []
+        for i in range(n):
+            one = [i]
+            out += (one, [i])
+            out[-2][0] = 6
+            one.append(len(one) + one[0])
+        return out
+
+    def placed(n):
+        out = [None] * n
+        for i in range(n):
+            table = np.array([[i, 1.5]])
+            out[i : i + 1] = table
+            out[i][0] = 6
+            table += 5
+        return [row.tolist() for row in out]
+
+    def reshaped(n):
+        out = [None] * n
+        for i in range(n):
+            out[i : i + 1] = [np.arange(4.0).reshape(2, 2)]
+            out[i][0] = 6
+        return [table.tolist() for table in out]
+
+    refused(placed, 4, match="may change an object that the same pass has stored")
+    same(reshaped, lambda: (4,))
+    same(rows, lambda: (lambda i: np.array([[i, 1.5], [2, 3]]), 4))
+    same(rows, lambda: (lambda i: torch.ones(2, 2) * i, 4))
+    same(parts, lambda: (4,))
+
+
+def test_one_number_of_a_column_of_a_tensor():
+    torch = pytest.importorskip("torch")
+
+    def columns(n):
+        out = []
+        for i in range(n):
+            scores = torch.ones(1, 3) * i
+            out.append(scores[:, 1])
+            out.append(scores[:0, 1])
+        return [column.tolist() for column in out]
+
+    same(columns, lambda: (4,))
+
+
+def test_what_a_generator_deep_in_something_is_called():
+    def deep(n):
+        held = {"r": [(random.Random(3), 1)]}
+        return [held["r"][0][0].random() for _ in range(n)]
+
+    refused(
+        deep, 4, match=r"numbers from a generator in `held` \(a Random\), which was"
+    )

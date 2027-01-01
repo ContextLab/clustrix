@@ -843,7 +843,8 @@ class _Reached:
                 continue
             seen.add(id(value))
             if _is_generator(value):
-                called = name + (f", which {user} uses," if user else "")
+                used = user and not name.startswith("a generator in")
+                called = name + (f", which {user} uses," if used else "")
                 self.generators.append((called, value))
             else:
                 todo += [(v, called, name) for called, v in self._parts(value, name)]
@@ -876,6 +877,7 @@ class _Reached:
             return [(f"`{n}`", v) for n, v in held] + [(name, value.__base__)]
         if isinstance(value, (list, tuple, dict)) and len(value) <= 100:
             held = value.values() if isinstance(value, dict) else value
+            name = name.removeprefix("a generator in ")
             return [(f"a generator in {name}", v) for v in held]
         held = list(getattr(value, "__dict__", {}).items())
         for slot in copyreg._slotnames(kind) if kind not in _ATOMS else ():
@@ -1824,7 +1826,9 @@ def _reduced_tensor(value):
     )
     if plain:
         torch = importlib.import_module("torch")
-        flat = value.detach().resolve_conj().resolve_neg().reshape(-1).contiguous()
+        flat = value.detach().resolve_conj().resolve_neg().reshape(-1)
+        if flat.stride(0) != 1:  # also of a single number, which is contiguous
+            flat = flat.clone(memory_format=torch.contiguous_format)
         data = pickle.PickleBuffer(flat.view(torch.uint8).numpy())
         return _as_tensor, (data, value.dtype, value.shape, value.requires_grad)
     return value.__reduce_ex__(5)
@@ -2063,6 +2067,9 @@ class _Writes:
             last = indices[-1] if indices else None
             target = levels[depth - (how == "assign")]
             kept = self._taken(text, how, target, last, value, several)
+            several_put = how in ("extend", "iadd") or type(last) is slice
+            if followed and target[0] == "list" and several_put:
+                kept = list(kept)  # each of them may be written to
         except BaseException:
             # It has added what came before. (Of nothing, ``counts[key]``.)
             part = self._part
@@ -2325,6 +2332,16 @@ def _may_be(one, other):
     )
 
 
+def _shows(value):
+    """Whether ``value`` is a view of something the pass has too."""
+    if _is_tensor(value):
+        return value._is_view()
+    if not hasattr(type(value), "setflags") or value.base is None:
+        return False
+    alone = importlib.import_module("numpy").zeros(2)[:1]
+    return sys.getrefcount(value.base) > sys.getrefcount(alone.base)
+
+
 def _in_use(holder, key, rest):
     """Whether the pass has the object at ``holder[key]``, or what is inside
     it at ``rest``, by another name."""
@@ -2334,6 +2351,9 @@ def _in_use(holder, key, rest):
         for index in (key, *rest):
             if type(holder[index]) not in _SIMPLE and (
                 sys.getrefcount(holder[index]) > unused
+                # A row of an array shows that array, which was just looked at.
+                or not hasattr(type(holder), "ndim")
+                and _shows(holder[index])
             ):
                 return True
             holder = holder[index]
