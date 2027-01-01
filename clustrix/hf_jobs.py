@@ -53,7 +53,7 @@ import sys
 import tempfile
 import time
 import uuid
-from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -1177,6 +1177,7 @@ class HFJobsManager:
             "image": image,
             "hmac_key": hmac_key,
             "folder": folder,
+            "url": job.url,
         }
         if record is not None:
             record.submitted(job.id)
@@ -1452,8 +1453,19 @@ class HFJobsManager:
             kept.append(line)
         return kept, list(tail)
 
-    def wait_for_result(self, job_id: str) -> Any:
+    def job_url(self, job_id: str) -> Optional[str]:
+        """The page of a job this manager submitted."""
+        return self._jobs[job_id].get("url")
+
+    def wait_for_result(
+        self,
+        job_id: str,
+        on_status: Callable[[str, str], None] = lambda job_id, status: None,
+    ) -> Any:
         """Block until the job finishes, then return its result.
+
+        ``on_status`` is told the job id and its status while it waits for a
+        machine and when it runs.
 
         Raises whatever the function raised remotely, with the remote
         traceback attached to the message -- a stack that ends inside a
@@ -1467,7 +1479,12 @@ class HFJobsManager:
                 "cannot be trusted."
             )
         folder = tracked.get("folder")
-        info = self.api.wait_for_job(job_id, namespace=self._namespace())
+        namespace = self._namespace()
+        # wait_for_job rides out a failed poll; inspect_job alone does not.
+        for stages in (["SCHEDULING", "RUNNING"], ["RUNNING"]):
+            info = self.api.wait_for_job(job_id, namespace=namespace, stages=stages)
+            on_status(job_id, stage_status(str(info.status.stage)))
+        info = self.api.wait_for_job(job_id, namespace=namespace)
         kind, value = self._read_folder(folder, tracked["hmac_key"])
         if kind is None and folder:
             # Written from inside the container; it may not be listed yet.

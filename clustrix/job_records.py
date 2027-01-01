@@ -232,6 +232,7 @@ NOT_KEY_SETTINGS = (
     "job_poll_interval",
     "job_wait_timeout",
     "cleanup_on_success",
+    "show_progress",
     "auto_stage",
     "auto_stage_max_bytes",
     "max_result_bytes",

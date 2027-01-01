@@ -392,6 +392,23 @@ def test_a_failing_pass_is_raised_after_the_passes_before_it(ssh, capsys):
         assert "In pass 4 of 6" in "\n".join(raised.value.__notes__)
 
 
+def test_a_divided_call_says_how_many_jobs_it_runs_as(ssh, capsys):
+    configure(max_parallel_jobs=2, show_progress=True)
+
+    @cluster(parallel=True, cores=1)
+    def doubled(values):
+        out = []
+        for value in values:
+            out.append(value * 2)
+        return out
+
+    assert doubled([1, 2, 3]) == [2, 4, 6]
+    told = capsys.readouterr().err
+    assert "clustrix: sending doubled() to the SSH host..." in told
+    assert "clustrix: the loop in doubled() runs as 2 jobs." in told
+    assert "clustrix: doubled() finished after" in told
+
+
 def test_functions_with_a_cache_or_attributes_reach_a_job(ssh):
     """A job has only the functions of loop_piece that its code names."""
     configure(max_parallel_jobs=2)

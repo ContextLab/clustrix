@@ -20,10 +20,12 @@ optionally ``CLUSTRIX_HF_NAMESPACE``. Each test costs one short
 
 import base64
 import os
+import re
 import tempfile
 
 import pytest
 
+import clustrix
 from clustrix.config import ClusterConfig
 from clustrix.hf_jobs import MAX_PAYLOAD_BYTES, HFJobsManager, _job_payload
 from clustrix.utils import ResultTooLargeError, serialize_function
@@ -190,3 +192,26 @@ def test_the_whole_way_through_the_decorator(tmp_path, monkeypatch):
     failed = [e for e in clustrix.jobs() if e["job_id"] not in first]
     print(failed)
     assert [e["state"] for e in failed] == ["failed"]
+
+
+def test_a_call_says_how_its_job_is_going(capsys):
+    """The id and the link are HuggingFace's own, and so are the stages."""
+    clustrix.configure(
+        cluster_type="huggingface",
+        cluster_host=None,
+        hf_token=TOKEN,
+        hf_namespace=NAMESPACE,
+        hf_flavor="cpu-basic",
+        hf_job_timeout="20m",
+    )
+    assert clustrix.cluster(_length)(b"small") == 5
+    lines = [x for x in capsys.readouterr().err.splitlines() if "clustrix: " in x]
+    assert lines[0] == "clustrix: sending _length() to HuggingFace Jobs..."
+    assert re.fullmatch(
+        r"clustrix: _length\(\) submitted as job ([0-9a-f]{24}): "
+        r"https://huggingface\.co/jobs/[^/]+/\1",
+        lines[1],
+    ), lines
+    assert lines[-1].startswith("clustrix: _length() finished after ")
+    # A job that gets a machine at once may be running at the first look.
+    assert "clustrix: running (packages are installed first)..." in lines

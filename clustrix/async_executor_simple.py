@@ -13,6 +13,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 
 from .config import ClusterConfig
 from .executor import ClusterExecutor
+from .progress import Progress
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +315,7 @@ class SimpleAsyncClusterExecutor:
         kwargs: dict,
         job_config: dict,
         run_here: bool = False,
+        messages: Optional[Progress] = None,
     ) -> AsyncJobResult:
         """
         Submit a job asynchronously.
@@ -326,6 +328,8 @@ class SimpleAsyncClusterExecutor:
             run_here: Call ``func`` on this machine, whatever the
                 configuration this executor was built with says. ``@cluster``
                 passes it for a call it has already decided runs here.
+            messages: What tells the user how the job is going; without
+                one, nothing is printed.
 
         Returns:
             AsyncJobResult that can be used to check status and get results
@@ -357,6 +361,7 @@ class SimpleAsyncClusterExecutor:
             run_here,
             config,
             progress,
+            messages,
         )
 
         # Create result object
@@ -388,6 +393,7 @@ class SimpleAsyncClusterExecutor:
         run_here: bool = False,
         config: Optional[ClusterConfig] = None,
         progress: Optional[Dict[str, Any]] = None,
+        messages: Optional[Progress] = None,
     ) -> Any:
         """
         Execute a job synchronously in a background thread.
@@ -413,7 +419,7 @@ class SimpleAsyncClusterExecutor:
                 return result
             else:
                 # Remote execution via cluster
-                executor = ClusterExecutor(config)
+                executor = ClusterExecutor(config, messages)
 
                 # Import here to avoid circular imports
                 from .decorator import _submit_or_adopt
@@ -439,6 +445,7 @@ class SimpleAsyncClusterExecutor:
 
                 # Wait for completion and get result
                 result = executor.wait_for_result(actual_job_id)
+                executor.progress.finished()
 
                 logger.info(f"Job {job_id} completed successfully")
                 return result

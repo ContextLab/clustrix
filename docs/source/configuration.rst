@@ -1089,6 +1089,12 @@ Execution behaviour
      - ``rm -rf`` the remote job directory after a successful collection. A
        **failed** job's directory is always kept. Staged input data is not
        touched.
+   * - ``show_progress``
+     - ``True``
+     - Print short messages while a call on ``ssh``, ``slurm`` or
+       ``huggingface`` is sent, waits for a machine, runs and finishes. In a
+       notebook they are ordinary output; elsewhere they go to standard
+       error, so a script's own output stays clean. ``False`` turns them off.
    * - ``max_result_bytes``
      - ``1000000000``
      - The largest result this machine will read: ``result.pkl`` or

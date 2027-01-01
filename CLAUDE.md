@@ -67,6 +67,7 @@ Each of these exists because the mistake was made. Check every example you write
 - `clustrix/executor_core.py` — `ClusterExecutor`: dispatch, result retrieval, HMAC verification. `executor.py` is a re-export shim. Split: `executor_connections.py` (Paramiko SSH/SFTP), `executor_schedulers.py` (SLURM and SSH submission), `executor_scheduler_status.py` (status polling, error extraction), `hf_jobs.py` (`HFJobsManager`).
 - `clustrix/config.py` — singleton config; defaults → file → runtime.
 - `clustrix/utils.py` — serialization (cloudpickle/dill), environment capture and build, job scripts.
+- `clustrix/progress.py` — the messages a remote call prints (`show_progress`): standard output in a notebook, standard error elsewhere; the first comes before anything is packed.
 - `clustrix/filesystem.py` — read-only `cluster_ls`, `cluster_find`, `cluster_stat`, `cluster_exists`, `cluster_isdir`, `cluster_isfile`, `cluster_glob`, `cluster_du`, `cluster_count_files`; `FileInfo`, `DiskUsage`; local or SSH by config.
 - `clustrix/parallelize.py` — `@cluster(parallel=True)`: `plan`, `explain`, `LoopPlan.run`; `clustrix/loop_piece.py` — what runs where a piece runs (no clustrix import, pickled by value); `clustrix/loop_workers.py` — local worker pool.
 - `clustrix/auto_stage.py` — input files; `clustrix/staging.py` — declared data packages (user guide: `docs/source/data_packages.rst`).
@@ -155,7 +156,7 @@ This list governs; do not cite `.claude/CLAUDE.md`'s "do not use mock services f
 4. **Production code must never know it is being tested** (#116): no `isinstance(x, Mock)`, no test-only branches, no importable fake modules. `grep -rn "unittest.mock\|MagicMock\|isinstance(.*Mock" clustrix/` must stay empty.
 5. **Never weaken a test to make it pass.** Fix the code; if the assertion is wrong, say so explicitly and rewrite it.
 
-No test module uses `unittest.mock` (#117). Of the 192 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
+No test module uses `unittest.mock` (#117). Of the 193 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
 
 External functionality (anything not testable locally) must be validated for real, without fallbacks, at least once before an issue is checked off; track what was validated in the issue. After that, mocked tests may avoid repeated API fees.
 

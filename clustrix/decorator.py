@@ -34,6 +34,7 @@ from .loop_workers import (
     is_worker_count,
     shared_pool,
 )
+from .progress import Progress
 from .utils import (
     gpu_device_groups,
     local_gpu_devices,
@@ -420,6 +421,10 @@ def cluster(
                         "Leave out async_submit to divide the loop, or "
                         "parallel=True to submit the function as one job."
                     )
+                # Said before anything is packed or sent:
+                # that is when a call looks as if it had hung.
+                progress = Progress(config, getattr(func, "__name__", repr(func)))
+                progress.called()
                 if use_async:
                     # Async execution
                     async_executor = _shared_async_executor(config)
@@ -444,7 +449,7 @@ def cluster(
                             )
 
                     return async_executor.submit_job_async(
-                        func, args, func_kwargs, job_config
+                        func, args, func_kwargs, job_config, messages=progress
                     )
                 else:
                     # Synchronous execution. The executor's connection is
@@ -458,7 +463,7 @@ def cluster(
                     data_plan = auto_stage.DataPlan()
                     try:
                         with (
-                            ClusterExecutor(config) as executor,
+                            ClusterExecutor(config, progress) as executor,
                             _sigterm_stops_the_call(),
                         ):
                             stages = config.auto_stage and config.cluster_type in (
@@ -499,6 +504,7 @@ def cluster(
                                     executor, func, args, func_kwargs, job_config
                                 )
                             _warn_of_deleted_paths(func, result, config)
+                            progress.finished()
                             return result
                     except PermissionError as error:
                         note = auto_stage.staged_read_only(error, data_plan)
@@ -816,6 +822,8 @@ def _submit_or_adopt(
                 record = key = None
             elif record is not None:
                 job_id = executor.adopt(record, reuse=reuse)
+                if job_id is not None:
+                    executor.progress.taken_back(job_id)
             if job_id is None and key is not None:
                 now = job_records.JobRecord.load(key, executor.config)
                 if now is not None and _belongs_to_a_live_client(now):
@@ -907,7 +915,8 @@ def resume(key: str) -> Any:
             "which is still waiting for it; it delivers the result. Resume "
             "it once that process has ended."
         )
-    with ClusterExecutor(config) as executor, _sigterm_stops_the_call():
+    progress = Progress(config, f"resume {key}")
+    with ClusterExecutor(config, progress) as executor, _sigterm_stops_the_call():
         job_id = executor.adopt(record)
         if job_id is None:
             raise RuntimeError(
@@ -915,6 +924,7 @@ def resume(key: str) -> Any:
                 "failed, or its directory is gone. Call the function again "
                 "to run it."
             )
+        progress.taken_back(job_id)
         return executor.wait_for_result(job_id)
 
 
@@ -1076,6 +1086,7 @@ def _divide_remotely(
     ) -> Generator[Any, None, None]:
         started = clock.perf_counter()
         logger.info("%s: running its loop as %d job(s).", name, len(calls))
+        executor.progress.divided(len(calls))
         # Every piece is known to pickle before any is submitted. A payload
         # is made again when its job is submitted: all at once, a large
         # array would be in memory once per piece.

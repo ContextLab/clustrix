@@ -346,6 +346,12 @@ Remote jobs:
 
 ### Added
 
+- **A remote call says at once that it was received.** A `@cluster` call on
+  `ssh`, `slurm` or `huggingface` prints a line before anything is packed or
+  sent, then the job id (with a link on HuggingFace), and when the job waits,
+  runs and finishes; `async_submit=True` too. In a notebook it is ordinary
+  output, elsewhere standard error. `configure(show_progress=False)` turns it
+  off.
 - **Resuming an ssh, slurm or HuggingFace job whose result was never
   delivered** (#183). Each single-job call has a call key (`clustrix.job_records`:
   SHA-256 over the function, arguments, staged inputs, files named in the

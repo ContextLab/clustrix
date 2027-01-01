@@ -40,6 +40,7 @@ from .utils import (
 from .auto_stage import link_into_job_directory
 from .executor_scheduler_status import SchedulerStatusManager
 from .job_records import JobRecord
+from .progress import Progress
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,8 @@ class SchedulerManager:
         """
         self.config = config
         self.connection_manager = connection_manager
+        # ClusterExecutor puts the call's own here; this one is silent.
+        self.progress = Progress()
         self.active_jobs: Dict[str, Any] = {}
         self.status_manager = SchedulerStatusManager(config, connection_manager)
         # The environment each set of requirements resolved to, for the life
@@ -271,6 +274,7 @@ class SchedulerManager:
             )
             self._prove_build_directories(tools, envs, environment)
             logger.info("Setting up the job's Python environment on the cluster")
+            self.progress.building_environment()
             venv_info = setup_two_venv_environment(
                 self.connection_manager.ssh_client,
                 remote_job_dir,
