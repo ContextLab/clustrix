@@ -27,7 +27,6 @@ from .executor_core import JobWaitTimeout
 from .async_executor_simple import AsyncClusterExecutor
 from . import auto_stage, job_records
 from .loop_workers import (
-    NotLoadable,
     NotPicklable,
     available_cpus,
     gpu_pool,
@@ -1165,7 +1164,7 @@ def _divide_remotely(
                 worked,
             )
 
-    return plan.run(args, kwargs, pieces, dispatch, staged, pack=False)
+    return plan.run(args, kwargs, pieces, dispatch, staged)
 
 
 def _refuse_a_backend_with_no_host(config) -> None:
@@ -1438,7 +1437,7 @@ def _divide_locally(
     (:func:`clustrix.utils.one_gpu_per_worker`); the number of workers is
     still the number of CPUs.
     """
-    from .parallelize import LoopError, run_here
+    from .parallelize import run_here
 
     if in_worker():
         # This call is itself in a pass of a loop that is divided among
@@ -1483,12 +1482,5 @@ def _divide_locally(
                     yield events, writes, failure
             except NotPicklable as error:
                 raise calls[0].why_not_sent(error.__cause__ or error) from error
-            except NotLoadable as error:
-                raise LoopError(
-                    f"{error}. Something the loop uses is known "
-                    "only to this process, such as a function wrapped by "
-                    "functools.lru_cache in a script. Define it in a module, or "
-                    "inside the loop."
-                ) from error
 
     return plan.run(args, kwargs, workers, dispatch)

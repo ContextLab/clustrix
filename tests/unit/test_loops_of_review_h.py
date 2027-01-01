@@ -20,6 +20,7 @@ import time  # noqa: F401 - the name a local variable below also has
 from random import gauss, seed as python_seed
 from random import random as python_random
 
+import cloudpickle
 import numpy as np
 import pandas as pd
 import pytest
@@ -28,7 +29,7 @@ from numpy.random import rand, seed as numpy_seed
 import clustrix.loop_workers
 from clustrix import LoopError, cluster
 from clustrix.config import configure
-from clustrix.parallelize import PieceArguments, plan
+from clustrix.parallelize import _PIECE, PieceArguments, plan, run_here
 
 
 @pytest.fixture(autouse=True)
@@ -615,12 +616,8 @@ def test_seeding_is_seen_after_a_divided_loop_inside_a_pass():
 def test_a_piece_leaves_the_seeding_functions_as_they_were():
     """Also those a module has imported by name."""
 
-    def here(function, calls):
-        for arguments in calls:
-            yield function(*arguments)[:3]
-
     before = np.random.seed, random.seed, numpy_seed, python_seed
-    plan(seeded_by_name).run(([1, 2],), {}, 2, here)
+    plan(seeded_by_name).run(([1, 2],), {}, 2, run_here)
     assert all(
         now is then
         for now, then in zip(
@@ -633,7 +630,8 @@ WITHOUT_CLUSTRIX = """
 import sys
 sys.modules["clustrix"] = None
 import cloudpickle, numpy, random
-norm, draw, seed, out = cloudpickle.load(sys.stdin.buffer)
+carried, sent = cloudpickle.load(sys.stdin.buffer)
+norm, draw, seed, out = carried.opened(sent)
 seed(3)
 assert norm.random_state is numpy.random.mtrand._rand
 assert draw.__self__ is random._inst
@@ -644,7 +642,9 @@ print(numpy.random.rand(), file=out)
 
 def test_what_is_sent_by_name_is_found_where_clustrix_is_not_installed():
     """A cluster job has no clustrix."""
-    sent = PieceArguments().dumps((NORMAL, python_random, np.random.seed, sys.stdout))
+    arguments = PieceArguments((NORMAL, python_random, np.random.seed, sys.stdout))
+    there = _PIECE.Carried(in_caller=False)
+    sent = cloudpickle.dumps((there, _PIECE.sent(tuple(arguments), arguments.carried)))
     done = subprocess.run(
         [sys.executable, "-c", WITHOUT_CLUSTRIX], input=sent, capture_output=True
     )

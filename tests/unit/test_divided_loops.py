@@ -747,8 +747,7 @@ def test_what_carries_the_pieces_is_run_to_its_end():
     finished = []
 
     def carry(function, argument_lists):
-        for arguments in argument_lists:
-            yield function(*arguments)[:3]
+        yield from parallelize.run_here(function, argument_lists)
         finished.append(True)
 
     assert parallelize.plan(diverges).run(([1, 2, 3],), {}, 2, carry) == [1, 2, 3]

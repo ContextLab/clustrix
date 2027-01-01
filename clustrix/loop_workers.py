@@ -61,7 +61,6 @@ import importlib
 import io
 import os
 import pickle
-import re
 import select
 import signal
 import struct
@@ -89,7 +88,7 @@ from typing import (
 
 import cloudpickle
 
-from .loop_piece import failure_of
+from .loop_piece import failure_of, unloadable_reason
 
 #: Each message on the pipe is this header (payload length) and the payload.
 _HEADER = struct.Struct("<Q")
@@ -566,7 +565,7 @@ def worker_main(at_exit: List[Callable[[], None]]) -> None:
                     warnings.simplefilter("ignore")
                     function, arguments = cloudpickle.loads(task)
             except Exception as unloadable:  # noqa: BLE001 - reported
-                reply = ("unloadable", _unloadable_reason(unloadable))
+                reply = ("unloadable", unloadable_reason(unloadable))
             else:
                 reply = ("ok", function(*arguments))
             if interrupted:
@@ -634,25 +633,6 @@ def _adopt_path(path: List[str]) -> None:
     if sys.path != path:
         sys.path[:] = path
         importlib.invalidate_caches()
-
-
-#: "Can't get attribute 'name' on <module ...>": what pickle says when a
-#: worker's module has no object of the name the task refers to.
-_MISSING_ATTRIBUTE = re.compile(r"Can't get attribute '([A-Za-z_][\w.<>]*)'")
-
-
-def _unloadable_reason(error: BaseException) -> str:
-    """Why a task could not be unpickled, for :class:`NotLoadable`: the
-    error's type, and the name that could not be found when pickle said
-    which. Never the rest of the error's text, which can hold a value."""
-    said = f"{type(error).__name__} was raised while unpickling it"
-    name = getattr(error, "name", None)
-    if not isinstance(name, str) or not name.isidentifier():
-        found = _MISSING_ATTRIBUTE.search(str(error)) if error.args else None
-        name = found.group(1) if found else None
-    if name:
-        said += f": nothing named {name} could be found there"
-    return said
 
 
 # --------------------------------------------------------------------------

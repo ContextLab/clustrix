@@ -19,6 +19,7 @@ comes here.
 """
 
 import ast
+import bisect
 import builtins
 import collections
 import contextlib
@@ -26,7 +27,6 @@ import contextvars
 import dis
 import importlib.util
 import inspect
-import io
 import itertools
 import numbers
 import re
@@ -861,17 +861,15 @@ class LoopPlan:
         pieces: int,
         dispatch: "Dispatch",
         stage: Optional[Callable] = None,
-        pack: bool = True,
     ) -> Any:
         """Call the function, its loop divided into at most ``pieces``.
 
         ``dispatch(function, argument_lists)`` starts one piece per argument
         list and yields what each returned, in order; closed early, it stops
         the others. ``stage(items, inputs)`` may replace values with what a
-        piece elsewhere should be given (``auto_stage``). ``pack``: a piece
-        returns what it collected as bytes.
+        piece elsewhere should be given (``auto_stage``).
         """
-        run = _Run(self, pieces, dispatch, stage, pack)
+        run = _Run(self, pieces, dispatch, stage)
         token = _CURRENT.set(run)
         try:
             return self.caller(*args, **kwargs)
@@ -1503,12 +1501,16 @@ class _Run:
     pieces: int
     dispatch: "Dispatch"
     stage: Optional[Callable]
-    pack: bool
     items: Sequence[Any] = ()
     held: List[_HeldPlace] = field(default_factory=list)
     given: Dict[str, Any] = field(default_factory=dict)
     #: What is collected into, by name.
     collectors: Dict[str, Any] = field(default_factory=dict)
+    #: What keeps its identity on the way to the pieces and back.
+    carried: Any = field(default_factory=lambda: _carried())
+    #: The items that are views of what is collected into: which pass, the
+    #: view, and a digest of what the pass is given.
+    shared: List[Tuple[int, Any, Any]] = field(default_factory=list)
     outcomes: Optional[Generator[Any, None, None]] = None
     #: Whether the caller's copy is carrying out a write; how many writes it
     #: has been given of the piece that starts at ``first``, and how many
@@ -1554,20 +1556,17 @@ class _Run:
         names = self.plan.inputs
         inputs = tuple(given.get(name) for name in names)
         missing = [i for i, name in enumerate(names) if name not in given]
-        stands_for: Dict[int, Tuple[Any, Any]] = {}
         for name, into in self.collectors.items():
-            if isinstance(into, (numbers.Number, *_ATOMS, tuple, frozenset)):
-                continue  # `total += v` makes a new one: the old one is as it was
-            for one in (into, *given.values()):
-                if one is into or _share_memory(one, into):
-                    stands_for.setdefault(id(one), (one, _PIECE._Collector(name)))
-        stand_ins = [stand_in for _, stand_in in stands_for.values()]
+            # ``total += v`` makes a new number: the old one is as it was.
+            if not isinstance(into, (numbers.Number, *_ATOMS, tuple, frozenset)):
+                self.carried.collect(name, into)
+        if any(_PIECE._as_array(into) is not None for into in self.collectors.values()):
+            self._share_rows(items)
         sites = tuple(site.uses(self.collectors) for site in self.plan.sites)
         filters = _caller_filters()
         return [
             PieceArguments(
                 (
-                    stand_ins,
                     self.plan.body,
                     names,
                     inputs,
@@ -1577,12 +1576,35 @@ class _Run:
                     self.plan.assigned,
                     sites or (None,),  # a comprehension
                     filters,
-                    self.pack,
                 ),
-                stands_for,
+                self.carried,
             )
             for low, high in self._edges()
         ]
+
+    def _share_rows(self, items: Sequence[Any]) -> None:
+        """Let ``for i, row in enumerate(X): X[i] = row / row.sum()`` have its
+        rows, and remember what they held: see :meth:`_check_shared`."""
+        for place, item in enumerate(items):
+            if type(item) in _ATOMS:
+                continue
+            for part in item if type(item) is tuple else (item,):
+                found = self.carried.collected(part)
+                if found and part is not self.collectors[found[1]]:
+                    self.carried.ids[id(part)] = part, None  # sent as it is
+                    self.shared.append((place, part, _PIECE._state_of(part)))
+
+    def _check_shared(self, last: int) -> None:
+        """Refuse the loop if a row that a pass up to ``last`` was given is not
+        what an ordinary loop would find now, when that pass's turn comes."""
+        while self.shared and self.shared[0][0] <= last:
+            _, part, before = self.shared.pop(0)
+            if _PIECE._state_of(part) != before:
+                name = self.carried.collected(part)[1]
+                raise LoopError(
+                    f"{_PIECE._reads_a_collector(name, 'an item the loop goes over')} "
+                    f"An earlier pass has changed this item."
+                )
 
     def events(self) -> Iterator[Tuple[int, Any]]:
         """``(site, values)`` in loop order; ``(-1, error)`` last if a pass
@@ -1612,12 +1634,16 @@ class _Run:
         for (events, writes, failure), (first, _) in zip(outcomes, self._edges()):
             if failure is not None and failure[0] == "refused":
                 raise LoopError(failure[1])
-            if isinstance(events, bytes):
-                events = self._loaded(events)
+            events = self._loaded(events)
             self.first, self.writes, self.written = first, writes, 0
+            by_pass = list(itertools.accumulate(writes)) if self.shared else []
             for kind, value in events:
                 if type(kind) is int:
                     self.written += 1
+                    if self.shared:
+                        self._check_shared(
+                            first + bisect.bisect_left(by_pass, self.written)
+                        )
                     self.writing = True
                     yield kind, value
                     self.writing = False
@@ -1636,6 +1662,7 @@ class _Run:
                             self.plan.body.__code__.co_filename,
                             self.plan.line,
                         )
+            self._check_shared(first + len(writes) - 1)
             if failure is not None:
                 yield -1, self._error(first, *failure)
                 return
@@ -1666,8 +1693,8 @@ class _Run:
 
     def _loaded(self, events: bytes) -> List[Tuple[Any, Any]]:
         try:
-            # bandit B301: from this process's own worker, over its own pipe.
-            return cloudpickle.loads(events)  # nosec B301
+            # From this process's own worker, or the verified result of a job.
+            return self.carried.opened(events)
         except Exception as error:  # noqa: BLE001 - whatever a class's own code raises
             raise LoopError(
                 f"something the loop collected was sent back "
@@ -1768,7 +1795,11 @@ def _load_piece_module() -> types.ModuleType:
     return module
 
 
-_PIECE = _load_piece_module()
+_PIECE: Any = _load_piece_module()
+
+
+def _carried() -> Any:
+    return _PIECE.Carried(in_caller=True)
 
 
 def _piece_runner(name: str) -> Callable:
@@ -1777,107 +1808,33 @@ def _piece_runner(name: str) -> Callable:
     return types.FunctionType(run.__code__, run.__globals__, f"{name}.loop")
 
 
-def _share_memory(one: Any, other: Any) -> bool:
-    if not (type(one).__name__ == type(other).__name__ == "ndarray"):
-        return False
-    import numpy
-
-    try:
-        return numpy.shares_memory(one, other, max_work=10_000)
-    except numpy.exceptions.TooHardError:
-        return False
-
-
-def _one_in_a_process() -> Dict[int, Tuple[str, ...]]:
-    """What a piece must be given its own process's one of, by identity: the
-    global random generators, the functions that seed them, and the standard
-    streams."""
-    found: Dict[int, Tuple[str, ...]] = {}
-    for name in ("stdin", "stdout", "stderr"):
-        for stream in (getattr(sys, name), getattr(sys, f"__{name}__")):
-            found[id(stream)] = ("stream", name)
-    for name, generator in _PIECE._global_generators().items():
-        found[id(generator)] = ("generator", name)
-    for package, (holder, _, seeders, _) in _PIECE._GENERATORS.items():
-        module = sys.modules.get(holder)
-        for name in seeders if module is not None else ():
-            found[id(getattr(module, name))] = ("seeder", package, name)
-    found.pop(id(None), None)
-    return found
-
-
-class _Sending(cloudpickle.Pickler):
-    """Pickles what a piece is given."""
-
-    def __init__(self, sink: io.BytesIO, protocol: int):
-        super().__init__(sink, protocol=protocol)
-        self._one = _one_in_a_process()
-
-    def reducer_override(self, value: Any) -> Any:
-        if id(value) in self._one:
-            return _PIECE.by_name, self._one[id(value)]
-        if _PIECE._is_collector(value):  # of a loop around this one
-            state = object.__getattribute__(value, "_state")
-            return type(value), (state["name"],)
-        return super().reducer_override(value)
-
-
-class _SendingApart(_Sending):
-    """Pickles a stand-in (``loop_piece._Collector``) in place of everything
-    the loop collects into.
-
-    A pickle writes an object once and refers to it by its number after that,
-    and the pickler's memo says which number an object has. The arguments of a
-    piece begin with the stand-ins; when they are written, each object they
-    stand for is given the number of its stand-in.
-    """
-
-    def __init__(self, sink: io.BytesIO, protocol: int, arguments: "PieceArguments"):
-        super().__init__(sink, protocol)
-        self._stands_for = arguments.stands_for
-        self._after = arguments[1]
-        self._written = False
-
-    def persistent_id(self, value: Any) -> Optional[str]:
-        if value is self._after and not self._written:
-            self._written = True
-            memo = self.memo.copy()  # type: ignore[has-type]
-            for one, stand_in in self._stands_for.values():
-                # In its place, not beside it: the next number is the length.
-                memo[id(one)] = memo.pop(id(stand_in))[0], one
-            self.memo = memo
-        elif id(value) in self._stands_for and not self._written:
-            return "collector"  # why_not_sent, which loads nothing
-        return None
-
-
 class PieceArguments(tuple):
     """The arguments of one piece, and how to pickle them."""
 
-    #: id -> (an object the loop collects into, its stand-in)
-    stands_for: Dict[int, Tuple[Any, Any]]
+    carried: Any
 
-    def __new__(
-        cls, values: Iterable[Any] = (), stands_for: Optional[Dict] = None
-    ) -> Any:
+    def __new__(cls, values: Iterable[Any] = (), carried: Any = None) -> Any:
         made = super().__new__(cls, values)
-        made.stands_for = stands_for or {}
+        made.carried = carried or _carried()
         return made
 
     def __reduce__(self) -> Tuple[Any, ...]:
         return tuple, (list(self),)  # clustrix may not be there where it runs
 
     def dumps(self, value: Any, protocol: int = 5) -> bytes:
-        sink = io.BytesIO()
-        if self.stands_for:
-            _SendingApart(sink, protocol, self).dump(value)
-        else:
-            _Sending(sink, protocol).dump(value)
-        return sink.getvalue()
+        """The call ``value``, ``(function, arguments)`` or only the arguments:
+        these are one pickle inside the other, for ``loop_piece.run_piece``."""
+        if value is self:
+            return cloudpickle.dumps(
+                (_PIECE.sent(tuple(self), self.carried),), protocol
+            )
+        function, arguments = value
+        data = _PIECE.sent(tuple(arguments), self.carried)
+        return cloudpickle.dumps((function, (data,)), protocol)
 
     def why_not_sent(self, error: BaseException) -> LoopError:
         """The error for a piece that could not be pickled."""
-        _, body, names, inputs, _, items = self[:6]
+        body, names, inputs, _, items = self[:5]
         values = [(f"`{name}`", value) for name, value in zip(names, inputs)]
         values += [("an item the loop goes over", item) for item in items]
         values += [
@@ -1887,7 +1844,7 @@ class PieceArguments(tuple):
         ]
         for name, value in values:
             try:
-                self.dumps(value)
+                _PIECE.sent(value, self.carried)
             except Exception as reason:  # noqa: BLE001 - any failure is the answer
                 return LoopError(
                     f"the loop uses {name} (a {type(value).__name__}), which "
@@ -1909,7 +1866,7 @@ Dispatch = Callable[[Callable, List[PieceArguments]], Generator[Any, None, None]
 
 def _can_be_sent(value: Any) -> bool:
     try:
-        PieceArguments().dumps(value)
+        _PIECE.sent(value, _carried())
     except Exception:  # noqa: BLE001 - whatever pickling raises
         return False
     return True

@@ -16,13 +16,16 @@ import collections
 import contextlib
 import copy
 import functools
+import gc
 import hashlib
 import importlib
 import io
+import itertools
 import os
 import pickle
 import random
 import re
+import struct
 import sys
 import time
 import traceback
@@ -270,24 +273,10 @@ def _seeder(package, name):
     return seed
 
 
-def by_name(kind, *names):
-    """What ``parallelize`` sent by name because a process has one of it, and
-    a copy of it would be another one."""
-    if kind == "stream":
-        return _Standard(*names)
-    if kind == "seeder":
-        seeder = _seeder(*names)
-        place = importlib.import_module(_GENERATORS[names[0]][0])
-        setattr(place, names[1], seeder)
-        return seeder
-    importlib.import_module(names[0].split()[0])
-    return _global_generators()[names[0]]
-
-
 class _GlobalGenerators:
     """Whether a pass drew from a global generator it had not seeded."""
 
-    def __init__(self, body, spaces):
+    def __init__(self, body, spaces, carried):
         used = {
             name.split(".")[0]
             for code in _codes(body.__code__)
@@ -309,7 +298,7 @@ class _GlobalGenerators:
             self._modules[name] = module = importlib.import_module(name)
             place = importlib.import_module(holder)
             for function in functions:
-                self._set(vars(place), function, _seeder(name, function))
+                self._set(vars(place), function, carried.seeder(name, function))
                 seeder = getattr(place, function)
                 self._set(vars(seeder), "called", self._note)
                 seeders[id(seeder.__wrapped__)] = seeder
@@ -475,9 +464,9 @@ def _values_to_watch(body, inputs):
     ]
     watched = []
     for name, value in found:
-        if hasattr(value, "called"):
-            continue  # _seeder's
         if isinstance(value, types.FunctionType):
+            if hasattr(value, "called"):
+                continue  # _seeder's
             for variable, cell in zip(
                 value.__code__.co_freevars, value.__closure__ or ()
             ):
@@ -485,6 +474,9 @@ def _values_to_watch(body, inputs):
                     watched.append(
                         (f"`{variable}`, which {name} uses", cell.cell_contents)
                     )
+        elif isinstance(value, types.BuiltinFunctionType):
+            if not isinstance(value.__self__, (type, types.ModuleType)):
+                watched.append((name, value.__self__))  # ``push = out.append``
         elif not isinstance(value, _CODE):
             watched.append((name, value))
     return watched
@@ -705,8 +697,9 @@ class _Collector:
 
 
 def _is_collector(value):
-    # By name: the job of a cluster has unpickled this module twice.
-    return type(value).__name__ == "_Collector"
+    # By name: a loop in a pass of another one has this module twice.
+    kind = type(value)
+    return (kind.__module__, kind.__name__) == (__name__, "_Collector")
 
 
 def _arm(stand_ins, armed):
@@ -746,6 +739,303 @@ def _check_not_used(stand_ins, body, given):
             if meets.met:
                 raise _Refused(_reads_a_collector(state["name"], route))
         raise _Refused(_reads_a_collector(state["name"], "an item the loop goes over"))
+
+
+# --------------------------------------------------------------------------
+# What goes to a piece and comes back
+# --------------------------------------------------------------------------
+
+
+def _has_no_state(value):
+    """Whether ``value`` is nothing but itself: ``object()``, or an instance
+    of a plain class without attributes, such as a marker for "missing"."""
+    kind = type(value)
+    if kind is object:
+        return True
+    return (
+        kind.__new__ is object.__new__
+        and kind.__reduce_ex__ is object.__reduce_ex__
+        and kind.__reduce__ is object.__reduce__
+        and getattr(kind, "__getstate__", None) is getattr(object, "__getstate__", None)
+        # Made by a class statement, and not in C with fields of its own.
+        and kind.__dictoffset__ != 0
+        and kind.__basicsize__ <= object.__basicsize__ + 2 * struct.calcsize("P")
+        and object.__getattribute__(value, "__dict__") == {}
+    )
+
+
+def _is_tensor(value):
+    # Looked up on the type: a stand-in counts every look at itself as a use.
+    return hasattr(type(value), "untyped_storage")
+
+
+def _as_array(value):
+    """A NumPy view of the memory of an array or a CPU tensor, or None."""
+    numpy = sys.modules.get("numpy")
+    if numpy is None:
+        return None
+    if _is_tensor(value):
+        if value.device.type != "cpu" or value.is_sparse:
+            return None
+        return value.detach().resolve_conj().resolve_neg().numpy()
+    if issubclass(type(value), (numpy.ndarray, memoryview)):
+        return numpy.asarray(value)
+    return None
+
+
+def shares_memory(one, other):
+    """Whether a write to one array or tensor can be seen in the other."""
+    if _is_tensor(one) and _is_tensor(other):
+        starts = [value.untyped_storage().data_ptr() for value in (one, other)]
+        if starts[0] != starts[1] or one.device.type != "cpu":
+            return starts[0] == starts[1]
+    one, other = _as_array(one), _as_array(other)
+    if one is None or other is None:
+        return False
+    numpy = sys.modules["numpy"]
+    if not numpy.may_share_memory(one, other):
+        return False
+    try:
+        return numpy.shares_memory(one, other, max_work=10_000)
+    except RuntimeError:  # too many strides to tell
+        return True
+
+
+class Carried:
+    """The objects that keep their identity between the caller and a piece.
+
+    Python finds ``np.nan`` in a dict, and a marker with ``is``, only because
+    it is the same object; a pickle makes another one. Such objects cross as
+    a persistent id, a tuple whose first word says how to find them:
+
+    * ``attribute``: of a module; ``stream``, ``generator``, ``seeder``: what a
+      process has one of; ``piece``: of this file;
+    * ``known``: by a number the caller gave it; ``new``: made in the piece;
+    * ``collector``: what the loop collects into. A piece gets a stand-in;
+    * ``group``: a group of ``itertools.groupby``, which is empty as soon as
+      the next is asked for; what it held is sent.
+
+    The caller has one of these for a call, and each piece makes its own.
+    """
+
+    def __init__(self, in_caller):
+        self.in_caller = in_caller
+        #: id -> (the object, its persistent id)
+        self.ids = {}
+        #: number -> the object
+        self.known = {}
+        #: What is collected into, by name; in a piece, the stand-ins.
+        self.collectors = {}
+        #: type -> what to do with a value of it, or None.
+        self.kinds = {}
+        #: The attributes of modules that have no state, and how many modules
+        #: there were when they were looked for.
+        self._markers = {}
+        self._modules = 0
+        self._seeders = {}
+        self._name(_made_error, "piece", "_made_error")
+        self._name(_with_attributes, "piece", "_with_attributes")
+        if in_caller:
+            self._one_in_a_process()
+
+    def _name(self, value, *pid):
+        self.ids[id(value)] = value, pid
+        return pid
+
+    def _one_in_a_process(self):
+        for name in ("stdin", "stdout", "stderr"):
+            for stream in (getattr(sys, name), getattr(sys, f"__{name}__")):
+                if stream is not None:
+                    self._name(stream, "stream", name)
+        for name, generator in _global_generators().items():
+            if generator is not None:
+                self._name(generator, "generator", name)
+        for package, (holder, _, seeders, _) in _GENERATORS.items():
+            module = sys.modules.get(holder)
+            for name in seeders if module is not None else ():
+                self._name(getattr(module, name), "seeder", package, name)
+
+    def collect(self, name, value):
+        """Say that the loop collects into ``value``, called ``name``."""
+        self.collectors[name] = value
+        self.ids.setdefault(id(value), (value, ("collector", name)))
+        self.kinds.clear()
+
+    def collected(self, value):
+        """The persistent id of the collector that ``value`` is, or whose
+        memory it shares."""
+        for name, into in self.collectors.items():
+            if value is into or shares_memory(value, into):
+                return "collector", name
+        return None
+
+    # What is to be done with the values of a type. Each gives a persistent
+    # id, or None to pickle the value.
+
+    def handler(self, kind):
+        found = self.kinds[kind] = self._handler(kind)
+        return found
+
+    def _handler(self, kind):
+        if kind is float:
+            return self._float
+        if kind is _GROUP:
+            return self._group
+        if self.collectors and self.in_caller:
+            if kind in (types.BuiltinFunctionType, types.MethodType):
+                return lambda value: self.collected(value.__self__)
+            if kind.__name__ in _DICT_VIEWS:  # its ``mapping`` is a proxy of the dict
+                return lambda value: self.collected(gc.get_referents(value.mapping)[0])
+            if kind is memoryview or hasattr(kind, "__array_interface__"):
+                return self.collected
+            if hasattr(kind, "untyped_storage"):
+                return self.collected
+        return self._marker if kind.__new__ is object.__new__ else None
+
+    def _float(self, value):
+        if value == value:
+            return None
+        for name in ("numpy", "math"):
+            if getattr(sys.modules.get(name), "nan", None) is value:
+                return self._name(value, "attribute", name, "nan")
+        return self._number(value, float)
+
+    def _group(self, value):
+        return self._name(value, "group", list(value))
+
+    def _marker(self, value):
+        if not _has_no_state(value):
+            return None
+        if self._modules != len(sys.modules):
+            self._modules = len(sys.modules)
+            self._markers = _markers_of_modules()
+        found = self._markers.get(id(value))
+        if found is not None:
+            return self._name(value, "attribute", *found)
+        return self._number(value, type(value))
+
+    def _number(self, value, kind):
+        word = "known" if self.in_caller else "new"
+        number = len(self.known)
+        self.known[number] = value
+        return self._name(value, word, number, kind)
+
+    def find(self, pid, made):
+        """The object with this persistent id. ``made``: those of one piece."""
+        word, *what = pid
+        if word == "known" and not self.in_caller and what[0] not in self.known:
+            self.known[what[0]] = _another(what[1])
+            self._name(self.known[what[0]], *pid)
+        if word == "known":
+            return self.known[what[0]]
+        if word == "new":
+            return made.setdefault(what[0], _another(what[1]))
+        if word == "collector":
+            if not self.in_caller and what[0] not in self.collectors:
+                self.collectors[what[0]] = _Collector(what[0])
+            return self.collectors[what[0]]
+        if word == "group":
+            return iter(what[0])
+        if word == "piece":
+            return globals()[what[0]]
+        if word == "attribute":
+            found = getattr(importlib.import_module(what[0]), what[1])
+        elif word == "stream":
+            found = _Standard(what[0])
+        elif word == "seeder":
+            found = self.seeder(*what)
+        else:
+            importlib.import_module(what[0].split()[0])
+            found = _global_generators()[what[0]]
+        self._name(found, *pid)
+        return found
+
+    def seeder(self, package, name):
+        """The one :func:`_seeder` of this function in the piece."""
+        key = package, name
+        return self._seeders.setdefault(key, _seeder(*key))
+
+    def opened(self, data):
+        """What :class:`Sender` wrote."""
+        return _Opener(io.BytesIO(data), self).load()
+
+
+_GROUP = type(next(itertools.groupby("a"))[1])
+_DICT_VIEWS = frozenset({"dict_keys", "dict_values", "dict_items"})
+
+
+def _another(kind):
+    return float("nan") if kind is float else object.__new__(kind)
+
+
+def _markers_of_modules():
+    """``{id: (module, name)}`` of the objects without state that a process
+    which imports the module has as well."""
+    by_value = {module for module in cloudpickle.list_registry_pickle_by_value()}
+    found = {}
+    for module_name, module in list(sys.modules.items()):
+        if module_name in ("__main__", "__mp_main__") or module_name in by_value:
+            continue
+        if not isinstance(module, types.ModuleType):
+            continue
+        for name, value in list(vars(module).items()):
+            if type(value).__new__ is object.__new__ and _has_no_state(value):
+                found.setdefault(id(value), (module_name, name))
+    return found
+
+
+class _Opener(pickle.Unpickler):
+    """Reads what :class:`Sender` wrote."""
+
+    def __init__(self, source, carried):
+        super().__init__(source)
+        self._carried = carried
+        self._made = {}
+
+    def persistent_load(self, pid):
+        return self._carried.find(pid, self._made)
+
+
+class Sender(cloudpickle.Pickler):
+    """Pickles what goes to a piece, and what it sends back."""
+
+    def __init__(self, sink, carried):
+        super().__init__(sink, protocol=5)
+        self._carried = carried
+        self._ids = carried.ids
+        self._kinds = carried.kinds
+        self._handler = carried.handler
+
+    def persistent_id(self, value):
+        found = self._ids.get(id(value))
+        if found is not None:
+            return found[1]
+        kind = type(value)
+        handler = self._kinds[kind] if kind in self._kinds else self._handler(kind)
+        return None if handler is None else handler(value)
+
+    def reducer_override(self, value):
+        if _is_collector(value):
+            if any(value is own for own in self._carried.collectors.values()):
+                _use(value)  # collecting one is a use of it
+            # Of a loop around this one.
+            state = object.__getattribute__(value, "_state")
+            return type(value), (state["name"],)
+        if _is_tensor(value) and not self._carried.in_caller:
+            if value.grad_fn is not None:
+                raise _Refused(
+                    "a collected tensor is part of an autograd graph, which cannot "
+                    "leave the piece. Collect tensor.detach(), or tensor.item() "
+                    "for a number."
+                )
+        return super().reducer_override(value)
+
+
+def sent(value, carried):
+    """``value`` as the bytes that ``carried.opened`` reads there."""
+    sink = io.BytesIO()
+    Sender(sink, carried).dump(value)
+    return sink.getvalue()
 
 
 # --------------------------------------------------------------------------
@@ -885,43 +1175,17 @@ def _survives(value):
         return False
 
 
-class _Outgoing(cloudpickle.Pickler):
-    """Pickles collected values, refusing a tensor that has a graph."""
-
-    def __init__(self, sink):
-        from torch import Tensor
-
-        super().__init__(sink, protocol=5)
-        self._tensor = Tensor
-
-    def persistent_id(self, value):
-        if isinstance(value, self._tensor) and value.grad_fn is not None:
-            raise _Refused(
-                "a collected tensor is part of an autograd graph, which cannot "
-                "leave the piece. Collect tensor.detach(), or tensor.item() "
-                "for a number."
-            )
-        return None
-
-
-def _packed(events):
+def _packed(events, carried):
     """``events`` as bytes. Raises :class:`_Refused` naming what cannot go."""
-    pickler = _Outgoing if "torch" in sys.modules else cloudpickle.Pickler
-
-    def dumps(value):
-        sink = io.BytesIO()
-        pickler(sink).dump(value)
-        return sink.getvalue()
-
     try:
-        return dumps(events)
+        return sent(events, carried)
     except _Refused:
         raise
     except Exception:  # noqa: BLE001 - found again below, with its name
         for _, values in events:
             for value in values if isinstance(values, tuple) else (values,):
                 try:
-                    dumps(value)
+                    sent(value, carried)
                 except Exception as error:  # noqa: BLE001
                     raise _Refused(
                         f"the loop collects a {type(value).__name__} that "
@@ -1020,15 +1284,50 @@ def carried_name(error, body, assigned):
 # --------------------------------------------------------------------------
 
 
-def run_piece(
-    stand_ins, body, names, inputs, missing, items, held, assigned, sites, filters, pack
-):
+#: "Can't get attribute 'name' on <module ...>": what pickle says when a
+#: module has no object of the name it was given.
+_MISSING_ATTRIBUTE = re.compile(r"Can't get attribute '([A-Za-z_][\w.<>]*)'")
+
+
+def unloadable_reason(error):
+    """Why something could not be unpickled: the error's type, and the name
+    that could not be found when pickle said which. Never the rest of the
+    error's text, which can hold a value."""
+    said = f"{type(error).__name__} was raised while unpickling it"
+    name = getattr(error, "name", None)
+    if not isinstance(name, str) or not name.isidentifier():
+        found = _MISSING_ATTRIBUTE.search(str(error)) if error.args else None
+        name = found.group(1) if found else None
+    if name:
+        said += f": nothing named {name} could be found there"
+    return said
+
+
+def run_piece(data):
+    """Run the piece that ``parallelize.PieceArguments`` wrote in ``data``."""
+    carried = Carried(in_caller=False)
+    try:
+        # What the caller's modules print and warn about when they are
+        # imported was shown when the caller imported them.
+        with contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            arguments = carried.opened(data)
+    except Exception as error:  # noqa: BLE001 - reported
+        why = (
+            f"what the loop needs could not be loaded in the process that runs "
+            f"the piece ({unloadable_reason(error)}). Something the loop uses is "
+            f"known only to the process that calls it. Define it in a module, or "
+            f"inside the loop."
+        )
+        return (b"", [], ("refused", why), 0.0)
+    return _run(carried, *arguments)
+
+
+def _run(carried, body, names, inputs, missing, items, held, assigned, sites, filters):
     """Run ``body`` over ``items``; return ``(events, writes, failure, seconds)``.
 
     Args:
-        stand_ins: The :class:`_Collector` objects among what follows. They
-            are the first argument, so that the pickle has them when it comes
-            to an object they stand for (``parallelize._SendingApart``).
+        carried: The :class:`Carried` that opened what follows.
         body: ``body(item, log, *inputs)``: one pass through the loop.
         names: The name of each of ``inputs``.
         inputs: The values the body reads.
@@ -1040,10 +1339,9 @@ def run_piece(
         assigned: The names the body gives a value.
         sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
-        pack: Return the events as bytes (a worker process), not as they are.
 
     Returns:
-        The events are ``(site, values)`` for a collecting statement,
+        The events, as bytes, are ``(site, values)`` for a collecting statement,
         ``("stdout" | "stderr", text)``, ``("warning", (message, category,
         file, line))`` and ``("lost", message)``, in the order they happened.
         ``writes`` is how many ``(site, values)`` each pass made. ``failure``
@@ -1057,6 +1355,7 @@ def run_piece(
     seconds = 0.0
     writes = _Writes(events, sites)
     log = writes.log
+    stand_ins = list(carried.collectors.values())
     try:
         with _captured(events, filters), contextlib.ExitStack() as undo:
             given = [
@@ -1078,7 +1377,7 @@ def run_piece(
                 for at, part in held
             ]
             before = [_state_of(value) for _, value in watched]
-            generators = _GlobalGenerators(body, reached.spaces)
+            generators = _GlobalGenerators(body, reached.spaces, carried)
             undo.callback(generators.restore)
             # In the body, ``if name is __cx_log__: del name``.
             arguments = [log if i in missing else v for i, v in enumerate(inputs)]
@@ -1114,7 +1413,6 @@ def run_piece(
         ends.append(len(events))
         joined, counts = _joined(events, ends)
         _arm(stand_ins, True)  # collecting one is a use of it
-        return (_packed(joined) if pack else joined, counts, failure, seconds)
+        return (_packed(joined, carried), counts, failure, seconds)
     except _Refused as refusal:
-        nothing = cloudpickle.dumps([]) if pack else []
-        return (nothing, [], ("refused", str(refusal)), seconds)
+        return (b"", [], ("refused", str(refusal)), seconds)
