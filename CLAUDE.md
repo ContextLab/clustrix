@@ -82,7 +82,7 @@ Each of these exists because the mistake was made. Check every example you write
 
 **What no check sees:** files, databases, GPU generators, state kept by an imported module or on a class, an object whose pickle omits its state, a `try` in the body that hides the `NameError` of a carried name, set order and `hash(str)`.
 
-**Where pieces run.** Locally: `loop_workers.py` plain subprocesses kept between calls — *not* `multiprocessing` (`spawn` re-imports `__main__` and re-runs an unguarded script). Given neither `cores` nor `default_cores`, a local loop uses every CPU (`config._CoresNotGiven`, `config.default_cores_were_given`; a saved `default_cores: 4` caps it; ssh/slurm jobs still ask for 4). There is one local route: `ClusterExecutor` refuses a local job, and `async_submit=True` returns a future over the same divided run (on a remote backend, with `parallel=True`, it raises). On `ssh`/`slurm`: one job per piece through `ClusterExecutor`, at most `max_parallel_jobs`. Details in `clustrix/AGENTS.md`.
+**Where pieces run.** Locally: `loop_workers.py` plain subprocesses kept between calls (one in which a pass changed a setting that `worker_state.py` looks at is replaced before another call) — *not* `multiprocessing` (`spawn` re-imports `__main__` and re-runs an unguarded script). Given neither `cores` nor `default_cores`, a local loop uses every CPU (`config._CoresNotGiven`, `config.default_cores_were_given`; a saved `default_cores: 4` caps it; ssh/slurm jobs still ask for 4). There is one local route: `ClusterExecutor` refuses a local job, and `async_submit=True` returns a future over the same divided run (on a remote backend, with `parallel=True`, it raises). On `ssh`/`slurm`: one job per piece through `ClusterExecutor`, at most `max_parallel_jobs`. Details in `clustrix/AGENTS.md`.
 
 ### GPUs: `@cluster(gpus=N)`
 
@@ -156,7 +156,7 @@ This list governs; do not cite `.claude/CLAUDE.md`'s "do not use mock services f
 4. **Production code must never know it is being tested** (#116): no `isinstance(x, Mock)`, no test-only branches, no importable fake modules. `grep -rn "unittest.mock\|MagicMock\|isinstance(.*Mock" clustrix/` must stay empty.
 5. **Never weaken a test to make it pass.** Fix the code; if the assertion is wrong, say so explicitly and rewrite it.
 
-No test module uses `unittest.mock` (#117). Of the 196 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
+No test module uses `unittest.mock` (#117). Of the 197 test modules, two match the pattern below — `tests/unit/test_no_mocks_in_shipped_code.py` and `tests/unit/test_no_stand_ins_in_tests.py`, which spell the names they scan for. New tests must not add to that. Recount before quoting: `grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l` and `find tests -name "test_*.py" | wc -l`.
 
 External functionality (anything not testable locally) must be validated for real, without fallbacks, at least once before an issue is checked off; track what was validated in the issue. After that, mocked tests may avoid repeated API fees.
 

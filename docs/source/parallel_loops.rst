@@ -89,10 +89,11 @@ order, on your own objects:
    * - Written in the loop
      - Notes
    * - ``out.append(v)``, ``out.extend(v)``, ``seen.add(v)``
-     -
+     - ``out`` has to be a variable. For ``self.data.append(v)``, write
+       ``data = self.data`` before the loop and ``data.append(v)`` in it.
    * - ``out[k] = v``
      - A list item, a dictionary key, an array element or slice, a data
-       frame column.
+       frame column. Here too ``out`` is a variable, not ``self.out``.
    * - ``out[k].append(v)``, ``out[k][j] = v``
      - A ``defaultdict(list)`` works.
    * - ``table.loc[k] = v``, and ``.iloc``, ``.at``, ``.iat``
@@ -102,7 +103,8 @@ order, on your own objects:
        order.
 
 Printed output, warnings and log records come back too, in loop order, also
-from the functions the loop calls. Your own log handlers and filters get the
+from the functions the loop calls. A warning is shown if your warning filters
+say so, or those that the pass has set itself. Your own log handlers and filters get the
 records, with the message and the traceback as text: a formatter that reads
 ``record.args`` or ``record.exc_info`` finds nothing there.
 
@@ -112,9 +114,11 @@ passes collected. For the second, write to a new array.
 
 *What is written.* A pass may change a value after it has written it. The
 result is the one an ordinary loop gives: an array keeps the numbers it was
-given, and a list keeps the object. ``out.extend(v)`` goes through ``v`` in
-the pass. If ``v`` raises an error part-way, what it gave before is in ``out``,
-as in an ordinary loop. For a data frame with a column of the type ``object``,
+given, and a list keeps the object. ``out.extend(v)``, and ``out += v`` for a
+list ``out``, take in the pass what going through ``v`` gives: the rows of an
+array or a tensor, the keys of a dictionary. If ``v`` raises an error part-way,
+what it gave before is in ``out``, as in an ordinary loop. If ``v`` cannot be
+gone through, that is an error at once, in the pass. For a data frame with a column of the type ``object``,
 and in some nested collections, clustrix cannot know which of the two applies.
 If ``v`` is then changed in the same pass, that is an error: write a copy, such
 as ``v.copy()``.
@@ -156,8 +160,15 @@ In the same way, counting with ``try: counts[w] += 1`` and
 ``except KeyError: counts[w] = 1`` raises a ``KeyError``. Use a ``Counter`` or
 a ``defaultdict(int)`` made before the loop.
 
+If a write fails, the rest of its pass has run already, and what that pass
+printed is shown. In an ordinary loop it would have stopped there. The text of
+the error can also differ a little: it may name another type of iterator, for
+example.
+
 The value is computed before the place to write it is looked up. If both
-fail, you see the error of the value. ``out[k], v = ...``, which collects and
+fail, you see the error of the value. In the same way, in
+``x = np.array([f(y) for y in ys])`` the passes run before ``np.array`` is
+looked up. ``out[k], v = ...``, which collects and
 sets a variable in one statement, is an error: use two statements.
 
 Random numbers
@@ -243,7 +254,9 @@ Clustrix does not fall back to running the loop in order.
 * what the loop collects into is not used in another way: through a second
   name, a function, an attribute of an object, or a view of the same array.
   ``results = self.results`` before the loop is fine as long as the passes do
-  not look at ``self.results``. An ``isinstance`` check of it is not noticed;
+  not look at ``self.results``. An ``isinstance`` check of it is not noticed. A
+  view of a data frame, a sparse matrix, an ``array.array`` or a ``bytearray``
+  is an error once an earlier pass has changed what it shows;
 * no unseeded global random generator, and no generator made before the loop,
   was used;
 * arrays, data frames, tensors, lists, dictionaries, sets and
@@ -253,8 +266,9 @@ Clustrix does not fall back to running the loop in order.
 * in a loop over the rows of the array it writes to, no pass has changed a row
   before that row's own pass;
 * everything the loop needs can be sent, and everything it collected can be
-  sent back. A tensor that still has its gradient history cannot: collect
-  ``loss.item()`` or ``x.detach()``.
+  sent back. A tensor that still has its gradient history cannot, in either
+  direction: give the loop ``x.detach()``, and collect ``loss.item()`` or
+  ``x.detach()``.
 
 An object of any other type, such as a model or an instance of your own
 class, may be changed without harm, for example when it fills in a cache. That
@@ -300,7 +314,8 @@ If your loop does one of these, the result can be wrong and nothing says so:
 * a value kept by a module you import: a counter or a list at its top level, or
   on one of its classes, that one of its functions changes. (A random generator
   there is checked, and so are the classes of your own file.)
-* an object that leaves out part of itself when it is pickled;
+* an object that leaves out part of itself when it is pickled. A tensor made
+  under ``torch.inference_mode()``, for example, arrives as an ordinary one;
 * ``isinstance(x, list)``, or ``x is None``, for an ``x`` that is what the loop
   collects into, reached in another way;
 * a function that reads the loop variable as a global name;
@@ -313,8 +328,27 @@ If your loop does one of these, the result can be wrong and nothing says so:
   order, whatever is in it: use ``sorted(names)`` where the order matters.
   ``hash()`` of a string also differs between Python processes.
 
-A quick test for a new loop: compare a small run with and without
-``parallel=True``.
+Rare differences that are not in this list may remain. Before you rely on a new
+loop, run it on a small input with and without ``parallel=True`` and compare the
+two results:
+
+.. code-block:: python
+
+   import numpy as np
+   from clustrix import cluster
+
+
+   def means(data):
+       out = []
+       for row in data:
+           out.append(row.mean())
+       return out
+
+
+   data = np.arange(12.0).reshape(4, 3)
+   np.testing.assert_array_equal(
+       cluster(parallel=True, cores=2)(means)(data), means(data)
+   )
 
 ``clustrix.explain``
 ~~~~~~~~~~~~~~~~~~~~
@@ -337,8 +371,10 @@ Differences from an ordinary call
 collects comes back as copies. What one pass collects twice stays one object.
 Something made before the loop and collected by passes of two pieces becomes two
 objects, and neither is the one you have. ``np.nan``, markers made with
-``object()`` and functions of your script stay the same object. A collected view
-of an array or a tensor is an array or a tensor of its own. The ``.grad`` of a
+``object()``, and functions and classes of your script, stay the same object. A
+collected view of an array or a tensor is an array or a tensor of its own,
+without the gaps that the view had between its numbers. The dimensions keep
+their order in memory. The ``.grad`` of a
 tensor or a model is not copied, to a piece or back. Collect
 ``p.grad.clone()`` if you need it. A ``backward()`` that adds to the ``.grad``
 of a tensor from before the loop is an error, and of a model a warning.
@@ -363,25 +399,30 @@ matplotlib's current figure: make a figure in the pass and save it.
 
 *Settings.* The pieces run in other processes. Settings made before the loop
 are not in force there: ``np.seterr``, ``decimal`` precision, pandas options,
-matplotlib ``rcParams``, ``torch.no_grad()``, ``sys.setrecursionlimit``. Make them inside the loop. Two
-things are passed on: your warning filters, and on your own machine the
-environment variables as they are when the function is called. A library that
-read a variable when it was imported does not read it again. ``sys.argv`` is
-also different.
+matplotlib ``rcParams``, ``torch.no_grad()``, ``sys.setrecursionlimit``. Make
+them inside the loop, at the top of every pass: a setting that one pass makes may
+or may not be there in the next. These are passed on: your warning filters, and
+on your own machine the environment variables and clustrix's own settings
+(``configure``) as they are when the function is called. A library that read a
+variable when it was imported does not read it again. ``sys.argv`` is also
+different, and ``input()`` and ``breakpoint()`` do not work in a pass.
 
-*Modules.* A piece imports your modules itself. Each is in the state its import
-leaves it in, whatever your program changed in it later. If you edit a module
+*Modules.* A piece imports your modules itself. At the start of a call each is in
+the state its import leaves it in, whatever your program changed in it later
+(what is seen of an earlier call's changes is under `Locally`_). If you edit a module
 after you have imported it, the pieces may run the new code while your program
 still has the old: restart Python, or the notebook's kernel.
 
 *Order.* The things to loop over are listed first, so a generator is used up
 before the first pass. Each pass gets its item as it was when the generator
-gave it, also if the generator fills the same array again. If the passes collect
+gave it, with everything in it, also if the generator fills the same array or
+the same list again. If the passes collect
 that array itself, an ordinary loop ends with its last numbers in every place,
 and a divided loop with the numbers of each pass. The same holds for the groups
 of ``itertools.groupby``, which an ordinary loop finds empty afterwards. Printed
 output appears when a piece has finished. The passes of different pieces run at
-the same time, so files are written in no fixed order.
+the same time, so files are written in no fixed order. A file that is never
+closed gives its ``ResourceWarning`` at another moment.
 
 *Other programs.* What a program started by the loop prints, for example with
 ``subprocess.run``, goes to standard error in no fixed order. Capture it with
@@ -392,7 +433,10 @@ of its own pass. After an ordinary loop every one of them sees the last ``i``.
 
 *Names in text.* A query in a variable, such as ``df.query(text)``, can use the
 function's own variables (``@limit``). It cannot use names at the top level of
-the module unless they are also written in the loop.
+the module unless they are also written in the loop. ``globals()`` in the loop
+has the names that the loop uses or that are written in a text in it.
+``locals()`` has the function's variables. Using one of them that the loop
+collects into is an error.
 
 *Classes of your script.* A pass can save an object of a class that is
 defined in your script or notebook. To read such a file, the loop must also
@@ -508,6 +552,16 @@ Locally
 * The workers are ordinary Python processes, kept between calls. Starting
   them takes about 1 to 4 seconds the first time. A script without an
   ``if __name__ == "__main__":`` guard is not run again in them.
+* If a pass changes a setting of its worker, that worker is not used for another
+  call: a new one is started. This is noticed for the variables of your own
+  modules and of their classes (numbers, texts, lists, dictionaries, sets and
+  your own objects); for the numbers, texts and ``True``/``False`` at the top
+  level of an installed module; for Python's recursion limit, locale, garbage
+  collector and root logger; for the pandas options and the ``rcParams``; and for
+  PyTorch's default type and device, gradient mode, number of threads and
+  deterministic mode. ``decimal`` and NumPy's ``seterr`` and ``set_printoptions``
+  hold for the passes of one piece at most. Any other setting of a library stays
+  as the pass left it, until the worker ends with your program.
 * The loop is always divided, however short it is. If the passes take
   milliseconds, sending them costs more than it saves: leave ``parallel=True``
   out.

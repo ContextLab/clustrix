@@ -688,12 +688,12 @@ class _GlobalGenerators:
         seeded."""
         holder, state, functions, _ = _GENERATORS[name]
         try:
-            self._states[name] = state(sys.modules[name])
+            self._states[name] = state(sys.modules.get(name))
             self._before[name] = self._states[name]()
         except AttributeError:  # its import failed half way
             self._states.pop(name, None)
             return
-        place = sys.modules[holder]  # which looking at the state has imported
+        place = sys.modules.get(holder)  # which looking at the state has imported
         seeders = {}
         for function in functions:
             self._set(vars(place), function, self._carried.seeder(name, function))
@@ -702,7 +702,7 @@ class _GlobalGenerators:
             seeders[id(seeder.__wrapped__)] = seeder
         # ``from random import seed``: the function itself, not its module.
         also = {"torch": "torch.random", "numpy": "numpy.random.mtrand"}.get(name)
-        spaces = [*self._spaces, *([vars(sys.modules[also])] if also else [])]
+        spaces = [*self._spaces, *([vars(sys.modules.get(also))] if also else [])]
         for space in spaces:
             for known, value in list(space.items()):
                 if id(value) in seeders:

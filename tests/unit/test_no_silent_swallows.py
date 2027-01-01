@@ -708,11 +708,14 @@ JUSTIFIED_SWALLOWS = {
         "one, and the walk goes on. A real module's namespace is read from "
         "its __dict__ slot and never reaches the handler."
     ),
-    ("loop_piece.py", "_state_of"): (
-        "An input that arrived in the piece and cannot be pickled again there "
-        "has no digest to compare, so the check for changed inputs leaves it "
-        "out. It did not change by being unpicklable, and a loop that uses it "
-        "is right; the documentation says that no check is a proof."
+    ("loop_piece.py", "attribute_of"): (
+        "getattr() with a default for an object of any class of the user's: a "
+        "__getattr__ that raises KeyError, as a dict with attributes has, says "
+        "the same as AttributeError, that there is no such attribute."
+    ),
+    ("loop_piece.py", "_Writes._index"): (
+        "An index whose __index__ raises is kept as it is. The write then asks "
+        "the array, which raises the error that an ordinary loop shows."
     ),
     ("loop_piece.py", "_without_warnings"): (
         "Python 3.12 and 3.13 warn whenever an itertools object is pickled or "
