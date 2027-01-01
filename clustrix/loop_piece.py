@@ -13,6 +13,7 @@ cloudpickle only, and must not import clustrix.
 
 import array
 import collections
+import collections.abc
 import contextlib
 import copyreg
 import ctypes
@@ -786,6 +787,21 @@ def _itself(value):
     return value
 
 
+def _besides_iterators(item):
+    """What is in an item, and in the iterators in it, but not how far those
+    are: ``for key, group in ...: list(group)`` changes nothing."""
+    found, pending = [], [item]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, collections.abc.Iterator):
+            pending += gc.get_referents(value)
+        elif type(value) is tuple:
+            pending += value
+        else:
+            found.append(value)
+    return found
+
+
 def _is_generator(value):
     return _is_generator_type(type(value))
 
@@ -1251,6 +1267,8 @@ def is_constant(value):
     kind = type(value)
     if kind in _ATOMS or kind in _BUILT_IN or isinstance(value, _LEAVES):
         return kind not in _BUILT_IN
+    if kind is types.BuiltinFunctionType:
+        return isinstance(value.__self__, (types.ModuleType, type(None)))
     if kind is types.FunctionType:
         return not (
             value.__closure__
@@ -1280,10 +1298,27 @@ def parts_of(value):
         if value.base is not None:
             return [value.base]
         return value.ravel().tolist() if value.dtype.hasobject else []
-    if _is_tensor(value) or _package(kind) == "pandas":
+    if _is_tensor(value):
         return []
+    if _package(kind) == "pandas" and hasattr(value, "_mgr"):
+        return _cells_of(value)
     found = gc.get_referents(value)
     return [] if _ATOMS.issuperset(map(type, found)) else found
+
+
+def _cells_of(value):
+    """What is in the cells of a pandas object that has objects in them: a
+    list is also in the table that a row or a group was made from."""
+    if hasattr(value, "columns"):
+        columns = [value.iloc[:, i] for i in range(value.shape[1])]
+    else:
+        columns = [value]
+    found = [
+        column.array
+        for column in columns
+        if str(getattr(column, "dtype", None)) == "object"
+    ]
+    return [cell for cells in found for cell in cells if type(cell) not in _ATOMS]
 
 
 class Carried:
@@ -1428,7 +1463,7 @@ class Carried:
         return self._number(value, float)
 
     def _group(self, value):
-        return self._name(value, "group", list(value))
+        return self._name(value, "group", next(self._numbers), list(value))
 
     def _marker(self, value):
         if not _has_no_state(value):
@@ -1493,8 +1528,8 @@ class Carried:
                 stand_in = self.find(("collector", *what), made)
                 self.collect_variable(*what, types.CellType(stand_in))
             return self.variables[what[0]]
-        if word == "group":
-            return iter(what[0])
+        if word == "group":  # twice in an item, it is still one iterator
+            return made.setdefault(("group", what[0]), iter(what[1]))
         if word == "captured":
             return Captured(*what)
         if word == "piece":
@@ -2591,6 +2626,25 @@ def _opened_and_run(carried, data, events):
     return _run(carried, events, *arguments)
 
 
+def renamed(code, own, name, file):
+    """``code`` of a function called ``own`` as of one whose name in full is
+    ``name``, with all that is defined in it."""
+
+    def full(known):
+        return name + known[len(own) :] if f"{known}.".startswith(f"{own}.") else known
+
+    more, inner = {}, []
+    for one in code.co_consts:
+        if isinstance(one, types.CodeType):
+            one = renamed(one, own, name, file)
+        elif type(one) is str and one.startswith(f"{own}.<locals>"):
+            one = full(one)  # of a class, and of a function on Python 3.10
+        inner.append(one)
+    if sys.version_info >= (3, 11):
+        more["co_qualname"] = full(code.co_qualname)
+    return code.replace(co_filename=file, co_consts=tuple(inner), **more)
+
+
 def _named_as_written(body, name, module, file, first, lines):
     """``body`` as its frames are to look in a traceback and a log record: with
     the function's own name (in full) and file. Where that file does not exist (a
@@ -2598,26 +2652,9 @@ def _named_as_written(body, name, module, file, first, lines):
     if not os.path.exists(file) and file not in linecache.cache:
         text = ["\n"] * (first - 1) + lines
         linecache.cache[file] = (len(text), None, text, file)
-    own = body.__name__
-
-    def full(known):
-        """The qualified name of what is defined in the body."""
-        return name + known[len(own) :] if f"{known}.".startswith(f"{own}.") else known
-
-    def renamed(code, **more):
-        inner = []
-        for one in code.co_consts:
-            if isinstance(one, types.CodeType):
-                one = renamed(one)
-            elif type(one) is str and one.startswith(f"{own}.<locals>"):
-                one = full(one)  # of a class, and of a function on Python 3.10
-            inner.append(one)
-        if sys.version_info >= (3, 11):
-            more["co_qualname"] = full(code.co_qualname)
-        return code.replace(co_filename=file, co_consts=tuple(inner), **more)
-
     called = name.rpartition(".")[2]
-    code = renamed(body.__code__, co_name=called)
+    code = renamed(body.__code__, body.__name__, name, file)
+    code = code.replace(co_name=called)
     return types.FunctionType(code, body.__globals__, called, None, body.__closure__)
 
 
@@ -2653,7 +2690,7 @@ def _run(
         held: ``[(what to call it, object)]``: what in ``items`` the caller
             or another item also has.
         whole: The positions of items that have such an object, but were
-            pickled by themselves.
+            pickled by themselves, with whether that object is an iterator.
         assigned: The names the body gives a value.
         sites: How each collecting statement uses its values (:class:`_Writes`).
         filters: The caller's warning filters.
@@ -2714,8 +2751,8 @@ def _run(
                     item = item.opened(carried)
                 own = []
                 if position in whole:
-                    item_is = functools.partial(_itself, item)
-                    own = [(_AN_ITEM, item_is)]
+                    parts = [item] if whole[position] else _besides_iterators(item)
+                    own = [(_AN_ITEM, functools.partial(_itself, p)) for p in parts]
                 item_before = _states(own)
                 try:
                     body(item, log, *arguments)

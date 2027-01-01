@@ -6,11 +6,14 @@ and has to be refused.
 
 import array
 import collections
+import datetime
 import importlib
+import itertools
 import subprocess
 import sys
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import clustrix.loop_workers
@@ -366,3 +369,129 @@ def test_true_is_not_the_second_place_of_an_array():
         return out
 
     refused(write, 1, match="may change an object that the same pass has stored")
+
+
+# --------------------------------------------------------------------------
+# 3. An item is as it was when it was yielded
+# --------------------------------------------------------------------------
+
+
+def test_functions_that_are_yielded():
+    """One is changed before each yield; the other is made for each."""
+
+    def one(n):
+        def jobs():
+            def score(x):
+                return x
+
+            for j in range(n):
+                score.gain = j
+                score.__name__ = f"score{j}"
+                score.__annotations__["x"] = j
+                yield score
+
+        return [(u.gain, u.__name__, u.__annotations__["x"], u(3)) for u in jobs()]
+
+    def each(n):
+        def jobs():
+            for i in range(n):
+
+                def transform(x: float, *, by: int = i) -> float:
+                    "Adds."
+                    return x + i
+
+                transform.itself = transform
+                yield transform
+
+        return [
+            (*sorted(f.__annotations__), f.__doc__, f.__qualname__, f(1))
+            + (f.__kwdefaults__["by"], f.itself is f)
+            for f in jobs()
+        ]
+
+    same(one)
+    same(each)
+
+
+def test_one_group_twice_in_an_item():
+    def both(text):
+        pairs = ((g, g) for _, g in itertools.groupby(text))
+        return [(a is b, list(a), list(b)) for a, b in pairs]
+
+    def first(text):
+        pairs = ((g, g) for _, g in itertools.groupby(text))
+        return [(next(a), list(b)) for a, b in pairs]
+
+    same(both, lambda: ("aabb",))
+    same(first, lambda: ("aabbb",))
+
+
+def test_groups_that_are_mapped():
+    def built_in(text):
+        groups = ((k, map(ord, g)) for k, g in itertools.groupby(text))
+        return [sum(g) for _, g in groups]
+
+    def of_a_dict(text):
+        weight = {"a": 1, "b": 2, "c": 3}
+        groups = (map(weight.get, g) for _, g in itertools.groupby(text))
+        return [sum(g) for g in groups]
+
+    def with_a_variable(text):
+        weight = {"a": 1, "b": 2, "c": 3}
+        groups = (map(lambda c: weight[c], g) for _, g in itertools.groupby(text))
+        return [sum(g) for g in groups]
+
+    def shared(text):
+        letters = iter(text)
+        return [next(x) for x, _ in ((letters, i) for i in range(3))]
+
+    for function in (built_in, of_a_dict, with_a_variable):
+        same(function, lambda: ("aabbbc",))
+    refused(shared, "abcd", match="changes an item the loop goes over")
+
+
+def _table(cells):
+    return pd.DataFrame({"key": ["a", "a", "b"], "cell": cells})
+
+
+CELLS = {
+    "dates": lambda: [datetime.date(2020, 1, day) for day in (1, 2, 3)],
+    "lists": lambda: [[1], [2], [3]],
+}
+
+
+@pytest.mark.parametrize("cells", CELLS)
+def test_a_pass_may_change_its_own_group_or_row(cells):
+    def groups(table):
+        out = []
+        for _, group in table.groupby("key"):
+            group["z"] = 1
+            out.append((len(group), int(group.z.sum())))
+        return out
+
+    def rows(table):
+        out = []
+        for number, row in table.iterrows():
+            row["z"] = number
+            out.append(len(row))
+        return out
+
+    same(groups, lambda: (_table(CELLS[cells]()),))
+    same(rows, lambda: (_table(CELLS[cells]()),))
+
+
+def test_a_list_in_a_cell_is_in_the_table_too():
+    def groups(table):
+        for _, group in table.groupby("key"):
+            group.cell.iloc[0].append(5)
+
+    def rows(table):
+        for _, row in table.iterrows():
+            row["cell"].append(5)
+
+    def tuples(table):
+        for row in table.itertuples():
+            row.cell.append(5)
+
+    for function in (groups, rows, tuples):
+        refused(function, _table([[1], [2], [3]]), match=r"an item .* \(a list\)")

@@ -1216,6 +1216,10 @@ def _planned(
         *after,
     ]
     caller_code = _compiled(func, definition)
+    name = caller_code.co_name
+    caller_code = _PIECE.renamed(
+        caller_code, name, func.__qualname__, caller_code.co_filename
+    )
     caller_code = caller_code.replace(
         co_consts=tuple(
             _begin if isinstance(c, str) and c == _BEGIN else c
@@ -1608,6 +1612,8 @@ def _is_done_with(item: Any) -> bool:
             return False
         if getattr(part, "base", None) is not None or getattr(part, "_is_view", False):
             return False
+        if not all(map(_PIECE.is_constant, _PIECE.parts_of(part))):
+            return False  # a list in a cell is in the whole table too
     return True
 
 
@@ -1682,6 +1688,13 @@ def _as_yielded(
     return items, changed, folders
 
 
+#: What a function has besides its code, its variables and its attributes.
+_OF_A_FUNCTION = (
+    *("__name__", "__qualname__", "__module__", "__doc__"),
+    *("__defaults__", "__kwdefaults__", "__annotations__"),
+)
+
+
 class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
     """Pickles one item after the other, as ``loop_piece.Captured``."""
 
@@ -1693,7 +1706,7 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
         #: The bytes of the nth buffer of the item before. ``zip(repeat(model),
         #: xs)`` has the same ones in every item: they are kept once.
         self._before: Dict[int, bytes] = {}
-        self._groups: Dict[int, Tuple[str, List[Any]]] = {}
+        self._groups: Dict[int, Tuple[str, int, List[Any]]] = {}
         #: Functions without what they hold, by their code and globals.
         self._bare: Dict[Tuple[int, int], Any] = {}
         #: The name of a collector that the item has.
@@ -1719,17 +1732,19 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
         if type(value) in _PIECE._PLAIN:
             return None
         kind = type(value)
-        if kind is types.FunctionType and (
-            value.__closure__ or value.__defaults__ or value.__kwdefaults__
-        ):
-            return None  # what it holds is taken now
+        if kind is types.FunctionType:
+            if id(value) in self._ids:
+                return self._ids[id(value)][1]
+            if _PIECE._sent_by_value(value):
+                return None  # what it holds is taken now
         if kind in (types.FunctionType, _PIECE._Bare) or isinstance(value, type):
             # Once for all items, in the pickle that these become part of.
             ref = ("ref", len(self._refs))
             return self._refs.setdefault(id(value), (ref, value))[0]
         if type(value) is _PIECE._GROUP:
             if id(value) not in self._groups:
-                self._groups[id(value)] = "group", list(value)
+                number = len(self._groups)
+                self._groups[id(value)] = "group", number, list(value)
             return self._groups[id(value)]
         if _PIECE._is_generator(value) and id(value) not in self._ids:
             self._generators = True
@@ -1744,8 +1759,8 @@ class _Capture(_PIECE.Sender):  # type: ignore[misc, name-defined]
             return NotImplemented
         key = id(value.__code__), id(value.__globals__)
         bare = self._bare.setdefault(key, _PIECE._Bare(value))
-        parts = {"__defaults__": value.__defaults__, **vars(value)}
-        parts["__kwdefaults__"] = value.__kwdefaults__
+        parts = {name: getattr(value, name) for name in _OF_A_FUNCTION}
+        parts["__dict__"] = vars(value).copy()
         return (
             _PIECE._dressed,
             (bare, value.__closure__),
@@ -2035,23 +2050,9 @@ def _is_a_view_of_more(value: Any, grouped: bool) -> bool:
     base = getattr(value, "base", None)
     if hasattr(type(value), "__array_interface__") and base is not None:
         return not hasattr(type(base), "__array_interface__")
-    if _PIECE._package(type(value)) != "pandas":
+    if _PIECE._package(type(value)) != "pandas" or grouped:
         return False
-    view = not grouped and getattr(value, "_is_view", False)  # before pandas 3
-    return bool(view) or _holds_objects(value)
-
-
-def _holds_objects(frame: Any) -> bool:
-    """Whether a pandas object has lists or the like in its cells, which are
-    in the one it was made from too."""
-    columns = [frame]
-    if hasattr(frame, "columns"):
-        columns = [frame.iloc[:, i] for i in range(frame.shape[1])]
-    return any(
-        getattr(column, "dtype", None) == object
-        and not _PIECE._ATOMS.issuperset(map(type, column.array))
-        for column in columns
-    )
+    return bool(getattr(value, "_is_view", False))  # before pandas 3
 
 
 def _only_lists(iterator: Any) -> bool:
@@ -2139,9 +2140,10 @@ class _Run:
     iterable: List[Any] = field(default_factory=list)
     items: Sequence[Any] = ()
     #: What else has the objects in the items; and the places of items that
-    #: are pickled by themselves and have such an object.
+    #: are pickled by themselves and have such an object, with whether that is
+    #: an iterator: taking from one that is the pass's own is no change.
     held: List[_Held] = field(default_factory=list)
-    whole: Set[int] = field(default_factory=set)
+    whole: Dict[int, bool] = field(default_factory=dict)
     given: Dict[str, Any] = field(default_factory=dict)
     #: What is collected into, by name.
     collectors: Dict[str, Any] = field(default_factory=dict)
@@ -2207,7 +2209,7 @@ class _Run:
             items, given = self.stage(items, given)
             for place, one in enumerate(items if self.held else ()):
                 if one is not self.items[place]:
-                    self.whole.add(place)
+                    self.whole[place] = True
             for _, _, places in self.held:
                 places[:] = [place for place in places if place not in self.whole]
         # A word in a string may only happen to be a variable's name: one that
@@ -2253,7 +2255,7 @@ class _Run:
                         if (first := bisect.bisect_left(places, low)) < len(places)
                         and places[first] < high
                     ],
-                    {place - low for place in self.whole if low <= place < high},
+                    {p - low: how for p, how in self.whole.items() if low <= p < high},
                     self.plan.assigned,
                     sites or (None,),  # a comprehension
                     filters,
@@ -2381,8 +2383,10 @@ class _Run:
         if not changed:
             return
         places = {place for place, _ in changed}
-        for _, _, at in self.held:
-            self.whole |= places.intersection(at)
+        for one, _, at in self.held:
+            for place in places.intersection(at):
+                found = self.whole.get(place, False) or isinstance(one, Iterator)
+                self.whole[place] = found
         self.held = [
             (one, name, left)
             for one, name, at in self.held
