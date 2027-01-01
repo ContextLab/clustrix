@@ -11,6 +11,7 @@ import json
 import os
 import time
 import stat
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -100,25 +101,84 @@ def test_the_order_of_a_set_is_not_in_a_digest():
     assert digest("abc") == digest("cba") == digest("bac")
 
 
-def test_the_pieces_of_a_loop_have_the_same_digest_in_every_process():
+PIECES = """
+from clustrix import job_records
+from clustrix.config import ClusterConfig
+from clustrix.parallelize import plan
+
+def step(i):
+    return i * 2
+
+def doubled(n):
+    out = []
+    for i in range(n):
+        out.append(step(i) + 1)
+    return out
+
+def dispatch(function, calls):
+    for position, call in enumerate(calls):
+        print(job_records.call_key(
+            function, call, {}, config=config, job_config={"cores": 1},
+            requirements={}, piece=(position, len(calls)),
+        ))
+    raise SystemExit
+
+config = ClusterConfig(cluster_type="slurm", cluster_host="h", username="u")
+plan(doubled).run((3,), {}, 3, dispatch)
+"""
+
+
+def _keys_of_the_pieces(tmp_path, seed, source=PIECES, package=None):
+    script = tmp_path / "loop.py"
+    script.write_text(source)
+    package = package or Path(__file__).resolve().parents[2]
+    env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONPATH=str(package))
+    command = [sys.executable, str(script)]
+    done = subprocess.run(command, capture_output=True, text=True, env=env, check=True)
+    keys = done.stdout.split()
+    assert len(set(keys)) == 3
+    return keys
+
+
+@requires_job_records
+def test_the_pieces_of_a_loop_have_the_same_keys_in_every_process(tmp_path):
     """Or what an interrupted loop had finished is not found again."""
-    source = (
-        "from clustrix.job_records import canonical_digest\n"
-        "from clustrix.parallelize import _piece_runner\n"
-        "print(canonical_digest(_piece_runner('squares')))\n"
-    )
-    root = str(Path(__file__).resolve().parents[2])
-    digests = {
-        subprocess.run(
-            [sys.executable, "-c", source],
-            capture_output=True,
-            text=True,
-            env=dict(os.environ, PYTHONPATH=root),
-            check=True,
-        ).stdout
-        for _ in range(6)
-    }
-    assert len(digests) == 1
+    first = _keys_of_the_pieces(tmp_path, "0")
+    for seed in ("1", "2", "12345", "random", "random"):
+        assert _keys_of_the_pieces(tmp_path, seed) == first
+
+
+@requires_job_records
+@pytest.mark.parametrize(
+    "before, after", [("step(i) + 1", "step(i) + 2"), ("i * 2", "i * 3")]
+)
+def test_a_changed_loop_or_helper_gives_its_pieces_new_keys(tmp_path, before, after):
+    assert PIECES.count(before) == 1
+    first = _keys_of_the_pieces(tmp_path, "0")
+    changed = _keys_of_the_pieces(tmp_path, "0", PIECES.replace(before, after))
+    assert not set(first) & set(changed)
+
+
+@requires_job_records
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("seconds = time.perf_counter() - started", "seconds = 1.0"),
+        ("packed_end = packed[i] * shape[i]", "packed_end = packed[i]"),
+    ],
+    ids=["run_piece", "a function of a method"],
+)
+def test_a_changed_runner_gives_the_pieces_new_keys(tmp_path, before, after):
+    first = _keys_of_the_pieces(tmp_path, "0")
+    root = Path(__file__).resolve().parents[2]
+    ignore = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(root / "clustrix", tmp_path / "other" / "clustrix", ignore=ignore)
+    runner = tmp_path / "other" / "clustrix" / "loop_piece.py"
+    source = runner.read_text(encoding="utf-8")
+    assert source.count(before) == 1
+    runner.write_text(source.replace(before, after), encoding="utf-8")
+    changed = _keys_of_the_pieces(tmp_path, "0", package=tmp_path / "other")
+    assert not set(first) & set(changed)
 
 
 @requires_job_records
