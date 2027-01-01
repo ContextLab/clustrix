@@ -1437,6 +1437,8 @@ def test_a_tensor_that_is_marked_as_conjugate_or_negative_keeps_the_mark():
             total += value
         return total
 
+    with pytest.raises(TypeError, match="update sequence element #0"):
+        cluster(parallel=True, cores=2)(updated_with)(2, torch.ones(2))
     same(add, lambda: (3, conjugate))
     same(add, lambda: (3, conjugate.imag))
 
@@ -1469,3 +1471,28 @@ def test_two_marked_functions_in_one_pass():
     methods into clustrix's own classes: the second did not end."""
     same(calls_two_marked_functions, lambda: (4,))
     same(calls_two_marked_functions, lambda: (4,))
+
+
+@pytest.mark.parametrize("kind", ["Int64", "float64", "datetime64[ns]"])
+def test_an_array_of_pandas_that_shows_what_is_collected(kind):
+    def first_of(n, take, column, value):
+        zeros = pd.array([0] * n, dtype=kind)
+        table = pd.DataFrame({"q": zeros, "w": zeros.copy()})
+        shown, out = take(table[column]), []
+        for i in range(n):
+            table.loc[i, "q"] = value
+            out.append(str(shown[0]))
+        return list(map(str, table["q"])), out
+
+    value = pd.Timestamp(5) if kind.startswith("date") else 1
+
+    def of(take, column):
+        return lambda: (3, take, column, value)
+
+    refused(
+        first_of,
+        *of(lambda column: column.array, "q")(),
+        match="also reaches it through `shown`",
+    )
+    same(first_of, of(lambda column: column.array.copy(), "q"))
+    same(first_of, of(lambda column: column.array, "w"))

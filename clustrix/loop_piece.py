@@ -1408,8 +1408,8 @@ def _extent(value):
 
 
 def _memory_of(value):
-    """Where the memory is of a data frame, a sparse matrix, an ``array.array``
-    or a bytearray."""
+    """Where the memory is of a data frame, one of pandas' own arrays, a sparse
+    matrix, an ``array.array`` or a bytearray."""
     kind = type(value)
     if kind is array.array or kind is bytearray:
         size = len(value) * getattr(value, "itemsize", 1)
@@ -1417,9 +1417,11 @@ def _memory_of(value):
             return []
         start = ctypes.addressof(ctypes.c_char.from_buffer(value))
         return [(start, start + size)]
-    if _package(kind) == "pandas" and hasattr(value, "_mgr"):
-        arrays = value._mgr.arrays
-        parts = [attribute_of(part, "_ndarray", part) for part in arrays]
+    if _package(kind) == "pandas":
+        arrays = value._mgr.arrays if hasattr(value, "_mgr") else [value]
+        names = ("_ndarray", "_data", "_mask")  # the last two of ``Int64``
+        parts = [attribute_of(one, name, None) for one in arrays for name in names]
+        parts += arrays
     elif _package(kind) == "scipy" and hasattr(kind, "nnz"):
         parts = list(vars(value).values())
     else:
@@ -2650,10 +2652,14 @@ class _Writes:
     def _pairs(self, value):
         """The pairs in ``value``. A dict takes the two parts of each as it
         gets it."""
-        # What has no parts is left: the dict says so, with an error of its own.
-        return self._gone_through(
-            tuple(pair) if hasattr(type(pair), "__iter__") else pair for pair in value
-        )
+
+        def parts(pair):
+            try:
+                return tuple(pair)
+            except TypeError:
+                return pair  # the dict says so, with an error of its own
+
+        return self._gone_through(parts(pair) for pair in value)
 
     def _gone_through(self, value):
         """The elements of ``value``, which a list takes one after the other."""
