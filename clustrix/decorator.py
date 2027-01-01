@@ -802,7 +802,7 @@ def _submit_or_adopt(
         try:
             key: Optional[str] = job_records.call_key(
                 func,
-                args,
+                getattr(args, "for_key", args),  # a piece of a divided loop
                 kwargs,
                 config=executor.config,
                 job_config=job_config,

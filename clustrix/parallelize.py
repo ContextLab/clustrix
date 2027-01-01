@@ -2731,6 +2731,14 @@ class PieceArguments(tuple):
     def __reduce__(self) -> Tuple[Any, ...]:
         return tuple, (list(self),)  # clustrix may not be there where it runs
 
+    @property
+    def for_key(self) -> tuple:
+        """What tells this piece from others, for ``job_records.call_key``: all
+        but the loggers, which are those of whatever was imported by then and
+        say only where messages go."""
+        names = list(inspect.signature(_PIECE._run).parameters)[-len(self) :]
+        return tuple(one for name, one in zip(names, self) if name != "logs")
+
     def dumps(self, value: Any, protocol: int = 5) -> bytes:
         """The call ``value``, ``(function, arguments)`` or only the arguments:
         these are one pickle inside the other, for ``loop_piece.run_piece``."""

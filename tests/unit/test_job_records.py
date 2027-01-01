@@ -156,7 +156,7 @@ def doubled(n):
 def dispatch(function, calls):
     for position, call in enumerate(calls):
         print(job_records.call_key(
-            function, call, {}, config=config, job_config={"cores": 1},
+            function, call.for_key, {}, config=config, job_config={"cores": 1},
             requirements={}, piece=(position, len(calls)),
         ))
     raise SystemExit
@@ -184,6 +184,23 @@ def test_the_pieces_of_a_loop_have_the_same_keys_in_every_process(tmp_path):
     first = _keys_of_the_pieces(tmp_path, "0")
     for seed in ("1", "2", "12345", "random", "random"):
         assert _keys_of_the_pieces(tmp_path, seed) == first
+
+
+@requires_job_records
+def test_the_loggers_are_not_in_the_keys_of_the_pieces(tmp_path):
+    """A first call imports more than the one that resumes it, and each library
+    sets its own loggers. The warning filters can change what a loop gives."""
+
+    def after(*lines):
+        # Below the functions, whose line numbers are in a key.
+        source = PIECES.replace("config =", "\n".join([*lines, "config ="]))
+        return _keys_of_the_pieces(tmp_path, "0", source)
+
+    first = after()
+    logs = "import logging", "logging.getLogger('a.library').setLevel(10)"
+    assert after(*logs) == first
+    strict = "import warnings", "warnings.simplefilter('error')"
+    assert after(*strict) != first
 
 
 @requires_job_records
