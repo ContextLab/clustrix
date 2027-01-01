@@ -240,7 +240,7 @@ def f(xs):
 def f(xs):
     return [x + RNG.normal() for x in xs]
 """),
-        "changes the global `RNG` (a Generator)",
+        "draws random numbers from the global `RNG` (a Generator)",
     ),
     "array_changed": (
         _mistake(

@@ -460,8 +460,11 @@ class _GlobalGenerators:
                 seeders[id(seeder.__wrapped__)] = seeder
             self._before[name] = self._states[name]()
         # ``from random import seed``: the function itself, not its module.
-        more = ("torch.random", "numpy.random.mtrand")
-        spaces = [*spaces, *(vars(sys.modules[m]) for m in more if m in sys.modules)]
+        spaces = list(spaces)
+        if loaded["torch"]:
+            spaces.append(vars(importlib.import_module("torch.random")))
+        if loaded["numpy"]:
+            spaces.append(vars(importlib.import_module("numpy.random.mtrand")))
         for space in spaces:
             for name, value in list(space.items()):
                 if id(value) in seeders:
@@ -958,7 +961,7 @@ def _as_array(value):
             return None
         value = value.detach().resolve_conj().resolve_neg()
         if str(value.dtype) == "torch.bfloat16":  # which NumPy does not have
-            value = value.view(sys.modules["torch"].int16)
+            value = value.view(importlib.import_module("torch").int16)
         return value.numpy()
     if issubclass(type(value), (numpy.ndarray, memoryview)):
         return numpy.asarray(value)
@@ -974,7 +977,7 @@ def shares_memory(one, other):
     one, other = _as_array(one), _as_array(other)
     if one is None or other is None:
         return False
-    numpy = sys.modules["numpy"]
+    numpy = importlib.import_module("numpy")
     if not numpy.may_share_memory(one, other):
         return False
     try:
@@ -1020,12 +1023,18 @@ class Carried:
         #: The random generators and iterators in the items that something
         #: else holds too.
         self.shared = []
+        #: How many references one that is in one list has while it is pickled;
+        #: which piece each was met in, and those met since ``piece`` was set.
         self._alone = None
+        self._piece_of = {}
+        self.piece = None
+        self.met = set()
         self._kept = []
         self._seeders = {}
-        self._name(_made_error, "piece", "_made_error")
-        self._name(_with_attributes, "piece", "_with_attributes")
-        self._name(_cached, "piece", "_cached")
+        # Each is named here: a job has only the functions this code names.
+        self._ours = {f.__name__: f for f in (_made_error, _with_attributes, _cached)}
+        for name, function in self._ours.items():
+            self._name(function, "piece", name)
         if in_caller:
             self._one_in_a_process()
 
@@ -1098,11 +1107,23 @@ class Carried:
     def _drawn_from(self, value):
         """Note a random generator or an iterator that more than one object
         refers to: the passes of an ordinary loop would use it in turn."""
+        count = sys.getrefcount(value)
+        if self._alone == 0:  # the probe below
+            self._alone = count
+            return None
         if self._alone is None:
-            self._alone = _references_while_pickled()
-        if sys.getrefcount(value) > self._alone:
-            if not any(value is one for one in self.shared):
-                self.shared.append(value)
+            probe = Carried(in_caller=True)
+            probe._alone = 0
+            sent([random.Random()], probe)
+            self._alone = probe._alone
+        again = id(value) in self.met or (
+            self._piece_of.setdefault(id(value), self.piece) != self.piece
+        )
+        self.met.add(id(value))
+        if (again or count > self._alone) and not any(
+            value is one for one in self.shared
+        ):
+            self.shared.append(value)
         return None
 
     def _group(self, value):
@@ -1153,7 +1174,7 @@ class Carried:
         if word == "captured":
             return Captured(*what)
         if word == "piece":
-            return globals()[what[0]]
+            return self._ours[what[0]]
         if word == "attribute":
             found = getattr(importlib.import_module(what[0]), what[1])
         elif word == "stream":
@@ -1412,20 +1433,6 @@ class Sender(cloudpickle.Pickler):
             return None
         except Exception as error:  # noqa: BLE001 - any failure is the answer
             return f"{type(error).__name__}: {error}"
-
-
-def _references_while_pickled():
-    """What ``Carried._drawn_from`` counts of an object in one list."""
-
-    class Counts(pickle.Pickler):
-        def persistent_id(self, value):
-            if isinstance(value, random.Random):
-                counts.append((lambda inner: sys.getrefcount(inner))(value))
-            return None
-
-    counts = []
-    Counts(io.BytesIO()).dump([random.Random()])
-    return counts[0]
 
 
 def sent(value, carried, careful=False, links=True):

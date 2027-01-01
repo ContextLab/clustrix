@@ -11,6 +11,7 @@ Functions are defined inside the tests so that they travel by value: the
 "remote" interpreter cannot import this module.
 """
 
+import functools
 import glob
 import logging
 import os
@@ -389,6 +390,29 @@ def test_a_failing_pass_is_raised_after_the_passes_before_it(ssh, capsys):
     assert capsys.readouterr().out == "".join(f"checking {i}\n" for i in range(4))
     if sys.version_info >= (3, 11):
         assert "In pass 4 of 6" in "\n".join(raised.value.__notes__)
+
+
+def test_functions_with_a_cache_or_attributes_reach_a_job(ssh):
+    """A job has only the functions of loop_piece that its code names."""
+    configure(max_parallel_jobs=2)
+
+    @functools.lru_cache(maxsize=8)
+    def cube(value):
+        return value**3
+
+    def scaled(value):
+        return value * scaled.factor
+
+    scaled.factor = 10
+
+    @cluster(parallel=True, cores=1)
+    def both(values):
+        out = []
+        for value in values:
+            out.append(cube(value) + scaled(value))
+        return out
+
+    assert both([1, 2, 3, 4]) == [11, 28, 57, 104]
 
 
 def test_the_code_around_the_loop_runs_here_and_each_piece_on_the_host(ssh):

@@ -1310,6 +1310,18 @@ def steps_of_new_agents(n, shared):
     return out
 
 
+def steps_of_pairs(n, shared):
+    out = []
+    for i, rng in _pairs(n, shared):
+        out.append(i + float(rng.random()))
+    return out
+
+
+def _pairs(n, shared):
+    made = [(i, np.random.default_rng(i)) for i in range(n)]
+    return [(i, made[0][1]) for i in range(n)] if shared else made
+
+
 def test_items_that_share_a_generator():
     """And items the caller has, whose generators an ordinary loop moves on."""
 
@@ -1331,6 +1343,8 @@ def test_items_that_share_a_generator():
             with pytest.raises(LoopError, match="draws random numbers from"):
                 divided(made())
     same(steps_of_new_agents, lambda: (4, False))
+    same(steps_of_pairs, lambda: (2, False))
+    refused(steps_of_pairs, 2, True, match="draws random numbers from")
     refused(steps_of_new_agents, 4, True, match="draws random numbers from")
 
 

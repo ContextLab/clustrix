@@ -1586,7 +1586,7 @@ def _held_elsewhere(items: list, iterable: Any, unheld: bool) -> List[_Held]:
         others = _references(entry[3]) - _references_to_a_base()
         others -= _UNHELD if unheld and iterable is base else 0
         # Tensors: the views, what they are views of, and ``storage``.
-        count = sys.modules["torch"]._C._storage_Use_Count(storage._cdata)
+        count = importlib.import_module("torch")._C._storage_Use_Count(storage._cdata)
         if others > 1 or count > seen + 2:  # 1: ``base``
             held += places
     return held
@@ -1611,7 +1611,7 @@ def _is_view(
         entry[2].append(place)
         return False
     if _PIECE._is_tensor(value) and value._is_view():
-        torch: Any = sys.modules["torch"]
+        torch: Any = importlib.import_module("torch")
         if not hasattr(torch._C, "_storage_Use_Count"):
             return True
         storage = value.untyped_storage()
@@ -1628,7 +1628,7 @@ def _is_view(
 
 def _references_to_a_base() -> int:
     """What ``_references`` says of a tensor that only its views keep."""
-    view = sys.modules["torch"].ones(2)[:1]
+    view = importlib.import_module("torch").ones(2)[:1]
     entry = [view._base]
     return _references(entry[0])
 
@@ -2042,6 +2042,8 @@ class PieceArguments(tuple):
     def dumps(self, value: Any, protocol: int = 5) -> bytes:
         """The call ``value``, ``(function, arguments)`` or only the arguments:
         these are one pickle inside the other, for ``loop_piece.run_piece``."""
+        self.carried.piece = id(self)
+        self.carried.met.clear()
         if value is self:
             return cloudpickle.dumps(
                 (_PIECE.sent(tuple(self), self.carried),), protocol
