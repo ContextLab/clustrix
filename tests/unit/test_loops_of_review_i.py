@@ -11,8 +11,8 @@ import os
 import random
 import subprocess
 import sys
-import types
 import threading
+import types
 import warnings
 
 import numpy as np

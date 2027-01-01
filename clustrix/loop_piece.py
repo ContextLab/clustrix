@@ -1064,8 +1064,9 @@ def _in_the_place_of(names, module, spaces, carried):
     """The stand-ins of the global variables ``names`` of ``module``, which the
     loop collects into, are in the namespaces ``spaces`` that are its own."""
     spaces = [space for space in spaces if space.get("__name__") == module]
-    if module != "__main__" and module in sys.modules:
-        spaces.append(vars(sys.modules.get(module)))
+    imported = sys.modules.get(module)
+    if module != "__main__" and imported is not None:
+        spaces.append(vars(imported))
     before = [(s, name, s[name]) for s in spaces for name in names if name in s]
     try:
         for space, name, _ in before:
