@@ -1598,3 +1598,19 @@ def test_a_value_that_came_in_a_pair_and_is_changed():
 
     for function in (added_to, written_into, replaced):
         same(function, lambda: (4,))
+
+
+def test_a_refusal_that_the_pass_catches_is_what_is_reported():
+    """And not what goes wrong in the pass because of it."""
+
+    def collect(n):
+        out = [0.0, 0.0]
+        for i in range(n):
+            try:
+                out += np.ones(2)
+            except Exception:
+                print("caught")
+            out += i
+        return out
+
+    refused(collect, 3, match="adds an array to a list")

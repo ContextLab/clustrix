@@ -2744,10 +2744,13 @@ class _Writes:
         self._refused = _Refused(why)
         raise self._refused
 
-    def check(self):
-        """Called after each pass."""
+    def raise_refused(self):
         if self._refused is not None:
             raise self._refused
+
+    def check(self):
+        """Called after each pass."""
+        self.raise_refused()
         for text, value, before in self._watched:
             if _state_of(value) != before:
                 raise _Refused(
@@ -3185,6 +3188,7 @@ def _run(
                     name = unset(error)
                     if name is not None:
                         raise _Refused(_has_no_value(name)) from None
+                    writes.raise_refused()
                     failure = (*failure_of(error, carried), position)
                     break
                 _check_not_used(stand_ins, body, given)
