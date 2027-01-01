@@ -58,8 +58,9 @@ With ``parallel=True`` you say that these four things are true:
 3. **Random numbers come from a generator made or seeded inside the pass**,
    from the loop variable. See `Random numbers`_.
 4. **Everything the loop reads and everything it collects can be pickled.**
-   Locks, database connections and files open for writing cannot. A file open
-   for reading is sent as its text; it is clearer to open it in the pass.
+   Locks, database connections and files open for writing cannot, nor can
+   compressed or binary files. A text file that ``open()`` opened for reading is
+   sent with what it holds; it is clearer to open it in the pass.
 
 Which loop is divided
 ---------------------

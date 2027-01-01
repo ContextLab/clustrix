@@ -154,6 +154,28 @@ def test_what_ends_a_line_of_a_file(tmp_path, newline, encoding):
             in_both_ways(rest_of, opened)
 
 
+def places_and_ends(file, n, second):
+    out = []
+    for i in range(n):
+        file.seek(second)
+        file.readline()
+        out.append((file.tell(), file.newlines))
+        file.seek(second)
+    return out
+
+
+@pytest.mark.parametrize("newline", [None, "", "\n", "\r", "\r\n"])
+@pytest.mark.parametrize("data", [b"a\rb\r", b"a\nb\n", b"a\r\nb\r\n"])
+def test_a_place_in_a_file_is_one_in_the_caller_s(tmp_path, data, newline):
+    (tmp_path / "lines").write_bytes(data)
+    with open(tmp_path / "lines", newline=newline) as file:
+        divided = cluster(parallel=True, cores=2)(places_and_ends)(
+            file, 2, len(data) // 2
+        )
+        assert divided == places_and_ends(file, 2, len(data) // 2)
+        file.seek(divided[0][0])
+
+
 def files_as_items_and_results(folder):
     out = []
     for file in [open(folder / "a"), open(folder / "b", newline="")]:
@@ -419,14 +441,38 @@ def extended(n, kind):
     for i in range(n):
         a = [i]
         out += kind(a)
-        if kind is View:
-            a.clear()
     return out
 
 
-@pytest.mark.parametrize("kind", [View, Adds, np.array, pd.Series])
+class Takes(View):
+    """Each addition takes another of its values."""
+
+    def __init__(self, values):
+        self.values = iter([*values, "second"])
+
+    def __radd__(self, left):
+        return left + [next(self.values)]
+
+
+@pytest.mark.parametrize("kind", [View, Adds, Takes, np.array, pd.Series])
 def test_adding_to_a_list(kind):
     same(extended, lambda: (1 if kind is np.array or kind is pd.Series else 3, kind))
+
+
+def extended_and_cleared(n):
+    out = []
+    for i in range(n):
+        a = [i]
+        out += View(a)
+        a.clear()
+    return out
+
+
+def test_what_may_add_itself_is_not_changed_afterwards():
+    """Only calling ``__radd__`` would tell whether the list takes the elements,
+    and a call may have effects. So the loop is refused, as it was before."""
+    assert extended_and_cleared(3) == [0, 1, 2]
+    refused(extended_and_cleared, 3, match="changes\\s+afterwards")
 
 
 class Counted:

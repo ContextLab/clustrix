@@ -2364,16 +2364,17 @@ def _reduced_file(file):
     place = file.tell()
     try:
         file.seek(0)
-        lines = file.readlines()
+        lines, ends = file.readlines(), file.newlines
         file.buffer.seek(0)
         data = file.buffer.read()
     finally:
         file.seek(place)
     given = data, file.name, file.mode, file.encoding, file.errors
     # A file does not say what ``newline`` it was opened with. One that gives
-    # the same lines is as good.
+    # the same lines, and says the same of their ends, is as good.
     for newline in (None, "", "\n", "\r", "\r\n"):
-        if _as_file(*given, newline, 0).readlines() == lines:
+        copy = _as_file(*given, newline, 0)
+        if copy.readlines() == lines and copy.newlines == ends:
             return _as_file, (*given, newline, place)
     raise pickle.PicklingError(f"the file {file.name} is being changed")
 
@@ -2536,17 +2537,10 @@ def _is_scalar(value):
 
 
 def _adds_itself(value):
-    """Whether ``a_list += value`` is an addition by the class of ``value``, and
-    not the list's own, which takes its elements."""
-    kind = type(value)
-    if not hasattr(kind, "__radd__") or _is_tensor(value):
-        return False
-    if _package(kind) in ("numpy", "pandas"):
-        return True
-    try:
-        return kind.__radd__(value, []) is not NotImplemented
-    except Exception:  # noqa: BLE001 - the statement raises it again, in the caller
-        return True
+    """Whether ``a_list += value`` may be an addition by the class of ``value``,
+    and not the list's own, which takes its elements. Only a call would tell, and
+    it may count, or take from ``value``."""
+    return hasattr(type(value), "__radd__") and not _is_tensor(value)
 
 
 class _Writes:
