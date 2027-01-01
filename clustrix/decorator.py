@@ -7,6 +7,7 @@ import signal
 import sys
 import threading
 import time as clock
+import weakref
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -224,11 +225,6 @@ def cluster(
 
             loop_plan = plan(func)
 
-        # One record per decorated function of the (request, reason) pairs
-        # already reported and how often, so a call in a loop does not repeat
-        # itself. See ``_warn_cores_unused``.
-        cores_reported: Dict[str, int] = {}
-
         @functools.wraps(func)
         def wrapper(*args, **func_kwargs):
             config = get_config()
@@ -356,7 +352,7 @@ def cluster(
             # not divided runs the function once, in this process, where
             # there is nothing for a second worker to do, and the number used
             # to be dropped in silence.
-            requested = _requested_cores(cores, config, cores_reported)
+            requested = _requested_cores(cores, config, wrapper)
             if execution_mode == "local" and loop_plan is None:
                 _warn_cores_unused(requested)
 
@@ -1267,8 +1263,16 @@ def _choose_execution_mode(config, func: Callable, args: tuple, kwargs: dict) ->
     return "remote"
 
 
+#: One record per decorated function of the requests already reported and how
+#: often, so a call in a loop does not repeat itself (``_warn_cores_unused``).
+#: Not in the function: a loop that calls it would be seen to change it.
+_CORES_REPORTED: "weakref.WeakKeyDictionary[Callable, Dict[str, int]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def _requested_cores(
-    cores: Optional[int], config, reported: Dict[str, int]
+    cores: Optional[int], config, wrapper: Callable
 ) -> Optional[_CoreRequest]:
     """The worker count the caller asked for, and where they asked for it.
 
@@ -1279,6 +1283,7 @@ def _requested_cores(
     value nobody set is not an instruction, whatever number it holds
     (:func:`clustrix.config.default_cores_were_given`).
     """
+    reported = _CORES_REPORTED.setdefault(wrapper, {})
     if cores is not None:
         return _CoreRequest(cores, f"@cluster(cores={cores})", reported)
     if default_cores_were_given(config):

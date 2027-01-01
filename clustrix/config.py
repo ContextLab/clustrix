@@ -5331,3 +5331,13 @@ def _ensure_default_config_loaded() -> None:
         finally:
             _default_config_loading = False
         _default_config_loaded = True
+
+
+def adopt_config(config: ClusterConfig) -> None:
+    """Make ``config`` the configuration of this process, whatever its files
+    say. A worker of a divided loop is given its caller's this way, over the
+    pipe between them: it is never written to disk."""
+    global _config, _default_config_loaded
+    with _DEFAULT_CONFIG_LOCK:
+        _config = config
+        _default_config_loaded = True

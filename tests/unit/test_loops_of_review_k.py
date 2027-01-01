@@ -990,3 +990,49 @@ def test_a_setting_changed_in_a_pass_is_not_there_in_the_next_call(
     assert len(before) == 1 and {found[1:] for found in after} == before
     if change == "pass":  # nothing changed, so the workers were kept
         assert {found[0] for found in after} <= workers
+
+
+# --------------------------------------------------------------------------
+# 6. A pass has the configuration of the program, not the one of its files
+# --------------------------------------------------------------------------
+
+CONFIGURED = """
+import os, pathlib
+from clustrix import cluster, configure, get_config
+
+home = pathlib.Path(__file__).parent / "settings"
+home.mkdir(exist_ok=True)
+os.environ["CLUSTRIX_CONFIG_DIR"] = str(home)
+(home / "config.yml").write_text(
+    "cluster_type: slurm\\ndefault_memory: 7GB\\n"
+)
+
+@cluster()
+def helper(i):
+    return i, os.environ.get("SLURM_JOB_ID")
+
+@mark
+def configured(n):
+    out = []
+    for i in range(n):
+        found = get_config()
+        out.append((found.cluster_type, found.cluster_host, found.default_memory))
+        out.append((found.password, helper(i)))
+    return out
+
+if __name__ == "__main__":
+    configure(cluster_type="local", cluster_host=None, default_memory="3GB")
+    configure(password="not-for-the-disk")
+    print(configured(4))
+    configure(default_memory="2GB")
+    print(configured(2))
+    written = [path for path in home.parent.rglob("*") if path.is_file()]
+    print([path.name for path in written if b"for-the" in path.read_bytes()])
+"""
+
+
+def test_a_pass_has_the_configuration_of_the_program(tmp_path):
+    shown = same_script(tmp_path, CONFIGURED).splitlines()
+    assert "('local', None, '3GB'), ('not-for-the-disk', (0, None))" in shown[0]
+    assert "('local', None, '2GB')" in shown[1]
+    assert shown[2] == "['script.py']"  # where the program says it

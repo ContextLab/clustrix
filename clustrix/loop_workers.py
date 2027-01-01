@@ -35,8 +35,8 @@ before running it. The variables a pool gives its own workers
 (``environments``, ``PYTHONPATH``, ``CLUSTRIX_LOOP_WORKER``) are the
 exception -- see :meth:`_Worker.environment_for`. A variable read once at
 import (a thread count, ``CUDA_VISIBLE_DEVICES``) is not re-read by a
-library a worker has already imported. The caller's ``sys.path`` travels
-with every task too. And a worker whose imported modules have changed on
+library a worker has already imported. The caller's ``sys.path`` and its
+clustrix configuration travel with every task too. And a worker whose imported modules have changed on
 disk since it imported them (the caller edited and reloaded one) hands the
 task back and ends, and the task runs on a worker started then; modules of
 the standard library and of installed packages are not watched.
@@ -93,6 +93,7 @@ from typing import (
 
 import cloudpickle
 
+from .config import ClusterConfig, adopt_config, get_config
 from .loop_piece import Carried, failure_of, unloadable_reason
 
 #: Each message on the pipe is this header (payload length) and the payload.
@@ -556,7 +557,7 @@ def worker_main(at_exit: List[Callable[[], None]]) -> None:
         try:
             signal.signal(signal.SIGINT, interrupt)
             # bandit B301: the parent process's request, over this worker's own pipe.
-            call, directory, sent_environment, path, task = pickle.loads(
+            call, directory, sent_environment, path, config, task = pickle.loads(
                 request
             )  # nosec B301
             if sent_environment is not None:
@@ -574,6 +575,7 @@ def worker_main(at_exit: List[Callable[[], None]]) -> None:
                 return
             _adopt(directory, environment)
             _adopt_path(path)
+            adopt_config(config)
             try:
                 # What the caller's modules print and warn about when they
                 # are imported was shown when the caller imported them.
@@ -738,6 +740,7 @@ class _Worker:
         directory: Optional[str],
         callers: Dict[str, str],
         path: List[str],
+        config: ClusterConfig,
     ) -> Tuple[str, Any]:
         """Run one task. Raises :class:`_OutOfDate`, and the worker is not
         used again, when a module it imported has changed on disk since, or
@@ -749,7 +752,14 @@ class _Worker:
         environment = self.environment_for(callers)
         changed = environment != self._sent_environment
         request = pickle.dumps(
-            (call, directory, environment if changed else None, path, payload)
+            (
+                call,
+                directory,
+                environment if changed else None,
+                path,
+                config,
+                payload,
+            )
         )
         try:
             _send(self.process.stdin, request)
@@ -837,6 +847,8 @@ class _Batch:
     call: int
     directory: Optional[str]
     environment: Dict[str, str]
+    #: The caller's, for a function with ``@cluster`` that a pass calls.
+    config: ClusterConfig
     #: The caller's ``sys.path``: a worker started earlier adopts it, so a
     #: directory added since is searched there too.
     path: List[str] = field(default_factory=list)
@@ -995,6 +1007,7 @@ class WorkerPool:
                     batch.directory,
                     batch.environment,
                     batch.path,
+                    batch.config,
                 )
             except _OutOfDate:
                 # It has ended; the task goes to a worker started now, which
@@ -1085,7 +1098,7 @@ class WorkerPool:
         except OSError:  # the working directory has been removed
             directory = None
         call = next(_CALLS)
-        batch = _Batch(call, directory, dict(os.environ), list(sys.path))
+        batch = _Batch(call, directory, dict(os.environ), get_config(), list(sys.path))
         width = max(1, min(limit or self.size, self.size, len(payloads)))
         with ThreadPoolExecutor(max_workers=width) as threads:
             futures: List[Future] = []

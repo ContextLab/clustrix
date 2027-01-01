@@ -83,10 +83,6 @@ _SETTINGS: Dict[str, Callable[[Any], Any]] = {
 }
 
 
-#: clustrix itself may be installed from its source.
-_HERE = os.path.dirname(os.path.realpath(__file__)) + os.sep
-
-
 class ProcessState:
     """The state each module was in when its import had ended."""
 
@@ -133,7 +129,10 @@ class ProcessState:
             if name in _SETTINGS:
                 with contextlib.suppress(AttributeError):  # its import failed
                     self._settings[name] = _SETTINGS[name](module)
-            if name in _NOT_COMPARED or not isinstance(module, types.ModuleType):
+            package = name.partition(".")[0]  # clustrix sets its own variables
+            if name in _NOT_COMPARED or package == "clustrix":
+                continue
+            if not isinstance(module, types.ModuleType):
                 continue
             space = vars(module)
             path = space.get("__file__")
@@ -150,7 +149,7 @@ class ProcessState:
         directory = os.path.dirname(path)
         if directory not in self._places:
             place = os.path.realpath(directory) + os.sep
-            self._places[directory] = place.startswith((*self._installed, _HERE))
+            self._places[directory] = place.startswith(self._installed)
         return self._places[directory]
 
     def changed(self) -> Set[Tuple[str, str]]:
