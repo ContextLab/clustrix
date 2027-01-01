@@ -1,7 +1,7 @@
 The loop corpus under @cluster(parallel=True)
 =============================================
 
-Date: 2026-12-31. Python 3.12.11, Darwin. Command: python scripts/loop_corpus.py --out FILE
+Date: 2027-01-01. Python 3.12.11, Darwin. Command: python scripts/loop_corpus.py --out FILE
 (cores=3). The outcomes are explained at the top of the script.
 
 Loops labelled divisible: 306

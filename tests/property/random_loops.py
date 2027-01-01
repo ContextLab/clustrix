@@ -621,7 +621,8 @@ def seen(value, known):
     if isinstance(value, dict):
         return kind.__name__, [(inner(k), inner(v)) for k, v in value.items()]
     if isinstance(value, (set, frozenset)):
-        return kind.__name__, sorted(map(repr, (inner(v) for v in value)))
+        # In no order: which element was seen first says nothing.
+        return kind.__name__, sorted(repr(seen(v, {})) for v in value)
     if isinstance(value, BaseException):
         fields = vars(value), value.args, getattr(value, "name", None)
         return kind.__name__, str(value), inner(fields)
