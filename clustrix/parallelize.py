@@ -901,6 +901,7 @@ _KEEPERS: Tuple[Any, ...] = (
     (collections.deque, "list", ("append", "extend", "__setitem__", "__iadd__")),
     (set, "set", ("add", "__ior__")),
     (collections.Counter, "dict", ("__setitem__", "__iadd__")),
+    (collections.OrderedDict, "dict", ("__setitem__", "__ior__")),
     (dict, "dict", ("__setitem__", "__ior__")),
 )
 _FACTORIES: Tuple[Any, ...] = (
@@ -1801,7 +1802,7 @@ class _Graph:
         self._grouped = type(source[0]).__module__.startswith("pandas.core.groupby")
         #: Each object once, and nothing else here keeps a reference to one.
         self.nodes: List[Any] = []
-        self.parts: List[List[int]] = []
+        self.parts: List[Sequence[int]] = []
         self._numbers: Dict[int, int] = {}
         self._inside: List[int] = []
         self._number(source.pop())
@@ -1815,12 +1816,16 @@ class _Graph:
             )
             for item in items
         ]
+        #: The arrays that are views of another object.
+        self._views: Set[int] = set()
         done = 0
         while done < len(self.nodes):
+            kind = type(self.nodes[done])
+            if hasattr(kind, "strides") and self.nodes[done].base is not None:
+                self._views.add(done)
             found = _PIECE.parts_of(self.nodes[done])
-            self.parts.append(
-                [self._number(part) for part in found if not _PIECE.is_constant(part)]
-            )
+            numbers = [self._number(p) for p in found if not _PIECE.is_constant(p)]
+            self.parts.append(numbers or ())
             del found
             done += 1
 
@@ -1836,47 +1841,55 @@ class _Graph:
         """What the caller, or another item, can reach as well."""
         steering = {id(folder) for folder in folders}
         outside = self._outside(steering)
-        everywhere = self._places(outside)
-        several = {number for number, at in everywhere.items() if len(at) > 1}
-        several |= self._overlapping([n for n in everywhere if n not in outside])
-        # What holds one of them, and not also what is in it.
-        places = self._places(outside | several)
+        first, more = self._places(outside)
+        reached = [n for n, place in enumerate(first) if place >= 0]
+        several = set(more)
+        several |= self._overlapping([n for n in reached if n not in outside])
+        ends = outside | several
+        if several:
+            # What holds one of them, and not also what is in it.
+            first, more = self._places(ends)
         return [
             (
                 self.nodes[number],
                 _WHERE_TO_GO if id(self.nodes[number]) in steering else _AN_ITEM,
-                places[number],
+                more.get(number, [first[number]]),
             )
-            for number in places
-            if number in outside or number in several
+            for number in sorted(ends)
+            if first[number] >= 0
         ]
 
-    def _places(self, ends: Set[int]) -> Dict[int, List[int]]:
-        """Which items lead to each object, by way of none of ``ends``."""
-        places: Dict[int, List[int]] = {}
+    def _places(self, ends: Set[int]) -> Tuple[List[int], Dict[int, List[int]]]:
+        """The first item that leads to each object, or -1, by way of none of
+        ``ends``; and all the items that lead to it, if there are several."""
+        first = [-1] * len(self.nodes)
+        more: Dict[int, List[int]] = {}
         for place, root in enumerate(self.roots):
             pending = [] if root is None else [root]
             while pending:
                 number = pending.pop()
-                found = places.setdefault(number, [])
-                if not found or found[-1] != place:
+                if first[number] < 0:
+                    first[number] = place
+                elif first[number] == place:
+                    continue
+                else:
+                    found = more.setdefault(number, [first[number]])
+                    if found[-1] == place:
+                        continue
                     found.append(place)
-                    if number not in ends and not self._is_view(number):
-                        pending += self.parts[number]
-        return places
-
-    def _is_view(self, number: int) -> bool:
-        node = self.nodes[number]
-        return hasattr(type(node), "strides") and node.base is not None
+                if number not in ends and number not in self._views:
+                    pending += self.parts[number]
+        return first, more
 
     def _outside(self, known: Set[int]) -> Set[int]:
         """What the caller can reach."""
         found = [
             number
-            for number in range(len(self.nodes))
-            if sys.getrefcount(self.nodes[number]) - self._inside[number] > _ALONE
+            for number, inside in enumerate(self._inside)
+            if sys.getrefcount(self.nodes[number]) - inside > _ALONE
             or id(self.nodes[number]) in known
-            or _is_a_view_of_more(self.nodes[number], self._grouped)
+            or type(self.nodes[number]) not in _PIECE._BUILT_IN
+            and _is_a_view_of_more(self.nodes[number], self._grouped)
         ]
         found += self._tensors()
         reached: Set[int] = set()
@@ -1886,9 +1899,9 @@ class _Graph:
                 reached.add(number)
                 found += self.parts[number]
         # A view of what the caller has is the caller's.
-        for number in range(len(self.nodes)):
+        for number in self._views:
             base = number
-            while base not in reached and self._is_view(base) and self.parts[base]:
+            while base not in reached and base in self._views and self.parts[base]:
                 base = self.parts[base][0]
             if base in reached:
                 reached.add(number)
@@ -1928,6 +1941,8 @@ class _Graph:
         """The arrays and tensors that have memory in common."""
         extents = []
         for number in numbers:
+            if type(self.nodes[number]) in _PIECE._BUILT_IN:
+                continue
             extent = _PIECE._extent(self.nodes[number])
             if extent is not None:
                 extents.append((*extent, number))
@@ -2248,6 +2263,8 @@ class _Run:
             return
         del iterable
         self.held = _Graph(self.iterable, self.items).held(folders)
+        if not changed:
+            return
         places = {place for place, _ in changed}
         for _, _, at in self.held:
             self.whole |= places.intersection(at)
@@ -2490,6 +2507,20 @@ def _piece_runner(name: str) -> Callable:
     return types.FunctionType(run.__code__, run.__globals__, f"{name}.loop")
 
 
+class _Pickled:
+    """An object that has been pickled already."""
+
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return pickle.loads, (self._data,)
+
+
+#: (name, protocol) -> what :func:`_piece_runner` makes for it.
+_RUNNERS: Dict[Tuple[str, int], _Pickled] = {}
+
+
 class PieceArguments(tuple):
     """The arguments of one piece, and how to pickle them."""
 
@@ -2514,7 +2545,12 @@ class PieceArguments(tuple):
         function, arguments = value
         data = _PIECE.sent(tuple(arguments), self.carried)
         given = data, _PIECE.streams_like()
-        return cloudpickle.dumps((function, given), protocol)
+        # The function is the same for every piece of every loop of that name.
+        runner = _RUNNERS.get((function.__name__, protocol))
+        if runner is None:
+            runner = _Pickled(cloudpickle.dumps(function, protocol))
+            _RUNNERS[function.__name__, protocol] = runner
+        return cloudpickle.dumps((runner, given), protocol)
 
     def why_not_sent(self, error: BaseException) -> LoopError:
         """The error for a piece that could not be pickled."""

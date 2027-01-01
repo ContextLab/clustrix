@@ -1821,3 +1821,15 @@ def test_a_variable_of_an_earlier_pass_under_a_try():
     refused(differences, [3, 5, 4], match="`previous` has no value in this pass")
     refused(suppressed, [3, 5, 4], match="`previous` has no value in this pass")
     same(own, lambda: ([0, 2, 4],))
+
+
+def test_an_ordered_dict_keeps_what_it_is_given():
+    def kept(n):
+        out = collections.OrderedDict()
+        for i in range(n):
+            row = [i]
+            out[i] = row
+            row.append(-1)
+        return out
+
+    same(kept, lambda: (4,))

@@ -329,7 +329,8 @@ def _logs_to(events, carried, loggers, disabled):
             level, propagates, off, handlers = loggers.get(name, (0, True, False, ()))
             one.handlers = [_stands_for(*handler) for handler in handlers]
             one.filters, one.propagate, one.disabled = [], propagates, off
-            one.setLevel(level)
+            one.level = level
+    root.setLevel(root.level)  # forgets what each logger had enabled
     manager.disable = disabled
     original, configure = logging.Logger.callHandlers, logging.basicConfig
 
@@ -371,7 +372,8 @@ def _logs_to(events, carried, loggers, disabled):
         manager.disable = was_disabled
         for one, level, *rest in before:
             one.handlers, one.filters, one.propagate, one.disabled = rest
-            one.setLevel(level)
+            one.level = level
+        root.setLevel(root.level)
 
 
 @contextlib.contextmanager
@@ -1228,14 +1230,15 @@ def _elements(value):
 _LEAVES = (type, types.ModuleType, types.CodeType, logging.Logger)
 
 
+_BUILT_IN = frozenset({list, tuple, dict, set})
 #: Objects of these packages that nothing changes.
 _CONSTANT = frozenset({"datetime", "decimal", "fractions", "pathlib", "re"})
 
 
 def is_constant(value):
     kind = type(value)
-    if kind in _ATOMS or isinstance(value, _LEAVES):
-        return True
+    if kind in _ATOMS or kind in _BUILT_IN or isinstance(value, _LEAVES):
+        return kind not in _BUILT_IN
     if kind is types.FunctionType:
         return not (
             value.__closure__
@@ -1253,6 +1256,9 @@ def parts_of(value):
     attributes, and the variables and defaults of a function. Of an array that
     is a view, what it is a view of."""
     kind = type(value)
+    if kind in _BUILT_IN:
+        found = [*value, *value.values()] if kind is dict else list(value)
+        return [part for part in found if type(part) not in _ATOMS]
     if kind in _ATOMS or isinstance(value, _LEAVES) or kind is _GROUP:
         return []
     if kind is types.FunctionType:
