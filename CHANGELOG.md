@@ -685,6 +685,11 @@ Remote jobs:
 
 ### Fixed
 
+- Packages in an environment that joins `sys.path` while a notebook runs, as
+  davos makes for each project, count as installed. They were taken for the
+  user's own code and packed with the job, which failed or crashed the kernel.
+- A package installed while a notebook runs (`%pip install`) is seen by the next
+  call. The list of installed packages was read once.
 - A function is refused for a package the cluster cannot install (a git
   checkout, an editable install) only if it uses that package. Every function of
   a notebook that had imported one was refused. `excluded_packages` and

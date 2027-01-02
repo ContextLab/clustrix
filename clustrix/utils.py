@@ -407,10 +407,7 @@ def _is_local_module(module: Any) -> bool:
         return False
     # Asked of the same few files for every object a walk meets.
     resolved = _real_path(path) if os.path.isabs(path) else os.path.realpath(path)
-    for root in _INSTALLED_ROOTS:
-        if resolved.startswith(root):
-            return False
-    return True
+    return not _is_installed_path(resolved)
 
 
 _real_path = functools.lru_cache(maxsize=None)(os.path.realpath)
@@ -438,6 +435,23 @@ def _installed_roots() -> tuple:
 
 
 _INSTALLED_ROOTS = _installed_roots()
+
+#: Code under a directory with one of these names was installed, not
+#: written here, whatever directory the installation happens to be under
+#: (a virtual environment inside the project, ``~/.local/lib``).
+INSTALLED_CODE_DIRECTORIES = frozenset({"site-packages", "dist-packages"})
+
+
+def _is_installed_path(resolved: str) -> bool:
+    """True when the real path ``resolved`` belongs to an installed package.
+
+    ``_INSTALLED_ROOTS`` are this interpreter's own directories. Another one
+    can join ``sys.path`` at any time: davos installs what a notebook smuggles
+    into an environment of its own.
+    """
+    return resolved.startswith(_INSTALLED_ROOTS) or not (
+        INSTALLED_CODE_DIRECTORIES.isdisjoint(resolved.split(os.sep))
+    )
 
 
 #: Hard ceiling on the object graph walked when looking for project-local
@@ -856,7 +870,7 @@ def _find_local_module(name: str) -> Any:
     if not origin or origin in ("built-in", "frozen"):
         return None
     resolved = os.path.realpath(origin)
-    if any(resolved.startswith(root) for root in _INSTALLED_ROOTS):
+    if _is_installed_path(resolved):
         return None
     try:
         return importlib.import_module(name)
@@ -1569,8 +1583,7 @@ def _source_checkout_path(dist: Any) -> Optional[str]:
             exc,
         )
         return None
-    rooted = location.rstrip(os.sep) + os.sep
-    if any(rooted.startswith(root) for root in _INSTALLED_ROOTS):
+    if _is_installed_path(location.rstrip(os.sep) + os.sep):
         return None
     return location
 
@@ -1611,14 +1624,33 @@ def _unreproducible_reason(
 #: because sys.path is what decides which distributions are visible: any change
 #: that could change the answer changes the key.
 _DISTRIBUTION_CACHE: (
-    "collections.OrderedDict[Tuple[str, ...], Dict[str, Dict[str, Any]]]"
+    "collections.OrderedDict[Tuple[Tuple[str, int], ...], Dict[str, Dict[str, Any]]]"
 ) = collections.OrderedDict()
 _DISTRIBUTION_CACHE_SIZE = 8
 
 
-_PROVIDER_CACHE: "collections.OrderedDict[Tuple[str, ...], Mapping[str, List[str]]]" = (
-    collections.OrderedDict()
-)
+_PROVIDER_CACHE: (
+    "collections.OrderedDict[Tuple[Tuple[str, int], ...], Mapping[str, List[str]]]"
+) = collections.OrderedDict()
+
+
+def _installed_state() -> Tuple[Tuple[str, int], ...]:
+    """What the lists of installed packages are cached by.
+
+    Every ``sys.path`` entry, and for a directory of installed packages when
+    it last changed: ``%pip install`` adds a package to a running notebook
+    without touching ``sys.path``.
+    """
+    state = []
+    for entry in sys.path:
+        changed = 0
+        if _is_installed_path(os.path.realpath(entry) + os.sep):
+            try:
+                changed = os.stat(entry).st_mtime_ns
+            except OSError:
+                pass  # on sys.path and not there: it holds no packages
+        state.append((entry, changed))
+    return tuple(state)
 
 
 def _import_providers() -> Mapping[str, List[str]]:
@@ -1631,10 +1663,10 @@ def _import_providers() -> Mapping[str, List[str]]:
 
     Reading every file list takes most of a second and is needed twice for
     every job submitted. It is cached exactly as
-    :func:`_distribution_records` is, by ``sys.path``, so the two agree about
-    which environment they describe.
+    :func:`_distribution_records` is, by :func:`_installed_state`, so the two
+    agree about which environment they describe.
     """
-    cache_key = tuple(sys.path)
+    cache_key = _installed_state()
     cached = _PROVIDER_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -1672,7 +1704,7 @@ def _distribution_records() -> Dict[str, Dict[str, Any]]:
         ``reason`` is None for anything a plain ``pip install name==version``
         recreates.
     """
-    cache_key = tuple(sys.path)
+    cache_key = _installed_state()
     cached = _DISTRIBUTION_CACHE.get(cache_key)
     if cached is not None:
         return cached

@@ -81,7 +81,6 @@ import re
 import socket
 import stat
 import sys
-import sysconfig
 import time
 import types
 from pathlib import Path
@@ -93,6 +92,7 @@ from .config import (
     mirrors_local_environment,
     write_text_securely,
 )
+from .utils import _is_installed_path
 
 logger = logging.getLogger(__name__)
 
@@ -270,20 +270,6 @@ _MODULE_BOOKKEEPING = frozenset(
     )
 )
 
-_INSTALLED_PREFIXES = tuple(
-    {
-        os.path.realpath(p)
-        for p in (
-            sysconfig.get_paths().get("stdlib"),
-            sysconfig.get_paths().get("platstdlib"),
-            sysconfig.get_paths().get("purelib"),
-            sysconfig.get_paths().get("platlib"),
-            sys.base_prefix,
-        )
-        if p
-    }
-)
-
 
 def _is_installed(module: Optional[types.ModuleType]) -> bool:
     """Whether ``module`` is part of the interpreter or an installed package.
@@ -296,7 +282,7 @@ def _is_installed(module: Optional[types.ModuleType]) -> bool:
     path = getattr(module, "__file__", None)
     if path is None:
         return module.__name__ != "__main__"
-    return os.path.realpath(path).startswith(_INSTALLED_PREFIXES)
+    return _is_installed_path(os.path.realpath(path))
 
 
 def _referenced_names(code: types.CodeType) -> List[str]:

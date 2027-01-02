@@ -1010,6 +1010,7 @@ def _installed(name):
         name in sys.builtin_module_names
         or name == __name__
         or "site-packages" in file
+        or "dist-packages" in file
         or file.startswith(os.path.dirname(os.__file__))
     )
 

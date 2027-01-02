@@ -12,11 +12,13 @@ import json
 import os
 import subprocess
 import sys
+import threading
 
 import pytest
 
 from clustrix import utils
 from clustrix.config import ClusterConfig, configure
+from clustrix.job_records import canonical_digest
 from clustrix.utils import (
     _canonical_package_name,
     _distribution_records,
@@ -598,3 +600,73 @@ def test_a_package_reached_through_an_argument_is_refused(git_installed):
     function = in_a_notebook("def f(g):\n    return g('x')\n")
     with pytest.raises(RuntimeError, match="gittool"):
         serialize_function(function, (git_installed.smuggle,), {})
+
+
+# --------------------------------------------------------------------------
+# An environment that joins sys.path while the notebook runs
+# --------------------------------------------------------------------------
+
+
+def install(site, name, version):
+    """A real importable package in ``site``, as an installer leaves it."""
+    package = site / name
+    package.mkdir()
+    (package / "__init__.py").write_text("def double(x):\n    return x * 2\n")
+    dist_info = write_distribution(site, name, version, top_level=[name])
+    (dist_info / "RECORD").write_text(f"{name}/__init__.py,,\n")
+
+
+@pytest.fixture(params=["site-packages", "dist-packages"])
+def later_site(request, tmp_path, monkeypatch):
+    """An installation directory of its own, as davos makes for a project."""
+    site = tmp_path / "projects" / "nb" / "env" / "lib" / request.param
+    site.mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(site))
+    yield site
+    for name in ("smuggledone", "smuggledtwo"):
+        sys.modules.pop(name, None)
+
+
+def test_packages_of_an_environment_added_later_are_installed_code(later_site):
+    install(later_site, "smuggledone", "1.2.3")
+    module = importlib.import_module("smuggledone")
+    assert not utils._is_local_module(module)
+
+    add = in_a_notebook("def f(a, b):\n    return a + b\n", smuggledone=module)
+    sent = serialize_function(add, (2, 3), {})
+    assert "smuggledone" not in sent["required_packages"]
+
+    source = "def f(a):\n    return smuggledone.double(a)\n"
+    for body in (source, source.replace(":\n", ":\n    import smuggledone\n", 1)):
+        uses = in_a_notebook(body, smuggledone=module)
+        sent = serialize_function(uses, (4,), {})
+        assert sent["required_packages"]["smuggledone"] == "1.2.3"
+        loaded, args, kwargs = deserialize_function(sent)
+        assert loaded(*args, **kwargs) == 8
+
+
+def test_a_package_installed_between_two_calls_is_seen(later_site):
+    install(later_site, "smuggledone", "1.2.3")
+    assert get_environment_requirements()["smuggledone"] == "1.2.3"
+    assert "smuggledtwo" not in get_environment_requirements()
+
+    install(later_site, "smuggledtwo", "0.5")
+    importlib.invalidate_caches()
+    uses = in_a_notebook(
+        "def f(a):\n    import smuggledtwo\n    return smuggledtwo.double(a)\n"
+    )
+    sent = serialize_function(uses, (4,), {})
+    assert sent["required_packages"]["smuggledtwo"] == "0.5"
+    assert get_environment_requirements()["smuggledtwo"] == "0.5"
+
+
+def test_a_call_that_uses_such_a_package_can_be_resumed(later_site):
+    """Its key names the package; it does not hash what the package holds."""
+    install(later_site, "smuggledone", "1.2.3")
+    module = importlib.import_module("smuggledone")
+    uses = in_a_notebook(
+        "def f(a):\n    return smuggledone.double(a)\n", smuggledone=module
+    )
+    before = canonical_digest(uses)
+    module.handle = threading.Lock()  # nothing can pickle this
+    assert canonical_digest(uses) == before

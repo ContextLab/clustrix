@@ -140,7 +140,7 @@ from .staging import (
     _format_bytes,
     _is_sensitive_target,
 )
-from .utils import is_reserved_job_directory_name
+from .utils import INSTALLED_CODE_DIRECTORIES, is_reserved_job_directory_name
 
 logger = logging.getLogger(__name__)
 
@@ -396,12 +396,6 @@ def _paths_in_value(value: Any) -> Iterable[Tuple[Any, bool]]:
                 stack.extend((item, depth + 1) for item in current)
 
 
-#: Code under a directory with one of these names was installed, not
-#: written here, whatever directory the installation happens to be under
-#: (a virtual environment inside the project, ``~/.local/lib``).
-_INSTALLED_CODE_DIRECTORIES = frozenset({"site-packages", "dist-packages"})
-
-
 def _is_installed_code(value: Any) -> bool:
     """True for a function that came from an installed package."""
     code = getattr(value, "__code__", None)
@@ -412,7 +406,7 @@ def _is_installed_code(value: Any) -> bool:
         parts = Path(filename).resolve().parts
     except (OSError, ValueError):
         return True  # not somewhere a project's code is
-    return not _INSTALLED_CODE_DIRECTORIES.isdisjoint(parts)
+    return not INSTALLED_CODE_DIRECTORIES.isdisjoint(parts)
 
 
 def _is_project_function(value: Any, root: Path) -> bool:
