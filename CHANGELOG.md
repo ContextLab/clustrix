@@ -346,6 +346,14 @@ Remote jobs:
 
 ### Added
 
+- **`torch_index`** (`"auto"`, `"cpu"` or `"pypi"`): where a remote environment
+  gets torch. `"cpu"` installs the CPU-only build and leaves out the NVIDIA
+  packages only torch needs, on `slurm` too. `"auto"`, the default, does so on an
+  `ssh` host without an NVIDIA GPU. A `+cu132` version is asked for by its public
+  number; if the CPU index does not have it, the build goes on with the packages
+  as they are here and says so. The check for a GPU runs after `module_loads` and
+  cannot hang the build.
+
 - **A remote call says at once that it was received.** A `@cluster` call on
   `ssh`, `slurm` or `huggingface` prints a line before anything is packed or
   sent, then the job id (with a link on HuggingFace), and when the job waits,

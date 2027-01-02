@@ -129,30 +129,41 @@ def test_a_divided_pandas_loop_on_slurm_does_not_install_torch():
         assert "torch" not in pins
 
 
-def test_torch_comes_from_the_cpu_index_on_an_ssh_host_without_a_gpu():
+def _which_torch():
+    import sys
+    from importlib import metadata
+
+    import torch
+
+    cuda_only = sorted(
+        dist.metadata["Name"]
+        for dist in metadata.distributions()
+        if dist.metadata["Name"].lower().startswith(("nvidia-", "cuda-", "triton"))
+    )
+    return torch.__version__, float(torch.ones(3).sum()), cuda_only, sys.prefix
+
+
+@pytest.mark.parametrize(
+    "backend, extra",
+    [
+        # Chosen by itself: an ssh host whose nvidia-smi lists no GPU.
+        ("ssh", {}),
+        # Asked for: a SLURM cluster without GPUs (the build runs on the
+        # login node, so nothing there is probed).
+        ("slurm", {"torch_index": "cpu"}),
+    ],
+)
+def test_torch_comes_from_the_cpu_index_without_its_cuda_packages(backend, extra):
     torch = pytest.importorskip("torch")
     gpus = _ssh("nvidia-smi -L 2>/dev/null || true")
     if "GPU" in gpus.stdout:
         pytest.skip(f"{HOST} has an NVIDIA GPU; this is about a host without one.")
-    _configure("ssh")
+    _configure(backend, **extra)
 
-    @cluster
-    def which_torch():
-        import sys
-        from importlib import metadata
-
-        import torch
-
-        nvidia = sorted(
-            dist.metadata["Name"]
-            for dist in metadata.distributions()
-            if dist.metadata["Name"].lower().startswith("nvidia-")
-        )
-        return torch.__version__, float(torch.ones(3).sum()), nvidia, sys.prefix
-
-    version, total, nvidia, prefix = which_torch()
-    print(version, total, nvidia, prefix)
-    assert version.split("+")[0] == torch.__version__.split("+")[0]
+    version, total, cuda_only, prefix = cluster(_which_torch)()
+    print(version, total, cuda_only, prefix)
+    assert version == torch.__version__.split("+")[0] + "+cpu"
     assert total == 3.0
-    # The CUDA build pulls in nvidia-* distributions; the CPU build none.
-    assert nvidia == []
+    # PyPI's Linux torch pulls in nvidia-*, cuda-* and triton; the CPU build
+    # none of them.
+    assert cuda_only == []

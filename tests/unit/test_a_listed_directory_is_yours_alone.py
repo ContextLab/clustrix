@@ -677,16 +677,19 @@ def _linux_mount(kind: str, mountpoint: Path, scratch: Path):
         _run("sudo", "-n", "umount", str(mountpoint))
 
 
-def _detach(mountpoint: Path) -> None:
-    """Eject a disk image; macOS refuses (exit 16, "Resource busy") while
-    something of its own, such as Spotlight, still has a file open on it."""
+def _detach(device: str) -> None:
+    """Eject a disk image by its device. macOS refuses while something of its
+    own, such as Spotlight, has a file open on it, and an attempt that failed
+    may still have unmounted it: what counts is whether the device is gone."""
     deadline = time.monotonic() + 60
     while True:
-        try:
-            return _run("hdiutil", "detach", "-quiet", str(mountpoint))
-        except subprocess.CalledProcessError as error:
-            if error.returncode != 16 or time.monotonic() > deadline:
-                raise
+        done = subprocess.run(
+            ["hdiutil", "detach", device], capture_output=True, text=True
+        )
+        print(f"$ hdiutil detach {device}:", done.returncode, done.stdout, done.stderr)
+        if not Path(device).exists():
+            return
+        assert time.monotonic() < deadline, f"{device} could not be ejected"
         time.sleep(1)
 
 
@@ -711,21 +714,21 @@ def _disk_image(scratch: Path, filesystem: str, owners: str, mountpoint: Path):
         "CLX",
         str(image),
     )
-    _run(
-        "hdiutil",
-        "attach",
-        "-quiet",
-        "-nobrowse",
-        "-owners",
-        owners,
-        "-mountpoint",
-        str(mountpoint),
-        str(image),
-    )
+    attached = subprocess.run(
+        ["hdiutil", "attach", "-nobrowse", "-owners", owners]
+        + ["-mountpoint", str(mountpoint), str(image)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    print(attached)
+    # One line a device, the whole disk first: "/dev/disk4  GUID_partition_scheme".
+    device = attached.split()[0]
+    assert device.startswith("/dev/disk"), attached
     try:
         yield mountpoint
     finally:
-        _detach(mountpoint)
+        _detach(device)
 
 
 def _refused_for_listing(directory: Path, said: str) -> None:

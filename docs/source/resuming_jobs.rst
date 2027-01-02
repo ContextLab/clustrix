@@ -57,7 +57,7 @@ can be recovered or tested for from it. It covers exactly:
 * the environment: the packages and versions it is built from, the
   Python minor version, the environment recipe's version, and the
   settings ``replicate_local_environment``, ``excluded_packages``,
-  ``cluster_packages`` and ``venv_post_install_commands``;
+  ``cluster_packages``, ``torch_index`` and ``venv_post_install_commands``;
 * the job's settings: ``plain_environment_variables``,
   ``environment_variables``, ``module_loads``, ``pre_execution_commands``
   and ``hf_image``. No record holds their values;
@@ -66,8 +66,8 @@ can be recovered or tested for from it. It covers exactly:
 
 Every other setting -- credentials, timeouts, polling, staging limits,
 cleanup -- is left out, and ``job_records.NOT_KEY_SETTINGS`` lists them.
-Whether an ssh host installs CPU-only torch follows from its GPUs and the
-packages, so a host that gains or loses GPUs between two calls is not
+With ``torch_index="auto"``, whether an ssh host installs CPU-only torch follows
+from its GPUs and the packages, so a host that gains or loses GPUs between two calls is not
 noticed. Not covered at all: installed libraries' code beyond their
 versions, and files the function reads that it does not name as inputs.
 
