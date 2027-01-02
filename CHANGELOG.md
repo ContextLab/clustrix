@@ -8,7 +8,7 @@ been exercised against the real thing. Anything implemented but unproven is
 labelled as such and stays labelled until someone runs it for real — and as of
 0.2.0, anything that stayed unproven was removed rather than shipped.
 
-## [0.2.0] — unreleased
+## [0.2.0] — 2027-01-01
 
 The first release in which `@cluster` demonstrably runs a function on remote
 compute and returns the right answer. Before this, it never had — on any
