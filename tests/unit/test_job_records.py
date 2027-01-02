@@ -1311,9 +1311,11 @@ def test_a_tree_too_linked_to_fingerprint_is_unkeyable(tmp_path):
     """With a cycle under every level nothing can be reused, and 2**24
     ways would be walked: past MAX_TREE_ENTRIES it stops and says why.
 
-    Once, in CI, Linux refused a path (ELOOP, "Too many levels of symbolic
-    links") before that. Why is not known; the path has fewer links than its
-    limit. It is the other refusal this class documents, with the same outcome.
+    On a machine short of memory, Linux can refuse a path (ELOOP, "Too many
+    levels of symbolic links") before that, although it has fewer links than
+    the limit of 40. Seen in CI, and with /proc/sys/vm/drop_caches written in a
+    loop: some calls fail on paths of 24 links or more, none on 18. It is the
+    other refusal this class documents, with the same outcome.
     """
     said = "too large or too linked"
     if sys.platform.startswith("linux"):
