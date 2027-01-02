@@ -336,8 +336,8 @@ immediately, naming the package:
    clustrix mirrors your environment with `pip install name==version`, which for
    these would install something other than what you are running. Publish the
    package, vendor the code into your project directory so clustrix can send it
-   by value, or list it in `excluded_packages` if the remote job genuinely does
-   not need it.
+   by value, name where the cluster can install it from in `cluster_packages`, or
+   list it in `excluded_packages` if the remote job genuinely does not need it.
 
 You can see the same information before you submit:
 

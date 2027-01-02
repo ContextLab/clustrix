@@ -6,6 +6,7 @@ to disk. Nothing is mocked: a test that wants an editable install creates a real
 ``sys.path`` entry at it.
 """
 
+import importlib
 import importlib.metadata
 import json
 import os
@@ -14,15 +15,18 @@ import sys
 
 import pytest
 
-from clustrix.config import ClusterConfig
+from clustrix import utils
+from clustrix.config import ClusterConfig, configure
 from clustrix.utils import (
     _canonical_package_name,
     _distribution_records,
     _environment_key,
     _unreproducible_reason,
+    deserialize_function,
     environment_build_script,
     get_environment_requirements,
     get_unreproducible_requirements,
+    serialize_function,
     unreproducible_module_owners,
 )
 
@@ -492,3 +496,105 @@ def test_an_unmirrored_hf_job_still_pins_the_serializers():
     )
     for name, version in _serializer_pins().items():
         assert f"{name}=={version}" in packages, packages
+
+
+# --------------------------------------------------------------------------
+# Only a package the job would import is refused
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def git_installed(fake_site, monkeypatch):
+    """``gittool``: a real importable package, installed from a git checkout.
+
+    Its ``smuggle`` is in the namespace of every function made by
+    ``in_a_notebook``, as the name a notebook imports is.
+    """
+    (fake_site / "gittool.py").write_text("def smuggle(name):\n    return name\n")
+    write_distribution(
+        fake_site,
+        "gittool",
+        "0.3.0",
+        direct_url={
+            "url": "https://github.com/example/gittool",
+            "vcs_info": {"vcs": "git", "commit_id": "eb777a7"},
+        },
+        top_level=["gittool"],
+    )
+    # The directory is an install, not the user's project.
+    monkeypatch.setattr(
+        utils,
+        "_INSTALLED_ROOTS",
+        utils._INSTALLED_ROOTS + (os.path.realpath(fake_site) + os.sep,),
+    )
+    yield importlib.import_module("gittool")
+    del sys.modules["gittool"]
+
+
+def in_a_notebook(source, **names):
+    """The function ``f`` of ``source``, defined in a notebook's namespace."""
+    namespace = {"__name__": "__main__", **names}
+    exec(source, namespace)
+    return namespace["f"]
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("def f(a, b):\n    return a + b\n", 5),
+        ("def f(a, b):\n    import math\n    return math.hypot(a, b) > 0\n", True),
+        (
+            "def helper(a):\n    return a * 10\n"
+            "def unused():\n    return smuggle('x')\n"
+            "def f(a, b):\n    return helper(a) + b\n",
+            23,
+        ),
+    ],
+)
+def test_a_package_the_notebook_has_and_the_function_does_not_use(
+    git_installed, source, expected
+):
+    function = in_a_notebook(
+        source, gittool=git_installed, smuggle=git_installed.smuggle
+    )
+    sent = serialize_function(function, (2, 3), {})
+    loaded, args, kwargs = deserialize_function(sent)
+    assert loaded(*args, **kwargs) == expected
+    assert "gittool" not in sent["required_packages"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f():\n    return smuggle('x')\n",
+        "def f():\n    return gittool.smuggle('x')\n",
+        "def helper():\n    return smuggle('x')\ndef f():\n    return helper()\n",
+    ],
+)
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"excluded_packages": ["GitTool"]},
+        {"cluster_packages": ["GitTool @ git+https://github.com/example/gittool"]},
+        {"cluster_packages": ["gittool[extra]>=0.3"]},
+    ],
+)
+def test_a_package_the_function_uses_is_refused_unless_told(
+    git_installed, source, setting
+):
+    function = in_a_notebook(
+        source, gittool=git_installed, smuggle=git_installed.smuggle
+    )
+    with pytest.raises(
+        RuntimeError, match="cannot be installed on the cluster: gittool"
+    ):
+        serialize_function(function, (), {})
+    configure(**setting)
+    loaded, _, _ = deserialize_function(serialize_function(function, (), {}))
+    assert loaded() == "x"
+
+
+def test_a_package_reached_through_an_argument_is_refused(git_installed):
+    function = in_a_notebook("def f(g):\n    return g('x')\n")
+    with pytest.raises(RuntimeError, match="gittool"):
+        serialize_function(function, (git_installed.smuggle,), {})

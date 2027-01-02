@@ -127,9 +127,11 @@ but ``pip install name==version`` would install an unrelated package of the
 same name off an index, or nothing at all.
 
 Such distributions are excluded from the mirrored requirement set. If your
-function actually reaches into one of them -- and clustrix knows, because it
-walks the object graph and maps import names back to distributions -- the
-submission is **refused at submit time**, naming the package:
+function or its arguments use one of them, the submission is **refused at
+submit time**, naming the package. Clustrix reads this off what it is about to
+send, so a package that the notebook imports and the function does not use is no
+obstacle. An ``import`` statement inside the function body is not checked: it
+fails on the worker if the package is not there. The error:
 
 .. code-block:: text
 
@@ -138,8 +140,8 @@ submission is **refused at submit time**, naming the package:
    clustrix mirrors your environment with `pip install name==version`, which for
    these would install something other than what you are running. Publish the
    package, vendor the code into your project directory so clustrix can send it
-   by value, or list it in `excluded_packages` if the remote job genuinely does
-   not need it.
+   by value, name where the cluster can install it from in `cluster_packages`, or
+   list it in `excluded_packages` if the remote job genuinely does not need it.
 
 You can see the list before submitting:
 

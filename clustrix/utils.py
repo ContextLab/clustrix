@@ -46,7 +46,7 @@ import dill  # type: ignore
 import paramiko
 import cloudpickle  # type: ignore
 
-from .config import ClusterConfig, mirrors_local_environment
+from .config import ClusterConfig, get_config, mirrors_local_environment
 
 logger = logging.getLogger(__name__)
 
@@ -575,8 +575,8 @@ def _attribute_values(current: Any) -> List[Any]:
     return values
 
 
-def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
-    """Modules `obj` reaches, split into project-local and installed.
+def _walk_referenced_modules(obj: Any) -> Dict[str, Any]:
+    """The project-local modules `obj` reaches, by name.
 
     A function that calls `mypkg.helpers.clean` serializes that call by
     *reference* -- dill and cloudpickle both store importable objects as
@@ -585,17 +585,15 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
     them instead. Parent packages come along because `mypkg.helpers` cannot be
     rebuilt without `mypkg`.
 
-    The installed half is returned too, because a payload can just as easily
-    reach into a package that IS installed here but cannot be installed on the
-    cluster (an editable checkout, a private VCS URL). That is refused at
-    submit time rather than discovered on the worker.
+    Everything in a function's globals is followed, used or not: embedding a
+    module that turns out not to be needed changes nothing, because only what
+    the payload refers to is written into it.
 
     Raises:
         WalkTooLargeError: if the graph exceeds ``_MAX_WALK_NODES``. Truncating
             silently is what shipped unloadable payloads.
     """
     found: Dict[str, Any] = {}
-    installed: Set[str] = set()
     seen: set = set()
     queue = [obj]
     budget = _MAX_WALK_NODES
@@ -686,8 +684,6 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
                             found[name] = parent
                     if namespace is None:
                         namespace = _module_namespace(module)
-                else:
-                    installed.add(module_name.split(".")[0])
 
         # Arguments arrive wrapped in the args tuple and kwargs dict, so the
         # instances that matter are one or more containers deep. Scalars are
@@ -717,7 +713,7 @@ def _walk_referenced_modules(obj: Any) -> Tuple[Dict[str, Any], Set[str]]:
                 ):
                     queue.append(value)
 
-    return found, installed
+    return found
 
 
 def _body_imports(obj: Any) -> Set[str]:
@@ -876,7 +872,7 @@ def _find_local_module(name: str) -> Any:
 
 def _referenced_local_modules(obj: Any) -> List[Any]:
     """Project-local modules `obj` reaches; see :func:`_walk_referenced_modules`."""
-    return list(_walk_referenced_modules(obj)[0].values())
+    return list(_walk_referenced_modules(obj).values())
 
 
 #: cloudpickle's by-value registry is process-global, so registering around a
@@ -1019,18 +1015,28 @@ def _unpicklable_location(
     return None
 
 
-def _refuse_unreproducible_packages(installed_modules: Set[str]) -> None:
-    """Refuse a payload that reaches into a package the cluster cannot install.
+def _refuse_unreproducible_packages(imports: Set[str]) -> None:
+    """Refuse a payload that imports a package the cluster cannot install.
+
+    ``imports`` is what the payload itself asks for when it is loaded
+    (:func:`_payload_import_names`). A package that is only present in the
+    same notebook or module as the function is not in it.
 
     An editable checkout or a private VCS install has a version, but pinning
     it would install some unrelated package of the same name -- or nothing at
     all. Shipping the job anyway means waiting for the scheduler only to get a
     ModuleNotFoundError, so say it here, naming the package.
     """
-    if not installed_modules:
-        return
-    owners = unreproducible_module_owners()
-    offenders = sorted(owners[name] for name in installed_modules if name in owners)
+    config = get_config()
+    # A package named in cluster_packages is installed from what is given there.
+    supplied = [
+        re.split(r"[^A-Za-z0-9._-]", str(spec).strip(), maxsplit=1)[0]
+        for spec in config.cluster_packages or []
+    ]
+    owners = unreproducible_module_owners(
+        [*supplied, *(config.excluded_packages or [])]
+    )
+    offenders = sorted({owners[name] for name in imports if name in owners})
     if not offenders:
         return
     listed = "; ".join(offenders)
@@ -1039,8 +1045,9 @@ def _refuse_unreproducible_packages(installed_modules: Set[str]) -> None:
         f"cluster: {listed}. clustrix mirrors your environment with "
         "`pip install name==version`, which for these would install something "
         "other than what you are running. Publish the package, vendor the code "
-        "into your project directory so clustrix can send it by value, or list "
-        "it in `excluded_packages` if the remote job genuinely does not need it."
+        "into your project directory so clustrix can send it by value, name where "
+        "the cluster can install it from in `cluster_packages`, or list it in "
+        "`excluded_packages` if the remote job genuinely does not need it."
     )
 
 
@@ -1162,9 +1169,9 @@ def _dumps_by_value(
     # anything reaching into them must be embedded rather than imported.
     # A failure to walk is not swallowed: not knowing what a payload needs is
     # not the same as knowing it needs nothing.
-    local_modules_map, installed_modules = _walk_referenced_modules(obj)
-    _refuse_unreproducible_packages(installed_modules)
-    payload = _encode_by_value(obj, list(local_modules_map.values()))
+    payload = _encode_by_value(obj, _referenced_local_modules(obj))
+    payload_imports = _payload_import_names(payload)
+    _refuse_unreproducible_packages(payload_imports)
 
     for name in _body_imports(obj):
         module = sys.modules.get(name) or _find_local_module(name)
@@ -1179,7 +1186,7 @@ def _dumps_by_value(
                 if loaded is not None:
                     lazy_local_modules[link] = loaded
     if imports is not None:
-        imports |= _payload_import_names(payload)
+        imports |= payload_imports
     return payload
 
 
@@ -1942,16 +1949,20 @@ def _distribution_import_names(dist: Any) -> List[str]:
     return sorted(n for n in names if n.isidentifier())
 
 
-def unreproducible_module_owners() -> Dict[str, str]:
+def unreproducible_module_owners(
+    excluded: Optional[List[str]] = None,
+) -> Dict[str, str]:
     """Import name -> reason, for modules whose distribution cannot be reinstalled.
 
     Used to refuse a submission that reaches into such a package rather than
     letting the worker die on ``import``. Only the handful of unreproducible
-    distributions are indexed, so this stays cheap.
+    distributions are indexed, so this stays cheap. ``excluded`` names
+    distributions to leave out.
     """
+    left_out = {_canonical_package_name(str(name)) for name in excluded or []}
     owners: Dict[str, str] = {}
     for canonical, record in _distribution_records().items():
-        if canonical in _NEVER_REPLICATED:
+        if canonical in _NEVER_REPLICATED or canonical in left_out:
             continue
         reason = record["reason"]
         if not reason:
@@ -2874,8 +2885,6 @@ def setup_two_venv_environment(
         installed on the host.
     """
     if config is None:
-        from .config import get_config
-
         config = get_config()
 
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"

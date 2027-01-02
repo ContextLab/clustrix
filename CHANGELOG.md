@@ -685,6 +685,10 @@ Remote jobs:
 
 ### Fixed
 
+- A function is refused for a package the cluster cannot install (a git
+  checkout, an editable install) only if it uses that package. Every function of
+  a notebook that had imported one was refused. `excluded_packages` and
+  `cluster_packages` now lift the refusal, as its message and the guide say.
 - Text that cannot be a HuggingFace token (several words or lines, characters
   outside ASCII) is refused before it is sent, with where it came from and how
   to replace it. The job failed with a `UnicodeEncodeError`. Space around a

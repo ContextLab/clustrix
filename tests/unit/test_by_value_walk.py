@@ -340,7 +340,7 @@ def test_namespace_package_is_local(project, tmp_path):
     nspkg = sys.modules["nspkg"]
 
     assert nspkg.__file__ is None, "fixture is not a namespace package"
-    found, _ = _walk_referenced_modules(nspkg_mod)
+    found = _walk_referenced_modules(nspkg_mod)
     assert "nspkg" in found and "nspkg.mod" in found
 
     def use_namespace(value):
