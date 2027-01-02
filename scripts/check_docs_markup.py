@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Fail the documentation build when reStructuredText inline markup is nested.
+"""Fail the documentation build on nested inline markup and dead local links.
 
 Sphinx's inline markup does not nest. A literal written *inside* a strong or
 emphasis span::
@@ -28,17 +28,23 @@ output has all of them in one place:
   markdown bold span (``**works with `@cluster`**``) becomes exactly the
   same unparsable RST.
 
+It also fails on a link to a file the build does not hold. Sphinx checks the
+references in the sources, not what the theme's templates and settings write: a
+footer setting in the wrong format put a dead "PyPI" link on every page.
+
 Usage::
 
     python scripts/check_docs_markup.py docs/build/html
 
-Exits 0 when the build is clean, 1 when any offending span is found.
+Exits 0 when the build is clean, 1 when any offending span or link is found.
 """
 
 import argparse
 import re
 import sys
+from html import unescape
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 # An inline span whose *text* still contains a double backtick. The tag set is
 # deliberately narrow: these are the elements docutils emits for ``**strong**``
@@ -56,6 +62,22 @@ def offending_spans(html: str):
         body = match.group("body")
         if "``" in body:
             yield match.group(1), " ".join(body.split())
+
+
+LINK_RE = re.compile(r"<(?:a|img|link|script)\b[^>]*?\b(?:href|src)=\"([^\"]*)\"")
+
+
+def dead_local_links(page: Path, html: str):
+    """Yield every link of ``page`` to a file that is not in the build."""
+    for link in dict.fromkeys(LINK_RE.findall(html)):
+        parts = urlsplit(unescape(link))
+        if parts.scheme or parts.netloc or not parts.path:
+            continue
+        target = page.parent / unquote(parts.path)
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.exists():
+            yield link
 
 
 def main(argv=None) -> int:
@@ -84,12 +106,16 @@ def main(argv=None) -> int:
         return 1
 
     failures = 0
+    dead = 0
     for page in pages:
         rel = page.relative_to(build_dir)
         html = page.read_text(encoding="utf-8", errors="replace")
         for tag, text in offending_spans(html):
             failures += 1
             print(f"{rel}: nested inline markup: <{tag}>{text}</{tag}>")
+        for link in dead_local_links(page, html):
+            dead += 1
+            print(f"{rel}: dead local link: {link}")
 
     if failures:
         print(
@@ -100,9 +126,15 @@ def main(argv=None) -> int:
             "  **A package at or above** ``stage_max_bytes`` -- with the "
             "largest file named."
         )
+    if dead:
+        print(f"\n{dead} dead local link(s) in {len(pages)} built page(s).")
+    if failures or dead:
         return 1
 
-    print(f"OK: no nested inline markup in {len(pages)} built page(s).")
+    print(
+        f"OK: no nested inline markup and no dead local link in "
+        f"{len(pages)} built page(s)."
+    )
     return 0
 
 

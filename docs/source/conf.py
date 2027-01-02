@@ -62,7 +62,11 @@ html_static_path = ["_static"]
 html_theme_options = {
     "project_name": "Clustrix",
     "github_url": "https://github.com/ContextLab/clustrix/blob/master/docs/source/",
-    "footer_links": "GitHub|PyPI",
+    # "text|address", separated by commas with no space after them.
+    "footer_links": (
+        "GitHub|https://github.com/ContextLab/clustrix,"
+        "PyPI|https://pypi.org/project/clustrix/"
+    ),
 }
 
 

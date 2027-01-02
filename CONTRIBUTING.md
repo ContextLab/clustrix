@@ -194,7 +194,7 @@ line is `# cluster-required: <reason>`, in which case it is compiled and its
 imports and `clustrix` keyword arguments are checked against the installed
 package. Output shown in the documentation must come from a real run. Build
 with `sphinx-build -b html docs/source docs/build/html -W --keep-going` and
-then run `python scripts/check_docs_markup.py docs/build/html`.
+then run `python scripts/check_docs_markup.py docs/build/html` (nested markup, dead local links).
 
 ## Areas for Contribution
 
