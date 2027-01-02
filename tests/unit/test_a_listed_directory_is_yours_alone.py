@@ -21,6 +21,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -676,6 +677,19 @@ def _linux_mount(kind: str, mountpoint: Path, scratch: Path):
         _run("sudo", "-n", "umount", str(mountpoint))
 
 
+def _detach(mountpoint: Path) -> None:
+    """Eject a disk image; macOS refuses (exit 16, "Resource busy") while
+    something of its own, such as Spotlight, still has a file open on it."""
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            return _run("hdiutil", "detach", "-quiet", str(mountpoint))
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 16 or time.monotonic() > deadline:
+                raise
+        time.sleep(1)
+
+
 @contextlib.contextmanager
 def _disk_image(scratch: Path, filesystem: str, owners: str, mountpoint: Path):
     """A real ``hdiutil`` disk image of ``filesystem`` attached (never shown
@@ -711,7 +725,7 @@ def _disk_image(scratch: Path, filesystem: str, owners: str, mountpoint: Path):
     try:
         yield mountpoint
     finally:
-        _run("hdiutil", "detach", "-quiet", str(mountpoint))
+        _detach(mountpoint)
 
 
 def _refused_for_listing(directory: Path, said: str) -> None:
