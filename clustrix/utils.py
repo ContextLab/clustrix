@@ -2680,7 +2680,7 @@ def environment_build_script(
         lines += [
             *pin_file(pins, mirrored),
             step(f"installing {len(mirrored)} packages"),
-            f"if ! {install(venv2, '-r "$_cx_pins"')}; then",
+            "if ! " + install(venv2, '-r "$_cx_pins"') + "; then",
             "  "
             + step(
                 "the packages did not install as one set; installing each on its own"
