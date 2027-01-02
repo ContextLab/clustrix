@@ -1,10 +1,13 @@
 import collections.abc as collections_abc
+import ctypes
+import ctypes.util
 import errno
 import hashlib
 import hmac
 import http.client
 import json
 import logging
+import platform
 import re
 import secrets as _secrets
 import socket
@@ -38,6 +41,16 @@ from typing import (
     get_origin,
 )
 from dataclasses import MISSING, InitVar, dataclass, asdict, fields
+
+# Here and not where they are used: a process forked while another thread is
+# inside an ``import`` inherits that module's lock, held by a thread it does not
+# have, and hangs at the same import. The search for a configuration file, which
+# may run in any thread, therefore imports nothing.
+try:
+    import grp
+    import pwd
+except ImportError:  # Windows
+    grp = pwd = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -4265,10 +4278,7 @@ def _is_private_group(gid: int) -> bool:
     primary group -- the rule the job root uses (``work_root._own_group``),
     hardened. Accounts a directory service (LDAP, AD) does not enumerate are
     not seen. Where it cannot be told, no."""
-    try:
-        import grp
-        import pwd
-    except ImportError:
+    if grp is None or pwd is None:
         return False
     uid = os.getuid()
     if gid != os.getgid():
@@ -4436,9 +4446,6 @@ def _nonempty(finding: str) -> List[str]:
 
 
 def _darwin_libc() -> Any:
-    import ctypes
-    import ctypes.util
-
     libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
     libc.acl_get_fd_np.restype = ctypes.c_void_p
     libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -4453,8 +4460,6 @@ def _darwin_acl_findings(fd: int) -> _Findings:
     """:data:`_Findings` of ``fd``'s extended ACL. One the API will not
     return is unevaluated; one it returned is parsed
     (:func:`_darwin_acl_text_findings`)."""
-    import ctypes
-
     try:
         libc = _darwin_libc()
     except (OSError, AttributeError) as error:
@@ -4587,9 +4592,6 @@ def _unevaluated_acl_attributes(names: List[str]) -> List[str]:
 def _statfs(fd: int, name: str) -> Any:
     """``fstatfs(fd)``'s raw ``struct statfs`` (a 4096-byte buffer), through
     the C library's function ``name``; raises ``OSError``."""
-    import ctypes
-    import ctypes.util
-
     libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
     fstatfs = getattr(libc, name)
     fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
@@ -4605,8 +4607,6 @@ def _linux_filesystem_problem(fd: int) -> str:
     """Why ``fd``'s filesystem (``fstatfs``'s ``f_type``, the first field,
     a C ``long``) is not one in :data:`_LINUX_EVALUATED_FILESYSTEMS`, or
     ``""``; one that cannot be identified is not either."""
-    import ctypes
-
     try:
         buffer = _statfs(fd, "fstatfs")
     except (OSError, AttributeError) as error:
@@ -4625,8 +4625,6 @@ def _darwin_mount_problem(fd: int) -> str:
     (:data:`_DARWIN_EVALUATED_FILESYSTEMS`), is not local, or ignores
     ownership (a removable or ``-owners off`` volume: every file appears to
     be yours), or ``""``."""
-    import platform
-
     name = "fstatfs" if platform.machine() == "arm64" else "fstatfs$INODE64"
     try:
         buffer = _statfs(fd, name)

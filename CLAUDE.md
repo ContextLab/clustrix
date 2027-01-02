@@ -40,7 +40,7 @@ pytest tests/ -n logical -m "not real_world" --ignore=tests/real_world   # what 
 pytest tests/real_world/ -m real_world  # real SSH/SLURM/HF calls
 python scripts/run_real_world_tests.py --filesystem | --ssh | --all
 bandit -c pyproject.toml -r clustrix    # fast_ci.yml security-scan; exceptions are `# nosec <id>` with a reason above
-pip-audit --skip-editable               # the same job; audits the installed dependencies
+pip-audit --skip-editable --ignore-vuln CVE-2026-137940               # the same job; audits the installed dependencies
 HYPOTHESIS_PROFILE=explore pytest tests/unit/test_property_*.py   # property tests, 2000 examples (CI: profile "ci")
 ```
 

@@ -804,6 +804,38 @@ def test_a_child_process_started_during_the_search_can_read_the_config(
     assert rounds == ["HOST fromhome.example"] * 5, rounds
 
 
+def test_the_search_for_a_configuration_file_imports_nothing(home, workdir):
+    """A child forked while another thread is inside an ``import`` inherits that
+    module's lock, and hangs at the same import. On Linux the search imported
+    ``ctypes.util`` to read the folder's file system, and the probe above
+    reported ``DEADLOCK`` when the fork fell in that import."""
+    folder = home / ".clustrix"
+    folder.mkdir(mode=0o700)
+    (folder / "config.yml").write_text(
+        "cluster_type: slurm\ncluster_host: fromhome.example\n"
+        "default_memory: 8GB\ndefault_time: '02:00:00'\ndefault_cores: 2\n"
+        "max_result_bytes: 1000000\nremote_work_dir: ~/jobs\n"
+    )
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    env.pop(CONFIG_DIR_ENV_VAR, None)
+    env["PYTHONPATH"] = REPO_ROOT
+    program = (
+        "import sys, clustrix.config as c\n"
+        "before = set(sys.modules)\n"
+        "assert c.get_config().cluster_host == 'fromhome.example'\n"
+        "print('@@', sorted(set(sys.modules) - before))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        env=env,
+        cwd=str(workdir),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert "@@ []" in done.stdout, done.stdout + done.stderr
+
+
 #: The keywords the torn-write test applies. More than one, and none of them
 #: equal to what the competing file sets, so a half-applied result is
 #: recognisable as one rather than having to be inferred.

@@ -247,7 +247,12 @@ jobs:
       # checkout, not a published release. (Not --strict: it counts that
       # deliberate skip as a failure.)
       - name: pip-audit
-        run: pip-audit --skip-editable --progress-spinner off
+        # One exception. CVE-2026-137940: an ImageMath division by -1 crashes
+        # the process, in every Pillow release up to 13.0.0, with no fixed one
+        # on 2027-01-01. clustrix does not use Pillow; matplotlib, a
+        # development dependency, installs it. Remove the exception when a
+        # fixed Pillow is released.
+        run: pip-audit --skip-editable --progress-spinner off --ignore-vuln CVE-2026-137940
 
   status-check:
     name: CI Status

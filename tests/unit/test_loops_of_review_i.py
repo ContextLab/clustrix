@@ -436,15 +436,17 @@ def prunes_numbered(folder):
     return found
 
 
-def sorts_folders(folder):
+def reorders_folders(folder):
+    # reverse(), which changes any two folders: the order os.walk gives is the
+    # file system's, so a sort may find them sorted already.
     found = []
     for _, folders, files in os.walk(folder):
-        folders.sort(key=str, reverse=True)
+        folders.reverse()
         found.append(files)
     return found
 
 
-@pytest.mark.parametrize("function", [prunes_numbered, sorts_folders])
+@pytest.mark.parametrize("function", [prunes_numbered, reorders_folders])
 def test_changing_the_folders_of_os_walk(function, tmp_path):
     for name in "ab":
         (tmp_path / name / "inner").mkdir(parents=True)

@@ -685,6 +685,9 @@ Remote jobs:
 
 ### Fixed
 
+- On Linux a process forked while another thread was looking for the
+  configuration file could hang: the search imported a module, and the fork
+  copied that import's lock. The search imports nothing now.
 - Packages in an environment that joins `sys.path` while a notebook runs, as
   davos makes for each project, count as installed. They were taken for the
   user's own code and packed with the job, which failed or crashed the kernel.
