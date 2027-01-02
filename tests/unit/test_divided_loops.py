@@ -71,14 +71,29 @@ def where(xs):
     return out
 
 
+def where_in_company(xs, folder, company=2):
+    """``where``, each pass waiting until ``company`` processes have taken one:
+    on a busy machine the first worker can be through every pass before the
+    others have started."""
+    out = []
+    for x in xs:
+        (folder / str(os.getpid())).touch()
+        deadline = time.monotonic() + 60
+        while len(list(folder.iterdir())) < company and time.monotonic() < deadline:
+            time.sleep(0.01)
+        out.append((x, os.getpid()))
+    return out
+
+
 @pytest.mark.parametrize("cores", [1, 3])
-def test_each_piece_is_a_run_of_items_in_a_process_of_its_own(cores):
-    rows = on(cores, where)(range(7))
+def test_each_piece_is_a_run_of_items_in_a_process_of_its_own(cores, tmp_path):
+    company = min(cores, os.cpu_count())
+    rows = on(cores, where_in_company)(range(7), tmp_path, company)
     assert [x for x, _ in rows] == list(range(7))
     pids = [pid for _, pid in rows]
     # Never this process, one worker included: a loop means one thing.
     assert os.getpid() not in pids
-    assert len(set(pids)) == min(cores, os.cpu_count())
+    assert len(set(pids)) == company
     assert [pid for pid, _ in itertools.groupby(pids)] == list(dict.fromkeys(pids))
 
 
@@ -598,20 +613,6 @@ def test_a_cpu_bound_loop_is_faster_with_more_workers():
         if together < alone * 0.75:
             return
     pytest.fail("four workers were never a quarter faster than one process")
-
-
-def where_in_company(xs, folder):
-    """``where``, each pass waiting until a second process has taken one: on a
-    busy machine the first worker can be through every pass before the others
-    have started."""
-    out = []
-    for x in xs:
-        (folder / str(os.getpid())).touch()
-        deadline = time.monotonic() + 60
-        while len(list(folder.iterdir())) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        out.append((x, os.getpid()))
-    return out
 
 
 def test_cores_minus_one_and_more_cores_than_cpus(tmp_path):

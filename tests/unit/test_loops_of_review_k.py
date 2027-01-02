@@ -996,8 +996,7 @@ def test_a_setting_changed_in_a_pass_is_not_there_in_the_next_call(
     space = {"__name__": "changing_k"}
     exec(compile(path.read_text(), str(path), "exec"), space)
     before = {found[1:] for found in space["looking"](8)}
-    # All of them: one worker may take every pass of a call as short as these.
-    workers = {worker.process.pid for worker in clustrix.loop_workers._SHARED._all}
+    workers = list(clustrix.loop_workers._SHARED._all)
     if "Solver" in change:  # the next call is the one that would see it
         with contextlib.suppress(LoopError):
             space["changing"](8)
@@ -1006,7 +1005,10 @@ def test_a_setting_changed_in_a_pass_is_not_there_in_the_next_call(
     after = space["looking"](8)
     assert len(before) == 1 and {found[1:] for found in after} == before
     if change == "pass":  # nothing changed, so the workers were kept
-        assert {found[0] for found in after} <= workers
+        # One may have been added: a single worker can take every pass of a call
+        # as short as these, and the next call then has room for a second.
+        assert workers and all(worker.alive() for worker in workers)
+        assert set(workers) <= set(clustrix.loop_workers._SHARED._all)
 
 
 # --------------------------------------------------------------------------

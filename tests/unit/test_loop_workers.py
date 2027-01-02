@@ -821,7 +821,8 @@ def test_a_gpu_pool_for_other_devices_retires_the_last_one(no_shared_pool):
     worker holding its devices for the rest of the session. No GPU is needed
     to see it: a pool only sets CUDA_VISIBLE_DEVICES."""
     first = loop_workers.gpu_pool(["0", "1"])
-    pids = {pid for pid, _ in list(first.imap(where_am_i, [(1,), (2,)], limit=2))}
+    # Naps: one worker could take both of two tasks that end at once.
+    pids = set(first.imap(napping, [(0.5,), (0.5,)], limit=2))
     assert len(pids) == 2
 
     second = loop_workers.gpu_pool(["2"])
