@@ -1,10 +1,13 @@
 name: Tests
 
 on:
+  # The integration branch is `dev`. This listed `develop`, a branch that does
+  # not exist, so nothing pushed to or proposed against dev was ever tested
+  # here -- and neither was Python 3.13, which only this matrix runs.
   push:
-    branches: [ master, main, develop ]
+    branches: [ master, dev ]
   pull_request:
-    branches: [ master, main, develop ]
+    branches: [ master, dev ]
 
 permissions:
   contents: write
@@ -14,13 +17,15 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     # 15 minutes was set when this job ran only tests/unit -- about 350 tests.
-    # It now runs the whole non-billable suite, ~1790 tests (issue #113).
+    # It now runs everything outside tests/real_world, ~1790 tests (issue #113).
     # Linux finishes in ~10 minutes and macOS in ~14; Windows reached 96% and
     # was cancelled mid-run, because process-spawning tests (the serialization
     # round-trips each start a fresh interpreter) are markedly slower there.
     # This is a bound on a genuinely longer job, not a relaxed check: every
-    # test still has to pass, and pytest's own --timeout=120 still bounds any
-    # individual test that wedges.
+    # test still has to pass, and --timeout=300 in the pytest step below
+    # bounds any individual test that wedges (a test's own
+    # @pytest.mark.timeout overrides it). This comment used to cite a
+    # --timeout=120 that nothing passed.
     timeout-minutes: 45
     strategy:
       # Show every platform's failures in one run. With the default
@@ -30,11 +35,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        # 3.8 and 3.9 were never actually supported: click, requests,
-        # huggingface_hub and python-dotenv all require >=3.10 at their current
+        # 3.8 and 3.9 were never actually supported: click, huggingface_hub
+        # and python-dotenv all require >=3.10 at their current
         # versions, so those jobs installed years-old dependencies or failed
         # outright. 3.8 has been end-of-life since October 2024. (See #110.)
-        python-version: ['3.10', '3.11', '3.12']
+        python-version: ['3.10', '3.11', '3.12', '3.13']
         exclude:
           # Reduce matrix size by excluding some combinations
           - os: windows-latest
@@ -55,6 +60,18 @@ jobs:
         python -m pip install --upgrade pip
         pip install -e ".[dev,test,widget]"
 
+    # setfacl (acl) and mkfs.vfat (dosfstools), for the tests of a
+    # configuration directory on real ACLs and on a filesystem clustrix
+    # does not evaluate; they fail rather than skip on CI without them.
+    - name: Install acl and dosfstools
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        sudo apt-get install -y --no-install-recommends acl dosfstools || {
+          sudo timeout 120 apt-get update -o Acquire::Retries=3 || true
+          sudo apt-get install -y --no-install-recommends acl dosfstools
+        }
+        command -v setfacl && command -v mkfs.vfat
+
     # Linting is version-independent, so run it once on the primary target
     # rather than on every matrix combination.
     - name: Lint with black
@@ -71,14 +88,41 @@ jobs:
         flake8 clustrix/ tests/ scripts/
 
     - name: Test with pytest
+      env:
+        # Unbuffered, so a job cut off at its time limit shows the test it was
+        # really in: block-buffered output lost the last ~8 KB, and three
+        # macOS jobs appeared to stop at the same test because they stopped at
+        # the same byte boundary.
+        PYTHONUNBUFFERED: "1"
+        # Derandomized property tests (tests/conftest.py registers the
+        # profile): the same examples on every run, so a red run is a
+        # regression rather than a new draw.
+        HYPOTHESIS_PROFILE: ci
+        # The coverage floor (pyproject.toml, fail_under) is enforced where
+        # the whole suite runs. On Windows 196 POSIX-only tests skip (fork,
+        # signals, the in-process sshd's shell), so its coverage is lower
+        # for that reason alone: 62.3% on 58b45e3 with all 1772 tests
+        # passing. Windows still runs and must pass every test.
+        COV_FAIL_UNDER: ${{ matrix.os != 'windows-latest' && '66' || '0' }}
+      shell: bash
       run: |
-        # Runs the whole non-billable suite, not just tests/unit/ (issue
-        # #113). tests/real_world/conftest.py auto-applies the real_world
-        # marker to everything under that directory, so -m "not real_world"
-        # alone would already exclude it -- the --ignore is kept anyway as a
-        # second, independent guard. tests/integration/ provisions real
-        # billable AWS resources (#109) and must never run in ordinary CI.
-        pytest tests/ -v --cov=clustrix --cov-report=xml --cov-report=html --cov-report=term-missing --cov-report=json -m "not real_world" --ignore=tests/real_world --ignore=tests/integration
+        # Runs the whole suite that needs no cluster, not just tests/unit/
+        # (issue #113). tests/real_world/conftest.py auto-applies the
+        # real_world marker to everything under that directory, so
+        # -m "not real_world" alone would already exclude it -- the --ignore
+        # is kept anyway as a second, independent guard.
+        #
+        # -n logical: one worker per CPU. One test at a time came within
+        # minutes of this job's 45-minute limit.
+        #
+        # --timeout=300 bounds any single test.
+        #
+        # -o faulthandler_timeout=300: a test still running after 300 s gets
+        # every thread's stack printed, without the run being stopped. On
+        # macOS a thread blocked on a lock is not woken by --timeout's
+        # SIGALRM, so --timeout alone can leave a hang unexplained until the
+        # job's own limit. --durations=25 lists the slowest tests.
+        pytest tests/ -v -n logical --timeout=300 -o faulthandler_timeout=300 --durations=25 --cov-fail-under="$COV_FAIL_UNDER" --cov=clustrix --cov-report=xml --cov-report=html --cov-report=term-missing --cov-report=json -m "not real_world" --ignore=tests/real_world
 
     - name: Update coverage badge
       if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' && github.ref == 'refs/heads/master'
@@ -146,8 +190,14 @@ jobs:
         
     - name: Run integration tests
       run: |
-        # Run only local integration tests that don't require external resources
-        pytest tests/ -k "integration and local and not (gpu or aws or azure or gcp or ssh or slurm or pbs or sge)" -v -x -m "not real_world"
+        # The end-to-end modules, named by path: @cluster calls answered by
+        # the local backend and by a real in-process SSH server, and the
+        # reference workflows. This was a -k expression ("integration and
+        # local and not (...)") that matched one test in the whole suite.
+        # Nothing here needs a cluster or credentials.
+        pytest tests/test_integration.py tests/comprehensive/ \
+          tests/test_reference_workflows.py \
+          -v -x --timeout=300 -m "not real_world"
         
     - name: Test example scripts
       run: |
@@ -208,10 +258,12 @@ jobs:
         python -m pip install --upgrade pip
         pip install -e ".[docs]"
         
+    # -n -W: a broken cross-reference or any other warning fails the job
+    # (there were 67 when #181 was opened, and they came back unnoticed).
     - name: Test documentation build
       run: |
         cd docs
-        make html
+        make html SPHINXOPTS="-n -W --keep-going"
 
     # Sphinx inline markup does not nest: a ``literal`` inside a **bold**
     # span renders as plain text, backticks and all, and `sphinx -W` builds
@@ -221,11 +273,19 @@ jobs:
     - name: Check documentation for nested inline markup
       run: python scripts/check_docs_markup.py docs/build/html
 
-    - name: Test notebook execution
-      run: |
-        pip install jupyter nbconvert
-        jupyter nbconvert --to script docs/source/notebooks/basic_usage.ipynb
-        # Note: Full notebook execution would require cluster setup
+    # CLAUDE.md is the agents' map of the tree; this fails when a name it
+    # lists is gone, a thing it calls deleted is back, or its test-module
+    # counts no longer match the commands it gives (#125).
+    - name: Check CLAUDE.md's claims against the tree
+      run: python scripts/check_claude_md.py
+
+    # The notebooks are the tutorials under docs/source/tutorials/. Their code
+    # cells are executed (or, for the ones that need a cluster, statically
+    # checked) by scripts/check_docs_examples.py in the `test` job, and their
+    # rendering is covered by the build above. A step here used to run
+    # nbconvert on docs/source/notebooks/basic_usage.ipynb, a file that no
+    # longer exists.
+
   # A single stable name for branch protection to require. Without it,
   # protection has to list all seven `test (os, version)` jobs individually
   # and silently stops covering any combination added later -- and `master`

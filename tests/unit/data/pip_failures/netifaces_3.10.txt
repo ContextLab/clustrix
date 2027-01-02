@@ -1,0 +1,105 @@
+Collecting pycparser
+Building wheels for collected packages: netifaces
+  Building wheel for netifaces (setup.py): started
+  Building wheel for netifaces (setup.py): finished with status 'error'
+  error: subprocess-exited-with-error
+  
+  × python setup.py bdist_wheel did not run successfully.
+  │ exit code: 1
+  ╰─> [28 lines of output]
+      /usr/local/lib/python3.10/site-packages/setuptools/dist.py:759: SetuptoolsDeprecationWarning: License classifiers are deprecated.
+      !!
+      
+              ********************************************************************************
+              Please consider removing the following classifiers in favor of a SPDX license expression:
+      
+              License :: OSI Approved :: MIT License
+      
+              See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+              ********************************************************************************
+      
+      !!
+        self._finalize_license_expression()
+      running bdist_wheel
+      running build
+      running build_ext
+      checking for getifaddrs...not found.
+      checking for getnameinfo...not found.
+      checking for socket IOCTLs...not found.
+      checking for optional header files...none found.
+      checking whether struct sockaddr has a length field...no.
+      checking which sockaddr_xxx structs are defined...none!
+      checking for routing socket support...no.
+      checking for sysctl(CTL_NET...) support...no.
+      checking for netlink support...no.
+      building 'netifaces' extension
+      gcc -Wno-unused-result -Wsign-compare -DNDEBUG -g -fwrapv -O3 -Wall -fPIC -DNETIFACES_VERSION=0.11.0 -I/usr/local/include/python3.10 -c netifaces.c -o build/temp.linux-aarch64-cpython-310/netifaces.o
+      error: command 'gcc' failed: No such file or directory
+      [end of output]
+  
+  note: This error originates from a subprocess, and is likely not a problem with pip.
+  ERROR: Failed building wheel for netifaces
+  Running setup.py clean for netifaces
+Failed to build netifaces
+  Running setup.py install for netifaces: started
+  Running setup.py install for netifaces: finished with status 'error'
+  error: subprocess-exited-with-error
+  
+  × Running setup.py install for netifaces did not run successfully.
+  │ exit code: 1
+  ╰─> [41 lines of output]
+      /usr/local/lib/python3.10/site-packages/setuptools/dist.py:759: SetuptoolsDeprecationWarning: License classifiers are deprecated.
+      !!
+      
+              ********************************************************************************
+              Please consider removing the following classifiers in favor of a SPDX license expression:
+      
+              License :: OSI Approved :: MIT License
+      
+              See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+              ********************************************************************************
+      
+      !!
+        self._finalize_license_expression()
+      running install
+      /usr/local/lib/python3.10/site-packages/setuptools/_distutils/cmd.py:90: SetuptoolsDeprecationWarning: setup.py install is deprecated.
+      !!
+      
+              ********************************************************************************
+              Please avoid running ``setup.py`` directly.
+              Instead, use pypa/build, pypa/installer or other
+              standards-based tools.
+      
+              See https://blog.ganssle.io/articles/2021/10/setup-py-deprecated.html for details.
+              ********************************************************************************
+      
+      !!
+        self.initialize_options()
+      running build
+      running build_ext
+      checking for getifaddrs...not found.
+      checking for getnameinfo...not found.
+      checking for socket IOCTLs...not found.
+      checking for optional header files...none found.
+      checking whether struct sockaddr has a length field...no.
+      checking which sockaddr_xxx structs are defined...none!
+      checking for routing socket support...no.
+      checking for sysctl(CTL_NET...) support...no.
+      checking for netlink support...no.
+      building 'netifaces' extension
+      gcc -Wno-unused-result -Wsign-compare -DNDEBUG -g -fwrapv -O3 -Wall -fPIC -DNETIFACES_VERSION=0.11.0 -I/usr/local/include/python3.10 -c netifaces.c -o build/temp.linux-aarch64-cpython-310/netifaces.o
+      error: command 'gcc' failed: No such file or directory
+      [end of output]
+  
+  note: This error originates from a subprocess, and is likely not a problem with pip.
+error: legacy-install-failure
+
+× Encountered error while trying to install package.
+╰─> netifaces
+
+note: This is an issue with the package mentioned above, not pip.
+hint: See above for output from the failure.
+
+[notice] A new release of pip is available: 23.0.1 -> 26.3.1
+[notice] To update, run: pip install --upgrade pip
+clustrix: pip could not install the packages of this job

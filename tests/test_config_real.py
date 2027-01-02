@@ -52,7 +52,7 @@ class TestClusterConfigReal:
         config = ClusterConfig()
 
         # Verify all defaults
-        assert config.cluster_type == "slurm"
+        assert config.cluster_type == "local"
         assert config.cluster_host is None
         assert config.cluster_port == 22
         assert config.username is None
@@ -62,7 +62,6 @@ class TestClusterConfigReal:
         # "partition" was never a ClusterConfig field; the real name is
         # "default_partition" (Issue #114).
         assert config.default_partition is None
-        assert config.auto_parallel is True
         assert config.max_parallel_jobs == 100
         assert config.cleanup_on_success is True
         # "cleanup_on_failure" has never existed on ClusterConfig (`git log

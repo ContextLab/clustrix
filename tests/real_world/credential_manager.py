@@ -19,13 +19,8 @@ import logging
 from typing import Dict, Optional
 from pathlib import Path
 
-# Only used by the require_* helpers below, which skip rather than fail when a
-# target is unconfigured. This module lives under tests/, so pytest is always
-# installed alongside it.
-import pytest
-
 # The supported credential path. Guarded so that this module still imports
-# when clustrix itself cannot be; HAS_SECURE_CREDENTIALS gates every use.
+# when clustrix itself cannot be; HAS_CLUSTRIX_CREDENTIALS gates every use.
 try:
     from clustrix.config import get_config_dir
     from clustrix.credential_release import (
@@ -33,11 +28,11 @@ try:
         describe_credential,
         release_credential,
     )
-    from clustrix.secure_credentials import ValidationCredentials
+    from clustrix.credential_release import ValidationCredentials
 
-    HAS_SECURE_CREDENTIALS = True
+    HAS_CLUSTRIX_CREDENTIALS = True
 except ImportError:  # pragma: no cover - clustrix is a hard dependency of tests
-    HAS_SECURE_CREDENTIALS = False
+    HAS_CLUSTRIX_CREDENTIALS = False
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +69,6 @@ HOST_ENV_VARS = {
 #: Account to log in as on any of the above.
 USERNAME_ENV_VARS = ("CLUSTRIX_TEST_USERNAME",)
 
-#: Writable directory on the cluster, e.g. a shared home or scratch space.
-REMOTE_WORK_DIR_ENV_VAR = "CLUSTRIX_TEST_SLURM_REMOTE_DIR"
-
 
 def _first_env(names) -> Optional[str]:
     """First of `names` set to a non-empty value, else None."""
@@ -104,11 +96,6 @@ def get_test_username() -> Optional[str]:
     return _first_env(USERNAME_ENV_VARS)
 
 
-def get_test_remote_work_dir(default: Optional[str] = None) -> Optional[str]:
-    """Writable directory on the test clusters, or `default` if unset."""
-    return _first_env((REMOTE_WORK_DIR_ENV_VAR,)) or default
-
-
 def configured_test_hosts():
     """Every distinct host the developer has configured, in role order.
 
@@ -122,39 +109,8 @@ def configured_test_hosts():
     return tuple(seen)
 
 
-def require_test_host(role: str) -> str:
-    """Hostname for `role`, or skip the test saying which variable to set."""
-    host = get_test_host(role)
-    if not host:
-        pytest.skip(
-            f"No {role} test cluster configured: set "
-            f"{HOST_ENV_VARS[role][0]} to a host you have access to"
-        )
-    return host
-
-
-def require_test_username() -> str:
-    """Username for the test clusters, or skip saying which variable to set."""
-    username = get_test_username()
-    if not username:
-        pytest.skip(f"No test cluster account configured: set {USERNAME_ENV_VARS[0]}")
-    return username
-
-
-def require_test_remote_work_dir() -> str:
-    """Remote work dir, or skip saying which variable to set."""
-    work_dir = get_test_remote_work_dir()
-    if not work_dir:
-        pytest.skip(
-            f"No remote work directory configured: set "
-            f"{REMOTE_WORK_DIR_ENV_VAR} to a writable path on the cluster"
-        )
-    return work_dir
-
-
-#: What to do when no credentials are found. One string, so the pytest skip
-#: reasons and the messages printed by the standalone debug scripts cannot
-#: drift apart -- and so nobody has to guess, as they did while these messages
+#: What to do when no credentials are found. One string, so every message
+#: that gives this advice says the same thing -- and so nobody has to guess, as they did while these messages
 #: still said "add credentials to 1Password" (removed in #97, issue #153).
 CREDENTIAL_SETUP_HINT = (
     "Put SSH_USERNAME and SSH_PASSWORD (or SSH_PRIVATE_KEY_PATH) in "
@@ -170,7 +126,7 @@ def env_file_path() -> Optional[Path]:
     The location follows CLUSTRIX_CONFIG_DIR, so this asks clustrix rather
     than rebuilding `~/.clustrix/.env` here.
     """
-    if not HAS_SECURE_CREDENTIALS:
+    if not HAS_CLUSTRIX_CREDENTIALS:
         return None
     try:
         return get_config_dir() / ".env"
@@ -236,7 +192,7 @@ def _clustrix_credentials(
     place a re-introduced export would do the most damage, so the guard
     stays -- and it is cheap.
     """
-    if not HAS_SECURE_CREDENTIALS:
+    if not HAS_CLUSTRIX_CREDENTIALS:
         return {}
     environment = dict(os.environ)
     try:
@@ -351,25 +307,14 @@ def get_cluster_credentials(role: str) -> Optional[Dict[str, str]]:
     credentials = {
         "host": host,
         "username": username,
-        # Present even when unset: existing callers, including several under
-        # tests/integration, index this key directly, and a KeyError on a
-        # key-only setup would be a worse signal than the None they used to
-        # get from the old credential shape.
+        # Present even when unset: existing callers index this key directly,
+        # and a KeyError on a key-only setup would be a worse signal than the
+        # None they used to get from the old credential shape.
         "password": password,
         "port": str(ssh.get("port") or "22"),
     }
     if private_key_path:
         credentials["private_key_path"] = private_key_path
-    return credentials
-
-
-def require_cluster_credentials(role: str) -> Dict[str, str]:
-    """Credentials for `role`, or skip the test saying exactly what is missing."""
-    credentials = get_cluster_credentials(role)
-    if not credentials:
-        pytest.skip(
-            f"No credentials for the {role} test cluster. {credential_setup_hint()}"
-        )
     return credentials
 
 
@@ -382,7 +327,7 @@ class RealWorldCredentialManager:
         self.is_local_development = not self.is_github_actions
 
         self._validation_creds = None
-        if HAS_SECURE_CREDENTIALS:
+        if HAS_CLUSTRIX_CREDENTIALS:
             try:
                 self._validation_creds = ValidationCredentials()
             except Exception as e:
@@ -425,14 +370,6 @@ class RealWorldCredentialManager:
             "private_key_path": private_key_path,
             "port": os.getenv("TEST_SSH_PORT", "22"),
         }
-
-    def get_gpu_cluster_credentials(self) -> Optional[Dict[str, str]]:
-        """Get plain-SSH ("ssh" role, the GPU box here) cluster credentials."""
-        return get_cluster_credentials("ssh")
-
-    def get_slurm_cluster_credentials(self) -> Optional[Dict[str, str]]:
-        """Get SLURM head-node ("slurm" role) cluster credentials."""
-        return get_cluster_credentials("slurm")
 
     def get_slurm_credentials(self) -> Optional[Dict[str, str]]:
         """Get SLURM credentials from available sources."""
@@ -506,7 +443,7 @@ class RealWorldCredentialManager:
         print(
             f"  Environment: {'GitHub Actions' if self.is_github_actions else 'Local Development'}"
         )
-        print(f"  Source: ~/.clustrix/.env and the environment")
+        print("  Source: ~/.clustrix/.env and the environment")
 
         status = self.get_credential_status()
         for service, available in status.items():

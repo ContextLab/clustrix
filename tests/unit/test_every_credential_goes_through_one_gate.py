@@ -108,6 +108,9 @@ STORE = "credential_manager.py"
 CLUSTER_CONFIG_SPLAT_ALLOWLIST = {
     # The widget's own fields, typed by the user in this session.
     ("modern_notebook_widget.py", "ModernClustrixWidget._get_config_from_widgets"),
+    # The same fields with the ones the chosen backend ignores reset: what
+    # Test connection, Run test job and Set up SSH key act on.
+    ("modern_notebook_widget.py", "ModernClustrixWidget._config_for_backend"),
     # Literals in the class body: the built-in profile templates.
     ("profile_manager.py", "ProfileManager._load_default_profiles"),
     # asdict() of a config that already exists, so its provenance is already
@@ -126,6 +129,15 @@ ENVIRONMENT_LOOKUP_ALLOWLIST = {
     ("config.py", "get_config_dir"),
     # A module constant naming the auto-display switch. Not a secret.
     ("notebook_magic_core.py", "auto_display_on_import"),
+    # CLUSTRIX_LOOP_WORKER, a module constant: the flag a worker process is
+    # started with so that it knows it is one. Not a secret.
+    ("loop_workers.py", "in_worker"),
+    # A local worker making its environment equal to its parent's before a
+    # task: it compares each name's value with the one the parent sent. The
+    # recipient is this machine's own child process, which inherited the
+    # same environment when it started; no host and no configuration is
+    # involved.
+    ("loop_workers.py", "_adopt"),
     # Route 9, and gated now: ``get_cluster_password`` used to scan
     # CLUSTRIX_DEFAULT_PASSWORD and CLUSTER_PASSWORD -- variables that name
     # **no host** -- and hand what it found to whatever hostname it was
@@ -158,6 +170,14 @@ ENVIRONMENT_LOOKUP_ALLOWLIST = {
 #: So literal keys are inventoried exactly as computed ones are, and the
 #: reason each is not a credential release is written next to it.
 LITERAL_ENVIRONMENT_LOOKUP_ALLOWLIST = {
+    # ``$SLURM_CPUS_PER_TASK``: how many CPUs the scheduler granted. A count.
+    ("loop_workers.py", "available_cpus"),
+    # ``$CUDA_VISIBLE_DEVICES``: which GPUs this process may use -- device
+    # indices or UUIDs, never a secret. Read to hand out only those devices
+    # (#176), and once more to name the variable in the refusal when it
+    # leaves too few.
+    ("utils.py", "local_gpu_devices"),
+    ("decorator.py", "_gpu_devices_for"),
     # ``$EDITOR``: which program opens the credential file, not what is in
     # it.
     ("cli_credentials.py", "edit_credentials_command"),
@@ -166,23 +186,17 @@ LITERAL_ENVIRONMENT_LOOKUP_ALLOWLIST = {
     # is the compiled-in HuggingFace host rather than anything configurable.
     ("credential_manager.py", "GitHubActionsCredentialSource.is_available"),
     ("credential_manager.py", "GitHubActionsCredentialSource.get_credentials"),
-    # ``$HF_TOKEN`` and the CLI's cache location. Same recipient argument:
+    # ``$HF_TOKEN`` and the CLI's cache location, read in one place for every
+    # client (``staging._hf_token`` asks it too). Same recipient argument:
     # every client built from these is pinned to ``huggingface.co`` by
     # ``huggingface_client_kwargs()`` (rule 7), so no configuration chooses
     # where the token goes.
-    ("hf_jobs.py", "HFJobsManager.api"),
-    ("hf_jobs.py", "_token_from_hf_cli_cache"),
-    ("staging.py", "_hf_token"),
+    ("hf_jobs.py", "huggingface_token"),
+    ("hf_jobs.py", "_hf_token_file"),
     # ``$USER``: a default for a username field. Not a secret, and the
     # username is not a credential -- it is half of who the credential is
     # *for*, which the gate compares rather than consumes.
     ("executor_connections.py", "ConnectionManager.setup_ssh_connection"),
-    ("modern_notebook_widget.py", "ModernClustrixWidget._create_remote_section"),
-    ("validation.py", "validate_on_test_clusters"),
-    # Which hosts the operator's own validation run should talk to. Host
-    # names, no secret, and they are read from the operator's environment
-    # rather than from any file clustrix discovered.
-    ("validation.py", "_validation_clusters"),
 }
 
 #: Places that hand over the **whole** environment rather than reading one
@@ -200,10 +214,23 @@ ENVIRONMENT_BULK_READ_ALLOWLIST = {
     ("credential_manager.py", "DotEnvCredentialSource.get_credentials"),
     # The environment *is* this source.
     ("credential_manager.py", "EnvironmentCredentialSource.get_credentials"),
-    # The environment a remote job is given. Not a credential read: it is
-    # the local environment being described, and #153 removed the export
-    # that used to put credentials into it.
-    ("file_packaging.py", "create_execution_context"),
+    # The environment a *local* worker process is started with: this
+    # process's own, as any child process inherits it. The worker runs the
+    # caller's own loop body on the caller's own machine -- the code that
+    # would otherwise run right here, with this same environment. Nothing is
+    # sent to a host, and no configuration chooses the recipient.
+    ("loop_workers.py", "_Worker.__init__"),
+    # The same environment again, as it is at the moment of a call, sent
+    # down the pipe to those same local workers (``WorkerPool._imap``) and
+    # applied there (``_adopt``): workers are kept between calls, and a
+    # variable the caller set since they started must be the one the loop
+    # body sees, as it would in a direct call.
+    ("loop_workers.py", "WorkerPool._imap"),
+    ("loop_workers.py", "_adopt"),
+    # A membership test over five thread-count variable names
+    # (OMP_NUM_THREADS and friends), to leave alone the ones the user set.
+    # No value is read.
+    ("loop_workers.py", "_threads_per_worker"),
 }
 
 #: Everything that names the credential **file**, as ``(module, enclosing
@@ -238,10 +265,10 @@ CREDENTIAL_FILE_ALLOWLIST = {
     ("cli_credentials.py", "setup_credentials_interactive"),
     ("cli_credentials.py", "edit_credentials_command"),
     ("cli_credentials.py", "reset_credentials_command"),
-    # Route 7's write side, which is a release decision and is gated as one.
-    ("auth_manager.py", "AuthenticationManager._store_in_env_file"),
-    # Naming the file in a refusal message. Prose, not a read.
-    ("config.py", "_load_default_config"),
+    # Naming the file in the gate's own refusals: the remedy names
+    # ``~/.clustrix/.env`` (never the redirected directory's) as the file to
+    # write SSH_HOST into. A path in a sentence, not a read.
+    ("credential_release.py", "_remedies_for_a_hostless_secret"),
     # A *deny*-list of filename patterns that must not be staged to a
     # worker. The opposite of a read.
     ("staging.py", ""),
@@ -1058,18 +1085,36 @@ def test_rule_seven_b_accepts_generated_code_that_names_its_endpoint():
 #: * ``ssh_host_key_policy``: ``auto_add`` removes the host key barrier, and
 #:   the removal is persisted in ``~/.ssh/known_hosts`` for every later
 #:   process on the machine.
-#: * ``hf_image``: a staged HuggingFace job hands ``CLUSTRIX_HF_TOKEN`` to
-#:   the container as a job secret, so naming the image names the
-#:   recipient.
+#: * ``hf_image``: a HuggingFace job hands the container its payload and
+#:   signing key as job secrets, so naming the image names the recipient.
 PROVENANCE_GOVERNED_SETTINGS = ("ssh_host_key_policy", "hf_image")
 
 #: The one place each of those may be read, as ``(module, enclosing
 #: definitions)``. ``config.py`` is where the field is declared and
 #: validated; the others are the single reader that also asks who set it.
 PROVENANCE_GOVERNED_READER_ALLOWLIST = {
-    ("ssh_host_key_policy", "config.py", "ClusterConfig.__post_init__"),
+    ("ssh_host_key_policy", "config.py", "_validate_config_values"),
     ("ssh_host_key_policy", "ssh_security.py", "host_key_policy_name"),
     ("hf_image", "hf_jobs.py", "HFJobsManager._image"),
+    # Not readers: NOT_APPLIED_FROM_A_PROFILE names both so that applying a
+    # profile (the widget's Apply, ``%clustrix config``) can *leave them out*
+    # of what it passes to configure(). Forwarding a profile's value there
+    # would turn "a file said so" into "the user said so", which is the
+    # laundering this rule exists to prevent. Moved from the widget so the
+    # magic shares the one definition (finding G1).
+    ("ssh_host_key_policy", "profile_manager.py", ""),  # module scope
+    ("hf_image", "profile_manager.py", ""),  # module scope
+    # Not readers either: URL_SETTINGS_REMOVED_AT_LOAD names both so that a
+    # configuration fetched from a URL has them *reset to the default* when
+    # it is read, and so cannot aim anything.
+    ("ssh_host_key_policy", "config.py", ""),  # module scope
+    ("hf_image", "config.py", ""),  # module scope
+    # Not readers: KEY_SETTINGS and NOT_KEY_SETTINGS name every field so
+    # the call key covers each that changes a job (#183). The key only
+    # digests the value read (job_records._key_settings, by name); it is
+    # never used to choose an image or a host key policy.
+    ("ssh_host_key_policy", "job_records.py", ""),  # module scope
+    ("hf_image", "job_records.py", ""),  # module scope
 }
 
 
@@ -1110,6 +1155,62 @@ def test_a_setting_that_aims_a_secret_has_exactly_one_reader():
         f"  unexpected: {sorted(found - PROVENANCE_GOVERNED_READER_ALLOWLIST)}\n"
         f"  gone:       {sorted(PROVENANCE_GOVERNED_READER_ALLOWLIST - found)}"
     )
+
+
+#: The places that read ``<config>.key_file`` as a value (``ast.Load``).
+#: Assigning it, or naming it as a string, is not a read. The key path is a
+#: credential: whichever code reads it decides which host is offered the key.
+KEY_FILE_READER_ALLOWLIST = {
+    # The gate itself.
+    ("credential_release.py", "_release_config_field"),
+    # ``clustrix config`` with no options prints the configuration back to
+    # the user who owns it. It shows the path; nothing is offered to a host.
+    ("cli.py", "config"),
+}
+
+
+def _key_file_readers(tree: ast.AST, path_name: str) -> Set[Tuple[str, str]]:
+    return {
+        (path_name, scope)
+        for node, scope in _definitions_of(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "key_file"
+        and isinstance(node.ctx, ast.Load)
+    }
+
+
+def test_the_configured_key_file_has_exactly_one_reader_that_uses_it():
+    """Rule 10: ``key_file`` reaches a connection only through the gate.
+
+    ``clustrix ssh-setup`` read ``configured.key_file`` and tried it against
+    the host with only a hostname comparison -- no question of who set it,
+    so a cloned repository's ``clustrix.yml`` naming ``key_file`` had that
+    key tried. Rules 1-9 did not see it: they watch the credential store and
+    the environment, not the config field.
+    """
+    found: Set[Tuple[str, str]] = set()
+    for path, tree in _modules():
+        found |= _key_file_readers(tree, path.name)
+
+    assert found == KEY_FILE_READER_ALLOWLIST, (
+        "config.key_file is read somewhere new. Ask the gate for it "
+        "(release_credential(CredentialTarget.for_config(config), "
+        "config=config, sources=('config-field',)).key_path), or add it here "
+        "and say why the read offers the key to nobody.\n"
+        f"  unexpected: {sorted(found - KEY_FILE_READER_ALLOWLIST)}\n"
+        f"  gone:       {sorted(KEY_FILE_READER_ALLOWLIST - found)}"
+    )
+
+
+def test_rule_ten_sees_the_read_ssh_setup_made():
+    source = (
+        "def ssh_setup(host):\n"
+        "    configured = get_config()\n"
+        "    if configured.key_file and host == configured.cluster_host:\n"
+        "        key_file = configured.key_file\n"
+    )
+    assert _key_file_readers(ast.parse(source), "cli.py") == {("cli.py", "ssh_setup")}
+    assert not _key_file_readers(ast.parse("config.key_file = path\n"), "x.py")
 
 
 @pytest.mark.parametrize("module, symbol", SECRET_SURFACES)

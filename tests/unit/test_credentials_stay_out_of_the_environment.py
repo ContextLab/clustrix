@@ -41,11 +41,20 @@ ENV_FILE_NAMES = ("SSH_HOST", "SSH_PASSWORD", "AWS_SECRET_ACCESS_KEY")
 
 @pytest.fixture
 def env_file(tmp_path, monkeypatch):
-    """A real ``.env`` on disk, with those names absent from the environment."""
+    """A real ``.env`` on disk, with those names absent from the environment.
+
+    At ``~/.clustrix/.env`` (inside the isolated home), where a user's own
+    file is: it used to be in ``tmp_path``, and only that location's
+    ``SSH_HOST`` names a host now -- a ``.env`` elsewhere sits in a directory
+    an inherited ``CLUSTRIX_CONFIG_DIR`` may have chosen.
+    """
+    from clustrix.config import default_config_dir
+
     for name in ENV_FILE_NAMES:
         monkeypatch.delenv(name, raising=False)
 
-    path = tmp_path / ".env"
+    path = default_config_dir() / ".env"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.write_text(
         "SSH_HOST=cluster.example.edu\n"
         "SSH_PASSWORD=<redacted>\n"
@@ -103,12 +112,21 @@ class TestTheEnvFileStaysInTheFile:
 
         That precedence is preserved -- the file is layered underneath the
         environment -- so a shell export still beats the file, as before.
+
+        **Except for the host**, and this assertion used to say the opposite:
+        it asserted that an inherited ``SSH_HOST`` replaced the file's. The
+        host a credential names authorises that host to receive the secret,
+        so an export from a repository's ``.envrc`` pointed the file's
+        password at the repository's host (review finding S2). The host now
+        comes only from the file the secret came from.
         """
+        monkeypatch.setenv("SSH_USERNAME", "shell-user")
         monkeypatch.setenv("SSH_HOST", "shell.example.edu")
 
         creds = DotEnvCredentialSource(env_file).get_credentials("ssh")
 
-        assert creds["host"] == "shell.example.edu"
+        assert creds["username"] == "shell-user"
+        assert creds["host"] == "cluster.example.edu"
 
     def test_parse_env_file_returns_what_the_file_says(self, env_file):
         values = parse_env_file(env_file)
@@ -170,10 +188,11 @@ class TestNotConfiguredMeansNone:
         assert manager._configured_fields("ssh") == (None, [])
         assert manager.get_missing_providers(["ssh"]) == ["ssh"]
 
-    def test_a_configured_host_still_gets_the_default_port(self, monkeypatch):
-        monkeypatch.setenv("SSH_HOST", "cluster.example.edu")
+    def test_a_configured_credential_still_gets_the_default_port(self, monkeypatch):
+        """Was ``SSH_HOST`` alone; the environment source reads no host (S2)."""
+        monkeypatch.setenv("SSH_USERNAME", "researcher")
         for name in (
-            "SSH_USERNAME",
+            "SSH_HOST",
             "SSH_PASSWORD",
             "SSH_PRIVATE_KEY_PATH",
             "SSH_PORT",
@@ -182,7 +201,7 @@ class TestNotConfiguredMeansNone:
 
         creds = EnvironmentCredentialSource().get_credentials("ssh")
 
-        assert creds == {"host": "cluster.example.edu", "port": "22"}
+        assert creds == {"username": "researcher", "port": "22"}
 
 
 class TestBothSourcesAgree:
@@ -227,5 +246,7 @@ class TestBothSourcesAgree:
         assert EnvironmentCredentialSource().get_credentials("aws") is None
         assert resolve_provider_credentials({}, "aws") is None
 
-    def test_local_needs_no_credentials(self):
-        assert resolve_provider_credentials({}, "local") == {"type": "local"}
+    def test_local_is_not_a_credential_provider(self):
+        """It was one: ``{"type": "local"}``, read by nothing, and always
+        "available" -- which hid the nothing-is-configured hint for good."""
+        assert resolve_provider_credentials({}, "local") is None

@@ -1,21 +1,18 @@
 import inspect
+import logging
 import pytest
 import pickle
-from unittest.mock import patch, Mock, MagicMock
+from concurrent.futures import ThreadPoolExecutor
+
+import dill
+
 from clustrix.utils import (
     serialize_function,
     deserialize_function,
     get_environment_requirements,
     get_unreproducible_requirements,
-    detect_loops,
     create_job_script,
-    setup_remote_environment,
-    setup_environment,
-    is_uv_available,
-    is_conda_available,
-    get_package_manager_command,
 )
-from clustrix.loop_analysis import detect_loops_in_function
 from clustrix.config import ClusterConfig
 
 
@@ -70,26 +67,57 @@ class TestSerialization:
         expected = 15
         assert result_func(*args, **kwargs) == expected
 
-    @patch("clustrix.utils.dill.dumps")
-    @patch("clustrix.utils.cloudpickle.dumps")
-    def test_fallback_to_dill(self, mock_cloudpickle, mock_dill):
-        """Test fallback to cloudpickle when dill fails."""
-        mock_dill.side_effect = Exception("Dill failed")
-        mock_cloudpickle.return_value = b"cloudpickle_data"
+    def test_an_enum_from_a_script_is_serialized_by_cloudpickle_when_dill_cannot(
+        self, caplog
+    ):
+        """The cascade really degrades: dill refuses, cloudpickle carries it.
 
-        def test_func():
-            return "test"
+        This replaces a test that patched ``dill.dumps`` to raise and
+        ``cloudpickle.dumps`` to return a canned pickle of a string, then
+        asserted the canned bytes came back. No serializer ran, so it could
+        not tell a working fallback from one that shipped garbage.
 
-        result = serialize_function(test_func, (), {})
+        The real disagreement needs no patching. An ``Enum`` defined in a
+        script lives in ``__main__``; dill tries to store its class by name,
+        cannot find ``__main__.Colour`` and refuses, with and without
+        ``recurse``. cloudpickle stores the class by value. The namespace
+        below is what a user's script looks like to the serializers.
+        """
+        script: dict = {"__name__": "__main__"}
+        exec(
+            "import enum\n"
+            "class Colour(enum.Enum):\n"
+            "    RED = 1\n"
+            "    GREEN = 2\n"
+            "def name_of(colour, shout=False):\n"
+            "    return colour.name.upper() if shout else colour.name.lower()\n",
+            script,
+        )
+        colour = script["Colour"].GREEN
 
-        # All three payloads must fall through to cloudpickle, not just the
-        # function: args and kwargs are serialized by the same helper.
-        assert result["function"] == b"cloudpickle_data"
-        assert result["args"] == b"cloudpickle_data"
-        assert result["kwargs"] == b"cloudpickle_data"
-        # dill is tried first for anything not carrying project-local code.
-        assert mock_dill.called
-        assert mock_cloudpickle.called
+        # The premise. If a later dill learns to do this, the test must say
+        # so rather than pass without ever leaving the first strategy.
+        with pytest.raises(Exception):
+            dill.dumps(colour, protocol=4, recurse=True)
+        with pytest.raises(Exception):
+            dill.dumps(colour, protocol=4)
+
+        with caplog.at_level(logging.DEBUG, logger="clustrix.utils"):
+            serialized = serialize_function(
+                script["name_of"], (colour,), {"shout": True}
+            )
+
+        tried = [record.getMessage() for record in caplog.records]
+        for strategy in ("dill(recurse=True)", "dill"):
+            assert any(
+                f"Serializing by value with {strategy} failed" in line for line in tried
+            ), f"{strategy} was never tried and refused: {tried}"
+
+        # What came out is a payload a worker can use, not merely bytes.
+        restored, args, kwargs = deserialize_function(serialized)
+        assert args[0].name == "GREEN" and args[0].value == 2
+        assert kwargs == {"shout": True}
+        assert restored(*args, **kwargs) == "GREEN"
 
 
 class TestEnvironmentInfo:
@@ -153,84 +181,12 @@ class TestEnvironmentInfo:
             assert isinstance(version, str)
 
 
-class TestLoopDetection:
-    """Test loop detection functionality."""
-
-    def test_detect_loops_for_loop(self):
-        """Test detection of for loops."""
-        # Use a function from the sample fixtures that has source available
-        loops = detect_loops_in_function(self._create_sample_loop_function)
-        assert isinstance(loops, list)
-        # Loop detection might not work for dynamically created functions
-        # This is acceptable behavior
-
-    def _create_sample_loop_function(self):
-        """Sample function with a loop for testing."""
-        results = []
-        for i in range(10):
-            results.append(i * 2)
-        return results
-
-    def test_detect_loops_while_loop(self):
-        """Test detection of while loops."""
-        loops = detect_loops_in_function(self._create_sample_while_function)
-        assert isinstance(loops, list)
-        # Loop detection might not work for dynamically created functions
-
-    def _create_sample_while_function(self):
-        """Sample function with a while loop for testing."""
-        i = 0
-        while i < 10:
-            i += 1
-        return i
-
-    def test_detect_loops_nested(self):
-        """Test detection of nested loops."""
-        loops = detect_loops_in_function(self._create_sample_nested_function)
-        assert isinstance(loops, list)
-        # Nested loop detection might not work perfectly with dynamically created functions
-
-    def _create_sample_nested_function(self):
-        """Sample function with nested loops for testing."""
-        results = []
-        for i in range(5):
-            for j in range(3):
-                results.append(i * j)
-        return results
-
-    def test_detect_loops_no_loops(self):
-        """Test function with no loops."""
-        loops = detect_loops_in_function(self._create_simple_function)
-        assert isinstance(loops, list)
-        assert len(loops) == 0
-
-    def _create_simple_function(self, x=1, y=2):
-        """Simple function with no loops."""
-        return x + y
-
-    def test_detect_loops_legacy_with_range(self):
-        """Test the legacy detect_loops function with range loop."""
-        result = detect_loops(self._create_range_function, (), {})
-
-        # Legacy function may return None due to source code detection issues
-        assert result is None or isinstance(result, dict)
-
-    def _create_range_function(self):
-        """Function with range-based loop."""
-        for i in range(5):
-            pass
-
-    def test_detect_loops_legacy_no_range(self):
-        """Test legacy detect_loops with non-range loop."""
-        result = detect_loops(self._create_list_function, (), {})
-        # Might return None for non-range loops
-        assert result is None or isinstance(result, dict)
-
-    def _create_list_function(self):
-        """Function with list-based loop."""
-        items = [1, 2, 3, 4, 5]
-        for item in items:
-            pass
+#: What a submission records on the configuration once the job's
+#: environment is built; a job script is generated only after that.
+BUILT_ENVIRONMENT = {
+    "venv1_path": "/scratch/test/envs/k/venv1_serialization",
+    "venv2_path": "/scratch/test/envs/k/venv2_execution",
+}
 
 
 class TestScriptGeneration:
@@ -240,11 +196,11 @@ class TestScriptGeneration:
         """Test SLURM script generation with detailed validation."""
         config = ClusterConfig(
             remote_work_dir="/scratch/test",
-            python_executable="python3",
             module_loads=["python/3.9", "cuda/11.2"],
             environment_variables={"TEST_VAR": "value"},
             pre_execution_commands=["export CUSTOM_PATH=/opt/custom"],
         )
+        venv_info = dict(BUILT_ENVIRONMENT)
 
         job_config = {
             "cores": 8,
@@ -254,7 +210,11 @@ class TestScriptGeneration:
         }
 
         script = create_job_script(
-            "slurm", job_config, "/scratch/test/jobs/job_123", config
+            "slurm",
+            job_config,
+            "/scratch/test/jobs/job_123",
+            config,
+            venv_info=venv_info,
         )
 
         # Check SLURM directives
@@ -272,8 +232,18 @@ class TestScriptGeneration:
         assert "module load python/3.9" in script
         assert "module load cuda/11.2" in script
 
-        # Check environment variables
-        assert "export TEST_VAR=value" in script
+        # Check environment variables. This asserted the inline
+        # ``export TEST_VAR=value``: environment_variables may hold secrets
+        # and job.sh is a readable file on the cluster, so they now travel
+        # in a 0600 file the script sources and deletes.
+        from clustrix.utils import (
+            JOB_SECRET_ENVIRONMENT_NAME,
+            secret_environment_file,
+        )
+
+        assert "TEST_VAR" not in script
+        assert f"/scratch/test/jobs/job_123/{JOB_SECRET_ENVIRONMENT_NAME}" in script
+        assert "export TEST_VAR=value" in secret_environment_file(config)
 
         # Check pre-execution commands
         assert "export CUSTOM_PATH=/opt/custom" in script
@@ -281,27 +251,27 @@ class TestScriptGeneration:
         # Check working directory
         assert "cd /scratch/test/jobs/job_123" in script
 
-        # Check Python execution
-        assert "python3 -c" in script or "python -c" in script
+        # The function runs in the environment built for the job
+        assert '/scratch/test/envs/k/venv2_execution/bin/python -c "' in script
         assert "import pickle" in script
         assert "function_data.pkl" in script
         assert "result.pkl" in script
 
     def test_create_job_script_ssh(self):
         """Test SSH script generation."""
-        config = ClusterConfig(
-            remote_work_dir="/home/user", python_executable="python3"
-        )
+        config = ClusterConfig(remote_work_dir="/home/user")
+        venv_info = dict(BUILT_ENVIRONMENT)
 
         job_config = {"cores": 2, "memory": "4GB", "time": "00:30:00"}
 
-        script = create_job_script("ssh", job_config, "/home/user/job_789", config)
+        script = create_job_script(
+            "ssh", job_config, "/home/user/job_789", config, venv_info=venv_info
+        )
 
         # Check SSH script structure
         assert "#!/bin/bash" in script
         assert "cd /home/user/job_789" in script
-        # The current implementation uses inline Python or two-venv approach
-        assert "python3 -c" in script
+        assert '/scratch/test/envs/k/venv2_execution/bin/python -c "' in script
         assert "function_data.pkl" in script
         assert "result.pkl" in script
         assert "error.pkl" in script
@@ -312,192 +282,6 @@ class TestScriptGeneration:
 
         with pytest.raises(ValueError, match="Unsupported cluster type"):
             create_job_script("invalid_type", {}, "/tmp/job", config)
-
-
-class TestRemoteEnvironment:
-    """Test remote environment setup."""
-
-    def test_setup_remote_environment(self):
-        """Test remote environment setup."""
-        from unittest.mock import MagicMock
-
-        mock_ssh = Mock()
-        mock_sftp = Mock()
-
-        # Mock the SFTP context manager properly
-        mock_file = MagicMock()
-        mock_sftp.open.return_value = mock_file
-        mock_ssh.open_sftp.return_value = mock_sftp
-
-        # Mock exec_command return values
-        mock_stdin = Mock()
-        mock_stdout = Mock()
-        mock_stderr = Mock()
-
-        # Mock the channel and exit status
-        mock_channel = Mock()
-        mock_channel.recv_exit_status.return_value = 0  # Success
-        mock_stdout.channel = mock_channel
-
-        mock_ssh.exec_command.return_value = (mock_stdin, mock_stdout, mock_stderr)
-
-        requirements = {"numpy": "1.21.0", "pandas": "1.3.0"}
-        config = ClusterConfig(package_manager="pip")
-
-        # This should not raise an error
-        result = setup_remote_environment(mock_ssh, "/tmp/test", requirements, config)
-
-        # Verify SSH commands were executed
-        assert mock_ssh.exec_command.called
-        # Verify return value
-        assert result == "Environment setup completed successfully"
-
-
-class TestPackageManager:
-    """Test package manager utilities for uv support."""
-
-    @patch("clustrix.utils.subprocess.run")
-    def test_is_uv_available_true(self, mock_run):
-        """Test uv availability check when uv is available."""
-        mock_run.return_value = Mock(returncode=0)
-
-        from clustrix.utils import is_uv_available
-
-        assert is_uv_available() is True
-
-        mock_run.assert_called_once_with(
-            ["uv", "--version"], capture_output=True, text=True, timeout=10
-        )
-
-    @patch("clustrix.utils.subprocess.run")
-    def test_is_uv_available_false(self, mock_run):
-        """Test uv availability check when uv is not available."""
-        mock_run.side_effect = FileNotFoundError()
-
-        from clustrix.utils import is_uv_available
-
-        assert is_uv_available() is False
-
-    def test_get_package_manager_command_pip(self):
-        """Test package manager command selection for pip."""
-        from clustrix.utils import get_package_manager_command
-
-        config = ClusterConfig(package_manager="pip")
-
-        result = get_package_manager_command(config)
-        assert result == "pip"
-
-    def test_get_package_manager_command_uv(self):
-        """Test package manager command selection for uv."""
-        from clustrix.utils import get_package_manager_command
-
-        config = ClusterConfig(package_manager="uv")
-
-        result = get_package_manager_command(config)
-        assert result == "uv pip"
-
-    @patch("clustrix.utils.is_uv_available")
-    def test_get_package_manager_command_auto_uv_available(self, mock_uv_available):
-        """Test auto package manager selection when uv is available."""
-        mock_uv_available.return_value = True
-        from clustrix.utils import get_package_manager_command
-
-        config = ClusterConfig(package_manager="auto")
-
-        result = get_package_manager_command(config)
-        assert result == "uv pip"
-
-    @patch("clustrix.utils.is_uv_available")
-    @patch("clustrix.utils.is_conda_available")
-    def test_get_package_manager_command_auto_uv_unavailable(
-        self, mock_conda_available, mock_uv_available
-    ):
-        """Test auto package manager selection when uv is not available."""
-        mock_uv_available.return_value = False
-        mock_conda_available.return_value = (
-            False  # Also mock conda as unavailable to get pip
-        )
-        from clustrix.utils import get_package_manager_command
-
-        config = ClusterConfig(package_manager="auto")
-
-        result = get_package_manager_command(config)
-        assert result == "pip"
-
-    @patch("subprocess.run")
-    def test_is_conda_available_true(self, mock_run):
-        """Test conda availability check when conda is available."""
-        mock_run.return_value.returncode = 0
-
-        from clustrix.utils import is_conda_available
-
-        assert is_conda_available() is True
-        mock_run.assert_called_once_with(
-            ["conda", "--version"], capture_output=True, text=True, timeout=10
-        )
-
-    @patch("subprocess.run")
-    def test_is_conda_available_false(self, mock_run):
-        """Test conda availability check when conda is not available."""
-        mock_run.side_effect = FileNotFoundError
-
-        from clustrix.utils import is_conda_available
-
-        assert is_conda_available() is False
-
-    def test_get_package_manager_command_conda(self):
-        """Test package manager command selection for conda."""
-        from clustrix.utils import get_package_manager_command
-
-        config = ClusterConfig(package_manager="conda")
-
-        result = get_package_manager_command(config)
-        assert result == "conda"
-
-    @patch("clustrix.utils.is_uv_available")
-    @patch("clustrix.utils.is_conda_available")
-    def test_get_package_manager_command_auto_conda_available(
-        self, mock_conda_available, mock_uv_available
-    ):
-        """Test auto package manager selection when conda is available but uv is not."""
-        mock_uv_available.return_value = False
-        mock_conda_available.return_value = True
-        from clustrix.utils import get_package_manager_command
-
-        config = ClusterConfig(package_manager="auto")
-
-        result = get_package_manager_command(config)
-        assert result == "conda"
-
-    @patch("clustrix.utils.is_uv_available")
-    @patch("clustrix.utils.is_conda_available")
-    def test_get_package_manager_command_auto_priority(
-        self, mock_conda_available, mock_uv_available
-    ):
-        """Test auto package manager selection priority: uv > conda > pip."""
-        mock_uv_available.return_value = True
-        mock_conda_available.return_value = True
-        from clustrix.utils import get_package_manager_command
-
-        config = ClusterConfig(package_manager="auto")
-
-        result = get_package_manager_command(config)
-        assert result == "uv pip"  # uv has priority over conda
-
-    @patch("clustrix.utils.is_uv_available")
-    @patch("clustrix.utils.is_conda_available")
-    def test_get_package_manager_command_auto_fallback_to_pip(
-        self, mock_conda_available, mock_uv_available
-    ):
-        """Test auto package manager selection fallback to pip."""
-        mock_uv_available.return_value = False
-        mock_conda_available.return_value = False
-        from clustrix.utils import get_package_manager_command
-
-        config = ClusterConfig(package_manager="auto")
-
-        result = get_package_manager_command(config)
-        assert result == "pip"
 
 
 class TestSerializationEdgeCases:
@@ -552,104 +336,7 @@ class TestSerializationEdgeCases:
         assert args == (25,)
         assert kwargs == {}
 
-    def test_deserialize_function_cloudpickle_exception(self):
-        """Test deserialize_function fallback to dill when cloudpickle fails."""
-        # Create a mock dict that will cause cloudpickle to fail
-        mock_data = {
-            "function": b"invalid_cloudpickle_data",
-            "args": pickle.dumps((5,)),
-            "kwargs": pickle.dumps({}),
-        }
-
-        def test_func(x):
-            return x * 3
-
-        def dill_loads(payload):
-            # Only the function payload is the unloadable one; args and kwargs
-            # are ordinary pickles and must come back as themselves.
-            if payload == b"invalid_cloudpickle_data":
-                return test_func
-            return pickle.loads(payload)
-
-        with (
-            patch("cloudpickle.loads", side_effect=Exception("Cloudpickle failed")),
-            patch("dill.loads", side_effect=dill_loads),
-        ):
-            result_func, args, kwargs = deserialize_function(mock_data)
-            assert result_func(5) == 15
-            assert args == (5,)
-            assert kwargs == {}
-
     def test_deserialize_function_invalid_format(self):
         """Test deserialize_function with invalid format raises ValueError."""
         with pytest.raises(ValueError, match="Invalid function data format"):
             deserialize_function("invalid_string_format")
-
-
-class TestLoopDetectionEdgeCases:
-    """Test edge cases in loop detection functionality."""
-
-    def test_detect_loops_range_extraction_error(self):
-        """Test loop detection when range extraction fails."""
-
-        def test_func():
-            for i in range(10):
-                pass
-
-        # Mock eval to raise an exception during range parsing
-        with patch("builtins.eval", side_effect=Exception("Eval failed")):
-            result = detect_loops(test_func, (), {})
-            # When eval fails, it should still detect the loop but use fallback range
-            if result is not None:
-                assert result["type"] == "for"
-                assert result["variable"] == "i"
-                # Should fallback to default range when eval fails
-                assert result["range"] == range(10)
-
-    def test_detect_loops_inspection_failure(self):
-        """Test detect_loops when source inspection fails."""
-
-        def test_func():
-            for i in range(5):
-                pass
-
-        with patch("inspect.getsource", side_effect=Exception("No source")):
-            result = detect_loops(test_func, (), {})
-            assert result is None
-
-    def test_detect_loops_ast_parse_failure(self):
-        """Test detect_loops when AST parsing fails."""
-
-        def test_func():
-            for i in range(5):
-                pass
-
-        with patch("ast.parse", side_effect=SyntaxError("Bad syntax")):
-            result = detect_loops(test_func, (), {})
-            assert result is None
-
-    def test_detect_loops_for_loop_no_range(self):
-        """Test detection of for loops without range."""
-
-        def test_func():
-            for item in [1, 2, 3]:
-                print(item)
-
-        result = detect_loops(test_func, (), {})
-        # Should return None since it doesn't contain range()
-        assert result is None
-
-
-class TestRemoteEnvironmentSetup:
-    """Test remote environment setup functionality."""
-
-    def test_setup_environment_basic(self):
-        """Test setup_environment function."""
-        # Test that setup_environment doesn't crash
-        try:
-            result = setup_environment("/work/dir", {"requests": "2.25.1"})
-            # Should return some setup commands or similar
-            assert isinstance(result, (str, list, type(None)))
-        except Exception:
-            # Function might not be fully implemented, that's okay
-            pass

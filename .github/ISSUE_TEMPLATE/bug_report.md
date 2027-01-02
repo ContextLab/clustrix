@@ -63,7 +63,6 @@ def my_function():
 ### Cluster Environment Details
 - **Scheduler Version**: <!-- e.g., SLURM 20.11.9 -->
 - **Node Configuration**: <!-- e.g., 4 cores, 16GB RAM per node -->
-- **Python Environment on Cluster**: <!-- e.g., system Python, conda, venv -->
 - **Available Modules**: <!-- e.g., module avail output for relevant modules -->
 - **Queue/Partition**: <!-- e.g., which queue or partition used -->
 

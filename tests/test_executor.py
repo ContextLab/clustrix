@@ -1,4 +1,6 @@
 import os
+import sys
+from pathlib import Path
 
 import cloudpickle
 import paramiko
@@ -52,14 +54,21 @@ def _real_config(server, **overrides):
     return ClusterConfig(**kwargs)
 
 
+def _unconnected_config(**overrides):
+    """A scheduler config naming a host nothing here ever dials."""
+    kwargs = dict(
+        cluster_type="slurm",
+        cluster_host="test.cluster.com",
+        username="testuser",
+        remote_work_dir="/tmp/test_clustrix",
+    )
+    kwargs.update(overrides)
+    return ClusterConfig(**kwargs)
+
+
 def _double(x):
     """Module-level so it can really be serialized and really be run."""
     return x * 2
-
-
-def _explode():
-    """A real failure with a real traceback."""
-    return 1 / 0
 
 
 #: (cluster_type, ClusterExecutor submission method, directive unique to it).
@@ -75,15 +84,16 @@ class TestClusterExecutor:
     """Test ClusterExecutor class."""
 
     @pytest.fixture
-    def executor(self, mock_config):
-        """Create a ClusterExecutor instance with mock config."""
-        return ClusterExecutor(mock_config)
+    def executor(self):
+        """A real executor for a cluster it has not connected to."""
+        return ClusterExecutor(_unconnected_config())
 
-    def test_initialization(self, executor, mock_config):
-        """Test executor initialization."""
-        assert executor.config == mock_config
+    def test_initialization(self, executor):
+        """Constructing an executor opens nothing."""
+        assert executor.config.cluster_host == "test.cluster.com"
         assert executor.ssh_client is None
         assert executor.sftp_client is None
+        assert executor.active_jobs == {}
 
     def test_connect(self, ssh_server):
         """A real SSH connection, authenticated with a real key.
@@ -244,12 +254,18 @@ class TestClusterExecutor:
     ):
         """Real generator, real output -- create_job_script is pure."""
         config = ClusterConfig(cluster_type=cluster_type, remote_work_dir="/scratch/w")
+        # What a submission records once the job's environment is built.
+        venv_info = {
+            "venv1_path": "/scratch/w/envs/k/venv1_serialization",
+            "venv2_path": "/scratch/w/envs/k/venv2_execution",
+        }
 
         script = create_job_script(
             cluster_type=cluster_type,
             job_config={"cores": 4, "memory": "8GB", "time": "01:00:00"},
             remote_job_dir="/scratch/w/job_1",
             config=config,
+            venv_info=venv_info,
         )
 
         assert script.startswith("#!/bin/bash")
@@ -266,7 +282,8 @@ class TestClusterExecutor:
             cluster_type="ssh",
             job_config={"cores": 4, "memory": "8GB", "time": "01:00:00"},
             remote_job_dir="/scratch/w/job_1",
-            config=ClusterConfig(cluster_type="ssh", remote_work_dir="/scratch/w"),
+            config=config,
+            venv_info=venv_info,
         )
         assert directive not in ssh_script
         assert "#SBATCH" not in ssh_script
@@ -317,11 +334,17 @@ class TestClusterExecutor:
                 "remote_dir": str(job_dir)
             }
 
+            # What the job script's EXIT trap leaves (R3): its exit status in
+            # job.exit, written last. result.pkl alone is not completion --
+            # it can exist before its signature does
+            # (tests/unit/test_slurm_completion_marker.py).
             (job_dir / "result.pkl").write_bytes(b"a real result file")
+            (job_dir / "job.exit").write_text("0\n")
             assert executor._check_slurm_status("12345") == "completed"
 
             (job_dir / "result.pkl").unlink()
             (job_dir / "error.pkl").write_bytes(b"a real error file")
+            (job_dir / "job.exit").write_text("1\n")
             assert executor._check_slurm_status("12345") == "failed"
 
             # `squeue` really was asked first, and really crossed the wire.
@@ -330,69 +353,32 @@ class TestClusterExecutor:
             executor.disconnect()
 
     # ------------------------------------------------------------------
-    # Status and results.
-    #
-    # These three used to hand-build `active_jobs["job_12345"] =
-    # {"remote_dir": ...}` and mock an SFTP `stat`. `get_job_status` now
-    # dispatches on `active_jobs[job_id]["manager"]` -- there are several job
-    # managers (scheduler, local, huggingface) -- so the
-    # hand-built entry raised KeyError. The stale part was the TEST: the entry
-    # clustrix writes has that key.
-    #
-    # `cluster_type="local"` is a real backend, so these now submit real work,
-    # run it, and read the real bookkeeping back.
-    # ------------------------------------------------------------------
-
-    def test_get_job_status_completed(self):
-        """A completed job's status, routed by the manager that owns it."""
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(
-            serialize_function(_double, (21,), {}), {"cores": 1}
-        )
-
-        assert executor.active_jobs[job_id]["manager"] == "local"
-        assert executor.get_job_status(job_id) == "completed"
-
-    def test_get_job_status_failed(self):
-        """A job that really raised is reported as failed, not as unknown."""
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(serialize_function(_explode, (), {}), {"cores": 1})
-
-        assert executor.active_jobs[job_id]["manager"] == "local"
-        assert executor.get_job_status(job_id) == "failed"
-        # The backward-compatibility alias must agree with the public method.
-        assert executor._check_job_status(job_id) == "failed"
-
-    def test_get_result_success(self):
-        """`get_result` returns the real value and stops tracking the job.
-
-        The old version mocked SFTP to write a pickle of its own dict and
-        asserted it got that dict back. It could not run today anyway: a
-        result is HMAC-verified against the key recorded at submission before
-        anything unpickles it, and a hand-written pickle carries no signature.
-        """
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(
-            serialize_function(_double, (21,), {}), {"cores": 1}
-        )
-
-        assert executor.get_result(job_id) == 42
-        assert job_id not in executor.active_jobs
-
     def test_cancel_job_slurm(self, ssh_server):
-        """`scancel` really crosses the wire.
+        """`scancel` really crosses the wire, and a cancellation the host
+        refused is an error that keeps the job tracked.
 
         Was: a Mock recorded the string clustrix handed it, and the test read
         it back off the Mock. Now the command is observed at the far end of a
-        real socket, by a real SSH server that really received it.
+        real socket, by a real SSH server that really received it and really
+        ran it. This machine has no SLURM, so what the shell really answers
+        is "command not found" (exit 127), and that is what is asserted.
+        ``scancel`` stopping a real job is run against a real scheduler in
+        ``tests/real_world/test_stopped_jobs_real.py``.
         """
         executor = ClusterExecutor(_real_config(ssh_server, key_file=None))
+        executor.active_jobs["12345"] = {"manager": "scheduler", "job_id": "12345"}
         executor.connect()
         try:
-            executor.cancel_job("12345")
-            assert "scancel 12345" in ssh_server.commands
+            with pytest.raises(RuntimeError) as refused:
+                executor.cancel_job("12345")
         finally:
             executor.disconnect()
+
+        assert "scancel -- 12345" in ssh_server.commands
+        assert "exit 127" in str(refused.value)
+        assert "scancel -- 12345" in str(refused.value)
+        # Not cancelled, so not forgotten.
+        assert "12345" in executor.active_jobs
 
     def test_cancel_job_that_cannot_be_reached_stays_tracked(self, executor):
         """A job clustrix failed to cancel must stay tracked.
@@ -414,17 +400,10 @@ class TestClusterExecutor:
 
         assert "12345" in executor.active_jobs
 
-    def test_get_error_log(self):
-        """The real traceback of a real failure, and the unknown-job path."""
-        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
-        job_id = executor.submit_job(serialize_function(_explode, (), {}), {"cores": 1})
-
-        error_log = executor._get_error_log(job_id)
-        assert "Traceback (most recent call last)" in error_log
-        assert "_explode" in error_log
-
-        # An ID nobody recorded falls through to the scheduler manager, which
-        # says so rather than guessing.
+    def test_the_error_log_of_a_job_nobody_recorded_says_so(self):
+        """An ID nobody recorded falls through to the scheduler manager, which
+        says so rather than guessing."""
+        executor = ClusterExecutor(ClusterConfig(cluster_type="slurm"))
         assert "No job info available" in executor._get_error_log("unknown_job")
 
 
@@ -491,7 +470,7 @@ class TestJobSubmissionEdgeCases:
     def executor(self):
         """A real executor. It has no connection, and does not need one.
 
-        The fixture used to install ``Mock()`` SSH and SFTP clients. The test
+        The fixture used to install stand-in SSH and SFTP clients. The test
         below rejects its cluster type before any connection is consulted, so
         the mocks were pure decoration -- and they hid the fact that the
         rejection happens that early.
@@ -529,3 +508,227 @@ class TestJobStatusAndResults:
 
         status = executor.get_job_status("job123")
         assert status == "unknown"
+
+
+class TestLocalIsNotAJobBackend:
+    """``cluster_type="local"`` runs in ``@cluster`` itself, its loop divided
+    among worker processes. It used to have a second, serial route through
+    ``ClusterExecutor`` (``LocalJobManager``), which nothing reached once a
+    local configuration could no longer name a host; it is gone."""
+
+    @pytest.mark.parametrize("submit", ["submit_job", "execute"])
+    def test_submitting_a_local_job_is_refused_and_says_where_it_runs(self, submit):
+        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
+
+        with pytest.raises(ValueError) as refused:
+            if submit == "submit_job":
+                executor.submit_job(serialize_function(_double, (5,), {}), {})
+            else:
+                executor.execute(_double, (5,), {})
+        message = str(refused.value)
+        print(message)
+        assert "cluster_type 'local' is not submitted as a job" in message
+        assert "runs on this machine" in message
+        assert executor.active_jobs == {}
+
+    def test_connect_and_disconnect_open_nothing(self):
+        executor = ClusterExecutor(ClusterConfig(cluster_type="local"))
+
+        executor.connect()
+        assert executor.ssh_client is None and executor.sftp_client is None
+        executor.disconnect()
+        executor.disconnect()
+        assert executor.ssh_client is None
+
+
+class TestWithoutAConnection:
+    """What a scheduler executor does when it cannot reach the scheduler."""
+
+    def test_submission_names_the_missing_setting_and_records_nothing(self):
+        executor = ClusterExecutor(_unconnected_config(cluster_host=None))
+
+        with pytest.raises(ValueError, match="cluster_host must be specified"):
+            executor.submit_job(serialize_function(_double, (5,), {}), {"cores": 1})
+
+        assert executor.active_jobs == {}
+
+    def test_connect_names_the_missing_setting(self):
+        executor = ClusterExecutor(_unconnected_config(cluster_host=None))
+
+        with pytest.raises(ValueError, match="cluster_host must be specified"):
+            executor.connect()
+
+        assert executor.ssh_client is None
+
+    def test_an_untracked_job_id_is_still_sent_to_the_scheduler_to_cancel(self):
+        """Silently returning would make a job clustrix lost uncancellable."""
+        executor = ClusterExecutor(_unconnected_config())
+
+        assert "123456" not in executor.active_jobs
+        with pytest.raises(RuntimeError, match="SSH client not connected"):
+            executor.cancel_job("123456")
+
+    def test_a_status_that_cannot_be_asked_for_is_unknown(self):
+        """``wait_for_result`` polls this; raising would abandon a live job."""
+        executor = ClusterExecutor(_unconnected_config())
+
+        assert executor.get_job_status("job_123") == "unknown"
+
+
+class TestOverARealConnection:
+    """File transfer and a whole job, through tests/ssh_server.py."""
+
+    @pytest.fixture
+    def connected(self, ssh_server):
+        executor = ClusterExecutor(_real_config(ssh_server, key_file=None))
+        executor.connect()
+        try:
+            yield executor
+        finally:
+            executor.disconnect()
+
+    def test_upload_download_create_and_exists(self, connected, ssh_server, tmp_path):
+        """Real bytes over real SFTP, read back from the server's real disk.
+
+        Was: four Mocks, and ``mock_sftp.put.assert_called_with(...)``.
+        """
+        payload = bytes(range(256)) * 64
+        local_source = tmp_path / "upload.bin"
+        local_source.write_bytes(payload)
+        remote_path = str(ssh_server.root_path / "uploaded.bin")
+
+        assert connected._remote_file_exists(remote_path) is False
+        connected._upload_file(str(local_source), remote_path)
+        assert connected._remote_file_exists(remote_path) is True
+        assert (ssh_server.root_path / "uploaded.bin").read_bytes() == payload
+
+        local_copy = tmp_path / "download.bin"
+        connected._download_file(remote_path, str(local_copy))
+        assert local_copy.read_bytes() == payload
+
+        script_path = str(ssh_server.root_path / "created.sh")
+        content = '#!/bin/bash\necho "it\'s $HOME" # ünïcödé\n'
+        connected._create_remote_file(script_path, content)
+        assert (ssh_server.root_path / "created.sh").read_text() == content
+
+    def test_a_secret_file_is_0600_and_never_written_through_an_existing_path(
+        self, connected, ssh_server, tmp_path
+    ):
+        """RED before the fix for the second half: ``"w"`` truncated and wrote
+        through whatever was already at the path -- a symlink another account
+        planted included."""
+        manager = connected.connection_manager
+        secret = str(ssh_server.root_path / "key")
+        manager.create_remote_file(secret, "s3cret", mode=0o600)
+        on_disk = ssh_server.root_path / "key"
+        assert on_disk.read_text() == "s3cret"
+        assert on_disk.stat().st_mode & 0o777 == 0o600
+
+        elsewhere = tmp_path / "planted-target"
+        elsewhere.write_text("")
+        (ssh_server.root_path / "planted").symlink_to(elsewhere)
+        with pytest.raises(OSError):
+            manager.create_remote_file(
+                str(ssh_server.root_path / "planted"), "s3cret", mode=0o600
+            )
+        assert elsewhere.read_text() == ""
+
+    def test_downloading_a_file_that_is_not_there_fails(self, connected, tmp_path):
+        target = tmp_path / "never.bin"
+
+        with pytest.raises(OSError):
+            connected._download_file("/no/such/remote/file.bin", str(target))
+
+    def test_execute_runs_the_job_on_the_far_side_of_the_connection(
+        self, ssh_server, tmp_path, cluster_tools
+    ):
+        """Submission, the generated job script, polling and the signed result.
+
+        The function reports its own pid and working directory and leaves a
+        file behind, so the assertion is on where it ran rather than on the
+        value alone -- a local fallback would return the same ``marker``.
+        """
+        work_dir = ssh_server.root_path / "jobs"
+        config = _real_config(
+            ssh_server,
+            cluster_type="ssh",
+            key_file=None,
+            remote_work_dir=cluster_tools(work_dir),
+            replicate_local_environment=False,
+            cleanup_on_success=False,
+        )
+
+        def where_am_i(marker):
+            import os
+
+            with open("ran_here.txt", "w") as handle:
+                handle.write(marker)
+            return {"pid": os.getpid(), "cwd": os.getcwd(), "marker": marker}
+
+        with ClusterExecutor(config) as executor:
+            result = executor.execute(where_am_i, ("made-on-the-far-side",), {})
+            assert executor.active_jobs == {}
+
+        print(result)
+        assert result["marker"] == "made-on-the-far-side"
+        assert result["pid"] != os.getpid()
+        job_dir = Path(result["cwd"])
+        assert work_dir in job_dir.parents or job_dir.parent == work_dir
+        assert (job_dir / "ran_here.txt").read_text() == "made-on-the-far-side"
+        assert any("job" in command for command in ssh_server.commands)
+
+    def test_a_remote_job_that_raised_re_raises_the_original_exception(
+        self, ssh_server, cluster_tools
+    ):
+        config = _real_config(
+            ssh_server,
+            cluster_type="ssh",
+            key_file=None,
+            remote_work_dir=cluster_tools(ssh_server.root_path / "jobs"),
+            replicate_local_environment=False,
+        )
+
+        def refuse_negative(x):
+            if x < 0:
+                raise ValueError(f"Negative value not allowed: {x}")
+            return x * 2
+
+        with ClusterExecutor(config) as executor:
+            with pytest.raises(ValueError, match="Negative value not allowed: -5"):
+                executor.execute(refuse_negative, (-5,), {})
+
+    def test_a_function_from_a_module_the_far_side_lacks_arrives_by_value(
+        self, ssh_server, cluster_tools
+    ):
+        """``_double`` lives in this test module, which the worker cannot import.
+
+        ``serialize_function`` ships such a function by value; this is the
+        path ``@cluster`` takes.
+        """
+        config = _real_config(
+            ssh_server,
+            cluster_type="ssh",
+            key_file=None,
+            remote_work_dir=cluster_tools(ssh_server.root_path / "jobs"),
+            replicate_local_environment=False,
+        )
+
+        with ClusterExecutor(config) as executor:
+            job_id = executor.submit_job(
+                serialize_function(_double, (21,), {}), {"cores": 1}
+            )
+            assert executor.wait_for_result(job_id) == 42
+
+    def test_execute_ships_a_local_module_function_by_value_too(
+        self, ssh_server, cluster_tools
+    ):
+        config = _real_config(
+            ssh_server,
+            cluster_type="ssh",
+            key_file=None,
+            remote_work_dir=cluster_tools(ssh_server.root_path / "jobs"),
+            replicate_local_environment=False,
+        )
+
+        with ClusterExecutor(config) as executor:
+            assert executor.execute(_double, (21,), {}) == 42

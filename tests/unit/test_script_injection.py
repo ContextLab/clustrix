@@ -23,12 +23,20 @@ import pytest
 
 from clustrix.config import ClusterConfig
 from clustrix.utils import (
+    JOB_SECRET_ENVIRONMENT_NAME,
+    secret_environment_file,
     create_job_script,
     environment_setup_lines,
-    result_key_export_line,
+    result_key_capture_line,
     validate_env_var_name,
     validate_shell_fragment,
 )
+
+#: The environment a submission builds before it writes a job script.
+ENVIRONMENT = {
+    "venv1_path": "/scratch/envs/k/venv1_serialization",
+    "venv2_path": "/scratch/envs/k/venv2_execution",
+}
 
 
 def _bash(script: str, cwd: Path) -> subprocess.CompletedProcess:
@@ -117,7 +125,7 @@ class TestQuotedSites:
         marker = tmp_path / "pwn_workdir"
         job_dir = f"/scratch/$(touch {marker})/job_1"
 
-        line = result_key_export_line(job_dir)
+        line = result_key_capture_line(job_dir)
         result = _bash(line, tmp_path)
 
         assert not marker.exists(), f"injection ran: {line}"
@@ -128,13 +136,30 @@ class TestQuotedSites:
         job_dir = f"/scratch/$(touch {marker})/job_1"
         config = ClusterConfig(cluster_type="ssh")
 
-        script = create_job_script("ssh", dict(BASE_JOB_CONFIG), job_dir, config)
-        # Only the directory-handling prologue is executed; the body needs a
-        # venv that does not exist here.
-        prologue = "\n".join(script.splitlines()[:3])
+        script = create_job_script(
+            "ssh", dict(BASE_JOB_CONFIG), job_dir, config, venv_info=ENVIRONMENT
+        )
+        # Only the directory-handling prologue is executed (the `cd`, the
+        # environment file's trap and the key capture); the body needs
+        # environments that do not exist here.
+        lines = script.splitlines()
+        end = next(i for i, line in enumerate(lines) if "_clustrix_key" in line)
+        prologue = "\n".join(lines[: end + 1])
+        assert "_clustrix_key" in prologue
         _bash(prologue, tmp_path)
 
         assert not marker.exists(), f"injection ran:\n{prologue}"
+
+    # environment_variables no longer appear in job.sh at all; they arrive in
+    # a 0600 file the script sources and deletes. These two used to run the
+    # inline export, and run the file's content through the same real bash.
+    @staticmethod
+    def _run_with_secret_file(config, tmp_path, tail):
+        (tmp_path / JOB_SECRET_ENVIRONMENT_NAME).write_text(
+            secret_environment_file(config)
+        )
+        lines = environment_setup_lines(config, str(tmp_path))
+        return lines, _bash("\n".join(lines) + "\n" + tail, tmp_path)
 
     def test_environment_variable_value_is_quoted_not_executed(self, tmp_path):
         marker = tmp_path / "pwn_env"
@@ -142,8 +167,9 @@ class TestQuotedSites:
             environment_variables={"SAFE": f"bar; touch {marker}"},
         )
 
-        lines = environment_setup_lines(config)
-        result = _bash("\n".join(lines) + '\nprintf %s "$SAFE"', tmp_path)
+        lines, result = self._run_with_secret_file(
+            config, tmp_path, 'printf %s "$SAFE"'
+        )
 
         assert not marker.exists(), f"injection ran: {lines}"
         assert result.stdout == f"bar; touch {marker}"
@@ -151,44 +177,76 @@ class TestQuotedSites:
     def test_a_value_with_spaces_survives_quoting(self, tmp_path):
         config = ClusterConfig(environment_variables={"SPACED": "a b c"})
 
-        lines = environment_setup_lines(config)
-        result = _bash("\n".join(lines) + '\nprintf %s "$SPACED"', tmp_path)
+        _, result = self._run_with_secret_file(config, tmp_path, 'printf %s "$SPACED"')
 
         assert result.stdout == "a b c"
 
-    def test_requirement_strings_reach_pip_as_single_words(self, tmp_path):
+    @pytest.mark.parametrize("site", ["serializer", "cluster_package", "pin"])
+    def test_requirement_strings_reach_the_installer_as_single_words(
+        self, tmp_path, cluster_tools, site
+    ):
         """A requirement string is a shell word, so it is quoted.
 
-        This drives the real `setup_remote_environment` and executes the
-        command it builds in a real bash. Only the interpreter and pip are
-        stubbed -- the transport, the shell and the generated command are the
-        real ones.
+        This executes the real environment build script in a real bash with
+        the real, verified uv (the session's shared download). The build no
+        longer runs a uv it did not verify (S4/C2), so the installer cannot
+        be a stand-in that records its arguments; instead the evidence is
+        uv's own refusal, which quotes the whole hostile string as the one
+        requirement it could not parse -- it arrived as a single word.
         """
-        from clustrix.utils import setup_remote_environment
+        import sys
+        from importlib import metadata
+
+        from clustrix.utils import environment_build_script
 
         marker = tmp_path / "pwn_req"
-        spec_version = f"0.3.8; touch {marker}"
+        work = Path(cluster_tools(tmp_path / "work"))
+        job = work / "job_1"
+        job.mkdir()
+        here = f"{sys.version_info.major}.{sys.version_info.minor}"
+        requirements = {
+            "dill": metadata.version("dill"),
+            "cloudpickle": metadata.version("cloudpickle"),
+        }
+        config = ClusterConfig(replicate_local_environment=False)
+        hostile = f"; touch {marker}"
+        if site == "serializer":
+            requirements["dill"] += hostile
+        elif site == "pin":
+            requirements["six"] = "1.17.0" + hostile
+            config = ClusterConfig(replicate_local_environment=True)
+        else:
+            config = ClusterConfig(
+                replicate_local_environment=False,
+                cluster_packages=["six==1.17.0" + hostile],
+            )
 
-        stub = tmp_path / "bin"
-        stub.mkdir()
-        (stub / "python3").write_text(
-            "#!/bin/sh\nmkdir -p venv/bin\n: > venv/bin/activate\n"
+        script = environment_build_script(str(job), here, requirements, config)
+        result = subprocess.run(
+            ["bash", "-c", script],
+            cwd=tmp_path,
+            env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+            capture_output=True,
+            text=True,
         )
-        (stub / "pip").write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> pip_args.txt\n')
-        for name in ("python3", "pip"):
-            (stub / name).chmod(0o755)
+        output = result.stdout + result.stderr
+        print(output)
 
-        shell = LocalShell(stub, tmp_path)
-        setup_remote_environment(
-            shell,
-            str(tmp_path),
-            {"dill": spec_version},
-            ClusterConfig(python_executable="python3"),
-        )
-
-        assert not marker.exists(), f"injection ran:\n{shell.commands}"
-        recorded = (tmp_path / "pip_args.txt").read_text().splitlines()
-        assert f"dill=={spec_version}" in recorded
+        assert not marker.exists(), f"injection ran:\n{script}"
+        if site == "pin":
+            # A pin is never a shell word at all: it is a line of a file,
+            # and the one that cannot be installed is skipped by name.
+            pins = next((work / "envs").glob("*/requirements.txt")).read_text()
+            assert f"six==1.17.0{hostile}\n" in pins
+            assert f"clustrix-skipped-package six==1.17.0{hostile}" in output
+        else:
+            whole = (
+                f"dill=={requirements['dill']}"
+                if site == "serializer"
+                else f"six==1.17.0{hostile}"
+            )
+            assert result.returncode != 0
+            assert f"Failed to parse: `{whole}`" in output
 
 
 # --------------------------------------------------------------------------
@@ -206,10 +264,18 @@ class TestValidatedSites:
     def test_an_ordinary_module_name_still_works(self):
         config = ClusterConfig(module_loads=["python/3.9", "cuda/11.2"])
 
-        assert environment_setup_lines(config) == [
+        # Each load used to be asserted as the bare `module load <name>`.
+        # Run for real, that line was "module: command not found" in every
+        # job clustrix submits -- an SSH exec channel is not a login shell --
+        # and the script carried on without the module. So the function is
+        # defined first where it is missing, and a failed load stops the job.
+        lines = environment_setup_lines(config)
+        assert lines[0].startswith("if ! type module >/dev/null 2>&1; then")
+        assert [line.split(" || ")[0] for line in lines[1:]] == [
             "module load python/3.9",
             "module load cuda/11.2",
         ]
+        assert all(line.rstrip().endswith("exit 1; }") for line in lines[1:])
 
     def test_environment_variable_name_that_is_not_an_identifier_is_refused(self):
         config = ClusterConfig(
@@ -261,7 +327,11 @@ class TestValidatedSites:
         false negative: it raises nothing because it has nothing to validate.
         """
         script = create_job_script(
-            "ssh", dict(BASE_JOB_CONFIG), hostile_dir, ClusterConfig()
+            "ssh",
+            dict(BASE_JOB_CONFIG),
+            hostile_dir,
+            ClusterConfig(),
+            venv_info=ENVIRONMENT,
         )
 
         # No unquoted occurrence of the payload anywhere in the script.
@@ -361,20 +431,44 @@ class TestSecretsLeaveTheEnvironment:
         # Before pip runs: a package's own install hooks are third-party code.
         assert source.index("CLUSTRIX_HMAC_KEY") < source.index("pip','install")
 
-    def test_hf_bootstrap_pops_the_account_token_too(self):
+    def test_hf_bootstrap_pops_the_payload_before_installing_anything(self):
+        """A package that fails to build may print its environment."""
         from clustrix.hf_jobs import _bootstrap_source
 
         source = _bootstrap_source()
-        assert "os.environ.pop('CLUSTRIX_HF_TOKEN')" in source
-        assert "os.environ['CLUSTRIX_HF_TOKEN']" not in source
+        assert "os.environ.pop('CLUSTRIX_PAYLOAD','')" in source
+        assert source.index("CLUSTRIX_PAYLOAD") < source.index("pip','install")
 
-    def test_generated_job_scripts_pop_the_result_key(self):
-        config = ClusterConfig()
+    def test_no_hf_job_is_given_the_account_token(self):
+        """It was, to download a payload staged in a dataset. A job's folder is
+        mounted by HuggingFace, so nothing in the container needs a token."""
+        import inspect
+        import re
+
+        from clustrix.hf_jobs import HFJobsManager, _bootstrap_source
+
+        source = _bootstrap_source()
+        assert set(re.findall("CLUSTRIX_[A-Z_]+", source)) == {
+            "CLUSTRIX_HMAC_KEY",
+            "CLUSTRIX_PAYLOAD",
+            "CLUSTRIX_PACKAGES",
+        }
+        assert "token=" not in source
+        assert "_TOKEN" not in inspect.getsource(HFJobsManager.submit_job)
+
+    def test_generated_job_scripts_never_export_the_result_key(self):
+        """R1: the key is a shell variable only stage 3 is handed; it used to
+        be exported, and every stage -- the function's included -- held it."""
         script = create_job_script(
-            "slurm", dict(BASE_JOB_CONFIG), "/scratch/jobs/job_1", config
+            "slurm",
+            dict(BASE_JOB_CONFIG),
+            "/scratch/jobs/job_1",
+            ClusterConfig(),
+            venv_info=ENVIRONMENT,
         )
-        assert "_os.environ.pop('CLUSTRIX_RESULT_KEY', '')" in script
-        assert "_os.environ.get('CLUSTRIX_RESULT_KEY'" not in script
+        assert "CLUSTRIX_RESULT_KEY" not in script
+        assert "export _clustrix_key" not in script
+        assert script.count("_clustrix_key") == 3, script
 
 
 class TestLogBlockSelectionIsNotSpoofable:
@@ -392,7 +486,9 @@ class TestLogBlockSelectionIsNotSpoofable:
 
         import dill
 
-        raw = dill.dumps(obj)
+        from clustrix.hf_jobs import _sealed
+
+        raw = _sealed(key, dill.dumps(obj))
         tag = hmac.new(key.encode(), raw, hashlib.sha256).hexdigest()
         return [begin, tag, base64.b64encode(raw).decode(), end]
 

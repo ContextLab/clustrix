@@ -4,9 +4,9 @@ import os
 import tempfile
 import pytest
 from pathlib import Path
-from unittest.mock import patch
 
 from clustrix.credential_manager import (
+    PROVIDER_ENV_NAMES,
     FlexibleCredentialManager,
     DotEnvCredentialSource,
     EnvironmentCredentialSource,
@@ -16,6 +16,36 @@ from clustrix.credential_manager import (
 from clustrix.config import get_config_dir
 import clustrix.credential_manager as credential_manager_module
 from clustrix.credential_release import describe_credential
+
+#: Every variable a credential source reads, plus the ones the removed
+#: backends used to read. Taken out of the environment before each test, so
+#: a value a test finds can only be one that test put there -- on a
+#: developer's machine and in CI, where GITHUB_ACTIONS and HF_TOKEN are set.
+CREDENTIAL_VARIABLES = sorted(
+    {
+        name
+        for fields in PROVIDER_ENV_NAMES.values()
+        for names in fields.values()
+        for name in names
+    }
+    | {
+        "GITHUB_ACTIONS",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY",
+        "KUBECONFIG",
+        "LAMBDA_CLOUD_API_KEY",
+        "GCP_PROJECT_ID",
+        "GCP_JSON",
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_credentials(monkeypatch):
+    """Real environment variables, really removed for the test's duration."""
+    for name in CREDENTIAL_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
 
 
 class TestDotEnvCredentialSource:
@@ -48,35 +78,47 @@ class TestDotEnvCredentialSource:
         try:
             # Clear the environment first so the values can only have come
             # from parsing the file on disk, not from the ambient shell.
-            with patch.dict(os.environ, {}, clear=True):
-                source = DotEnvCredentialSource(env_path)
-                creds = source.get_credentials("huggingface")
+            source = DotEnvCredentialSource(env_path)
+            creds = source.get_credentials("huggingface")
 
-                assert creds is not None
-                assert creds["token"] == "hf_test_token"
-                assert creds["username"] == "test-user"
+            assert creds is not None
+            assert creds["token"] == "hf_test_token"
+            assert creds["username"] == "test-user"
         finally:
             env_path.unlink()
 
     def test_get_ssh_credentials(self):
-        """Test that SSH credentials are read out of a real .env file."""
+        """SSH credentials are read out of a real ``~/.clustrix/.env``.
+
+        This used a ``.env`` in a temporary directory and expected its
+        ``SSH_HOST``. Only ``~/.clustrix/.env`` may name a host now: a file in
+        a directory ``$CLUSTRIX_CONFIG_DIR`` names sits where an inherited
+        variable chose, beside the config that names the host. Both halves
+        are asserted.
+        """
+        from clustrix.config import default_config_dir
+
+        text = "SSH_HOST=cluster.example.edu\nSSH_USERNAME=researcher\nSSH_PORT=2222\n"
+        own = default_config_dir() / ".env"
+        own.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        own.write_text(text)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".env", delete=False) as f:
-            f.write("SSH_HOST=cluster.example.edu\n")
-            f.write("SSH_USERNAME=researcher\n")
-            f.write("SSH_PORT=2222\n")
-            env_path = Path(f.name)
+            f.write(text)
+            elsewhere = Path(f.name)
 
         try:
-            with patch.dict(os.environ, {}, clear=True):
-                source = DotEnvCredentialSource(env_path)
-                creds = source.get_credentials("ssh")
+            creds = DotEnvCredentialSource(own).get_credentials("ssh")
+            assert creds is not None
+            assert creds["host"] == "cluster.example.edu"
+            assert creds["username"] == "researcher"
+            assert creds["port"] == "2222"
 
-                assert creds is not None
-                assert creds["host"] == "cluster.example.edu"
-                assert creds["username"] == "researcher"
-                assert creds["port"] == "2222"
+            creds = DotEnvCredentialSource(elsewhere).get_credentials("ssh")
+            assert creds is not None and "host" not in creds
+            assert creds["username"] == "researcher"
         finally:
-            env_path.unlink()
+            own.unlink()
+            elsewhere.unlink()
 
     @pytest.mark.parametrize(
         "provider", ["aws", "azure", "gcp", "kubernetes", "lambda_cloud"]
@@ -122,22 +164,21 @@ class TestEnvironmentCredentialSource:
         source = EnvironmentCredentialSource()
         assert source.is_available()
 
-    @patch.dict(
-        os.environ,
-        {
-            "SSH_HOST": "test.example.com",
-            "SSH_USERNAME": "testuser",
-            "SSH_PASSWORD": "testpass",
-            "SSH_PORT": "22",
-        },
-    )
-    def test_get_ssh_credentials(self):
+    def test_get_ssh_credentials(self, monkeypatch):
         """Test getting SSH credentials from environment."""
+        monkeypatch.setenv("SSH_HOST", "test.example.com")
+        monkeypatch.setenv("SSH_USERNAME", "testuser")
+        monkeypatch.setenv("SSH_PASSWORD", "testpass")
+        monkeypatch.setenv("SSH_PORT", "22")
         source = EnvironmentCredentialSource()
         creds = source.get_credentials("ssh")
 
         assert creds is not None
-        assert creds["host"] == "test.example.com"
+        # Previously asserted ``creds["host"] == "test.example.com"``. An
+        # inherited SSH_HOST is not the user naming who may receive the
+        # password (review finding S2), so the environment source names no
+        # host and the password goes only to a cluster_host the user chose.
+        assert "host" not in creds
         assert creds["username"] == "testuser"
         assert creds["password"] == "testpass"
         assert creds["port"] == "22"
@@ -149,44 +190,46 @@ class TestEnvironmentCredentialSource:
         that was the bug rather than the specification: ``SSH_PORT`` was
         looked up with a ``"22"`` default, so the filtered dictionary was
         never empty and ``ensure_credential("ssh")`` could never be
-        ``None``. Every caller that tests for ``None`` to mean "not
-        configured" -- ``auth_methods.FlexibleCredentialAuth``,
-        ``executor_connections`` -- therefore never saw it, and matched a
-        blank host against the host it was asked to connect to. The default
-        port now applies only to a credential set that already holds
-        something real.
+        ``None``. A caller that tests for an empty answer to mean "not
+        configured" therefore never saw one; at the time those were
+        ``auth_methods.FlexibleCredentialAuth`` (deleted in #122) and
+        ``executor_connections``, which matched a blank host against the
+        host it was asked to connect to. Today the callers are
+        ``credential_release._release_stored`` and
+        ``credential_release.describe_credential``, both through
+        ``_stored_credential``. The default port now applies only to a
+        credential set that already holds something real.
         """
-        with patch.dict(os.environ, {}, clear=True):
-            source = EnvironmentCredentialSource()
+        source = EnvironmentCredentialSource()
 
-            assert source.get_credentials("ssh") is None
+        assert source.get_credentials("ssh") is None
 
-            # HuggingFace has no defaults, so with nothing in the environment
-            # every field filters out and the whole provider returns None.
-            hf_creds = source.get_credentials("huggingface")
-            assert hf_creds is None
+        # HuggingFace has no defaults, so with nothing in the environment
+        # every field filters out and the whole provider returns None.
+        hf_creds = source.get_credentials("huggingface")
+        assert hf_creds is None
 
-    def test_the_default_port_still_applies_to_a_real_credential(self):
-        """The default must not have been removed, only narrowed."""
-        with patch.dict(os.environ, {"SSH_HOST": "cluster.example.edu"}, clear=True):
-            creds = EnvironmentCredentialSource().get_credentials("ssh")
+    def test_the_default_port_still_applies_to_a_real_credential(self, monkeypatch):
+        """The default must not have been removed, only narrowed.
 
-        assert creds == {"host": "cluster.example.edu", "port": "22"}
+        Was ``SSH_HOST`` alone; the environment source no longer reads a
+        host (review finding S2), so a lone username is the real credential.
+        """
+        monkeypatch.delenv("SSH_HOST", raising=False)
+        monkeypatch.setenv("SSH_USERNAME", "researcher")
+        creds = EnvironmentCredentialSource().get_credentials("ssh")
 
-    @patch.dict(
-        os.environ,
-        {
-            "AWS_ACCESS_KEY_ID": "test_key",
-            "AWS_SECRET_ACCESS_KEY": "test_secret",
-            "KUBECONFIG": "/tmp/kubeconfig",
-            "LAMBDA_CLOUD_API_KEY": "test_key",
-        },
-    )
+        assert creds == {"username": "researcher", "port": "22"}
+
     @pytest.mark.parametrize(
         "provider", ["aws", "azure", "gcp", "kubernetes", "lambda_cloud"]
     )
-    def test_removed_backends_have_no_credentials(self, provider):
+    def test_removed_backends_have_no_credentials(self, monkeypatch, provider):
         """Deleted backends resolve to nothing even with their env vars set."""
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test_secret")
+        monkeypatch.setenv("KUBECONFIG", "/tmp/kubeconfig")
+        monkeypatch.setenv("LAMBDA_CLOUD_API_KEY", "test_key")
         source = EnvironmentCredentialSource()
         assert source.get_credentials(provider) is None
 
@@ -194,28 +237,22 @@ class TestEnvironmentCredentialSource:
 class TestGitHubActionsCredentialSource:
     """Test GitHubActionsCredentialSource functionality."""
 
-    @patch.dict(os.environ, {"GITHUB_ACTIONS": "true"})
-    def test_is_available_in_github_actions(self):
+    def test_is_available_in_github_actions(self, monkeypatch):
         """Test that source is available in GitHub Actions."""
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
         source = GitHubActionsCredentialSource()
         assert source.is_available()
 
     def test_is_available_outside_github_actions(self):
         """Test that source is not available outside GitHub Actions."""
-        with patch.dict(os.environ, {}, clear=True):
-            source = GitHubActionsCredentialSource()
-            assert not source.is_available()
+        source = GitHubActionsCredentialSource()
+        assert not source.is_available()
 
-    @patch.dict(
-        os.environ,
-        {
-            "GITHUB_ACTIONS": "true",
-            "HF_TOKEN": "hf_gh_token",
-            "HF_USERNAME": "gh-user",
-        },
-    )
-    def test_get_huggingface_credentials(self):
+    def test_get_huggingface_credentials(self, monkeypatch):
         """Test getting HuggingFace credentials in GitHub Actions."""
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("HF_TOKEN", "hf_gh_token")
+        monkeypatch.setenv("HF_USERNAME", "gh-user")
         source = GitHubActionsCredentialSource()
         creds = source.get_credentials("huggingface")
 
@@ -223,19 +260,14 @@ class TestGitHubActionsCredentialSource:
         assert creds["token"] == "hf_gh_token"
         assert creds["username"] == "gh-user"
 
-    @patch.dict(
-        os.environ,
-        {
-            "GITHUB_ACTIONS": "true",
-            "AWS_ACCESS_KEY_ID": "gh_key",
-            "AWS_ACCESS_KEY": "gh_secret",
-            "GCP_PROJECT_ID": "gh-project",
-            "GCP_JSON": "{}",
-        },
-    )
     @pytest.mark.parametrize("provider", ["aws", "gcp"])
-    def test_removed_backends_have_no_credentials(self, provider):
+    def test_removed_backends_have_no_credentials(self, monkeypatch, provider):
         """GitHub Actions secrets for deleted backends are no longer honored."""
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "gh_key")
+        monkeypatch.setenv("AWS_ACCESS_KEY", "gh_secret")
+        monkeypatch.setenv("GCP_PROJECT_ID", "gh-project")
+        monkeypatch.setenv("GCP_JSON", "{}")
         source = GitHubActionsCredentialSource()
         assert source.get_credentials(provider) is None
         assert source.list_available_providers() == []
@@ -289,7 +321,7 @@ class TestFlexibleCredentialManager:
                     manager.env_file.stat().st_mode & 0o777 == 0o600
                 )  # Secure permissions
 
-    def test_credential_retrieval_success(self):
+    def test_credential_retrieval_success(self, monkeypatch):
         """Successful retrieval, asked for the way callers must now ask.
 
         ``ensure_credential`` was public and took no recipient; it is
@@ -297,36 +329,46 @@ class TestFlexibleCredentialManager:
         (issue #167). The supported questions are "what is configured"
         (:func:`describe_credential`, no secret) and "may this host have it"
         (:func:`release_credential`, recipient first).
+
+        This wrote the ``.env`` into a ``$CLUSTRIX_CONFIG_DIR`` and expected
+        its ``SSH_HOST``. A ``.env`` there still supplies the username, but
+        its ``SSH_HOST`` names no host: it sits in a directory an inherited
+        variable chose, beside the config that names the host. Only
+        ``~/.clustrix/.env`` names one, so both are asserted.
         """
+        from clustrix.config import default_config_dir
+
+        text = "SSH_HOST=cluster.example.edu\nSSH_USERNAME=researcher\n"
+        own = default_config_dir() / ".env"
+        own.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        own.write_text(text)
+        monkeypatch.delenv("CLUSTRIX_CONFIG_DIR", raising=False)
+        credential_manager_module._credential_manager = None
+        described = describe_credential("ssh")
+        own.unlink()
+
+        assert described.available
+        assert described.host == "cluster.example.edu"
+        assert described.username == "researcher"
+
         with tempfile.TemporaryDirectory() as temp_dir:
-            config_dir = Path(temp_dir)
+            (Path(temp_dir) / ".env").write_text(text)
+            monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", temp_dir)
+            credential_manager_module._credential_manager = None
+            described = describe_credential("ssh")
 
-            # Create .env file with SSH credentials
-            env_file = config_dir / ".env"
-            env_file.parent.mkdir(exist_ok=True)
-            env_file.write_text(
-                "SSH_HOST=cluster.example.edu\nSSH_USERNAME=researcher\n"
-            )
-
-            with patch.dict(
-                os.environ, {"CLUSTRIX_CONFIG_DIR": str(config_dir)}, clear=True
-            ):
-                credential_manager_module._credential_manager = None
-                described = describe_credential("ssh")
-
-                assert described.available
-                assert described.host == "cluster.example.edu"
-                assert described.username == "researcher"
+            assert described.available
+            assert not described.host
+            assert described.username == "researcher"
 
     def test_credential_retrieval_not_found(self):
         """Test credential retrieval when credentials don't exist."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config_dir = Path(temp_dir)
 
-            with patch.dict(os.environ, {}, clear=True):
-                manager = FlexibleCredentialManager(config_dir)
+            manager = FlexibleCredentialManager(config_dir)
 
-                assert manager._configured_fields("nonexistent") == (None, [])
+            assert manager._configured_fields("nonexistent") == (None, [])
 
     def test_the_store_refuses_a_caller_that_is_not_the_gate(self):
         """Lock 3, live rather than decorative.
@@ -430,7 +472,12 @@ class TestFlexibleCredentialManager:
             # Only the backends that are actually supported: pbs/sge/
             # kubernetes and every cloud VM backend were removed as
             # never-verified, and their credentials went with them.
-            assert set(status["providers"]) == {"ssh", "huggingface", "local"}
+            #
+            # "local" used to be listed too, as a pseudo-provider that was
+            # always "available". Nothing read it, and its permanent tick
+            # meant `clustrix credentials list` could never say that nothing
+            # was configured -- so it is gone and this expects two.
+            assert set(status["providers"]) == {"ssh", "huggingface"}
 
 
 class TestGlobalCredentialManager:

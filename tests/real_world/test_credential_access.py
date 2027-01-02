@@ -2,8 +2,8 @@
 """Verify the supported credential path actually resolves credentials.
 
 This file used to test 1Password. 1Password was removed from clustrix in
-issue #97, and `SecureCredentialManager` has since been an inert shell whose
-`is_op_available()` returns False unconditionally -- so the old
+issue #97, after which `SecureCredentialManager` was an inert shell whose
+`is_op_available()` returned False unconditionally -- so the old
 `test_1password_access` could only ever print "not authenticated" and return
 False, which pytest reports as a pass. It tested nothing (issue #153).
 
@@ -28,7 +28,7 @@ from clustrix.credential_release import (  # noqa: E402
     CredentialTarget,
     release_credential,
 )
-from clustrix.secure_credentials import ValidationCredentials  # noqa: E402
+from clustrix.credential_release import ValidationCredentials  # noqa: E402
 from tests.real_world.credential_manager import (  # noqa: E402
     CREDENTIAL_SETUP_HINT,
     get_cluster_credentials,

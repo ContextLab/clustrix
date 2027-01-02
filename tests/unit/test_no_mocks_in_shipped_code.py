@@ -41,13 +41,11 @@ parser can work out from the source, and three of them have doors that
 must stay open because real code in this package needs them:
 
 * ``__import__(module_name)`` with a name computed at runtime is
-  *permitted*: ``dependency_analysis.py``, ``file_packaging.py`` and
-  ``utils.py`` import the user's own modules by name to replicate their
-  environment. Flagging every dynamic import, as one review suggested,
-  false-positives on all three.
+  *permitted*: ``utils.py`` imports the user's own modules by name to
+  replicate their environment. Flagging every dynamic import, as one
+  review suggested, false-positives on it.
 * ``sys.modules.get(module_name)`` with a computed name is likewise
-  permitted -- ``utils.py`` and ``file_packaging.py`` do it four times for
-  the same reason. Only *subscripting* is banned, which nothing does.
+  permitted -- ``utils.py`` does it for the same reason. Only *subscripting* is banned, which nothing does.
 * ``os.environ.get(self.config.password_env_var)`` reads a variable the
   user names in their config, so the allowlist cannot see it. That is the
   documented credential channel (see ``CLAUDE.md``), not a leak in the
@@ -114,23 +112,40 @@ ALLOWED_ENV = frozenset(
         "CLUSTRIX_AUTO_WIDGET",
         "CLUSTRIX_CONFIG_DIR",
         "CLUSTRIX_DEFAULT_PASSWORD",
+        # Set by clustrix.loop_workers in the environment of each worker
+        # process it starts, and read there so that a decorated function
+        # called from a divided loop does not start a pool inside a pool.
+        # It says what the process *is*, in production; no test sets it.
+        "CLUSTRIX_LOOP_WORKER",
         "CLUSTRIX_VALIDATION_SLURM_HOST",
         "CLUSTRIX_VALIDATION_SLURM_NAME",
         "CLUSTRIX_VALIDATION_SSH_HOST",
         "CLUSTRIX_VALIDATION_SSH_NAME",
+        # Which GPUs the calling process may use, as a scheduler, a container
+        # or the user set it. Read so that the devices handed to the pieces
+        # of a divided loop are taken from that list and not from every
+        # device on the machine (#176). User-facing; nothing in a test
+        # steers shipped code with it.
+        "CUDA_VISIBLE_DEVICES",
         "EDITOR",
         "GITHUB_ACTIONS",
         "HF_HOME",
         "HF_TOKEN",
+        "HF_TOKEN_PATH",
         "HF_USERNAME",
         "HUGGINGFACE_TOKEN",
         "HUGGINGFACE_USERNAME",
+        # The scheduler's own statement of how many CPUs a job was granted:
+        # what sizes the local worker pool inside a SLURM job.
+        "SLURM_CPUS_PER_TASK",
         "SSH_HOST",
         "SSH_PASSWORD",
         "SSH_PORT",
         "SSH_PRIVATE_KEY_PATH",
         "SSH_USERNAME",
         "USER",
+        # Where a user keeps caches; huggingface_hub puts its token below it.
+        "XDG_CACHE_HOME",
     }
 )
 
@@ -670,7 +685,7 @@ def test_guard_catches_every_known_bypass(name, real_package_copy):
 #:
 #: There is no AST fix for these -- ``getattr(sys, name)`` with ``name``
 #: computed at runtime is indistinguishable from legitimate reflection,
-#: which ``dependency_analysis.py`` and ``utils.py`` really do use. What
+#: which ``utils.py`` really does use. What
 #: catches this class of thing is behaviour, not source: a mock reaching
 #: production would have to change what the code *does*, and the real-run
 #: verification described in ``CLAUDE.md`` is what observes that.
@@ -720,18 +735,19 @@ def test_the_guard_is_blind_to_these_and_says_so(name):
 
 #: Things that look like violations to a grep, or to the previous version
 #: of this guard, and are not. The first four are drawn from code that
-#: really is in ``clustrix/``; the rest are plausible code that the
+#: is, or was, in ``clustrix/``; the rest are plausible code that the
 #: previous guard would have flagged, each of which would have earned an
 #: allowlist entry and killed it.
 INNOCENT = {
-    # clustrix/notebook_magic.py:83 -- a comment, not a mock.
+    # A comment, not a mock. (This one was clustrix/notebook_magic.py:83
+    # until the re-export list it annotated was deleted.)
     "comment_mentions_mocks": (
         "def render(widgets):\n"
         "    # IPython components (may be mocks)\n"
         "    return widgets\n"
     ),
-    # clustrix/file_packaging.py:606 -- "unittest" as a stdlib module name
-    # in a data table. Listing it is not importing it.
+    # "unittest" as a stdlib module name in a data table (the deleted
+    # file_packaging.py had one). Listing it is not importing it.
     "stdlib_name_in_a_table": (
         "STDLIB_MODULES = [\n" '    "unittest",\n' '    "json",\n' "]\n"
     ),

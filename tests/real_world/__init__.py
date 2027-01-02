@@ -1,23 +1,15 @@
 """
 Real-world testing infrastructure for Clustrix.
 
-This module contains tests that use actual external resources:
-- File system operations
-- SSH connections
-- API calls to cloud providers
-- Database operations
-- Visual verification of widgets
-
-These tests are designed to validate that our code works correctly
-with real external dependencies, not just mocked versions.
+This package contains tests that use actual external resources: the
+filesystem, a real sshd, a real SLURM controller and the HuggingFace API.
+Nothing here is mocked.
 """
 
 import os
 import logging
 from pathlib import Path
-from typing import Optional, Dict, Any
 import tempfile
-import uuid
 
 # Configure logging for real-world tests
 logging.basicConfig(
@@ -25,77 +17,6 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
-
-
-class RealWorldTestManager:
-    """Manager for real-world test resources and cost control."""
-
-    def __init__(self):
-        self.api_calls_today = 0
-        self.daily_limit = 100
-        self.cost_limit_usd = 5.0
-        self.current_cost = 0.0
-        self.test_session_id = str(uuid.uuid4())[:8]
-
-    def can_make_api_call(self, estimated_cost: float = 0.01) -> bool:
-        """Check if we can make an API call within cost limits."""
-        if self.api_calls_today >= self.daily_limit:
-            logger.warning(
-                f"Daily API limit reached: {self.api_calls_today}/{self.daily_limit}"
-            )
-            return False
-        if self.current_cost + estimated_cost > self.cost_limit_usd:
-            logger.warning(
-                f"Cost limit would be exceeded: ${self.current_cost + estimated_cost:.2f} > ${self.cost_limit_usd}"
-            )
-            return False
-        return True
-
-    def record_api_call(self, cost: float = 0.01) -> None:
-        """Record an API call and its cost."""
-        self.api_calls_today += 1
-        self.current_cost += cost
-        logger.info(
-            f"API call recorded: {self.api_calls_today}/{self.daily_limit}, cost: ${self.current_cost:.2f}"
-        )
-
-
-class TestCredentials:
-    """Manage test credentials from ~/.clustrix/.env and the environment."""
-
-    def __init__(self):
-        """Initialize with credential manager."""
-        from .credential_manager import get_credential_manager
-
-        self._manager = get_credential_manager()
-
-    def get_ssh_credentials(self) -> Optional[Dict[str, str]]:
-        """Get SSH credentials from available sources."""
-        return self._manager.get_ssh_credentials()
-
-    def get_slurm_credentials(self) -> Optional[Dict[str, str]]:
-        """Get SLURM credentials from available sources."""
-        return self._manager.get_slurm_credentials()
-
-    def get_huggingface_credentials(self) -> Optional[Dict[str, str]]:
-        """Get HuggingFace credentials from available sources."""
-        return self._manager.get_huggingface_credentials()
-
-    def get_gpu_cluster_credentials(self) -> Optional[Dict[str, str]]:
-        """Get SSH-GPU cluster credentials from available sources."""
-        return self._manager.get_gpu_cluster_credentials()
-
-    def get_slurm_cluster_credentials(self) -> Optional[Dict[str, str]]:
-        """Get SSH-SLURM cluster credentials from available sources."""
-        return self._manager.get_slurm_cluster_credentials()
-
-    def get_credential_status(self) -> Dict[str, bool]:
-        """Get status of all credential types."""
-        return self._manager.get_credential_status()
-
-    def print_credential_status(self) -> None:
-        """Print credential status for debugging."""
-        return self._manager.print_credential_status()
 
 
 class TempResourceManager:
@@ -155,8 +76,3 @@ class TempResourceManager:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.cleanup()
-
-
-# Global test manager instance
-test_manager = RealWorldTestManager()
-credentials = TestCredentials()

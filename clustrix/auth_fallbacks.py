@@ -50,23 +50,28 @@ def get_password_gui(prompt: str) -> Optional[str]:
         prompt: Password prompt message
 
     Returns:
-        Password string or None if cancelled
+        Password string, or None if cancelled or if no dialog can be shown
+        (tkinter missing, or no display for it to open on)
     """
     try:
         import tkinter as tk
         from tkinter import simpledialog
-
-        root = tk.Tk()
-        root.withdraw()  # Hide main window
-        root.attributes("-topmost", True)  # Bring to front
-
-        password = simpledialog.askstring("Cluster Authentication", prompt, show="*")
-        root.destroy()
-        return password
-
     except ImportError:
-        logger.debug("tkinter not available, trying ipywidgets fallback")
-        return get_password_widget(prompt)
+        logger.debug("tkinter not available")
+        return None
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        # Installed, but nothing to draw on: a kernel on a headless machine.
+        logger.debug("tkinter cannot open a window: %s", error)
+        return None
+    root.withdraw()  # Hide main window
+    root.attributes("-topmost", True)  # Bring to front
+
+    password = simpledialog.askstring("Cluster Authentication", prompt, show="*")
+    root.destroy()
+    return password
 
 
 def get_password_widget(prompt: str) -> Optional[str]:
@@ -93,7 +98,8 @@ def get_password_widget(prompt: str) -> Optional[str]:
 
         output_widget = widgets.Output()
 
-        result = {"password": None}
+        # bandit B105: None, a placeholder, not a password.
+        result = {"password": None}  # nosec B105
 
         def on_submit(button):
             with output_widget:
@@ -133,13 +139,15 @@ def _colab_password(
         return None
 
     named = [
-        environment_password_variable(template, target.hostname)
+        name
         for template in HOST_NAMED_PASSWORD_VARIABLES
+        if (name := environment_password_variable(template, target.hostname))
     ]
     for key in named:
         try:
             password = userdata.get(key)
-        except Exception:
+        # bandit B112: an unreadable Colab secret is skipped; the next is tried.
+        except Exception:  # nosec B112
             continue
         if password:
             logger.info(f"Retrieved password from Colab secrets: {key}")
@@ -148,7 +156,8 @@ def _colab_password(
     for key in HOSTLESS_PASSWORD_VARIABLES:
         try:
             password = userdata.get(key)
-        except Exception:
+        # bandit B112: an unreadable Colab secret is skipped; the next is tried.
+        except Exception:  # nosec B112
             continue
         if not password:
             continue

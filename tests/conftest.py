@@ -5,106 +5,40 @@ import pytest
 import tempfile
 import shutil
 from dataclasses import fields as dataclass_fields
-from unittest.mock import Mock, patch
 import clustrix.config as config_module
 import clustrix.credential_manager as credential_manager_module
 import clustrix.decorator as decorator_module
-from clustrix.config import CONFIG_DIR_ENV_VAR, ClusterConfig, configure
+from clustrix.config import CONFIG_DIR_ENV_VAR
+from hypothesis import settings as hypothesis_settings
 
-_INTEGRATION_DIR = (pathlib.Path(__file__).parent / "integration").resolve()
-_OPT_IN_VAR = "CLUSTRIX_ALLOW_BILLABLE"
-_TRUTHY = {"1", "true", "yes", "on"}
-
-
-def _billable_tests_enabled():
-    return os.environ.get(_OPT_IN_VAR, "").strip().lower() in _TRUTHY
-
-
-def _iter_candidate_targets(config):
-    """Yield every path-ish string this run could end up collecting from.
-
-    Reads `config.args` -- the *effective* target list -- rather than
-    `config.invocation_params.args`, which is only what the operator literally
-    typed. The difference is the whole ballgame, because there are three ways
-    to aim pytest at a directory without typing its path:
-
-        PYTEST_ADDOPTS=tests/integration/test_x.py pytest
-        pytest -o testpaths=tests/integration/test_x.py
-        (testpaths in pyproject.toml)
-
-    All three land in `config.args` and none appear in `invocation_params.args`.
-    Red-teaming confirmed the first two collected billable modules when the
-    guard read the typed argv.
-
-    Reading `config.args` is only safe because `testpaths` is `["tests"]`. If
-    it ever names tests/integration again, a bare `pytest` will be refused --
-    loudly and correctly, since testpaths would then be pointing every default
-    run at billable tests.
-    """
-    for arg in config.args:
-        yield str(arg).split("::")[0]
-    # --pyargs addresses modules by dotted name, which never looks like a path.
-    if getattr(config.option, "pyargs", False):
-        for arg in config.args:
-            yield str(arg).split("::")[0].replace(".", os.sep)
-    # -p imports a plugin by dotted name, before collection begins.
-    for plugin in getattr(config.option, "plugins", None) or []:
-        yield str(plugin).replace(".", os.sep)
-
-
-def _targets_integration_dir(candidate, config):
-    """True if `candidate` names tests/integration under any sane resolution.
-
-    Paths on the command line resolve against the invocation directory, while
-    `testpaths` resolves against rootdir. Those differ whenever pytest is run
-    from a subdirectory, and resolving against only one of them was a real
-    hole: from `tests/`, `pytest integration/test_x.py` was not recognised.
-
-    Both bases are tried. A guard protecting real money should over-match
-    rather than under-match.
-    """
-    raw = pathlib.Path(candidate)
-    if raw.is_absolute():
-        attempts = [raw]
-    else:
-        invocation_dir = getattr(config.invocation_params, "dir", None)
-        bases = [invocation_dir, pathlib.Path.cwd(), pathlib.Path(str(config.rootpath))]
-        attempts = [pathlib.Path(str(base)) / raw for base in bases if base]
-    for attempt in attempts:
-        try:
-            resolved = attempt.resolve()
-        except OSError:  # pragma: no cover - defensive, unresolvable path
-            continue
-        if resolved == _INTEGRATION_DIR or _INTEGRATION_DIR in resolved.parents:
-            return True
-    return False
+# Hypothesis profiles for the property tests (tests/unit/test_property_*.py,
+# #126). Chosen with HYPOTHESIS_PROFILE; "dev" when it is unset.
+#
+# A test that runs real bash, SSH or HTTPS per example sets a smaller
+# max_examples of its own; the profile governs the in-process ones.
+#
+# * "ci": what the workflows run. Derandomized, so a run tests the same
+#   examples every time and a red run is a regression in the code, never a
+#   new random draw on an unrelated pull request.
+# * "dev": the default locally. Random, so repeated runs explore.
+# * "explore": many more examples, for a deliberate hunt before a release.
+#
+# No deadline in any of them: several properties run real bash and real
+# interpreters, whose start-up time says nothing about the code under test.
+hypothesis_settings.register_profile(
+    "ci", max_examples=100, derandomize=True, deadline=None, print_blob=True
+)
+hypothesis_settings.register_profile(
+    "dev", max_examples=100, deadline=None, print_blob=True
+)
+hypothesis_settings.register_profile(
+    "explore", max_examples=2000, deadline=None, print_blob=True
+)
+hypothesis_settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "dev"))
 
 
 def pytest_configure(config):
-    """Refuse to start when a run explicitly targets tests/integration.
-
-    See issue #109. `tests/integration/conftest.py` sets `collect_ignore_glob`,
-    which keeps the directory out of ordinary runs -- but that only filters
-    *directory traversal*. A path named explicitly as a pytest argument is not
-    filtered by it, so
-
-        pytest tests/integration/test_timeout_mechanism.py
-
-    collected and imported the module anyway. Those modules reach real cloud
-    APIs, so the check has to happen before collection begins.
-
-    This runs at configure time, which is before any test module is imported.
-
-    Deliberately scoped to *explicit* targeting: a plain `pytest tests/` must
-    keep working and silently skip the directory, while someone who asked for
-    these tests by name gets told why they got nothing, rather than an
-    inscrutable empty run.
-
-    Target discovery is in `_iter_candidate_targets` and path matching is in
-    `_targets_integration_dir`; both carry the reasoning for why they look
-    where they do. In short: read the *effective* target list, and resolve
-    relative paths against every plausible base.
-    """
+    """Declare the marker the private-cluster tests are skipped by."""
     # Registered here rather than in pyproject.toml because the suite that
     # uses it (tests/real_world) is routinely excluded from a run, and
     # --strict-markers needs the name declared in *every* run for
@@ -115,16 +49,100 @@ def pytest_configure(config):
         "test cluster named by CLUSTRIX_TEST_*_HOST",
     )
 
-    if _billable_tests_enabled():
-        return
-    for candidate in _iter_candidate_targets(config):
-        if _targets_integration_dir(candidate, config):
-            raise pytest.UsageError(
-                f"Refusing to run {candidate!r}: tests/integration provisions "
-                f"real, billable cloud resources (AWS EKS/EC2). Set "
-                f"{_OPT_IN_VAR}=1 to run them deliberately, e.g.\n"
-                f"    {_OPT_IN_VAR}=1 pytest {candidate}"
+
+@pytest.fixture(autouse=True)
+def keep_the_coverage_tracer():
+    """A test that changes this thread's trace function must put it back.
+
+    One test set its own with ``sys.settrace`` and then cleared it with
+    ``sys.settrace(None)``, which removed coverage's tracer: in a serial run
+    nothing after that test was measured, and coverage read 77.9% where the
+    same tests under pytest-xdist read 85.1% (#101). This fails the test
+    that does it, and puts the tracer back so the rest of the run is still
+    measured.
+    """
+    import sys
+
+    tracer = sys.gettrace()
+    yield
+    if sys.gettrace() is not tracer:
+        found = sys.gettrace()
+        sys.settrace(tracer)
+        pytest.fail(
+            f"the test left trace function {found!r} where {tracer!r} was; "
+            "save sys.gettrace() and restore it instead of sys.settrace(None)",
+            pytrace=False,
+        )
+
+
+#: The prefix of a line the in-process test server (tests/ssh_server.py)
+#: leaves in known_hosts: it listens on 127.0.0.1 at an ephemeral port.
+LOOPBACK_KNOWN_HOSTS_PREFIX = "[127.0.0.1]:"
+
+
+def loopback_known_hosts_lines(path):
+    """How many lines of ``path`` begin with ``[127.0.0.1]:``; 0 if absent.
+
+    Only the count leaves this function: no line is kept or shown.
+    """
+    try:
+        with open(path, "rb") as handle:
+            return sum(
+                1
+                for line in handle
+                if line.startswith(LOOPBACK_KNOWN_HOSTS_PREFIX.encode())
             )
+    except FileNotFoundError:
+        return 0
+
+
+@pytest.fixture(scope="session", autouse=True)
+def the_real_known_hosts_gains_no_loopback_line():
+    """Fail the run if it added a ``[127.0.0.1]:`` line to the real known_hosts.
+
+    ``isolate_home`` redirects ``$HOME``, but only for the test function: a
+    module- or session-scoped fixture is set up before it, in the real
+    ``$HOME``. That is how the 60 junk lines got there -- the module-scoped
+    ``ssh`` fixture in tests/unit/test_property_result_authentication.py
+    connected with ``auto_add`` -- and the line-count is what caught it.
+
+    Redirecting ``$HOME`` also only covers code that asks ``$HOME``.
+    OpenSSH's own binaries find ``~`` through the passwd database,
+    and so does ``os.path.expanduser`` when ``HOME`` is unset (a subprocess
+    started with ``env={...}`` that leaves it out). Both reach the real file
+    with ``$HOME`` redirected. So this looks at the passwd home, which every
+    one of those reaches, not ``$HOME``.
+
+    It counts lines rather than comparing contents so that nothing else of
+    the user's file is read into the run. A count can also grow because some
+    other process on the machine (a second test run, the user's own ``ssh``
+    to a loopback port) wrote one meanwhile; the message says so.
+    """
+    try:
+        import pwd
+
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except ImportError:
+        # Windows has no passwd database. This runs at session start, before
+        # isolate_home has moved USERPROFILE, so this is the real profile.
+        home = os.path.expanduser("~")
+    path = os.path.join(home, ".ssh", "known_hosts")
+    before = loopback_known_hosts_lines(path)
+    yield
+    after = loopback_known_hosts_lines(path)
+    if after > before:
+        pytest.fail(
+            f"{path} gained {after - before} '{LOOPBACK_KNOWN_HOSTS_PREFIX}' "
+            f"line(s) during this run ({before} -> {after}). Something wrote "
+            "the test server's host key to the real file rather than the "
+            "isolated $HOME -- a module- or session-scoped fixture that "
+            "connects with auto_add (it runs before isolate_home), an "
+            "OpenSSH binary run without -o UserKnownHostsFile, or a "
+            "subprocess whose env has no HOME. "
+            "(Another process on this machine writing one meanwhile would "
+            "also do it.)",
+            pytrace=False,
+        )
 
 
 @pytest.fixture
@@ -133,70 +151,6 @@ def temp_dir():
     temp_dir = tempfile.mkdtemp()
     yield temp_dir
     shutil.rmtree(temp_dir)
-
-
-@pytest.fixture
-def mock_config():
-    """Create a mock configuration for testing."""
-    config = ClusterConfig(
-        cluster_type="slurm",
-        cluster_host="test.cluster.com",
-        username="testuser",
-        key_file="~/.ssh/test_key",
-        default_cores=4,
-        default_memory="8GB",
-        default_time="01:00:00",
-        remote_work_dir="/tmp/test_clustrix",
-        cleanup_on_success=True,
-    )
-    return config
-
-
-@pytest.fixture
-def mock_ssh_client():
-    """Create a mock SSH client."""
-    with patch("paramiko.SSHClient") as mock_client:
-        mock_instance = Mock()
-        mock_client.return_value = mock_instance
-
-        # Mock exec_command
-        mock_stdout = Mock()
-        mock_stdout.read.return_value = b"Success"
-        mock_stdout.channel.recv_exit_status.return_value = 0
-
-        mock_stderr = Mock()
-        mock_stderr.read.return_value = b""
-
-        mock_instance.exec_command.return_value = (None, mock_stdout, mock_stderr)
-
-        # Mock SFTP
-        mock_sftp = Mock()
-        mock_instance.open_sftp.return_value = mock_sftp
-
-        yield mock_instance
-
-
-@pytest.fixture
-def sample_function():
-    """Sample function for testing."""
-
-    def test_func(x, y):
-        return x + y
-
-    return test_func
-
-
-@pytest.fixture
-def sample_loop_function():
-    """Sample function with loop for testing parallelization."""
-
-    def loop_func(data):
-        results = []
-        for item in data:
-            results.append(item * 2)
-        return results
-
-    return loop_func
 
 
 @pytest.fixture(autouse=True)
@@ -282,11 +236,27 @@ def isolate_config_dir(isolate_home):
 
 
 @pytest.fixture(autouse=True)
+def no_token_of_the_developer_s(request):
+    """Take the HuggingFace token of whoever runs the suite out of the
+    environment. clustrix finds one there, so the tests of "nothing is
+    configured" reported a token -- and sent it to HuggingFace to check it.
+    A test marked ``real_world`` keeps it: those are the ones that use it."""
+    names = ("HF_TOKEN", "HUGGINGFACE_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+    if request.node.get_closest_marker("real_world"):
+        names = ()
+    saved = {name: os.environ.pop(name) for name in names if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
 def reset_config():
     """Restore the global configuration singleton after every test.
 
     This used to reset eight hand-listed fields. Everything else a test set
-    -- remote_work_dir, package_manager, environment_variables,
+    -- remote_work_dir, module_loads, environment_variables,
     ssh_host_key_policy -- leaked into every test that ran afterwards, and
     ClusterConfig has over a hundred fields. The notebook widget reads the
     live config to populate itself, so it inherited whatever the previous
@@ -314,15 +284,6 @@ def reset_config():
     for name, value in before.items():
         setattr(config_object, name, value)
 
-    # The record of which hostnames an untrusted configuration file has
-    # named is process-global and deliberately append-only -- a public "this
-    # host is fine now" call would be the laundering route it exists to
-    # close. It is still per-*process* state that one test can leave behind
-    # for another, exactly like the singleton above, so the fixture that
-    # already undoes process state reaches in and clears it. There is no
-    # production caller of this and there must not be one.
-    config_module._HOSTS_NAMED_BY_UNTRUSTED_SOURCES.clear()
-
     # Lazily-created module singletons cache the config directory at the moment
     # they are first constructed. With a per-test config directory, one built
     # during an earlier test hands a stale path to every test after it. Any new
@@ -334,3 +295,69 @@ def reset_config():
     # set means a later test gets the executor an earlier one created,
     # including one built from a patched class.
     decorator_module._ASYNC_EXECUTOR = None
+
+
+@pytest.fixture(scope="session")
+def cluster_tools(tmp_path_factory):
+    """Give a remote work directory the tools an earlier job left on a host.
+
+    An ssh or slurm job runs in an environment clustrix builds under
+    ``remote_work_dir``: it downloads uv into ``<remote_work_dir>/tools``,
+    and uv downloads a CPython there. That bootstrap is the subject of
+    ``tests/unit/test_isolated_environment.py``, which runs it from an empty
+    directory. A test whose subject is something else -- a job's result, an
+    exception, a cancelled job -- would otherwise repeat two downloads for
+    every work directory it makes.
+
+    So the bootstrap really runs once per session, with the real build
+    script and a ``PATH`` of system directories only, and the returned
+    function links that ``tools`` directory into a work directory: the state
+    of a host that has run a clustrix job before. Each test still builds its
+    own environment with the real uv; only the downloads are shared.
+
+    Returns:
+        ``provision(work_dir) -> str``: create ``work_dir``, link the tools
+        into it, and return it as the string ``remote_work_dir`` takes.
+    """
+    import subprocess
+    import sys
+    from importlib import metadata
+
+    from clustrix.utils import environment_build_script
+
+    seed = tmp_path_factory.mktemp("cluster-tools")
+    job = seed / "work" / "job_seed"
+    job.mkdir(parents=True)
+    script = job / "clustrix_env_setup.sh"
+    script.write_text(
+        environment_build_script(
+            str(job),
+            f"{sys.version_info.major}.{sys.version_info.minor}",
+            {name: metadata.version(name) for name in ("dill", "cloudpickle")},
+        )
+    )
+    built = subprocess.run(
+        ["bash", str(script)],
+        env={"HOME": str(seed), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert built.returncode == 0, (
+        "the environment bootstrap failed, so no test that runs a job over "
+        f"SSH can run:\n{built.stdout}"
+    )
+    tools = seed / "work" / "tools"
+
+    def provision(work_dir) -> str:
+        work = pathlib.Path(work_dir)
+        work.mkdir(parents=True, exist_ok=True)
+        # tools/ itself a real 0700 directory: one reached through a link
+        # is moved aside and rebuilt (ConnectionManager.private_build_directory).
+        # What is in it links to the shared downloads.
+        (work / "tools").mkdir(mode=0o700)
+        for entry in tools.iterdir():
+            (work / "tools" / entry.name).symlink_to(entry)
+        return str(work)
+
+    return provision

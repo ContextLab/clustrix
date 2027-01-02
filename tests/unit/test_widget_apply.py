@@ -1,19 +1,20 @@
 """Pressing Apply must actually change the configuration (issue #165).
 
-Both widgets built a dict and splatted it into ``configure()``. A saved
-profile carries its own ``name`` -- the label in the dropdown, not a setting
--- and ``configure()`` rejects any keyword that is not a ``ClusterConfig``
-field, on purpose: a silently ignored setting is worse than a rejected one.
-So the widget's main button raised ``ValueError: Unknown configuration
-parameter: name`` before applying anything, caught it, and printed a red
-cross. The primary interface for anyone not writing scripts did nothing.
+The widget built a dict and splatted it into ``configure()``, which rejects
+any keyword that is not a ``ClusterConfig`` field, on purpose: a silently
+ignored setting is worse than a rejected one. One stray key and the widget's
+main button raised ``ValueError: Unknown configuration parameter`` before
+applying anything, caught it, and printed a red cross. The primary interface
+for anyone not writing scripts did nothing.
 
-It survived because no test ever pressed the button. The widget tests build
-widgets and read their attributes back, which cannot see this: the defect is
-entirely in what happens between the controls and the live configuration.
-Every test here drives the real handler on a real widget and then asserts on
+It survived because no test ever pressed the button. Widget tests that build
+a widget and read its attributes back cannot see this: the defect is entirely
+in what happens between the controls and the live configuration. Every test
+here drives the real handler on a real widget and then asserts on
 ``get_config()``.
 """
+
+import sys
 
 import pytest
 
@@ -27,34 +28,18 @@ from clustrix.config import (  # noqa: E402
     SUPPORTED_CLUSTER_TYPES,
     config_field_names,
     configure,
+    default_cores_were_given,
     get_config,
     split_config_kwargs,
+    trust_config_dir,
 )
-from clustrix.modern_notebook_widget import ModernClustrixWidget  # noqa: E402
-from clustrix.notebook_magic_widget import (  # noqa: E402
-    EnhancedClusterConfigWidget,
-    PROFILE_BOOKKEEPING_KEYS,
+from clustrix.modern_notebook_widget import (  # noqa: E402
     WIDGET_MANAGED_FIELDS,
+    ModernClustrixWidget,
 )
 from clustrix.profile_manager import ProfileManager  # noqa: E402
 from clustrix.widget_controls import set_choice  # noqa: E402
-
-#: What the widget's own Save button writes: settings plus the profile's
-#: label. Nothing here is contrived -- ``name`` is what _on_add_config puts in.
-SAVED_PROFILE = {
-    "name": "Research SLURM",
-    "cluster_type": "slurm",
-    "cluster_host": "hpc.example.edu",
-    "cluster_port": 22,
-    "username": "researcher",
-    "default_cores": 12,
-    "default_memory": "64GB",
-    "default_time": "04:00:00",
-    "remote_work_dir": "/scratch/researcher/clustrix",
-    "package_manager": "conda",
-    "default_partition": "gpu",
-    "key_file": "~/.ssh/id_ed25519",
-}
+from tests.widget_console import applied, pill, press  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -62,11 +47,10 @@ def isolated_profile_store(tmp_path, monkeypatch):
     """The widgets read and write a profile store on disk. Point it at a
     throwaway: a previous run of these tests polluted a real ~/.clustrix.
 
-    ``HOME`` and ``CLUSTRIX_CONFIG_DIR`` are set as well as the constructor
-    patched, because the two paths are reached by different code: the widget
-    builds a ProfileManager, while ``get_config_dir`` and every ``~``
-    expansion read the environment. Leaving either unset means the developer's
-    own home directory is one forgotten argument away.
+    ``CLUSTRIX_CONFIG_DIR`` is where a ProfileManager given no directory
+    keeps its store (``get_config_dir() / "profiles"``), and ``HOME`` is what
+    every ``~`` expansion reads. The constructor used to be replaced as well;
+    the setting a user has for it is enough, and tests the shipped code.
     """
     home = tmp_path / "home"
     # Created, not just named: HOME pointing at a non-existent directory is a
@@ -75,90 +59,40 @@ def isolated_profile_store(tmp_path, monkeypatch):
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    if sys.platform == "win32":
+        # A listed directory is refused on Windows, where its permissions
+        # are not evaluated; ~/.clustrix is trusted there.
+        monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(home / ".clustrix"))
+        (home / ".clustrix").mkdir()
+        return
     monkeypatch.setenv("CLUSTRIX_CONFIG_DIR", str(tmp_path / "clustrix-config"))
-    original = ProfileManager.__init__
-
-    def patched(self, config_dir=None):
-        original(self, config_dir=config_dir or str(tmp_path / "profiles"))
-
-    monkeypatch.setattr(ProfileManager, "__init__", patched)
-
-
-def _press(action, output_widget, capsys):
-    """Run a button handler and return everything it told the user.
-
-    The widgets print inside an ``ipywidgets.Output`` context. With a live
-    kernel that lands in ``output.outputs``; without one it falls through to
-    stdout. Both are read so the assertions do not depend on which.
-    """
-    already = len(output_widget.outputs)
-    action()
-    streamed = capsys.readouterr().out
-    captured = "".join(
-        entry.get("text", "")
-        for entry in output_widget.outputs[already:]
-        if isinstance(entry, dict)
-    )
-    return (streamed + captured).replace("\x1b[2K\r", "")
+    # The user's own redirected directory, so listed as theirs: an unlisted
+    # one is a repository's until shown otherwise (test_trusted_config_dirs).
+    (tmp_path / "clustrix-config").mkdir(mode=0o700)
+    trust_config_dir(tmp_path / "clustrix-config")
 
 
 class TestApplyReachesTheLiveConfiguration:
     """The definition of done: press the button, read get_config()."""
 
-    def test_legacy_widget_apply_makes_the_saved_profile_live(self, capsys):
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Research SLURM"] = dict(SAVED_PROFILE)
-        widget._load_config_to_widgets("Research SLURM")
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "❌" not in told, told
-        live = get_config()
-        assert live.cluster_type == "slurm"
-        assert live.cluster_host == "hpc.example.edu"
-        assert live.username == "researcher"
-        assert live.default_cores == 12
-        assert live.default_memory == "64GB"
-        assert live.default_time == "04:00:00"
-        assert live.remote_work_dir == "/scratch/researcher/clustrix"
-        assert live.package_manager == "conda"
-        assert live.default_partition == "gpu"
-        assert live.key_file == "~/.ssh/id_ed25519"
-
-    def test_legacy_widget_apply_says_nothing_about_the_profile_label(self, capsys):
-        """``name`` is bookkeeping, so it is dropped without a warning --
-        but only ``name``, and only because there is no setting it could
-        possibly mean."""
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Research SLURM"] = dict(SAVED_PROFILE)
-        widget._load_config_to_widgets("Research SLURM")
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "Ignored" not in told, told
-
-    def test_modern_widget_apply_makes_the_displayed_settings_live(self, capsys):
+    def test_apply_makes_the_displayed_settings_live(self, capsys):
         widget = ModernClustrixWidget()
         widget.widgets["cluster_type"].value = "slurm"
         widget._update_ui_for_cluster_type()
         widget.widgets["host"].value = "hpc.example.edu"
         widget.widgets["username"].value = "researcher"
-        widget.widgets["cpus"].value = 12
+        widget.widgets["cpus"].value = "12"
         widget.widgets["ram"].value = "64GB"
         widget.widgets["time"].value = "04:00:00"
         widget.widgets["home_dir"].value = "/scratch/researcher/clustrix"
 
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         live = get_config()
         assert live.cluster_type == "slurm"
         assert live.cluster_host == "hpc.example.edu"
@@ -173,32 +107,7 @@ class TestAKeyThatIsNeitherSettingNorBookkeepingIsNamed:
     """Dropping the unknown key quietly would be the same bug wearing the
     other hat: the user asked for something and did not get it."""
 
-    def test_legacy_widget_names_a_control_wired_to_a_dead_key(self, capsys):
-        class WidgetWithADeadControl(EnhancedClusterConfigWidget):
-            """``queue`` is exactly what this widget collected before #165 --
-            not a ClusterConfig field, and read by nothing since #158."""
-
-            def _save_config_from_widgets(self):
-                data = super()._save_config_from_widgets()
-                data["queue"] = "batch"
-                return data
-
-        widget = WidgetWithADeadControl()
-        widget.configs["Research SLURM"] = dict(SAVED_PROFILE)
-        widget._load_config_to_widgets("Research SLURM")
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "queue" in told
-        assert "Ignored, not a clustrix setting" in told
-        # And the rest of the profile still landed.
-        assert get_config().cluster_host == "hpc.example.edu"
-
-    def test_modern_widget_names_a_managed_field_that_has_drifted(
-        self, capsys, monkeypatch
-    ):
+    def test_a_managed_field_that_has_drifted_is_named(self, capsys, monkeypatch):
         import clustrix.modern_notebook_widget as modern
 
         monkeypatch.setattr(
@@ -213,13 +122,13 @@ class TestAKeyThatIsNeitherSettingNorBookkeepingIsNamed:
         widget.widgets["host"].value = "hpc.example.edu"
         widget.widgets["username"].value = "researcher"
 
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         assert "queue" in told
         assert "Ignored, not a clustrix setting" in told
         assert get_config().cluster_host == "hpc.example.edu"
@@ -253,7 +162,7 @@ class TestTheForwardedKeySetIsDerived:
                 "environment_variables",
                 "pre_execution_commands",
                 "cluster_port",
-                "package_manager",
+                "hf_flavor",
             ),
         )
         assert unrecognised == []
@@ -263,7 +172,7 @@ class TestTheForwardedKeySetIsDerived:
             "environment_variables": defaults.environment_variables,
             "pre_execution_commands": defaults.pre_execution_commands,
             "cluster_port": defaults.cluster_port,
-            "package_manager": defaults.package_manager,
+            "hf_flavor": defaults.hf_flavor,
         }
         # Spelled out, because "equals the default" would still hold if every
         # default were None.
@@ -287,354 +196,8 @@ class TestTheForwardedKeySetIsDerived:
             configure(name="Research SLURM")
 
 
-class TestClearingAControlClearsTheSetting:
-    """A field the user emptied has to reach ``configure()`` as "unset".
-
-    ``_save_config_from_widgets`` drops empty values, so a blank box cannot
-    overwrite a real setting with ``""`` -- which is right, and which also
-    meant a box the user *cleared* said nothing at all and the previously
-    applied profile's value stayed live. Switching from a cluster profile to
-    a local one applied ``cluster_type="local"`` while leaving the cluster's
-    host and username in the configuration ``@cluster`` reads.
-    """
-
-    def test_switching_to_a_local_profile_drops_the_previous_host(self, capsys):
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Slurm HPC"] = {
-            "name": "Slurm HPC",
-            "cluster_type": "slurm",
-            "cluster_host": "hpc.example.edu",
-            "username": "researcher",
-            "default_cores": 12,
-        }
-        widget.configs["Just Local"] = {
-            "name": "Just Local",
-            "cluster_type": "local",
-            "default_cores": 4,
-        }
-
-        widget._load_config_to_widgets("Slurm HPC")
-        _press(lambda: widget._on_apply_config(None), widget.status_output, capsys)
-        assert get_config().cluster_host == "hpc.example.edu"
-
-        widget._load_config_to_widgets("Just Local")
-        # The control is right; only the applying was wrong.
-        assert widget.host_field.value == ""
-        assert widget.username_field.value == ""
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "❌" not in told, told
-        live = get_config()
-        assert live.cluster_type == "local"
-        assert live.cluster_host is None
-        assert live.username is None
-        assert live.default_cores == 4
-
-    def test_emptying_a_box_in_the_profile_being_edited_clears_it_too(self, capsys):
-        """Not only across a profile switch. The stored profile still holds
-        the host the user just deleted from the box, and the box is what the
-        user is looking at."""
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Slurm HPC"] = {
-            "name": "Slurm HPC",
-            "cluster_type": "slurm",
-            "cluster_host": "hpc.example.edu",
-            "username": "researcher",
-        }
-        widget._load_config_to_widgets("Slurm HPC")
-        _press(lambda: widget._on_apply_config(None), widget.status_output, capsys)
-        assert get_config().cluster_host == "hpc.example.edu"
-
-        widget.host_field.value = ""
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "❌" not in told, told
-        assert get_config().cluster_host is None
-        assert get_config().username == "researcher"
-
-    def test_a_setting_with_no_control_here_survives_apply(self, capsys):
-        """The reset is confined to the fields this widget owns. Resetting
-        the whole configuration instead would throw away everything a user
-        can only set from code."""
-        configure(stage_warn_bytes=4096)
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Just Local"] = {"name": "Just Local", "cluster_type": "local"}
-        widget._load_config_to_widgets("Just Local")
-
-        _press(lambda: widget._on_apply_config(None), widget.status_output, capsys)
-
-        assert get_config().stage_warn_bytes == 4096
-
-    def test_a_cleared_list_box_clears_to_an_empty_list_not_to_none(self, capsys):
-        """The seed has to be the field's real default, not ``None``.
-
-        ``module_loads``, ``environment_variables`` and
-        ``pre_execution_commands`` are the three controls whose empty state is
-        dropped rather than sent, so they are the ones the reset actually has
-        to supply a value for -- and every consumer iterates them. Seeding
-        ``None`` looks like a clear and passes every assertion phrased as "not
-        the old value", while leaving a configuration that raises
-        ``TypeError: 'NoneType' object is not iterable`` the first time a job
-        script is built.
-        """
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Modules"] = {
-            "name": "Modules",
-            "cluster_type": "slurm",
-            "cluster_host": "hpc.example.edu",
-            "username": "researcher",
-            "module_loads": ["python/3.11", "cuda/12.1"],
-            "environment_variables": {"OMP_NUM_THREADS": "4"},
-            "pre_execution_commands": ["source activate env"],
-        }
-        widget._load_config_to_widgets("Modules")
-        _press(lambda: widget._on_apply_config(None), widget.status_output, capsys)
-        assert get_config().module_loads == ["python/3.11", "cuda/12.1"]
-
-        widget.module_loads_field.value = ""
-        widget.env_vars_field.value = ""
-        widget.pre_exec_commands_field.value = ""
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "❌" not in told, told
-        live = get_config()
-        assert live.module_loads == []
-        assert live.environment_variables == {}
-        assert live.pre_execution_commands == []
-        # Said the way the code that breaks says it.
-        assert [f"module load {name}" for name in live.module_loads] == []
-        assert sorted(live.environment_variables.items()) == []
-        assert list(live.pre_execution_commands) == []
-
-    def test_managed_fields_are_exactly_what_the_widget_writes(self):
-        """The seeded set is the widget's own key list, so a control added
-        without updating it -- or a key left in it after its control went --
-        fails here rather than quietly going back to unclearable."""
-        widget = EnhancedClusterConfigWidget()
-        # Every optional key too: password, the HuggingFace pair, and the
-        # three list-valued boxes only appear when they hold something.
-        widget.cluster_type.value = "huggingface"
-        widget.password_field.value = "hunter2"
-        widget.hf_token_field.value = "hf_xxx"
-        widget.env_vars_field.value = '{"OMP_NUM_THREADS": "4"}'
-        widget.module_loads_field.value = "python/3.11"
-        widget.pre_exec_commands_field.value = "source activate env"
-        widget.host_field.value = "jobs.example.edu"
-        widget.username_field.value = "researcher"
-        widget.partition_field.value = "gpu"
-        widget.ssh_key_field.value = "~/.ssh/id_ed25519"
-
-        written = set(widget._save_config_from_widgets())
-
-        assert written == set(WIDGET_MANAGED_FIELDS) | set(PROFILE_BOOKKEEPING_KEYS)
-
-
-class TestAStaleProfileKeyIsNamedOnTheRealPath:
-    """The warning has to fire for a profile someone actually has on disk,
-    not only for a control fabricated by a test. A profile written by an
-    older clustrix, or hand-edited, is the case it exists for."""
-
-    def test_a_key_the_widget_will_not_carry_is_named(self, capsys):
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Stale"] = {
-            "name": "Stale",
-            "cluster_type": "local",
-            # Written by an older clustrix, and hand-edited since.
-            "description": "the group's shared cluster",
-            "cluster_hostt": "typo.example.edu",
-        }
-        widget._load_config_to_widgets("Stale")
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "Ignored, not a clustrix setting" in told
-        assert "description" in told
-        assert "cluster_hostt" in told
-        # ``name`` is the one key dropped without a word.
-        assert "name" not in told.split("Ignored, not a clustrix setting")[1]
-
-    def test_the_stale_keys_are_still_there_to_be_named_next_time(self, capsys):
-        """Rebuilding the profile from the controls erased them, so the
-        warning -- had it ever fired -- would have fired once and then gone
-        quiet with the user's setting already gone."""
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Stale"] = {
-            "name": "Stale",
-            "cluster_type": "local",
-            "cluster_hostt": "typo.example.edu",
-        }
-        widget._load_config_to_widgets("Stale")
-
-        _press(lambda: widget._on_apply_config(None), widget.status_output, capsys)
-        told_again = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert widget.configs["Stale"]["cluster_hostt"] == "typo.example.edu"
-        assert "cluster_hostt" in told_again
-
-    def test_a_field_with_no_control_is_carried_rather_than_erased(self, capsys):
-        """``stage_warn_bytes`` is a real setting with no control here. It is
-        not "unrecognised" -- it is carried into the live configuration and
-        kept in the profile."""
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Big Data"] = {
-            "name": "Big Data",
-            "cluster_type": "local",
-            "stage_warn_bytes": 4096,
-        }
-        widget._load_config_to_widgets("Big Data")
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "Ignored" not in told, told
-        assert get_config().stage_warn_bytes == 4096
-        assert widget.configs["Big Data"]["stage_warn_bytes"] == 4096
-
-    def test_the_carry_over_survives_renaming_the_profile_in_the_box(self, capsys):
-        """The stored profile is found by the name the widget is *tracking*,
-        not by whatever the name box happens to hold.
-
-        ``_on_config_name_change`` strips the typed value before it becomes
-        the key, so the moment a user types a name with a space at either end
-        the box and the dictionary key stop matching. Keying the lookup off
-        the box then misses silently: the stale key stops being named, the
-        field with no control stops being carried, and the entire carry-over
-        is gone with no error anywhere.
-        """
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Big Data"] = {
-            "name": "Big Data",
-            "cluster_type": "local",
-            "stage_warn_bytes": 4096,
-            "cluster_hostt": "typo.example.edu",
-        }
-        widget._load_config_to_widgets("Big Data")
-
-        # Renaming it, the way the box is actually typed into.
-        widget.config_name.value = "Big Data (staging) "
-        assert widget.current_config_name == "Big Data (staging)"
-        assert widget.config_name.value != widget.current_config_name
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "❌" not in told, told
-        assert "Ignored, not a clustrix setting" in told
-        assert "cluster_hostt" in told
-        assert get_config().stage_warn_bytes == 4096
-        assert widget.configs["Big Data (staging)"]["stage_warn_bytes"] == 4096
-
-    def test_the_carry_over_survives_clearing_the_name_box(self, capsys):
-        """The other way the box and the tracked name come apart, and the
-        cheaper one to reach: empty the name field.
-
-        ``_on_config_name_change`` returns early on a blank name -- deliberate,
-        since a half-typed rename must not destroy the key -- so the box holds
-        ``''`` while the widget is still tracking ``Big Data``. A lookup keyed
-        off ``self.config_name.value.strip()`` then finds nothing at all, and
-        the whole unmanaged carry-over disappears without a word: no stale key
-        named, no ``stage_warn_bytes``. Nothing raises, which is why only an
-        assertion on the carried values catches it.
-        """
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Big Data"] = {
-            "name": "Big Data",
-            "cluster_type": "local",
-            "stage_warn_bytes": 4096,
-            "cluster_hostt": "typo.example.edu",
-        }
-        widget._load_config_to_widgets("Big Data")
-
-        widget.config_name.value = ""
-        assert widget.current_config_name == "Big Data"
-        assert widget.config_name.value != widget.current_config_name
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "❌" not in told, told
-        assert "cluster_hostt" in told
-        assert get_config().stage_warn_bytes == 4096
-        assert widget.configs["Big Data"]["stage_warn_bytes"] == 4096
-
-
-class TestProfilesWrittenBeforeTheKeysWereRenamed:
-    """``queue`` and ``ssh_key_path`` are what this widget wrote until #165.
-    Neither has ever been a ClusterConfig field, so both are read when
-    loading and re-emitted under the live name. Profiles already on disk are
-    migrated rather than blanked, and the migrated setting reaches
-    ``@cluster`` -- which is the whole reason for repointing the controls
-    instead of deleting them."""
-
-    OLD_PROFILE = {
-        "name": "Written by 0.1.1",
-        "cluster_type": "slurm",
-        "cluster_host": "hpc.example.edu",
-        "username": "researcher",
-        "queue": "gpu-long",
-        "ssh_key_path": "~/.ssh/id_rsa_hpc",
-    }
-
-    def test_the_old_keys_load_into_the_live_controls(self):
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Old"] = dict(self.OLD_PROFILE)
-
-        widget._load_config_to_widgets("Old")
-
-        assert widget.partition_field.value == "gpu-long"
-        assert widget.ssh_key_field.value == "~/.ssh/id_rsa_hpc"
-
-    def test_the_old_keys_reach_the_live_configuration(self, capsys):
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Old"] = dict(self.OLD_PROFILE)
-        widget._load_config_to_widgets("Old")
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "❌" not in told, told
-        live = get_config()
-        assert live.default_partition == "gpu-long"
-        assert live.key_file == "~/.ssh/id_rsa_hpc"
-
-    def test_a_migrated_key_is_not_also_reported_as_unrecognised(self, capsys):
-        """It is carried, under its live name. Naming it would be a warning
-        about a setting the user did get."""
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Old"] = dict(self.OLD_PROFILE)
-        widget._load_config_to_widgets("Old")
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "Ignored" not in told, told
-        # And the profile stops carrying the dead spelling once applied.
-        # Loading renames the entry to the profile's own label, so the key to
-        # look under is the one the widget now considers current.
-        migrated = widget.configs[widget.current_config_name]
-        assert "queue" not in migrated
-        assert "ssh_key_path" not in migrated
-        assert migrated["default_partition"] == "gpu-long"
-        assert migrated["key_file"] == "~/.ssh/id_rsa_hpc"
-
-
 class TestTheSummarySaysWhatWasApplied:
-    def test_modern_widget_does_not_print_a_host_it_did_not_apply(self, capsys):
+    def test_the_summary_does_not_print_a_host_it_did_not_apply(self, capsys):
         """_config_data_for_backend resets the fields the chosen backend
         ignores, so a profile switched to ``local`` applies no host. The
         summary printed the on-screen ClusterConfig instead, and announced
@@ -647,13 +210,13 @@ class TestTheSummarySaysWhatWasApplied:
 
         widget.widgets["cluster_type"].value = "local"
         widget._update_ui_for_cluster_type()
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         assert get_config().cluster_host is None
         assert "hpc.example.edu" not in told
         assert "Host:" not in told
@@ -670,7 +233,7 @@ class TestACredentialChannelIsNotABackendSetting:
     job runs as there, the secret that opens that particular door, and what it
     may spend there. ``password_env_var`` and ``use_env_password`` name a
     *channel*: which environment variable a password is read from. Switching
-    backend says nothing about that variable, and a modern-widget Apply on a
+    backend says nothing about that variable, and an Apply on a
     ``local`` profile used to wipe it anyway -- silently, and with nothing on
     screen to suggest it had.
 
@@ -751,13 +314,13 @@ class TestACredentialChannelIsNotABackendSetting:
         widget.widgets["cluster_type"].value = "huggingface"
         widget.widgets["hf_namespace"].value = "contextlab"
         widget._update_ui_for_cluster_type()
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         live = get_config()
         assert live.key_file == ClusterConfig().key_file
         assert live.cluster_host is None
@@ -778,58 +341,37 @@ class TestACredentialChannelIsNotABackendSetting:
 
         widget.widgets["cluster_type"].value = "local"
         widget._update_ui_for_cluster_type()
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         assert get_config().cluster_host is None
         assert widget.widgets["host"].value == "hpc.example.edu"
         assert widget.widgets["username"].value == "researcher"
         assert widget.widgets["ssh_key_file"].value == "~/.ssh/id_ed25519"
 
-    def test_modern_widget_local_apply_keeps_the_password_env_var(self, capsys):
+    def test_a_local_apply_keeps_the_password_env_var(self, capsys):
         configure(password_env_var="MY_CLUSTER_PW", use_env_password=True)
         widget = ModernClustrixWidget()
         widget.widgets["cluster_type"].value = "local"
         widget._update_ui_for_cluster_type()
 
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         live = get_config()
         assert live.cluster_type == "local"
         assert live.password_env_var == "MY_CLUSTER_PW"
         assert live.use_env_password is True
         # The name of the variable is not a secret, but nothing about this
         # change may start printing values either.
-        assert "MY_CLUSTER_PW" not in told
-
-    def test_legacy_widget_agrees(self, capsys):
-        """The two widgets must not disagree about which settings a backend
-        switch owns. The legacy one manages neither field, so it already
-        leaves both alone -- asserted here so a later edit that adds them to
-        its managed set is caught rather than shipped."""
-        configure(password_env_var="MY_CLUSTER_PW", use_env_password=True)
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Just Local"] = {"name": "Just Local", "cluster_type": "local"}
-        widget._load_config_to_widgets("Just Local")
-
-        told = _press(
-            lambda: widget._on_apply_config(None), widget.status_output, capsys
-        )
-
-        assert "❌" not in told, told
-        live = get_config()
-        assert live.cluster_type == "local"
-        assert live.password_env_var == "MY_CLUSTER_PW"
-        assert live.use_env_password is True
         assert "MY_CLUSTER_PW" not in told
 
     def test_a_local_apply_still_drops_the_target_and_its_credentials(self, capsys):
@@ -849,13 +391,13 @@ class TestACredentialChannelIsNotABackendSetting:
         widget.widgets["cluster_type"].value = "local"
         widget._update_ui_for_cluster_type()
 
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         live = get_config()
         assert live.cluster_host is None
         assert live.username is None
@@ -888,13 +430,13 @@ class TestACredentialChannelIsNotABackendSetting:
 
         widget.widgets["cluster_type"].value = "local"
         widget._update_ui_for_cluster_type()
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         assert get_config().hf_allow_gpu_flavors is False
 
     def test_a_reset_backend_field_lands_on_its_real_default_not_none(self, capsys):
@@ -919,13 +461,13 @@ class TestACredentialChannelIsNotABackendSetting:
         widget.widgets["cluster_type"].value = "local"
         widget._update_ui_for_cluster_type()
 
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
 
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         live = get_config()
         defaults = ClusterConfig()
         assert live.cluster_port == defaults.cluster_port
@@ -939,17 +481,14 @@ class TestASavedFlavorCanStillOpenTheWidget:
     """A list baked into the UI must not be able to veto a saved
     configuration.
 
-    ``ClusterConfig`` validates neither ``hf_flavor`` nor ``package_manager``
-    -- any string is accepted -- while the modern widget offers ten flavors
-    and four package managers in ``Dropdown``s. Assigning an unlisted value to
-    a ``Dropdown`` raises ``TraitError: Invalid selection``, and both
-    assignments happen in ``_load_config_to_widgets``, which the constructor
-    calls. So a user who configured a flavor this build has not heard of could
+    ``ClusterConfig`` does not validate ``hf_flavor`` -- any string is
+    accepted -- while the widget offers ten flavors in a ``Dropdown``.
+    Assigning an unlisted value to a ``Dropdown`` raises ``TraitError:
+    Invalid selection``, and the assignment happens in
+    ``_load_config_to_widgets``, which the constructor calls. So a user who configured a flavor this build has not heard of could
     not open the widget at all -- not a degraded panel, an exception.
 
-    The legacy widget hit this first and fixed it by widening the options
-    instead of discarding the value; ``set_choice`` is now that one
-    implementation, used by both.
+    ``set_choice`` widens the options instead of discarding the value.
     """
 
     def test_a_flavor_the_dropdown_never_heard_of_opens_and_survives(self, capsys):
@@ -963,44 +502,13 @@ class TestASavedFlavorCanStillOpenTheWidget:
         # Still there afterwards: widening the options is only useful if the
         # value then reaches the configuration rather than being replaced by
         # the first entry in the list.
-        told = _press(
+        told = press(
             lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
             widget.widgets["output"],
             capsys,
         )
-        assert "❌" not in told, told
+        assert "Applied." in told, told
         assert get_config().hf_flavor == "a10g-large"
-
-    def test_a_package_manager_the_dropdown_never_heard_of_opens(self, capsys):
-        configure(cluster_type="local", package_manager="mamba")
-
-        widget = ModernClustrixWidget()
-
-        assert widget.widgets["package_manager"].value == "mamba"
-        told = _press(
-            lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
-            widget.widgets["output"],
-            capsys,
-        )
-        assert "❌" not in told, told
-        assert get_config().package_manager == "mamba"
-
-    def test_the_legacy_widget_loads_a_package_manager_it_does_not_offer(self):
-        """Found while fixing the modern widget, and reachable between the
-        two: the legacy menu offers only pip and conda, while the modern one
-        writes ``auto`` and ``uv``. Selecting such a profile here used to
-        raise ``TraitError`` out of the dropdown observer."""
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["From The Modern Widget"] = {
-            "name": "From The Modern Widget",
-            "cluster_type": "local",
-            "package_manager": "uv",
-        }
-
-        widget._load_config_to_widgets("From The Modern Widget")
-
-        assert widget.package_manager.value == "uv"
-        assert widget._save_config_from_widgets()["package_manager"] == "uv"
 
     def test_the_listed_values_are_still_the_only_ones_offered(self):
         """Widening happens for the value actually saved, not for everything:
@@ -1008,7 +516,6 @@ class TestASavedFlavorCanStillOpenTheWidget:
         configure(cluster_type="huggingface", hf_namespace="contextlab")
         widget = ModernClustrixWidget()
         assert "a10g-large" not in widget.widgets["hf_flavor"].options
-        assert "mamba" not in widget.widgets["package_manager"].options
 
 
 class TestHowTheMenuIsWidened:
@@ -1026,28 +533,6 @@ class TestHowTheMenuIsWidened:
 
         return widgets.Dropdown(options=list(options), value=value)
 
-    def test_loading_one_profile_three_times_adds_one_entry(self):
-        """R3, the dedupe guard. The config dropdown's observer reloads a
-        profile every time it is selected, so this is the ordinary path, not
-        an edge case. Without the guard the menu grew a fresh copy on every
-        load -- and every *listed* value grew one too, because the widened
-        list was rebuilt from itself."""
-        widget = EnhancedClusterConfigWidget()
-        baseline = list(widget.package_manager.options)
-        widget.configs["Mamba Box"] = {
-            "name": "Mamba Box",
-            "cluster_type": "local",
-            "package_manager": "mamba",
-        }
-
-        for _ in range(3):
-            widget._load_config_to_widgets("Mamba Box")
-
-        offered = list(widget.package_manager.options)
-        assert offered.count("mamba") == 1, offered
-        assert offered == baseline + ["mamba"], offered
-        assert widget.package_manager.value == "mamba"
-
     def test_the_widened_value_is_appended_not_prepended(self):
         """R4. Order is the menu's design -- the modern flavor list runs
         cheapest first -- and entry zero is what a fresh widget shows, so
@@ -1062,7 +547,7 @@ class TestHowTheMenuIsWidened:
         assert list(field.options)[-1] == "mamba"
 
     def test_a_blank_value_adds_no_blank_entry(self):
-        """R5. Guarding on ``is None`` alone leaves ``package_manager: ""``
+        """R5. Guarding on ``is None`` alone leaves ``hf_flavor: ""``
         -- which a widget that wrote an empty box produces -- putting an
         entry with nothing in it at the end of the menu and *selecting* it,
         so the user is looking at a chosen setting they cannot read."""
@@ -1073,22 +558,6 @@ class TestHowTheMenuIsWidened:
         assert list(field.options) == ["pip", "conda"]
         assert field.value == "pip"
         assert "" not in field.options
-
-    def test_a_blank_package_manager_reaches_this_through_a_profile(self):
-        """The same defect where a user meets it: a saved profile whose
-        package manager was cleared."""
-        widget = EnhancedClusterConfigWidget()
-        baseline = list(widget.package_manager.options)
-        widget.configs["Cleared"] = {
-            "name": "Cleared",
-            "cluster_type": "local",
-            "package_manager": "",
-        }
-
-        widget._load_config_to_widgets("Cleared")
-
-        assert list(widget.package_manager.options) == baseline
-        assert widget.package_manager.value in baseline
 
     def test_whitespace_only_is_blank_and_padding_is_stripped(self):
         """``(None, "")`` was guarded and ``" "`` was not, so a hand-edited
@@ -1134,7 +603,7 @@ class TestHowTheMenuIsWidened:
 
     def test_a_non_string_becomes_a_label_rather_than_a_locked_widget(self):
         """A ``Dropdown``'s options are labels. A hand-edited
-        ``package_manager: 3`` is nonsense either way, but refusing it would
+        ``hf_flavor: 3`` is nonsense either way, but refusing it would
         be the widget failing to open -- which is the defect this function
         exists to fix -- and putting a bare ``int`` in the list makes the menu
         heterogeneous."""
@@ -1145,62 +614,443 @@ class TestHowTheMenuIsWidened:
         assert list(field.options) == ["pip", "conda", "3"]
         assert field.value == "3"
 
+
+def _apply(widget, capsys):
+    return press(
+        lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
+        widget.widgets["output"],
+        capsys,
+    )
+
+
+def _widget_showing(**profile):
+    """A widget whose form shows one saved profile, selected the real way."""
+    widget = ModernClustrixWidget()
+    widget.profile_manager.save_profile("Under test", ClusterConfig(**profile))
+    widget._update_profile_dropdown()
+    widget.widgets["profile_dropdown"].value = "Under test"
+    return widget
+
+
+class TestClearingAControlClearsTheSetting:
+    """A field the user emptied has to reach ``configure()`` as "unset".
+
+    An empty box must not overwrite a real setting with ``""`` -- which is
+    right, and which also meant a box the user *cleared* said nothing at all,
+    so the previously applied value stayed live. (Switching to a ``local``
+    profile, the other half of the same defect, is held by
+    ``test_widget_profiles.TestApplyTouchesOnlyWhatItOwns``.)
+    """
+
+    def test_emptying_a_box_in_the_profile_being_edited_clears_it(self, capsys):
+        """The stored profile still holds the key file the user just deleted
+        from the box, and the box is what the user is looking at."""
+        widget = _widget_showing(
+            cluster_type="slurm",
+            cluster_host="hpc.example.edu",
+            username="researcher",
+            key_file="~/.ssh/id_ed25519",
+            password_env_var="HPC_PASSWORD",
+            use_env_password=True,
+        )
+        _apply(widget, capsys)
+        assert get_config().key_file == "~/.ssh/id_ed25519"
+        assert get_config().use_env_password is True
+
+        widget.widgets["ssh_key_file"].value = ""
+        widget.widgets["local_env_var"].value = ""
+        told = _apply(widget, capsys)
+
+        assert "Applied." in told, told
+        live = get_config()
+        assert live.key_file is None
+        assert live.password_env_var == ""
+        assert live.use_env_password is False
+        assert live.cluster_host == "hpc.example.edu"
+        assert live.username == "researcher"
+
+    def test_a_cleared_list_box_clears_to_an_empty_list_not_to_none(self, capsys):
+        """The cleared value has to be the field's real default, not ``None``.
+
+        ``module_loads``, ``environment_variables`` and
+        ``pre_execution_commands`` are the three controls every consumer
+        iterates. ``None`` looks like a clear and passes every assertion
+        phrased as "not the old value", while leaving a configuration that
+        raises ``TypeError: 'NoneType' object is not iterable`` the first
+        time a job script is built.
+        """
+        widget = _widget_showing(
+            cluster_type="slurm",
+            cluster_host="hpc.example.edu",
+            username="researcher",
+            module_loads=["python/3.11", "cuda/12.1"],
+            environment_variables={"OMP_NUM_THREADS": "4"},
+            pre_execution_commands=["source activate env"],
+        )
+        assert widget.widgets["modules"].value == "python/3.11 cuda/12.1"
+        _apply(widget, capsys)
+        assert get_config().module_loads == ["python/3.11", "cuda/12.1"]
+        assert get_config().environment_variables == {"OMP_NUM_THREADS": "4"}
+        assert get_config().pre_execution_commands == ["source activate env"]
+
+        widget.widgets["modules"].value = ""
+        widget.widgets["env_vars"].value = ""
+        widget.widgets["pre_exec_commands"].value = ""
+        told = _apply(widget, capsys)
+
+        assert "Applied." in told, told
+        live = get_config()
+        assert live.module_loads == []
+        assert live.environment_variables == {}
+        assert live.pre_execution_commands == []
+        # Said the way the code that breaks says it.
+        assert [f"module load {name}" for name in live.module_loads] == []
+        assert sorted(live.environment_variables.items()) == []
+
+
+#: A profile's settings the form has no control for. Real ``ClusterConfig``
+#: fields, each of which changes what a job does.
+SETTINGS_WITH_NO_CONTROL = {
+    "stage_warn_bytes": 4096,
+    "job_poll_interval": 5,
+    "venv_setup_timeout": 900,
+}
+
+
+def _uncontrolled(config):
+    return {name: getattr(config, name) for name in SETTINGS_WITH_NO_CONTROL}
+
+
+class TestAProfileSettingWithNoControlIsCarried:
+    """A profile is more than the form can show.
+
+    ``ClusterConfig`` has far more fields than the widget has controls. A
+    profile holding one can only have come from a bundle the user imported
+    or from ``configure()`` before the widget opened, and in both cases it
+    is a setting they made. The widget this one replaced carried such fields
+    through Apply and kept them in the profile.
+
+    Looking at the profile, switching away from it and renaming it are safe
+    now that editing does not write. Apply and Duplicate still rebuild the
+    profile from the controls alone.
+    """
+
+    REASON = (
+        "PRODUCT GAP, not a test problem. Apply and Duplicate build the "
+        "profile from the controls alone (_get_config_from_widgets -> "
+        "ClusterConfig(**widget fields)), so a profile setting with no "
+        "control -- stage_warn_bytes, job_poll_interval, venv_setup_timeout, "
+        "ssh_host_key_policy, hf_image, ... -- is reset to its default in "
+        "the saved profile the first time it is applied or duplicated, and "
+        "Apply never forwards it to configure() in the first place. The "
+        "deleted widget carried these. Remove this marker when the profile "
+        "is updated from the controls instead of replaced by them."
+    )
+
+    def _widget(self):
+        return _widget_showing(
+            cluster_type="slurm",
+            cluster_host="hpc.example.edu",
+            username="researcher",
+            **SETTINGS_WITH_NO_CONTROL,
+        )
+
+    def test_it_reaches_the_live_configuration(self, capsys):
+        widget = self._widget()
+
+        told = _apply(widget, capsys)
+
+        assert "Applied." in told, told
+        assert get_config().cluster_host == "hpc.example.edu"
+        assert _uncontrolled(get_config()) == SETTINGS_WITH_NO_CONTROL
+
+    def test_it_is_still_in_the_profile_after_apply(self, capsys):
+        widget = self._widget()
+
+        _apply(widget, capsys)
+
+        kept = widget.profile_manager.load_profile("Under test")
+        assert _uncontrolled(kept) == SETTINGS_WITH_NO_CONTROL
+
+    def test_a_duplicate_has_it_too(self):
+        widget = self._widget()
+
+        widget._on_add_profile(widget.widgets["add_profile_btn"])
+
+        copied = widget.profile_manager.load_profile(
+            widget.widgets["profile_dropdown"].value
+        )
+        assert copied.cluster_host == "hpc.example.edu"
+        assert _uncontrolled(copied) == SETTINGS_WITH_NO_CONTROL
+
+    def test_it_survives_looking_at_another_profile(self):
+        """No button at all: select another profile and come back."""
+        widget = self._widget()
+
+        widget.widgets["host"].value = "edited.example.edu"
+        widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
+        widget.widgets["profile_dropdown"].value = "Under test"
+
+        kept = widget.profile_manager.load_profile("Under test")
+        assert _uncontrolled(kept) == SETTINGS_WITH_NO_CONTROL
+
+    def test_it_survives_renaming_the_profile(self):
+        widget = self._widget()
+
+        widget.widgets["host"].value = "edited.example.edu"
+        widget.widgets["profile_name"].value = "Renamed"
+
+        kept = widget.profile_manager.load_profile("Renamed")
+        assert _uncontrolled(kept) == SETTINGS_WITH_NO_CONTROL
+
+    def test_the_fixture_really_holds_the_settings(self):
+        """Or the xfails above would be failing on a profile that never had
+        them, and the marker would be hiding a broken test."""
+        widget = self._widget()
+
+        held = widget.profile_manager.load_profile("Under test")
+        assert _uncontrolled(held) == SETTINGS_WITH_NO_CONTROL
+        assert _uncontrolled(ClusterConfig()) != SETTINGS_WITH_NO_CONTROL
+        assert not set(SETTINGS_WITH_NO_CONTROL) & set(WIDGET_MANAGED_FIELDS)
+        assert widget.widgets["host"].value == "hpc.example.edu"
+
+
+class TestTheControlsAddedForSettingsThatHadNone:
+    """Partition, the HuggingFace time limit and cleanup-on-success each
+    got a control; each has to reach ``configure()``, or it is a box that
+    does nothing."""
+
+    def test_they_reach_the_live_configuration(self, capsys):
+        widget = ModernClustrixWidget()
+        controls = widget.widgets
+        controls["cluster_type"].value = "slurm"
+        controls["host"].value = "hpc.example.edu"
+        controls["username"].value = "researcher"
+        controls["partition"].value = "gpu-long"
+        controls["cleanup"].value = False
+
+        told = _apply(widget, capsys)
+
+        assert "Applied." in told, told
+        live = get_config()
+        assert live.default_partition == "gpu-long"
+        assert live.cleanup_on_success is False
+
+    def test_the_huggingface_time_limit_reaches_the_live_configuration(self, capsys):
+        widget = ModernClustrixWidget()
+        controls = widget.widgets
+        controls["cluster_type"].value = "huggingface"
+        controls["hf_namespace"].value = "contextlab"
+        controls["hf_timeout"].value = "45m"
+
+        _apply(widget, capsys)
+
+        assert get_config().hf_job_timeout == "45m"
+
+    def test_a_partition_does_not_follow_the_form_to_another_backend(self, capsys):
+        """A partition names a queue on one scheduler. Applied to plain SSH
+        or to this machine it describes somewhere the job is not going."""
+        widget = ModernClustrixWidget()
+        controls = widget.widgets
+        controls["cluster_type"].value = "slurm"
+        controls["host"].value = "hpc.example.edu"
+        controls["username"].value = "researcher"
+        controls["partition"].value = "gpu-long"
+        _apply(widget, capsys)
+        assert get_config().default_partition == "gpu-long"
+
+        controls["cluster_type"].value = "ssh"
+        _apply(widget, capsys)
+
+        assert get_config().default_partition is None
+        assert get_config().cluster_host == "hpc.example.edu"
+        # Still on the form, for when the user switches back.
+        assert controls["partition"].value == "gpu-long"
+
+    def test_clearing_them_clears_the_live_setting(self, capsys):
+        configure(default_partition="debug")
+        widget = _widget_showing(
+            cluster_type="slurm",
+            cluster_host="hpc.example.edu",
+            username="researcher",
+            default_partition="debug",
+        )
+
+        widget.widgets["partition"].value = "   "
+        _apply(widget, capsys)
+
+        assert get_config().default_partition is None
+
+
+class TestThePackagesField:
+    def test_one_a_line_and_empty_means_unset(self, capsys):
+        widget = _widget_showing(cluster_type="huggingface")
+        assert widget.widgets["packages"].value == ""
+        widget.widgets["packages"].value = "scikit-learn\n\n  torch==2.15.0 \n"
+        _apply(widget, capsys)
+        assert get_config().cluster_packages == ["scikit-learn", "torch==2.15.0"]
+        widget.widgets["packages"].value = ""
+        _apply(widget, capsys)
+        assert get_config().cluster_packages == []
+
+    def test_a_package_with_options_of_its_own_is_kept(self, capsys):
+        """One line cannot say it, and editing the others must not lose it."""
+        with_options = {"package": "torch", "index_url": "https://example.org/simple"}
+        widget = _widget_showing(
+            cluster_type="huggingface", cluster_packages=["numpy", with_options]
+        )
+        assert widget.widgets["packages"].value == "numpy"
+        widget.widgets["packages"].value = "numpy\npandas"
+        _apply(widget, capsys)
+        assert get_config().cluster_packages == ["numpy", "pandas", with_options]
+
+
+class TestWhatApplySaysAndShows:
+    def test_the_result_says_applied_and_the_header_says_in_use(self, capsys):
+        widget = ModernClustrixWidget()
+        assert applied(widget) == "not applied"
+
+        told = _apply(widget, capsys)
+
+        assert pill(widget) == "applied"
+        assert applied(widget) == "in use"
+        assert "Saved to the profile 'Local (all CPUs)'." in told
+
+    def test_a_host_typed_as_user_at_host_is_split_before_it_is_applied(self, capsys):
+        widget = ModernClustrixWidget()
+        controls = widget.widgets
+        controls["cluster_type"].value = "ssh"
+
+        controls["host"].value = "  alice@login.example.edu "
+        assert controls["host"].value == "login.example.edu"
+        assert controls["username"].value == "alice"
+        _apply(widget, capsys)
+
+        live = get_config()
+        assert (live.username, live.cluster_host) == ("alice", "login.example.edu")
+
+    def test_surrounding_whitespace_is_not_part_of_a_setting(self, capsys):
+        """A host pasted with a trailing space is the same host; unstripped
+        it fails as "Name or service not known", which does not say why."""
+        widget = ModernClustrixWidget()
+        controls = widget.widgets
+        controls["cluster_type"].value = "slurm"
+        controls["host"].value = " hpc.example.edu "
+        controls["username"].value = "researcher\t"
+        controls["ssh_key_file"].value = " ~/.ssh/id_hpc "
+        controls["ram"].value = " 32GB "
+        controls["time"].value = " 02:00:00 "
+
+        told = _apply(widget, capsys)
+
+        assert "Applied." in told, told
+        live = get_config()
+        assert live.cluster_host == "hpc.example.edu"
+        assert live.username == "researcher"
+        assert live.key_file == "~/.ssh/id_hpc"
+        assert live.default_memory == "32GB"
+        assert live.default_time == "02:00:00"
+
+    def test_a_password_is_not_stripped(self, capsys):
+        """A password may begin or end with a space; it is not a "setting"."""
+        widget = ModernClustrixWidget()
+        controls = widget.widgets
+        controls["cluster_type"].value = "ssh"
+        controls["host"].value = "h.example.edu"
+        controls["username"].value = "u"
+        controls["password"].value = " leading and trailing "
+
+        assert widget._get_config_from_widgets().password == " leading and trailing "
+
+
+class TestHowAProfileWidensTheMenu:
+    """``set_choice``'s properties, where a user meets them: profiles."""
+
+    def _widget_with_profiles(self, **flavors):
+        widget = ModernClustrixWidget()
+        for name, flavor in flavors.items():
+            widget.profile_manager.save_profile(
+                name, ClusterConfig(cluster_type="local", hf_flavor=flavor)
+            )
+        widget._update_profile_dropdown()
+        return widget
+
+    def test_showing_one_profile_three_times_adds_one_entry(self):
+        """Selecting a profile reloads it every time, so this is the ordinary
+        path. Without the guard the menu grew a fresh copy on every load."""
+        widget = self._widget_with_profiles(**{"Big Box": "a10g-large"})
+        menu = widget.widgets["hf_flavor"]
+        baseline = list(menu.options)
+
+        for _ in range(3):
+            widget.widgets["profile_dropdown"].value = "Big Box"
+            widget.widgets["profile_dropdown"].value = "Local (all CPUs)"
+        widget.widgets["profile_dropdown"].value = "Big Box"
+
+        assert list(menu.options) == baseline + ["a10g-large"]
+        assert menu.value == "a10g-large"
+
+    def test_a_profile_whose_flavor_was_cleared_adds_no_blank_entry(self):
+        widget = self._widget_with_profiles(Cleared="")
+        menu = widget.widgets["hf_flavor"]
+        baseline = list(menu.options)
+
+        widget.widgets["profile_dropdown"].value = "Cleared"
+
+        assert list(menu.options) == baseline
+        assert menu.value in baseline
+
     def test_widening_accumulates_across_profile_switches_on_purpose(self):
         """Recorded as a decision, not left to be rediscovered.
 
-        Loading three profiles with three unlisted package managers leaves all
-        three in the menu for the rest of the session. That is wanted: the
-        alternative -- rebuilding the menu from the hardcoded list on each
-        load -- means switching back to the first profile raises the very
-        ``TraitError`` ``set_choice`` exists to prevent. The accumulation is
-        per widget instance and is never written anywhere, which
-        ``test_the_widened_options_are_not_persisted`` already holds.
+        Three profiles with three unlisted flavors leave all three in the
+        menu for the rest of the session. The alternative -- rebuilding the
+        menu from the hardcoded list on each load -- means switching back to
+        the first profile raises the very ``TraitError`` ``set_choice``
+        exists to prevent.
         """
-        widget = EnhancedClusterConfigWidget()
-        baseline = list(widget.package_manager.options)
-        for name, manager in (("A", "mamba"), ("B", "uv"), ("C", "poetry")):
-            widget.configs[name] = {
-                "name": name,
-                "cluster_type": "local",
-                "package_manager": manager,
-            }
-            widget._load_config_to_widgets(name)
+        widget = self._widget_with_profiles(
+            A="a10g-large", B="a10g-largex2", C="l40sx4"
+        )
+        menu = widget.widgets["hf_flavor"]
+        baseline = list(menu.options)
 
-        assert list(widget.package_manager.options) == baseline + [
-            "mamba",
-            "uv",
-            "poetry",
+        for name in ("A", "B", "C"):
+            widget.widgets["profile_dropdown"].value = name
+
+        assert list(menu.options) == baseline + [
+            "a10g-large",
+            "a10g-largex2",
+            "l40sx4",
         ]
 
         # Going back is the point of keeping them.
-        widget._load_config_to_widgets("A")
-        assert widget.package_manager.value == "mamba"
-        assert widget._save_config_from_widgets()["package_manager"] == "mamba"
+        widget.widgets["profile_dropdown"].value = "A"
+        assert menu.value == "a10g-large"
+        assert widget._config_data_from_widgets()["hf_flavor"] == "a10g-large"
+        # And leaving C did not rewrite it with what A or B left on screen.
+        assert widget.profile_manager.load_profile("C").hf_flavor == "l40sx4"
 
-    def test_the_widened_options_are_not_persisted(self):
+    def test_the_widened_options_are_not_persisted(self, tmp_path):
         """The accumulation above is only acceptable because it dies with the
-        widget. What Save writes is the *value*; the widened list is not a
-        setting and must not become one, or every session would inherit the
-        last one's typos."""
-        widget = EnhancedClusterConfigWidget()
-        baseline = list(widget.package_manager.options)
-        widget.configs["Mamba Box"] = {
-            "name": "Mamba Box",
-            "cluster_type": "local",
-            "package_manager": "mamba",
-        }
-        widget._load_config_to_widgets("Mamba Box")
-        assert "mamba" in widget.package_manager.options
+        widget. What is saved is the *value*; the widened list is not a
+        setting and must not become one."""
+        widget = self._widget_with_profiles(**{"Big Box": "a10g-large"})
+        baseline = list(widget.widgets["hf_flavor"].options)
+        widget.widgets["profile_dropdown"].value = "Big Box"
+        assert "a10g-large" in widget.widgets["hf_flavor"].options
 
-        saved = widget._save_config_from_widgets()
-        assert saved["package_manager"] == "mamba"
-        assert not any(
-            isinstance(value, (list, tuple)) and "mamba" in value
-            for value in saved.values()
-        ), saved
+        target = tmp_path / "bundle.yml"
+        widget.widgets["config_filename"].value = str(target)
+        widget._on_save_config(widget.widgets["save_btn"])
 
-        # A fresh widget offers the hardcoded list again.
-        assert list(EnhancedClusterConfigWidget().package_manager.options) == baseline
+        written = target.read_text(encoding="utf-8")
+        assert "hf_flavor: a10g-large" in written
+        for offered in baseline:
+            assert f"- {offered}" not in written, written
+        # A widget opened on another store offers the hardcoded list again.
+        elsewhere = ModernClustrixWidget(ProfileManager(str(tmp_path / "elsewhere")))
+        assert list(elsewhere.widgets["hf_flavor"].options) == baseline
 
 
 class TestAProfileNamingARemovedBackend:
@@ -1208,77 +1058,186 @@ class TestAProfileNamingARemovedBackend:
     inverse of the one that applies to every other dropdown.
 
     ``set_choice`` widens a menu because the saved configuration is
-    authoritative: ``ClusterConfig`` accepts any string for ``hf_flavor`` or
-    ``package_manager``, so a list baked into the UI has no standing to veto
-    one. ``cluster_type`` is the single field with an *enforced domain* --
-    ``ClusterConfig(cluster_type="pbs")`` and ``load_config()`` both raise
-    ``ValueError`` naming issue #140 -- so here the menu is authoritative and
-    the saved value is the thing that can be wrong. Widening would offer a
-    backend the executor cannot dispatch and defer the failure to submission.
+    authoritative: ``ClusterConfig`` accepts any string for ``hf_flavor``,
+    so a list baked into the UI has no standing to veto one. ``cluster_type`` is the single field with an *enforced domain* --
+    ``ClusterConfig(cluster_type="pbs")`` raises ``ValueError`` naming issue
+    #140 -- so here the selector is authoritative and the saved value is the
+    thing that can be wrong. Widening would offer a backend the executor
+    cannot dispatch and defer the failure to submission.
 
-    The value can still reach the widget: ``load_config_from_file`` collects
-    what is on disk rather than validating it, so ``cluster_type: pbs`` lands
-    in ``self.configs`` intact. Selecting it raised a bare ``TraitError:
-    Invalid selection`` out of the dropdown observer, naming neither the
-    backend nor why it is gone.
+    The value can still reach the widget, in a bundle written by an older
+    clustrix. Loading it has to say which backend, in which profile, and
+    where it went -- not a bare ``TraitError`` out of a control.
     """
 
-    def _widget_with_a_pbs_profile(self):
-        widget = EnhancedClusterConfigWidget()
-        widget.configs["Old PBS Cluster"] = {
-            "name": "Old PBS Cluster",
-            "cluster_type": "pbs",
-            "cluster_host": "hpc.example.edu",
+    BUNDLE = (
+        "active_profile: Old PBS Cluster\n"
+        "profiles:\n"
+        "  Old PBS Cluster:\n"
+        "    cluster_type: pbs\n"
+        "    cluster_host: hpc.example.edu\n"
+        "    username: researcher\n"
+    )
+
+    def _load(self, tmp_path, capsys):
+        bundle = tmp_path / "old.yml"
+        bundle.write_text(self.BUNDLE, encoding="utf-8")
+        widget = ModernClustrixWidget()
+        before = {
+            "names": widget.profile_manager.get_profile_names(),
+            "selected": widget.widgets["profile_dropdown"].value,
+            "backend": widget.widgets["cluster_type"].value,
         }
-        return widget
-
-    def test_selecting_it_names_the_backend_and_its_tracking_issue(self, capsys):
-        widget = self._widget_with_a_pbs_profile()
-
-        told = _press(
-            lambda: widget._on_config_select(
-                {"new": "Old PBS Cluster", "old": None, "name": "value"}
-            ),
-            widget.status_output,
+        widget.widgets["config_filename"].value = str(bundle)
+        told = press(
+            lambda: widget._on_load_config(widget.widgets["load_btn"]),
+            widget.widgets["output"],
             capsys,
         )
+        return widget, before, told
 
+    def test_loading_it_names_the_backend_and_its_tracking_issue(
+        self, tmp_path, capsys
+    ):
+        widget, _, told = self._load(tmp_path, capsys)
+
+        assert pill(widget) == "import failed"
+        assert "Could not import" in told
         assert "pbs" in told
         assert "#140" in told
         assert "Old PBS Cluster" in told
         assert "local, ssh, slurm, huggingface" in told
 
-    def test_it_does_not_widen_the_menu_or_half_load_the_profile(self, capsys):
-        widget = self._widget_with_a_pbs_profile()
-        was_selected = widget.cluster_type.value
-        was_named = widget.current_config_name
+    def test_it_does_not_widen_the_selector_or_half_load_the_bundle(
+        self, tmp_path, capsys
+    ):
+        widget, before, _ = self._load(tmp_path, capsys)
 
-        _press(
-            lambda: widget._on_config_select(
-                {"new": "Old PBS Cluster", "old": None, "name": "value"}
-            ),
-            widget.status_output,
+        offered = [value for _, value in widget.widgets["cluster_type"].options]
+        assert offered == list(SUPPORTED_CLUSTER_TYPES)
+        assert widget.widgets["cluster_type"].value == before["backend"]
+        # Load replaces every profile, so a refused bundle must leave every
+        # profile that was there, and the form showing what it was showing.
+        assert widget.profile_manager.get_profile_names() == before["names"]
+        assert widget.widgets["profile_dropdown"].value == before["selected"]
+        assert widget.widgets["host"].value != "hpc.example.edu"
+
+    def test_the_selector_is_the_supported_tuple_itself(self):
+        """Compared against the tuple, not a hardcoded copy of the four names:
+        a copy pins the drift it was meant to catch."""
+        widget = ModernClustrixWidget()
+
+        assert [value for _, value in widget.widgets["cluster_type"].options] == list(
+            SUPPORTED_CLUSTER_TYPES
+        )
+
+
+class TestACoreCountNobodyGave:
+    """An unset ``default_cores`` means every CPU for a local loop and four
+    for each ssh or slurm job; a 4 somebody wrote caps a local loop at four.
+
+    The CPUs field was an IntText, which always holds a number, so an unset
+    value opened as 4 and Apply, pressed without touching it, made it a real
+    4: local loops then ran on four workers instead of every CPU.
+    """
+
+    @staticmethod
+    def _apply(widget, capsys):
+        return press(
+            lambda: widget._on_apply_config(widget.widgets["apply_btn"]),
+            widget.widgets["output"],
             capsys,
         )
 
-        assert "pbs" not in widget.cluster_type.options
-        assert list(widget.cluster_type.options) == list(SUPPORTED_CLUSTER_TYPES)
-        assert widget.cluster_type.value == was_selected
-        # Nothing else from the refused profile got in either, and the widget
-        # still believes it is showing what it was showing.
-        assert widget.host_field.value != "hpc.example.edu"
-        assert widget.current_config_name == was_named
+    def test_the_first_run_profile_leaves_the_cores_unset(self, capsys):
+        """A first run opens on the built-in default profile. It used to be
+        "Local single-core" with ``default_cores: 1``, so the first Apply
+        anyone pressed capped every local loop at one CPU."""
+        widget = ModernClustrixWidget()
+        selected = widget.widgets["profile_dropdown"].value
+        cpus = widget.widgets["cpus"]
+        print(f"first-run profile {selected!r}, CPUs field {cpus.value!r}")
+        assert selected == ProfileManager.DEFAULT_PROFILE == "Local (all CPUs)"
+        assert widget.widgets["cluster_type"].value == "local"
+        assert (cpus.value, cpus.placeholder) == ("", "all CPUs")
 
-    def test_both_menus_are_the_supported_tuple_itself(self):
-        """Two tests already asserted these options and both compared against
-        a hardcoded copy of the four names, so the drift they were meant to
-        catch was pinned in place: ``notebook_magic_widget`` spelled the list
-        out rather than reading ``SUPPORTED_CLUSTER_TYPES``, and no test could
-        tell."""
-        legacy = EnhancedClusterConfigWidget()
-        modern = ModernClustrixWidget()
+        told = self._apply(widget, capsys)
+        print(told)
 
-        assert list(legacy.cluster_type.options) == list(SUPPORTED_CLUSTER_TYPES)
-        assert list(modern.widgets["cluster_type"].options) == list(
-            SUPPORTED_CLUSTER_TYPES
+        live = get_config()
+        assert live.cluster_type == "local", told
+        assert not default_cores_were_given(live), told
+        assert "all CPUs" in told
+        assert not default_cores_were_given(
+            ProfileManager(str(widget.profile_manager.config_dir)).load_profile(
+                selected
+            )
         )
+
+    def test_an_unset_value_stays_unset_through_apply(self, capsys):
+        configure(default_memory="2GB")
+        assert not default_cores_were_given(get_config()), "the premise"
+
+        widget = ModernClustrixWidget()
+        cpus = widget.widgets["cpus"]
+        print(f"CPUs field: {cpus.value!r}, placeholder {cpus.placeholder!r}")
+        assert (cpus.value, cpus.placeholder) == ("", "all CPUs")
+        assert applied(widget) == "in use"
+
+        told = self._apply(widget, capsys)
+        print(told)
+
+        assert not default_cores_were_given(get_config()), told
+        assert "per job    all CPUs, 2GB" in told
+        assert applied(widget) == "in use"
+        # The profile Apply saved leaves it unset too, so the next widget
+        # opens on the same empty field.
+        saved = widget.profile_manager.load_profile(
+            widget.widgets["profile_dropdown"].value
+        )
+        assert not default_cores_were_given(saved)
+        assert ModernClustrixWidget().widgets["cpus"].value == ""
+
+    def test_a_remote_backend_shows_what_its_jobs_ask_for(self):
+        widget = ModernClustrixWidget()
+        widget.widgets["cluster_type"].value = "slurm"
+        assert widget.widgets["cpus"].placeholder == "4"
+        widget.widgets["cluster_type"].value = "local"
+        assert widget.widgets["cpus"].placeholder == "all CPUs"
+
+    @pytest.mark.parametrize("typed", ["4", "-1"])
+    def test_a_typed_value_is_kept_as_given(self, typed, capsys):
+        configure(default_memory="2GB")
+        widget = ModernClustrixWidget()
+
+        widget.widgets["cpus"].value = typed
+        # 4 equals the unset value under ==, but it is a different setting.
+        assert applied(widget) == "not applied"
+        assert widget._is_edited()
+
+        told = self._apply(widget, capsys)
+        print(told)
+
+        live = get_config()
+        assert default_cores_were_given(live), told
+        assert live.default_cores == int(typed)
+        assert applied(widget) == "in use"
+        saved = ProfileManager(str(widget.profile_manager.config_dir)).load_profile(
+            widget.widgets["profile_dropdown"].value
+        )
+        assert default_cores_were_given(saved)
+        assert saved.default_cores == int(typed)
+
+        widget.widgets["cpus"].value = ""
+        assert applied(widget) == "not applied"
+        self._apply(widget, capsys)
+        assert not default_cores_were_given(get_config())
+
+    def test_text_that_is_not_a_number_is_refused(self, capsys):
+        widget = ModernClustrixWidget()
+        widget.widgets["cpus"].value = "eight"
+
+        told = self._apply(widget, capsys)
+
+        assert "CPUs must be positive (or -1 for all); got eight" in told
+        assert pill(widget) == "invalid"

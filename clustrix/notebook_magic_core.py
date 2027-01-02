@@ -11,6 +11,7 @@ from dataclasses import asdict
 
 try:
     from IPython.core.magic import Magics, magics_class, cell_magic, line_magic
+    from IPython.terminal.interactiveshell import TerminalInteractiveShell
     from IPython import get_ipython
 
     IPYTHON_AVAILABLE = True
@@ -25,11 +26,11 @@ except ImportError:
     )
 
 
-def display_config_widget(auto_display: bool = False):
+def display_config_widget() -> None:
     """Display the configuration widget."""
-    from .modern_notebook_widget import display_modern_widget
+    from .modern_notebook_widget import configurator
 
-    return display_modern_widget()
+    configurator()
 
 
 AUTO_WIDGET_ENV_VAR = "CLUSTRIX_AUTO_WIDGET"
@@ -62,7 +63,58 @@ def auto_display_on_import():
         return
     # Check if we're in a notebook environment
     if hasattr(ipython, "kernel") and hasattr(ipython, "register_magic_function"):
-        display_config_widget(auto_display=True)
+        display_config_widget()
+
+
+def _status_summary(config) -> str:
+    """A few lines saying where ``@cluster`` runs a function right now.
+
+    The first line is the backend *in effect*, which is not always
+    ``cluster_type``: with ``prefer_local_parallel`` an ``ssh`` or ``slurm``
+    configuration runs the function in this process. With no
+    ``cluster_host`` such a configuration has no backend at all -- a call
+    raises -- and status says so with the call's own message. The
+    decision is the decorator's own, asked for rather than restated; it
+    depends on the configuration alone, so the function and arguments it is
+    also handed are placeholders.
+    """
+    from .config import default_cores_were_given
+    from .decorator import _choose_execution_mode, _refuse_a_backend_with_no_host
+    from .loop_workers import available_cpus
+
+    try:
+        # The same refusal a call makes, so status and a call cannot disagree.
+        _refuse_a_backend_with_no_host(config)
+    except ValueError as refusal:
+        return f"backend      : none -- a call raises: {refusal}"
+    if config.cluster_type == "local":
+        backend = "local"
+    elif _choose_execution_mode(config, _status_summary, (), {}) == "remote":
+        backend = config.cluster_type
+    else:
+        backend = (
+            "local (prefer_local_parallel is set; "
+            f"cluster_type is {config.cluster_type!r})"
+        )
+
+    lines = [f"backend      : {backend}"]
+    remote = backend == config.cluster_type and backend != "local"
+    if remote and config.cluster_host:
+        lines.append(f"host         : {config.cluster_host}")
+    if remote and config.username:
+        lines.append(f"username     : {config.username}")
+    cores = f"{config.default_cores} cores"
+    if not remote and (
+        config.default_cores == -1 or not default_cores_were_given(config)
+    ):
+        # What a divided loop here uses for -1, or when nobody gave a number.
+        cores = f"every CPU ({available_cpus()} here)"
+    lines.append(
+        f"resources    : {cores}, {config.default_memory}, {config.default_time}"
+    )
+    if remote and config.cluster_host:
+        lines.append(f"work dir     : {config.remote_work_dir}")
+    return "\n".join(lines)
 
 
 @magics_class
@@ -77,13 +129,17 @@ class ClusterfyMagics(Magics):
         the things that do not need one::
 
             %clustrix status            what @cluster will do right now
-            %clustrix config            the same, in full
+            %clustrix config            the same, and the configuration itself
             %clustrix config <profile>  make a saved profile active
             %clustrix load <file>       load configuration from a YAML/JSON file
 
-        Tests have expected this since the notebook magic was written; it was
-        never implemented, so `%clustrix` raised "Line magic function not
-        found".
+        ``status`` prints and returns nothing. Every other form returns the
+        resulting ``ClusterConfig``. Something you named that cannot be used
+        raises, whichever form named it: a file that is missing or will not
+        load, and a profile that does not exist (``ValueError``), so a cell
+        that names one stops there instead of running on the configuration
+        you meant to replace. A line that is not a command at all only
+        prints the usage and returns ``None``.
         """
         from .config import configure, get_config, load_config
 
@@ -93,17 +149,12 @@ class ClusterfyMagics(Magics):
 
         if command in ("status", "config") and not argument:
             config = get_config()
-            print(f"cluster_type : {config.cluster_type}")
-            if config.cluster_host:
-                print(f"host         : {config.cluster_host}")
-            if config.username:
-                print(f"username     : {config.username}")
-            print(
-                f"resources    : {config.default_cores} cores, "
-                f"{config.default_memory}, {config.default_time}"
-            )
-            print(f"work dir     : {config.remote_work_dir}")
-            return config
+            print(_status_summary(config))
+            # ``status`` answers by printing. Returning the configuration as
+            # well made a notebook show it as the cell's ``Out[]``: every
+            # field of the dataclass on one line, directly under the five
+            # lines that had just said what mattered.
+            return None if command == "status" else config
 
         if command == "load":
             if not argument:
@@ -114,18 +165,35 @@ class ClusterfyMagics(Magics):
             return get_config()
 
         if command == "config" and argument:
-            from .profile_manager import ProfileManager
+            from .profile_manager import (
+                NOT_APPLIED_FROM_A_PROFILE,
+                ProfileManager,
+            )
 
             manager = ProfileManager()
             profiles = manager.get_profile_names()
             if argument not in profiles:
-                print(
-                    f"❌ No profile named {argument!r}. "
+                # Raised, as a load of a missing file is: printing let the
+                # rest of the cell run on the old configuration.
+                raise ValueError(
+                    f"No profile named {argument!r}. "
                     f"Available: {', '.join(sorted(profiles)) or 'none'}"
                 )
-                return None
-            profile = manager.get_profile(argument)
-            configure(**{k: v for k, v in asdict(profile).items() if v is not None})
+            # The profile replaces the configuration rather than being merged
+            # into it: dropping its unset fields left the previous profile's
+            # cluster_host in place, so applying a local profile after a SLURM
+            # one still sent jobs to the cluster.
+            #
+            # By the widget's Apply rules: the settings that weaken a check
+            # are not forwarded.
+            profile = manager.set_active_profile(argument)
+            configure(
+                **{
+                    field: value
+                    for field, value in asdict(profile).items()
+                    if field not in NOT_APPLIED_FROM_A_PROFILE
+                }
+            )
             print(f"✅ Applied profile {argument!r}")
             return get_config()
 
@@ -137,28 +205,20 @@ class ClusterfyMagics(Magics):
 
     @cell_magic
     def remote(self, line, cell):
-        """
-        Create an interactive widget for managing Clustrix configurations.
+        """Show the configuration widget, then run the rest of the cell.
 
         Usage::
 
             %%remote
 
-        This creates a widget interface that allows you to:
-
-        - Select and manage cluster configurations
-        - Create new configurations with validation
-        - Save/load configurations from files
-        - Apply configurations to the current session
+        The widget chooses where ``@cluster`` runs: pick or edit a profile,
+        test the connection, and press Apply. Anything else in the cell is
+        ordinary code and runs after the widget is displayed.
         """
-        if not IPYTHON_AVAILABLE:
-            print("❌ This magic command requires IPython and ipywidgets")
-            print("Install with: pip install ipywidgets")
-            return None
-        # Create and display the widget (not auto-display)
-        display_config_widget(auto_display=False)
-        # Execute any code in the cell (if provided)
-        if cell.strip():
+        # Says how to install the widget when it cannot be shown, so the
+        # advice has one wording however the user asked for it.
+        display_config_widget()
+        if IPYTHON_AVAILABLE and cell.strip():
             self.shell.run_cell(cell)
 
     @cell_magic
@@ -176,6 +236,18 @@ class ClusterfyMagics(Magics):
             stacklevel=2,
         )
         return self.remote(line, cell)
+
+
+def _give_remote_a_body(lines):
+    """Let ``%%remote`` stand alone in a cell.
+
+    IPython refuses a cell magic with nothing below it before calling it, and
+    showing the widget is what ``%%remote`` alone is for.
+    """
+    typed = "".join(lines).strip()
+    if "\n" not in typed and typed.split()[:1] in (["%%remote"], ["%%clusterfy"]):
+        return [typed + "\n", "\n"]
+    return lines
 
 
 def load_ipython_extension(ipython):
@@ -196,5 +268,12 @@ def load_ipython_extension(ipython):
         ipython.register_magic_function(magics.remote, "cell", "remote")
         # Deprecated alias -- see ClusterfyMagics.clusterfy
         ipython.register_magic_function(magics.clusterfy, "cell", "clusterfy")
+        # Not in a terminal, where Enter after ``%%remote`` asks for its body.
+        in_terminal = isinstance(ipython, TerminalInteractiveShell)
+        if (
+            not in_terminal
+            and _give_remote_a_body not in ipython.input_transformers_cleanup
+        ):
+            ipython.input_transformers_cleanup.insert(0, _give_remote_a_body)
         # No print here: the widget is shown by %%remote or by
         # display_config_widget(), not as a side effect of importing.

@@ -19,12 +19,11 @@ class TestClusterConfig:
     def test_default_initialization(self):
         """Test default configuration values."""
         config = ClusterConfig()
-        assert config.cluster_type == "slurm"
+        assert config.cluster_type == "local"
         assert config.cluster_port == 22
         assert config.default_cores == 4
         assert config.default_memory == "8GB"
         assert config.default_time == "01:00:00"
-        assert config.auto_parallel is True
         assert config.max_parallel_jobs == 100
         assert config.cleanup_on_success is True
 
@@ -162,12 +161,31 @@ class TestConfigFileOperations:
 
         # Reset config and load defaults
         configure(cluster_type="ssh")  # Set to different value
-        _load_default_config()
+        with pytest.warns(UserWarning) as said:
+            _load_default_config()
 
         config = get_config()
         assert config.cluster_type == "huggingface"
-        assert config.cluster_host == "default.test.com"
-        assert config.username == "defaultuser"
+        # A working-directory file may not choose the host or the account:
+        # neither is applied (the host used to be kept, tainted), and the
+        # warnings name them and where to set them.
+        assert config.cluster_host is None
+        assert any(
+            str(w.message).startswith(
+                "Ignoring cluster_host from the working-directory configuration"
+            )
+            for w in said
+        )
+        assert config.username is None
+        naming = [
+            str(w.message)
+            for w in said
+            if str(w.message).startswith(
+                "Ignoring username from the working-directory configuration"
+            )
+        ]
+        assert len(naming) == 1, [str(w.message) for w in said]
+        assert "clustrix.configure(...)" in naming[0]
 
 
 class TestConfigContent:
@@ -322,6 +340,9 @@ class TestRemovedBackendsAreExplained:
             ("cloud_region", "us-east-1", "the cloud VM backends"),
             ("cloud_auto_configure", True, "the cloud VM backends"),
             ("cost_monitoring", True, "cloud cost monitoring"),
+            # Removed for being read by nothing. Without the explanation an
+            # old file naming it is answered "did you mean key_file?".
+            ("api_key", "k", "a key that no backend ever read"),
         ],
     )
     def test_removed_setting_without_a_tracking_issue_still_explains_itself(
@@ -337,6 +358,30 @@ class TestRemovedBackendsAreExplained:
         assert f"{setting} configured {what}, which has been removed" in message
         assert "did you mean" not in message
 
+    def test_api_key_is_not_a_setting_anywhere_it_could_be_given(self):
+        """It was a declared field that nothing in the package read."""
+        from dataclasses import fields
+
+        assert "api_key" not in {f.name for f in fields(ClusterConfig)}
+        with pytest.raises(TypeError, match="api_key"):
+            ClusterConfig(api_key="k")
+        with pytest.raises(ValueError, match="api_key configured a key"):
+            configure(api_key="k")
+
+    def test_api_key_left_at_none_as_0_1_saved_it_is_dropped(self, tmp_path):
+        """0.1.1's save wrote ``api_key: null`` into every file it saved.
+
+        Refusing that refused every such file. ``None`` says nothing; any
+        value is still refused (the parametrized test above).
+        """
+        config_path = tmp_path / "clustrix.yml"
+        config_path.write_text(yaml.safe_dump({"api_key": None, "default_cores": 3}))
+
+        load_config(str(config_path))
+
+        assert get_config().default_cores == 3
+        assert not hasattr(get_config(), "api_key")
+
     def test_a_genuine_typo_still_gets_the_did_you_mean_hint(self, tmp_path):
         """The removed-setting path must not have swallowed the typo hint."""
         config_path = tmp_path / "clustrix.yml"
@@ -346,3 +391,176 @@ class TestRemovedBackendsAreExplained:
             load_config(str(config_path))
 
         assert "did you mean cluster_host?" in str(excinfo.value)
+
+
+class TestTheDefaultBackendIsThisMachine:
+    """``cluster_type`` defaults to ``"local"``. It was ``"slurm"``, which
+    also ran on this machine whenever no host was set."""
+
+    def test_nothing_configured_means_local(self):
+        assert ClusterConfig().cluster_type == "local"
+        assert type(ClusterConfig().cluster_type) is str
+
+    @pytest.mark.parametrize("backend", ["ssh", "slurm"])
+    def test_a_host_with_its_backend_named_is_accepted(self, backend):
+        config = ClusterConfig(cluster_host="login.example.edu", cluster_type=backend)
+
+        assert (config.cluster_type, config.cluster_host) == (
+            backend,
+            "login.example.edu",
+        )
+
+    def test_a_host_with_no_backend_is_refused_not_run_here(self):
+        """It used to mean SLURM. Taken as local, the host would be ignored
+        and the work would run on the submitting machine."""
+        with pytest.raises(ValueError) as refused:
+            ClusterConfig(cluster_host="login.example.edu")
+
+        message = str(refused.value)
+        assert "cluster_type='ssh'" in message and "cluster_type='slurm'" in message
+        assert "would run on this machine" in message
+
+    def test_configure_refuses_a_host_alone_and_changes_nothing(self):
+        configure(cluster_type="local", cluster_host=None)
+
+        with pytest.raises(ValueError, match=r"configure\(\) names a cluster_host"):
+            configure(cluster_host="login.example.edu", username="alice")
+
+        assert get_config().cluster_host is None
+        assert get_config().username != "alice"
+
+    def test_configure_accepts_a_host_once_a_backend_is_set(self):
+        configure(cluster_type="ssh", cluster_host="a.example.edu")
+        configure(cluster_host="b.example.edu")
+
+        assert get_config().cluster_host == "b.example.edu"
+        assert get_config().cluster_type == "ssh"
+
+    def test_a_file_that_names_a_host_alone_is_refused(self, tmp_path):
+        path = tmp_path / "clustrix.yml"
+        path.write_text("cluster_host: login.example.edu\nusername: alice\n")
+
+        with pytest.raises(ValueError, match="names a cluster_host without"):
+            load_config(str(path))
+
+    def test_local_with_a_host_is_refused_by_the_constructor(self):
+        """Written down or not, the host would be ignored: local runs here."""
+        with pytest.raises(ValueError) as refused:
+            ClusterConfig(cluster_type="local", cluster_host="localhost")
+
+        message = str(refused.value)
+        print(message)
+        assert "together with cluster_type='local'" in message
+        assert "cluster_host=None to run on this machine" in message
+
+    def test_configure_refuses_local_with_a_host_and_changes_nothing(self):
+        configure(cluster_type="ssh", cluster_host="a.example.edu")
+
+        with pytest.raises(ValueError, match=r"configure\(\) names a cluster_host"):
+            configure(cluster_type="local")
+        with pytest.raises(ValueError, match=r"configure\(\) names a cluster_host"):
+            configure(cluster_type="local", cluster_host="b.example.edu")
+        assert (get_config().cluster_type, get_config().cluster_host) == (
+            "ssh",
+            "a.example.edu",
+        )
+
+        configure(cluster_type="local", cluster_host=None)
+        assert (get_config().cluster_type, get_config().cluster_host) == (
+            "local",
+            None,
+        )
+
+    def test_a_file_that_names_local_and_a_host_is_refused(self, tmp_path):
+        path = tmp_path / "clustrix.yml"
+        path.write_text("cluster_type: local\ncluster_host: login.example.edu\n")
+
+        with pytest.raises(ValueError) as refused:
+            load_config(str(path))
+        assert str(path) in str(refused.value)
+        assert "together with cluster_type='local'" in str(refused.value)
+
+
+class TestPlainEnvironmentVariables:
+    """``NAME=value`` lines the user has said are not secret: saved and
+    shown, unlike ``environment_variables``."""
+
+    def test_they_are_saved_and_the_other_kind_is_not(self, tmp_path):
+        config = ClusterConfig(
+            plain_environment_variables=["OMP_NUM_THREADS=4", "MODE=fast run"],
+            environment_variables={"API_TOKEN": "s3cret-value"},
+        )
+        path = tmp_path / "saved.yml"
+
+        config.save_to_file(str(path))
+
+        text = path.read_text()
+        assert "OMP_NUM_THREADS=4" in text and "MODE=fast run" in text
+        assert "s3cret-value" not in text and "API_TOKEN" not in text
+        assert ClusterConfig.from_file_content(
+            yaml.safe_load(text), origin="explicit-file"
+        ).plain_environment_variables == ["OMP_NUM_THREADS=4", "MODE=fast run"]
+
+    def test_a_job_gets_both_and_the_hidden_value_wins(self):
+        from clustrix.utils import (
+            environment_setup_lines,
+            job_environment_variables,
+            secret_environment_file,
+            secret_environment_load_line,
+        )
+
+        config = ClusterConfig(
+            plain_environment_variables=["A=1", "SHARED=plain", "EMPTY="],
+            environment_variables={"SHARED": "hidden", "B": "2"},
+        )
+
+        assert job_environment_variables(config) == {
+            "A": "1",
+            "SHARED": "hidden",
+            "EMPTY": "",
+            "B": "2",
+        }
+        # The mapping may hold secrets, so its entries are not inline in
+        # job.sh: they are in the 0600 file the last line sources and deletes.
+        # This asserted them inline before that was fixed.
+        assert environment_setup_lines(config, "/jobs/j1") == [
+            "export A=1",
+            "export EMPTY=''",
+            secret_environment_load_line("/jobs/j1"),
+        ]
+        # Each line ends the sourcing at its own failure.
+        assert secret_environment_file(config) == (
+            "export SHARED=hidden || return 1\nexport B=2 || return 1\n"
+        )
+
+    @pytest.mark.parametrize("line", ["NOEQUALS", "1BAD=x", "A B=x", "=x", 7])
+    def test_an_entry_that_is_not_name_equals_value_is_refused(self, line):
+        with pytest.raises(ValueError, match="not NAME=value"):
+            ClusterConfig(plain_environment_variables=[line])
+        with pytest.raises(ValueError, match="not NAME=value"):
+            configure(plain_environment_variables=[line])
+
+    def test_a_value_is_quoted_whatever_it_holds(self):
+        from clustrix.utils import environment_setup_lines
+
+        config = ClusterConfig(plain_environment_variables=["X=1; touch /tmp/pwn "])
+
+        assert environment_setup_lines(config) == ["export X='1; touch /tmp/pwn '"]
+
+    def test_none_means_none_set(self):
+        configure(plain_environment_variables=None)
+
+        assert get_config().plain_environment_variables == []
+
+
+class TestAutoStageOnMismatch:
+    def test_only_the_two_choices_are_accepted(self):
+        assert ClusterConfig().auto_stage_on_mismatch == "error"
+        assert (
+            ClusterConfig(auto_stage_on_mismatch="use_cluster").auto_stage_on_mismatch
+            == "use_cluster"
+        )
+        with pytest.raises(ValueError, match="'error', 'use_cluster'"):
+            ClusterConfig(auto_stage_on_mismatch="upload")
+        with pytest.raises(ValueError, match="'error', 'use_cluster'"):
+            configure(auto_stage_on_mismatch="ignore")

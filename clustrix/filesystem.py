@@ -6,19 +6,21 @@ both locally and on remote clusters based on the ClusterConfig object.
 """
 
 import fnmatch
+import functools
 import logging
 import os
 import posixpath
 import shlex
+import socket
 import stat as stat_module
 import glob as glob_module
-from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 import paramiko
 
 from .config import ClusterConfig
 from .credential_release import CredentialTarget, release_credential
+from .executor_connections import is_home_relative, remote_home_directory
 from .ssh_security import configure_host_key_policy
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,13 @@ class DiskUsage:
         )
 
 
+@functools.lru_cache(maxsize=1)
+def _this_hosts_fqdn() -> str:
+    """``socket.getfqdn()``, asked once per process: it is a reverse-DNS
+    query, and where that times out each call takes ~30 s."""
+    return socket.getfqdn()
+
+
 class ClusterFilesystem:
     """Unified filesystem operations for local and remote clusters."""
 
@@ -111,6 +120,12 @@ class ClusterFilesystem:
         self.config = config
         self._ssh_client: Optional[paramiko.SSHClient] = None
         self._sftp_client: Optional[paramiko.SFTPClient] = None
+        #: The remote account's home directory, once asked for.
+        self._remote_home: Optional[str] = None
+        #: The cluster working directory, when it was found on this
+        #: machine's own disk; ``None`` otherwise. See
+        #: ``_auto_detect_cluster_location``.
+        self._on_cluster_work_dir: Optional[str] = None
 
         # Auto-detect if we're running on the target cluster (for shared filesystems)
         self._auto_detect_cluster_location()
@@ -132,8 +147,6 @@ class ClusterFilesystem:
             return
 
         try:
-            import socket
-
             current_hostname = socket.gethostname()
             target_host = self.config.cluster_host
 
@@ -150,25 +163,39 @@ class ClusterFilesystem:
             #   * this host IS the target host, by name; or
             #   * the remote working directory is visible here, which is what
             #     "shared filesystem" means and what the code needs to be true.
-            fqdn = socket.getfqdn()
-            same_host = target_host in (current_hostname, fqdn) or fqdn.startswith(
-                target_host.split(".")[0] + "."
-            )
-
             work_dir = os.path.expanduser(
                 getattr(self.config, "remote_work_dir", "") or ""
             )
             shared_filesystem = bool(work_dir) and os.path.isdir(work_dir)
+            if not shared_filesystem:
+                # Then the answer is "remote" whatever the names say. Asked
+                # first because the name lookup below is a reverse-DNS query,
+                # which takes ~30 s where it times out (macOS off the network,
+                # some VPNs, GitHub's macOS runners) -- it made every
+                # ClusterFilesystem cost that, half of macOS CI's time.
+                return
+
+            fqdn = _this_hosts_fqdn()
+            same_host = target_host in (current_hostname, fqdn) or fqdn.startswith(
+                target_host.split(".")[0] + "."
+            )
 
             if same_host and shared_filesystem:
-                original_cluster_type = self.config.cluster_type
-                self.config.cluster_type = "local"
+                # Recorded on this object, never written into the config.
+                # This used to be ``self.config.cluster_type = "local"`` on
+                # the object the caller passed -- which for the convenience
+                # functions is the global configuration, so on a login node
+                # one ``cluster_ls()`` turned every later ``@cluster`` call
+                # into a function run in the login node's own process. It
+                # also moved the base directory for relative paths from the
+                # cluster working directory to the current directory.
+                self._on_cluster_work_dir = work_dir
                 logger.info(
                     "Running on %s with %s visible locally; using local "
                     "filesystem operations instead of %s.",
                     target_host,
                     work_dir,
-                    original_cluster_type,
+                    self.config.cluster_type,
                 )
             elif same_host:
                 logger.debug(
@@ -195,6 +222,7 @@ class ClusterFilesystem:
         if self._ssh_client:
             self._ssh_client.close()
             self._ssh_client = None
+        self._remote_home = None
 
     def _get_ssh_client(self) -> paramiko.SSHClient:
         """Get or create SSH client connection."""
@@ -269,80 +297,114 @@ class ClusterFilesystem:
             self._sftp_client = ssh.open_sftp()
         return self._sftp_client
 
+    def _uses_local_disk(self) -> bool:
+        """Whether operations read this machine's disk rather than use SSH."""
+        return (
+            self.config.cluster_type == "local" or self._on_cluster_work_dir is not None
+        )
+
     def _get_full_path(self, path: str) -> str:
-        """Get full path based on working directory."""
-        if self.config.cluster_type == "local":
-            base_dir = self.config.local_work_dir or os.getcwd()
-        else:
-            base_dir = self.config.remote_work_dir
+        """The path an operation acts on: ``~`` expanded, then made absolute.
 
-        # Handle absolute paths
-        if os.path.isabs(path):
+        Every operation resolves its path here, so this is the one place a
+        leading ``~`` is expanded. SFTP does not expand it -- it reads
+        ``~/data`` as a relative directory literally named ``~`` -- which is
+        why ``cluster_ls("~/data", config)`` returned ``[]`` for a directory
+        that was plainly there, and why every relative path did the same
+        under the default ``remote_work_dir`` of ``~/.clustrix/jobs``.
+        """
+        if self._uses_local_disk():
+            if self.config.cluster_type == "local":
+                base_dir = self.config.local_work_dir or os.getcwd()
+            else:
+                # On the cluster itself a relative path means what it means
+                # from anywhere else: relative to the cluster working
+                # directory.
+                base_dir = str(self._on_cluster_work_dir)
+            path = os.path.expanduser(path)
+            if os.path.isabs(path):
+                return path
+            return os.path.join(base_dir, path)
+
+        path = self._expand_remote_home(path)
+        if posixpath.isabs(path):
             return path
+        return posixpath.join(
+            self._expand_remote_home(self.config.remote_work_dir), path
+        )
 
-        return os.path.join(base_dir, path)
+    def _expand_remote_home(self, path: str) -> str:
+        """``~`` and ``~/...`` against the remote account's home directory.
+
+        The home directory is asked for once per connection.
+        """
+        if not is_home_relative(path):
+            return path
+        if self._remote_home is None:
+            self._remote_home = remote_home_directory(self._run_remote, path)
+        return self._remote_home + path[1:]
 
     # ===== Core Operations =====
 
     def ls(self, path: str = ".") -> List[str]:
         """List directory contents."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_ls(path)
         else:
             return self._remote_ls(path)
 
     def find(self, pattern: str, path: str = ".") -> List[str]:
         """Find files matching pattern."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_find(pattern, path)
         else:
             return self._remote_find(pattern, path)
 
     def stat(self, path: str) -> FileInfo:
         """Get file/directory information."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_stat(path)
         else:
             return self._remote_stat(path)
 
     def exists(self, path: str) -> bool:
         """Check if file/directory exists."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_exists(path)
         else:
             return self._remote_exists(path)
 
     def isdir(self, path: str) -> bool:
         """Check if path is a directory."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_isdir(path)
         else:
             return self._remote_isdir(path)
 
     def isfile(self, path: str) -> bool:
         """Check if path is a file."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_isfile(path)
         else:
             return self._remote_isfile(path)
 
     def glob(self, pattern: str, path: str = ".") -> List[str]:
         """Pattern matching for files."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_glob(pattern, path)
         else:
             return self._remote_glob(pattern, path)
 
     def du(self, path: str = ".") -> DiskUsage:
         """Get directory usage information."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_du(path)
         else:
             return self._remote_du(path)
 
     def count_files(self, path: str = ".", pattern: str = "*") -> int:
         """Count files in directory matching pattern."""
-        if self.config.cluster_type == "local":
+        if self._uses_local_disk():
             return self._local_count_files(path, pattern)
         else:
             return self._remote_count_files(path, pattern)
@@ -358,22 +420,30 @@ class ClusterFilesystem:
             return []
 
     def _local_find(self, pattern: str, path: str) -> List[str]:
-        """Local file finding."""
+        """Regular files under ``path`` whose *name* matches ``pattern``.
+
+        The same question ``_remote_find`` asks with ``find -name PATTERN
+        -type f``, so that a call gives one answer wherever it runs: the
+        pattern is matched against the file name alone, a leading dot is
+        nothing special, directories are never results, and neither are
+        symbolic links. This used to be ``Path.rglob(pattern)``, which
+        returned directories as well -- ``find("*.csv")`` listed a directory
+        named ``runs.csv`` locally and not remotely, and
+        ``count_files(".", "d*")`` counted directories on one side only.
+        """
         full_path = self._get_full_path(path)
-        base_path = Path(full_path)
 
         results = []
-        for item in base_path.rglob(pattern):
-            # Return relative paths from the search directory
-            try:
-                rel_path = item.relative_to(base_path)
-                # Normalize path separators to forward slashes for consistency
-                normalized_path = str(rel_path).replace(os.sep, "/")
-                results.append(normalized_path)
-            except ValueError:
-                # If relative_to fails, use absolute path
-                normalized_path = str(item).replace(os.sep, "/")
-                results.append(normalized_path)
+        for directory, _, filenames in os.walk(full_path):
+            for filename in filenames:
+                if not fnmatch.fnmatchcase(filename, pattern):
+                    continue
+                candidate = os.path.join(directory, filename)
+                if os.path.islink(candidate) or not os.path.isfile(candidate):
+                    continue
+                relative = os.path.relpath(candidate, full_path)
+                # Forward slashes on every platform, as the remote side gives.
+                results.append(relative.replace(os.sep, "/"))
 
         return sorted(results)
 
@@ -440,17 +510,12 @@ class ClusterFilesystem:
         return DiskUsage(total_bytes=total_size, file_count=file_count)
 
     def _local_count_files(self, path: str, pattern: str) -> int:
-        """Count local files matching pattern."""
-        if pattern == "*":
-            # Optimize for counting all files
-            full_path = self._get_full_path(path)
-            count = 0
-            for _, _, filenames in os.walk(full_path):
-                count += len(filenames)
-            return count
-        else:
-            # Use find for pattern matching
-            return len(self._local_find(pattern, path))
+        """Count local files matching pattern: exactly what ``find`` returns.
+
+        ``"*"`` used to take a shortcut through ``os.walk`` that counted
+        symbolic links, which ``find`` (here and remotely) does not.
+        """
+        return len(self._local_find(pattern, path))
 
     # ===== Remote Implementations =====
     #
@@ -479,7 +544,8 @@ class ClusterFilesystem:
         the caller read as "there is nothing there".
         """
         ssh_client = self._get_ssh_client()
-        stdin, stdout, stderr = ssh_client.exec_command(cmd)
+        # bandit B601: callers shlex.quote every value (test_filesystem_injection).
+        stdin, stdout, stderr = ssh_client.exec_command(cmd)  # nosec B601
         output = stdout.read().decode()
         exit_status = stdout.channel.recv_exit_status()
         if exit_status != 0:

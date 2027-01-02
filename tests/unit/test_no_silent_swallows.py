@@ -60,21 +60,15 @@ from typing import NamedTuple
 
 import pytest
 
+from tests.markers import needs_permission_denial
+
 from clustrix.config import CONFIG_DIR_ENV_VAR, ClusterConfig
 from clustrix.executor_connections import ConnectionManager
 from clustrix.executor_scheduler_status import SchedulerStatusManager
-from clustrix.loop_analysis import (
-    detect_loops_in_function,
-    find_parallelizable_loops,
-    SafeRangeEvaluator,
-)
 from clustrix.modern_notebook_widget import ModernClustrixWidget
-from clustrix.notebook_magic_widget import EnhancedClusterConfigWidget
 from clustrix.utils import (
     _distribution_import_names,
     _dumps_by_value,
-    get_environment_info,
-    resolve_remote_python,
 )
 from tests.ssh_server import LocalSSHServer
 
@@ -125,113 +119,150 @@ def connection(server):
 # ---------------------------------------------------------------------------
 
 
-def test_an_unmeasurable_error_file_is_unknown_not_running(connection, caplog):
+def _ssh_job(connection, name, command):
+    """Start ``command`` the way ``submit_ssh_job`` does and return its entry."""
+    remote_dir = pathlib.Path(connection.config.remote_work_dir) / name
+    remote_dir.mkdir()
+    (remote_dir / "job.sh").write_text(command + "\n")
+    out, _ = connection.execute_remote_command(
+        f"cd {remote_dir} && {{ nohup bash -c 'bash job.sh > job.out 2> job.err; "
+        "echo $? > job.exit.tmp; mv job.exit.tmp job.exit' "
+        "> /dev/null 2>&1 < /dev/null & echo $!; }",
+        check=True,
+    )
+    return remote_dir, {"remote_dir": str(remote_dir), "pid": int(out.strip())}
+
+
+def _wait_for(predicate, seconds=20.0):
+    import time
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_a_job_this_executor_cannot_measure_is_unknown_not_running(connection):
     """A job status of "running" must mean the job is running.
 
-    The SSH backend decides between "failed" and "running" by counting the
-    lines in ``job.err``. When that count could not be taken, the answer was
-    ``"running"``. The measurement failing says nothing whatsoever about
-    whether the job is running, and reporting it as running made the eventual
-    ``TimeoutError`` blame a job that may already have stopped.
-
-    Be precise about what this buys, because it is easy to overstate: the
-    caller's poll loop treats ``"unknown"`` exactly as it treated
-    ``"running"``, so the wait still runs to ``job_wait_timeout``. Nothing
-    fetches a result it should not. What changes is that the failure is now
-    *said* -- in the warning below, and in the timeout message, which spells
-    out that the status was unmeasurable rather than merely slow (see
-    ``tests/unit/test_job_wait_timeout.py``).
-
-    The trigger here is real and needs no patching: ``job.err`` is a
-    *directory*. ``sftp.stat`` reports it as present, so the code reaches the
-    count; ``wc -l`` on a directory writes nothing to stdout, so parsing the
-    count raises.
+    This test used to make ``job.err`` a directory, because the SSH backend
+    decided between "failed" and "running" by counting the lines in that file
+    and the assertion was about what happened when the count could not be
+    taken. The backend no longer reads ``job.err`` to decide anything -- see
+    the two tests below for why that inference was wrong in both directions
+    -- so the unmeasurable case is now a job with no recorded process: there
+    is nothing to ask about, and the honest answer is still "unknown".
     """
     remote_dir = pathlib.Path(connection.config.remote_work_dir) / "job-1"
     remote_dir.mkdir()
-    (remote_dir / "job.err").mkdir()
-
-    manager = SchedulerStatusManager(connection.config, connection)
-    active_jobs = {"job-1": {"remote_dir": str(remote_dir)}}
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.executor_scheduler_status"):
-        status = manager.check_job_status("job-1", active_jobs)
-
-    assert status == "unknown", (
-        "an unreadable job.err was reported as a running job; the caller "
-        "polls on this answer"
-    )
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("job.err" in message for message in messages), messages
-    assert any("NOT known to be running" in message for message in messages), messages
-
-
-def test_a_present_and_empty_error_file_still_means_running(connection):
-    """The honest paths are unchanged: this is what "running" is reserved for."""
-    remote_dir = pathlib.Path(connection.config.remote_work_dir) / "job-2"
-    remote_dir.mkdir()
-    (remote_dir / "job.err").write_text("")
 
     manager = SchedulerStatusManager(connection.config, connection)
     status = manager.check_job_status(
-        "job-2", {"job-2": {"remote_dir": str(remote_dir)}}
+        "job-1", {"job-1": {"remote_dir": str(remote_dir)}}
     )
-
-    assert status == "running"
-
-
-def test_a_non_empty_error_file_still_means_failed(connection):
-    """...and this is what "failed" is reserved for."""
-    remote_dir = pathlib.Path(connection.config.remote_work_dir) / "job-3"
-    remote_dir.mkdir()
-    (remote_dir / "job.err").write_text("Traceback (most recent call last):\n")
-
-    manager = SchedulerStatusManager(connection.config, connection)
-    status = manager.check_job_status(
-        "job-3", {"job-3": {"remote_dir": str(remote_dir)}}
-    )
-
-    assert status == "failed"
-
-
-@pytest.mark.timeout(120)
-def test_a_file_that_cannot_be_scanned_for_a_traceback_is_named(connection, caplog):
-    """A scan that skipped a file must not look like a scan that found nothing.
-
-    The last-resort probe greps every ``.out`` / ``.err`` / ``.log`` file in
-    the job directory for a traceback. When the grep raised, the file was
-    skipped in silence -- and the file that was skipped may have been the one
-    holding the traceback, so an exhaustive-looking scan was not exhaustive.
-    Continuing is still right (the remaining files, and the accounting query
-    after them, can produce a correct verdict); losing the reason is not.
-
-    The trigger is real: the directory listing goes through a
-    ``ClusterFilesystem``, which holds its own SSH connection, while the grep
-    goes through this manager's connection manager. Closing only the latter
-    leaves the listing working and every subsequent command raising -- exactly
-    the shape of a transport that dropped mid-probe.
-
-    This test is slow on purpose: reaching that probe requires the retry loop
-    above it to exhaust its five attempts with exponential backoff, and
-    shortening that would mean changing production timing to suit a test.
-    """
-    remote_dir = pathlib.Path(connection.config.remote_work_dir) / "job-4"
-    remote_dir.mkdir()
-    (remote_dir / "slurm-99.out").write_text("some output\n")
-
-    manager = SchedulerStatusManager(connection.config, connection)
-
-    # A live ClusterFilesystem for the listing, a dead one for the commands.
-    connection.ssh_client = None
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.executor_scheduler_status"):
-        status = manager._check_job_completion_with_retry("job-4", str(remote_dir))
 
     assert status == "unknown"
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "slurm-99.out" in message and "skipping" in message for message in messages
-    ), messages
+
+
+def test_output_on_stderr_does_not_make_a_running_job_failed(connection):
+    """Stderr is where warnings go. Writing to it is not failing.
+
+    The assertion this replaces was ``a non-empty job.err means failed``, and
+    that asserted a defect: a function that emitted one DeprecationWarning was
+    reported failed while it was still running, and its result was never
+    collected. What decides is whether the process is alive.
+    """
+    remote_dir, entry = _ssh_job(connection, "job-2", "echo warning >&2; sleep 30")
+    manager = SchedulerStatusManager(connection.config, connection)
+    try:
+        # The file appears when the backgrounded shell opens its
+        # redirection, which can be after the launch command has returned.
+        job_err = remote_dir / "job.err"
+        assert _wait_for(lambda: job_err.exists() and job_err.read_text() != "")
+        assert manager.check_job_status("job-2", {"job-2": entry}) == "running"
+    finally:
+        connection.execute_remote_command(
+            f"pkill -P {entry['pid']}; kill {entry['pid']}"
+        )
+
+
+def test_a_job_that_exits_without_a_word_is_failed_not_running(connection):
+    """...and silence on stderr is not running.
+
+    The assertion this replaces was ``an empty job.err means running``. A job
+    that called ``sys.exit(3)``, or was killed, writes nothing to stderr and
+    no result either, so it was reported running until ``job_wait_timeout`` --
+    a day, by default. Its exit status is what says it ended.
+    """
+    remote_dir, entry = _ssh_job(connection, "job-3", "exit 3")
+    manager = SchedulerStatusManager(connection.config, connection)
+    active_jobs = {"job-3": entry}
+
+    assert _wait_for(lambda: (remote_dir / "job.exit").exists())
+    assert (remote_dir / "job.err").read_text() == ""
+    assert manager.check_job_status("job-3", active_jobs) == "failed"
+    assert "exit status 3" in manager.failure_summary("job-3", active_jobs)
+
+
+def test_a_killed_job_is_failed_and_says_what_killed_it(connection):
+    """``kill -9`` leaves no traceback; the exit status is the only witness."""
+    remote_dir, entry = _ssh_job(connection, "job-3k", "kill -9 $$")
+    manager = SchedulerStatusManager(connection.config, connection)
+    active_jobs = {"job-3k": entry}
+
+    assert _wait_for(lambda: (remote_dir / "job.exit").exists())
+    assert manager.check_job_status("job-3k", active_jobs) == "failed"
+    assert "SIGKILL" in manager.failure_summary("job-3k", active_jobs)
+
+
+def test_a_job_whose_process_vanished_is_failed_not_running(connection):
+    """A wrapper that was killed outright never records an exit status.
+
+    That is what a reboot or ``kill -9`` of the whole tree leaves: no result,
+    no ``job.exit``, and no process. Without the liveness test this was
+    "running" for ever.
+    """
+    remote_dir, entry = _ssh_job(connection, "job-3v", "sleep 60")
+    manager = SchedulerStatusManager(connection.config, connection)
+    active_jobs = {"job-3v": entry}
+
+    assert manager.check_job_status("job-3v", active_jobs) == "running"
+    connection.execute_remote_command(
+        f"kill -9 {entry['pid']}; pkill -9 -f {remote_dir}/; true"
+    )
+    assert _wait_for(
+        lambda: manager.check_job_status("job-3v", active_jobs) == "failed"
+    )
+    assert not (remote_dir / "job.exit").exists()
+    assert "process is gone" in manager.failure_summary("job-3v", active_jobs)
+
+
+def test_a_result_is_not_complete_until_the_job_has_exited(connection):
+    """``result.pkl`` appears a moment before its signature does.
+
+    Reporting "completed" on the file alone let a prompt poll download a
+    result and then refuse it as unsigned.
+    """
+    remote_dir, entry = _ssh_job(connection, "job-3r", "echo x > result.pkl; sleep 30")
+    manager = SchedulerStatusManager(connection.config, connection)
+    try:
+        assert _wait_for(lambda: (remote_dir / "result.pkl").exists())
+        assert manager.check_job_status("job-3r", {"job-3r": entry}) == "running"
+    finally:
+        connection.execute_remote_command(
+            f"pkill -P {entry['pid']}; kill {entry['pid']}"
+        )
+
+
+# The test that stood here drove the SLURM fallback's scan of slurm-*.out for
+# a traceback, and asserted that a file the scan skipped was named. That scan
+# is gone (R3): it read the user's own output as a verdict. The SLURM fallback
+# now reads only the job.exit record, and the same property -- a look that
+# could not be taken is said, and is not read as an answer -- is asserted in
+# tests/unit/test_slurm_completion_marker.py::
+# test_a_probe_that_cannot_run_is_reported_not_read_as_pending.
 
 
 def test_an_unreadable_error_log_says_so_instead_of_saying_there_is_none(
@@ -271,476 +302,6 @@ def test_an_unreadable_error_log_says_so_instead_of_saying_there_is_none(
     assert "not evidence that it is absent" in reported, reported
     messages = [record.getMessage() for record in caplog.records]
     assert any("job.err" in message for message in messages), messages
-
-
-# ---------------------------------------------------------------------------
-# loop_analysis
-# ---------------------------------------------------------------------------
-
-
-def test_arguments_that_cannot_be_bound_are_reported(caplog):
-    """Losing the argument values silently costs the user their parallelism.
-
-    ``find_parallelizable_loops`` resolves ``range(n)`` against the call's
-    actual arguments. When binding them raised, the failure was discarded, the
-    loop came back with unknown bounds, and the submission ran sequentially --
-    with nothing anywhere to say why. The degraded answer is correct, so this
-    is log-and-continue; but it is the difference between a parallel run and a
-    serial one, so it is a warning rather than nothing.
-    """
-
-    def target(count):
-        total = 0
-        for index in range(count):
-            total += index
-        return total
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.loop_analysis"):
-        # Three positional arguments for a one-parameter function: bind_partial
-        # raises TypeError, for real.
-        loops = find_parallelizable_loops(target, (1, 2, 3), {})
-
-    assert isinstance(loops, list)
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("target" in message for message in messages), messages
-    assert any("not be parallelized" in message for message in messages), messages
-
-
-def test_binding_arguments_normally_says_nothing(caplog):
-    """The ordinary path must not warn, or the warning above is just noise."""
-
-    def target(count):
-        total = 0
-        for index in range(count):
-            total += index
-        return total
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.loop_analysis"):
-        find_parallelizable_loops(target, (10,), {})
-
-    assert [record.getMessage() for record in caplog.records] == []
-
-
-def test_a_bound_that_cannot_be_folded_gives_no_range_rather_than_a_wrong_one():
-    """Constant folding that fails must yield "unknown", never a guess.
-
-    ``range("a" + 1)`` is a real TypeError raised by the evaluator's own
-    arithmetic. None -- "this bound is not statically known" -- is the correct
-    answer to hand back: the caller refuses to chunk the loop and runs it
-    whole, which is always right. The handler is narrowed to the errors
-    folding can actually raise so that a bug *in the evaluator* is no longer
-    laundered into an unknown bound.
-    """
-    tree = ast.parse('range("a" + 1)', mode="eval")
-    analyzer = SafeRangeEvaluator({})
-    analyzer.visit(tree.body)
-
-    assert analyzer.result is None
-    assert analyzer.safe is False
-
-    # And the honest path is unaffected: a bound that *can* be folded still is.
-    folded = SafeRangeEvaluator({})
-    folded.visit(ast.parse("range(2 + 3)", mode="eval").body)
-    assert folded.safe is True
-    assert folded.result == {"start": 0, "stop": 5, "step": 1}
-
-
-def test_a_bug_inside_the_range_evaluator_is_not_laundered_into_unknown():
-    """The narrowed tuple is the fix; the test above passes without it.
-
-    ``safe = False`` -- "this bound is not statically known" -- is the correct
-    answer for the errors constant folding can really raise, and the test
-    above pins that. What it does not pin is the *narrowing*: widening either
-    handler back to ``except Exception`` still returns an unknown bound for a
-    ``TypeError``, so that test stays green while the defect this round fixed
-    comes straight back.
-
-    So drive something the evaluator has no correct answer for. ``local_vars``
-    is real bound arguments -- ``find_parallelizable_loops`` hands the caller's
-    own values straight to ``SafeRangeEvaluator`` -- and an ``int`` subclass is
-    an ``int``, so ``isinstance(value, int)`` accepts it and the evaluator
-    folds ``n + 1`` by calling the user's ``__add__``. When that raises
-    something folding cannot raise, the only honest outcome is for it to
-    propagate: reporting it as "unknown bound" hides a defect behind a
-    plausible answer, which is the whole of issue #123.
-
-    Both handlers are on this path -- ``_evaluate_binop`` first, then
-    ``visit_Call`` -- so widening either one turns the raise back into
-    ``safe is False`` and fails here.
-    """
-
-    class EvaluatorBug(Exception):
-        """Stands in for a defect in the evaluator, not a foldable bound."""
-
-    class Bound(int):
-        def __add__(self, other):
-            raise EvaluatorBug("constant folding is broken")
-
-    evaluator = SafeRangeEvaluator({"n": Bound(5)})
-
-    with pytest.raises(EvaluatorBug):
-        evaluator.visit(ast.parse("range(n + 1)", mode="eval").body)
-
-    # ...and the swallow-worthy error is still swallowed, or the narrowing has
-    # merely been traded for a different wrong answer.
-    foldable = SafeRangeEvaluator({})
-    foldable.visit(ast.parse('range("a" + 1)', mode="eval").body)
-    assert (foldable.safe, foldable.result) == (False, None)
-
-
-def test_a_bug_inside_the_range_evaluator_reaches_the_caller():
-    """The narrowing above is worth nothing if the entry point re-swallows it.
-
-    The test before this one pins ``SafeRangeEvaluator``. It was written, and
-    passed, while ``find_parallelizable_loops`` -- the only way anything in
-    clustrix reaches that evaluator -- still turned the propagated bug back
-    into ``[]``: ``_analyze_for_loop`` wrapped the whole analysis in
-    ``except Exception: logger.debug(...); return None``, and
-    ``detect_loops_in_function`` wrapped *that* in
-    ``except Exception: return []``. Measured, on the same input as below:
-    the evaluator raised and the caller got ``[]``, "this function has no
-    parallelizable loops". So the claim that "the only honest outcome is for
-    it to propagate" was true of the evaluator and false of clustrix.
-
-    That is issue #123's own defect class living inside a fix for it, and it
-    is the lesson the previous round already paid for: the function was
-    pinned, the call site was not. This test is at the call site. Widening
-    either outer handler back to ``except Exception`` fails it while every
-    evaluator-level test above stays green.
-    """
-
-    class EvaluatorBug(Exception):
-        """Stands in for a defect in the evaluator, not a foldable bound."""
-
-    class Bound(int):
-        def __add__(self, other):
-            raise EvaluatorBug("constant folding is broken")
-
-    def target(count):
-        total = 0
-        for index in range(count + 1):
-            total += index
-        return total
-
-    with pytest.raises(EvaluatorBug):
-        find_parallelizable_loops(target, (Bound(5),), {})
-
-
-def test_the_entry_point_still_analyzes_an_ordinary_function():
-    """The negative control for the test above.
-
-    Narrowing the two outer handlers must not turn ordinary analysis into a
-    raise, and must not stop it finding anything: an unfoldable bound is still
-    an answer, not an error, and a plain function still yields its loop.
-    """
-
-    def target(count):
-        results = []
-        for index in range(count):
-            results.append(index * 2)
-        return results
-
-    loops = detect_loops_in_function(target, (10,), {})
-    assert [loop.loop_type for loop in loops] == ["for"]
-    assert loops[0].range_info == {"start": 0, "stop": 10, "step": 1}
-
-    # A function whose source cannot be read is still "no loops", not a raise:
-    # that is the one condition the narrowed outer handler still answers for.
-    namespace: dict = {}
-    exec("def made_by_exec():\n    for i in range(3):\n        pass\n", namespace)
-    assert detect_loops_in_function(namespace["made_by_exec"], (), {}) == []
-
-
-def test_a_bug_inside_the_while_loop_analyzer_reaches_the_caller(monkeypatch):
-    """``_analyze_while_loop`` is ``_analyze_for_loop``'s unpinned twin.
-
-    Both handlers were narrowed from ``except Exception`` to
-    ``except RecursionError`` in the same edit, and exactly one of them was
-    pinned: widening ``_analyze_while_loop`` back to ``except Exception``
-    left the whole suite green. That is the pattern this issue keeps paying
-    for -- fix one, miss its sibling -- so the sibling is pinned here on the
-    same terms as ``test_a_bug_inside_the_range_evaluator_reaches_the_caller``
-    above.
-
-    The trigger has to be built differently. The for-loop path carries the
-    caller's own values into ``SafeRangeEvaluator``, so a defect can be put
-    underneath it with nothing but an ``int`` subclass. Nothing on the
-    while-loop path touches a user value at all: it renders the condition,
-    walks the body with a ``DependencyAnalyzer`` and builds a ``LoopInfo``.
-    The only collaborator that can hold a defect is the analyzer the method
-    constructs, so a real subclass of it stands in -- a real
-    ``ast.NodeVisitor`` raising a real exception, not a mock; production code
-    cannot tell, and ``AnalyzerBug`` stands in for a defect exactly as
-    ``EvaluatorBug`` does above.
-
-    ``RecursionError`` stays caught, and must: the analyzer is a recursive
-    visitor and a deeply nested body really can exhaust the interpreter's
-    limit, for which "this loop is not analyzable" is a correct answer.
-    Anything else is a defect, and turning it into ``[]`` -- "this function
-    has no parallelizable loops" -- is the same lie one frame out that this
-    issue is about.
-    """
-    from clustrix import loop_analysis
-
-    class AnalyzerBug(Exception):
-        """A defect in the analyzer, not a loop that cannot be analyzed."""
-
-    class BrokenDependencyAnalyzer(loop_analysis.DependencyAnalyzer):
-        def visit_Name(self, node):
-            raise AnalyzerBug("the dependency analyzer is broken")
-
-    def target():
-        index = 0
-        while index < 10:
-            index += 1
-        return index
-
-    # The control first, so the raise below cannot be an artefact of the loop
-    # never having been reached: undamaged, this while loop really is analyzed.
-    loops = loop_analysis.detect_loops_in_function(target, (), {})
-    assert [loop.loop_type for loop in loops] == ["while"]
-    assert loops[0].iterable == "index < 10"
-
-    monkeypatch.setattr(loop_analysis, "DependencyAnalyzer", BrokenDependencyAnalyzer)
-
-    with pytest.raises(AnalyzerBug):
-        find_parallelizable_loops(target, (), {})
-
-
-#: A deeply nested loop body is what really exhausts the interpreter's stack
-#: inside ``_analyze_for_loop``/``_analyze_while_loop``, and it cannot be
-#: reproduced by nesting the body in the fixture: ``LoopDetector`` walks the
-#: same statements one frame later, with its own ``ast.NodeVisitor``
-#: recursion, so a body deep enough to overflow the dependency analyzer
-#: overflows the detector too and the raise lands outside the handler under
-#: test. So the exhaustion is put exactly where the production one happens --
-#: inside the analyzer, as a real unbounded recursion raising a real
-#: ``RecursionError`` -- and nothing else is changed. A real subclass of the
-#: real class, on the same terms as ``BrokenDependencyAnalyzer`` above:
-#: production code cannot tell, and nothing is mocked.
-def _exhausting_analyzer(loop_analysis):
-    class ExhaustingDependencyAnalyzer(loop_analysis.DependencyAnalyzer):
-        def visit_Name(self, node):
-            return self.visit(node)  # unbounded, and really unbounded
-
-    return ExhaustingDependencyAnalyzer
-
-
-def test_giving_up_on_a_for_loop_is_audible(monkeypatch, caplog):
-    """The giveup log is the only thing that distinguishes it from an answer.
-
-    ``_analyze_for_loop`` answers ``None`` for a ``RecursionError``, and that
-    answer is correct -- the loop runs whole, sequentially, which is always
-    right. It is also *exactly* what an unparallelizable loop looks like, and
-    what a function with no loops at all looks like one frame further out. So
-    the warning is not decoration: delete it, or demote it below the level
-    anyone watches, and a loop the user expected to be chunked across a
-    cluster silently runs on one core with nothing anywhere saying why.
-
-    Measured before this test existed: deleting the ``logger.warning`` call
-    outright left the whole suite green, tally for tally. The handler had no
-    test at all.
-    """
-    from clustrix import loop_analysis
-
-    def target():
-        total = 0
-        for index in range(4):
-            total += index
-        return total
-
-    # The control first, undamaged, so the giveup below cannot be an artefact
-    # of the loop never having been reached.
-    control = detect_loops_in_function(target, (), {})
-    assert [loop.loop_type for loop in control] == ["for"]
-
-    monkeypatch.setattr(
-        loop_analysis, "DependencyAnalyzer", _exhausting_analyzer(loop_analysis)
-    )
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.loop_analysis"):
-        loops = detect_loops_in_function(target, (), {})
-
-    assert loops == []
-    giveups = [
-        record
-        for record in caplog.records
-        if "Gave up analyzing the for loop" in record.getMessage()
-    ]
-    assert giveups, [record.getMessage() for record in caplog.records]
-    # The level is part of the report. WARNING is what someone watches;
-    # demoting this to debug is the same silence as deleting it.
-    assert [record.levelno for record in giveups] == [logging.WARNING]
-    assert "will not be parallelized" in giveups[0].getMessage()
-    # And the reason travels with it, not just the fact.
-    assert "maximum recursion" in giveups[0].getMessage()
-
-
-def test_giving_up_on_a_while_loop_is_audible(monkeypatch, caplog):
-    """``_analyze_while_loop``'s giveup, on the same terms as its twin above.
-
-    Both handlers were written in the same edit and both were unreported-on:
-    deleting either ``logger.warning`` left the suite green. Pinned
-    separately, because the pattern this issue keeps paying for is fixing one
-    of a pair and missing the other.
-    """
-    from clustrix import loop_analysis
-
-    def target():
-        index = 0
-        while index < 10:
-            index += 1
-        return index
-
-    control = loop_analysis.detect_loops_in_function(target, (), {})
-    assert [loop.loop_type for loop in control] == ["while"]
-
-    monkeypatch.setattr(
-        loop_analysis, "DependencyAnalyzer", _exhausting_analyzer(loop_analysis)
-    )
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.loop_analysis"):
-        loops = loop_analysis.detect_loops_in_function(target, (), {})
-
-    assert loops == []
-    giveups = [
-        record
-        for record in caplog.records
-        if "Gave up analyzing the while loop" in record.getMessage()
-    ]
-    assert giveups, [record.getMessage() for record in caplog.records]
-    assert [record.levelno for record in giveups] == [logging.WARNING]
-    assert "will not be parallelized" in giveups[0].getMessage()
-
-
-def test_a_function_whose_source_is_gone_says_loop_detection_was_skipped(caplog):
-    """``[]`` is a correct answer and an indistinguishable one.
-
-    ``detect_loops_in_function`` returns ``[]`` for a function whose source
-    cannot be read, and that is right: the function ships as-is and runs
-    whole. But ``[]`` is also what an ordinary function with no loops returns,
-    and what a *loop-bearing* function returns when analysis gave up -- so
-    without the debug line there is nothing at all to tell a caller which of
-    the three happened. Deleting it left the suite green.
-
-    The trigger is a real function with no file behind it: ``exec`` compiles
-    it from a string, so ``inspect.getsource`` raises ``OSError`` for real.
-    """
-    namespace: dict = {}
-    exec("def made_by_exec():\n    for i in range(3):\n        pass\n", namespace)
-
-    with caplog.at_level(logging.DEBUG, logger="clustrix.loop_analysis"):
-        assert detect_loops_in_function(namespace["made_by_exec"], (), {}) == []
-
-    skipped = [
-        record
-        for record in caplog.records
-        if "Loop detection skipped" in record.getMessage()
-    ]
-    assert skipped, [record.getMessage() for record in caplog.records]
-    assert "made_by_exec" in skipped[0].getMessage()
-    # The reason, not just the fact: "could not read source" and "this is not
-    # a function" are different problems with different fixes.
-    assert "source" in skipped[0].getMessage()
-
-
-def test_a_defect_in_source_acquisition_is_not_reported_as_no_loops():
-    """``detect_loops_in_function``'s outer tuple is a decision, not a shield.
-
-    ``(OSError, TypeError, SyntaxError)`` is the list of ways a function's
-    source is legitimately unavailable, and ``[]`` -- "no parallelizable
-    loops", so the function ships whole and runs sequentially -- is a correct
-    answer for every one of them. That is why the negative control above
-    drives an ``exec``'d function and expects ``[]``. What nothing drove was
-    anything *outside* the tuple, so widening it back to ``except Exception``
-    left the suite green.
-
-    A ``__wrapped__`` cycle is a real thing to drive it with, and it is not
-    exotic: ``functools.wraps`` sets ``__wrapped__`` on every wrapper, and a
-    decorator applied so that the chain closes on itself makes
-    ``inspect.getsource`` -- which unwraps before it looks for a file -- raise
-    ``ValueError("wrapper loop when unwrapping ...")``. That is a broken
-    decorator, not a function without source, and answering "no parallelizable
-    loops" for it hides the breakage behind a plausible result.
-    """
-
-    def first():
-        for index in range(3):
-            print(index)
-
-    def second():
-        for index in range(3):
-            print(index)
-
-    first.__wrapped__ = second
-    second.__wrapped__ = first
-
-    with pytest.raises(ValueError, match="wrapper loop"):
-        find_parallelizable_loops(first, (), {})
-
-
-@pytest.mark.parametrize("error", [TypeError, ValueError, OverflowError])
-def test_every_error_constant_folding_can_raise_is_answered_not_raised(error, caplog):
-    """Pins the *membership* of ``_evaluate_binop``'s narrowed tuple.
-
-    Dropping ``OverflowError`` from it survived the whole suite, because
-    ``visit_Call``'s tuple lists ``OverflowError`` too and caught it one frame
-    out -- the observable answer (``safe is False``, ``result is None``) is
-    identical either way. So this asserts *which handler answered*, by the
-    line it logs. Remove any member from the folding tuple and the folding
-    message stops appearing.
-    """
-
-    class Bound(int):
-        def __add__(self, other):
-            raise error("this bound cannot be folded")
-
-    evaluator = SafeRangeEvaluator({"n": Bound(5)})
-    with caplog.at_level(logging.DEBUG, logger="clustrix.loop_analysis"):
-        evaluator.visit(ast.parse("range(n + 1)", mode="eval").body)
-
-    assert (evaluator.safe, evaluator.result) == (False, None)
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "Could not fold a constant loop bound" in message for message in messages
-    ), messages
-
-
-@pytest.mark.parametrize(
-    "error", [TypeError, ValueError, OverflowError, RecursionError]
-)
-def test_every_error_reading_a_range_argument_is_answered_not_raised(error, caplog):
-    """Pins the membership of ``visit_Call``'s narrowed tuple, and its report.
-
-    ``range(-n)`` negates the bound in ``_evaluate_node``, which is *outside*
-    ``_evaluate_binop``'s handler, so ``visit_Call``'s tuple is the only one
-    that can answer -- drop a member from it and this raises instead of
-    reporting an unknown bound.
-
-    ``safe = False`` is also indistinguishable from an ordinary non-constant
-    bound (``range(len(items))``), which is the overwhelmingly common case and
-    says nothing. The debug line is the only thing separating "this bound is
-    not a constant" from "folding this bound blew up", and deleting it left
-    the suite green -- so it is asserted here, once per member of the tuple.
-    """
-
-    class Bound(int):
-        def __neg__(self):
-            raise error("this bound cannot be read")
-
-    evaluator = SafeRangeEvaluator({"n": Bound(5)})
-    with caplog.at_level(logging.DEBUG, logger="clustrix.loop_analysis"):
-        evaluator.visit(ast.parse("range(-n)", mode="eval").body)
-
-    assert (evaluator.safe, evaluator.result) == (False, None)
-    folds = [
-        record
-        for record in caplog.records
-        if "Could not fold the range()" in record.getMessage()
-    ]
-    assert folds, [record.getMessage() for record in caplog.records]
-    assert "this bound cannot be read" in folds[0].getMessage()
-    assert "treated as unknown" in folds[0].getMessage()
 
 
 # ---------------------------------------------------------------------------
@@ -784,26 +345,6 @@ def test_a_serializable_payload_still_round_trips():
     assert dill.loads(payload)(41) == 42
 
 
-def test_a_failed_environment_capture_is_reported(monkeypatch, caplog):
-    """An empty package list must not be indistinguishable from a real one.
-
-    ``get_environment_info`` returns "" when ``pip list`` cannot be run, and
-    "" reads downstream as "this environment has no packages" -- which is
-    never true. The empty return is kept (callers treat it as advisory), but
-    the reason no longer disappears with it.
-
-    Pointing ``sys.executable`` at a path that does not exist is a real
-    failure: ``subprocess.run`` really raises ``FileNotFoundError``.
-    """
-    monkeypatch.setattr(sys, "executable", "/nonexistent/python-that-is-not-there")
-
-    with caplog.at_level(logging.WARNING, logger="clustrix.utils"):
-        assert get_environment_info() == ""
-
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("pip list" in message for message in messages), messages
-
-
 # ---------------------------------------------------------------------------
 # The sites that were annotated rather than fixed
 # ---------------------------------------------------------------------------
@@ -815,112 +356,47 @@ def test_a_failed_environment_capture_is_reported(monkeypatch, caplog):
 # real code with a real broken input and asserts the outcome, not the source.
 
 
-def test_a_connectivity_probe_that_never_ran_is_not_reported_as_unreachable(caplog):
-    """ "Cannot reach that host" is a claim about somebody else's machine.
+def _press_test_connection(host, port):
+    """Drive the widget's real "Test connection" button for ``host:port``.
 
-    The widget's probe returned ``False`` both for a connection that was
-    refused and for a probe that never got as far as connecting -- an
-    unresolvable name, a port outside 0-65535 -- and the caller renders
-    ``False`` as "Cannot reach {host}:{port}. Check if the hostname/IP is
-    correct and accessible". For a DNS failure that is a confident, wrong
-    statement about a machine clustrix never managed to ask, and it sends the
-    user to check the wrong thing.
-
-    The trigger is real: ``.invalid`` is reserved by RFC 2606 precisely so
-    that it can never resolve, and ``connect_ex`` really raises
-    ``socket.gaierror`` for it.
+    Everything here is real: a real ``ModernClustrixWidget`` with real
+    ipywidgets controls, and ``_on_test_connect`` is the callback the button
+    is wired to, which opens a real connection through ``ClusterExecutor``.
+    The console is a real ``widgets.Output``, which outside a kernel passes
+    ``print`` straight through to stdout, so ``capsys`` sees exactly what a
+    user would. Returns the header pill, which is the other thing they see.
     """
-    with caplog.at_level(logging.WARNING, logger="clustrix.notebook_magic_widget"):
-        reachable, reason = EnhancedClusterConfigWidget._test_remote_connectivity(
-            None, "no-such-host.invalid", 22, timeout=2
-        )
-
-    assert reachable is None, (
-        "a probe that could not be run was reported as a host that could not "
-        "be reached"
-    )
-    assert reason, "the third value has to carry why, or the caller cannot say"
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("no-such-host.invalid" in message for message in messages), messages
-    assert any(
-        "says nothing about whether the host is reachable" in message
-        for message in messages
-    ), messages
-
-
-def test_a_connection_that_was_really_refused_is_still_a_refusal(caplog):
-    """The honest answers are unchanged, or the test above is just noise.
-
-    Port 1 on the loopback interface is a real TCP connect that is really
-    refused: ``connect_ex`` returns ECONNREFUSED rather than raising.
-    """
-    with caplog.at_level(logging.WARNING, logger="clustrix.notebook_magic_widget"):
-        reachable, reason = EnhancedClusterConfigWidget._test_remote_connectivity(
-            None, "127.0.0.1", 1, timeout=2
-        )
-
-    assert reachable is False
-    assert reason
-    assert caplog.records == [], "a real measurement must not warn"
-
-
-def test_a_listening_socket_is_reported_as_reachable(server, caplog):
-    """...and so is the positive answer, against the real SSH server."""
-    with caplog.at_level(logging.WARNING, logger="clustrix.notebook_magic_widget"):
-        reachable, reason = EnhancedClusterConfigWidget._test_remote_connectivity(
-            None, server.host, server.port, timeout=5
-        )
-
-    assert (reachable, reason) == (True, "")
-    # The property is that the *widget* stayed silent. caplog captures every
-    # logger, and paramiko's server thread races a banner-warning into the
-    # record list on loaded runners -- the prober hangs up before the
-    # handshake finishes, which is the probe working.
-    widget_records = [
-        r for r in caplog.records if r.name == "clustrix.notebook_magic_widget"
-    ]
-    assert widget_records == [], [r.getMessage() for r in widget_records]
-
-
-def _press_test_config(host, port):
-    """Drive the widget's real "Test configuration" button for ``host:port``.
-
-    Everything here is real: a real ``EnhancedClusterConfigWidget`` with real
-    ipywidgets fields, and ``_on_test_config`` is the callback the button is
-    actually wired to. Leaving the username empty stops the run right after
-    the network probe, which is the step under test; ``status_output`` is a
-    real ``widgets.Output``, which outside a kernel passes ``print`` straight
-    through to stdout, so ``capsys`` sees exactly what a user would.
-    """
-    widget = EnhancedClusterConfigWidget()
-    widget.cluster_type.value = "ssh"
-    widget.host_field.value = host
-    widget.port_field.value = port
-    widget.username_field.value = ""
-    widget._on_test_config(None)
+    widget = ModernClustrixWidget()
+    widget.widgets["cluster_type"].value = "ssh"
+    widget.widgets["host"].value = host
+    widget.widgets["port"].value = port
+    widget.widgets["username"].value = "nobody"
+    widget._on_test_connect(None)
+    return widget.widgets["status_pill"].value
 
 
 def test_the_widget_does_not_tell_the_user_a_host_is_down_on_no_evidence(capsys):
-    """The tri-state is only worth having if the caller renders it.
+    """ "Cannot reach that host" is a claim about somebody else's machine.
 
-    The three tests above pin ``_test_remote_connectivity``'s return value,
-    and they are not enough: deleting the caller's ``if reachable is None:``
-    branch leaves all of them green and reproduces the headline defect
-    verbatim -- ``.invalid``, which RFC 2606 reserves so that it can never
-    resolve, comes back out of the widget as "Cannot reach
-    no-such-host.invalid:22 ... Check if the hostname/IP is correct and
-    accessible". The hostname is correct. Clustrix never managed to ask.
+    The widget this replaced probed with a bare socket and rendered every
+    failure -- a refused connection, but also a name that never resolved --
+    as "Cannot reach {host}:{port}. Check if the hostname/IP is correct and
+    accessible". For a DNS failure that is a confident, wrong statement about
+    a machine clustrix never managed to ask.
 
-    What the user reads is the product, so assert on what the user reads.
+    The trigger is real: ``.invalid`` is reserved by RFC 2606 precisely so
+    that it can never resolve. What the user reads is the product, so the
+    assertion is on what the user reads: the failure is named as a name
+    lookup, and nothing says a connection was refused.
     """
-    _press_test_config("no-such-host.invalid", 22)
+    pill = _press_test_connection("no-such-host.invalid", 22)
     printed = capsys.readouterr().out
 
-    assert "Could not tell whether no-such-host.invalid:22 is reachable" in printed
-    assert "NOT evidence that the host is down" in printed
-    assert "Cannot reach" not in printed, (
-        "the widget claimed a host was unreachable on the strength of a probe "
-        "that never ran"
+    assert "not connected" in pill
+    assert "Connection failed: gaierror" in printed, printed
+    assert "Unable to connect to port" not in printed, (
+        "the widget claimed a host refused a connection on the strength of a "
+        "name lookup that never resolved"
     )
 
 
@@ -930,17 +406,18 @@ def test_the_widget_still_reports_a_refusal_it_really_measured(capsys):
     Port 1 on the loopback interface is a real TCP connect that is really
     refused, so here the widget has measured the host and must say so plainly.
     """
-    _press_test_config("127.0.0.1", 1)
+    pill = _press_test_connection("127.0.0.1", 1)
     printed = capsys.readouterr().out
 
-    assert "Cannot reach 127.0.0.1:1" in printed
-    assert "Check if the hostname/IP is correct and accessible" in printed
-    assert "Could not tell whether" not in printed, (
-        "a refusal the probe really measured was downgraded to 'I could not "
-        "tell', which is the opposite failure and just as misleading"
+    assert "not connected" in pill
+    assert "Unable to connect to port 1 on 127.0.0.1" in printed, printed
+    assert "gaierror" not in printed, (
+        "a refusal the widget really measured was reported as a name lookup "
+        "failure, which sends the user to check the wrong thing"
     )
 
 
+@needs_permission_denial
 def test_a_profile_file_that_could_not_be_read_says_so(tmp_path, caplog):
     """A missing entry in the Load menu is the symptom; silence was the cause.
 
@@ -1066,75 +543,6 @@ def test_a_readable_distribution_is_read_without_a_word(tmp_path, caplog):
         assert _distribution_import_names(dist) == ["goodmeta"]
 
     assert caplog.records == []
-
-
-def test_a_transport_failure_is_not_reported_as_a_missing_interpreter(connection):
-    """The message told the user to go and install Python on the wrong machine.
-
-    ``resolve_remote_python`` probes for ``pythonX.Y`` with ``command -v``. When
-    that probe raised, it answered ``False`` -- indistinguishable from "the
-    interpreter is not installed" -- and fell through to a ``RuntimeError``
-    stating flatly that there is no matching interpreter on the remote host
-    and listing what is there instead. Every word of that is a claim about a
-    machine clustrix never managed to ask.
-
-    The trigger is a real closed transport on the real in-process SSH server:
-    ``exec_command`` on it really raises.
-    """
-    config = connection.config
-    client = connection.ssh_client
-    client.close()
-
-    with pytest.raises(RuntimeError) as raised:
-        resolve_remote_python(client, config)
-
-    message = str(raised.value)
-    assert "not evidence that" in message, message
-    assert "failure of the connection" in message, message
-    assert "No python" not in message, (
-        "a dead transport still produced the confident claim that the remote "
-        "host has no matching interpreter: " + message
-    )
-
-
-def test_a_config_scan_that_failed_is_not_an_empty_config_directory(
-    tmp_path, monkeypatch, caplog
-):
-    """An empty overwrite list is a claim about the filesystem.
-
-    The widget offers "Overwrite: <file>" for every configuration file it can
-    find. When the scan itself raised, the list was emptied in silence, which
-    reads as "there is nothing here to overwrite" -- and the user is one click
-    from writing a new file beside the one they meant to replace.
-
-    The trigger is a real permission bit on a real directory, and it is the
-    *parent* that is closed rather than the configuration directory itself:
-    ``Path.exists()`` answers False for a path that is not there but
-    propagates EACCES for one it is not allowed to look for, and pathlib's
-    ``glob`` swallows ``PermissionError`` internally, so closing the
-    configuration directory itself would prove nothing.
-    """
-    outer = tmp_path / "outer"
-    config_dir = outer / "conf"
-    config_dir.mkdir(parents=True)
-    monkeypatch.setenv(CONFIG_DIR_ENV_VAR, str(config_dir))
-    monkeypatch.chdir(tmp_path)
-
-    widget = EnhancedClusterConfigWidget()
-    os.chmod(outer, 0o000)
-    try:
-        with caplog.at_level(logging.WARNING, logger="clustrix.notebook_magic_widget"):
-            widget._update_existing_files()
-    finally:
-        os.chmod(outer, 0o700)
-
-    assert widget.save_file_select.options == ("",) or list(
-        widget.save_file_select.options
-    ) == [""]
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "not because there are no files" in message for message in messages
-    ), messages
 
 
 # ---------------------------------------------------------------------------
@@ -1293,6 +701,75 @@ GLOBAL_SILENCERS = frozenset(
 #: that happened to be called ``__del__`` was auto-allowed by the entry below,
 #: and renaming a function to ``__del__`` was a one-line way past the guard.
 JUSTIFIED_SWALLOWS = {
+    ("utils.py", "_module_namespace"): (
+        "Only for an object that stands in a module's place and is not a "
+        "ModuleType, whose vars() lookup raised: it holds no namespace the "
+        "walk could name, so it is neither a project module nor a source of "
+        "one, and the walk goes on. A real module's namespace is read from "
+        "its __dict__ slot and never reaches the handler."
+    ),
+    ("loop_piece.py", "attribute_of"): (
+        "getattr() with a default for an object of any class of the user's: a "
+        "__getattr__ that raises KeyError, as a dict with attributes has, says "
+        "the same as AttributeError, that there is no such attribute."
+    ),
+    ("loop_piece.py", "_is_position"): (
+        "Asks whether an index has a number. One whose __index__ raises has "
+        "none; the write then asks the array, which raises its own error."
+    ),
+    ("loop_piece.py", "_Writes._index"): (
+        "An index whose __index__ raises is kept as it is. The write then asks "
+        "the array, which raises the error that an ordinary loop shows."
+    ),
+    ("loop_piece.py", "_without_warnings"): (
+        "Python 3.12 and 3.13 warn whenever an itertools object is pickled or "
+        "read back. Only that DeprecationWarning is off, for that one call."
+    ),
+    ("loop_piece.py", "_opened_and_run"): (
+        "What the caller's modules print and warn about when they are imported "
+        "was shown when the caller imported them."
+    ),
+    ("loop_piece.py", "_check_not_used"): (
+        "The loop is refused either way. Pickling an input only finds by which "
+        "name the pass reached the collector; one that cannot be pickled is "
+        "searched as far as it goes."
+    ),
+    ("loop_piece.py", "failure_of"): (
+        "An exception whose chain cannot be sent is sent without its chain, "
+        "and one that cannot be sent at all is described by type and message. "
+        "Its traceback goes with it as text each time."
+    ),
+    ("loop_workers.py", "worker_main"): (
+        "Warnings are off only while the task is unpickled, which imports the "
+        "caller's modules: the caller was shown what they warn about when it "
+        "imported them itself."
+    ),
+    ("parallelize.py", "_can_be_sent"): (
+        "The answer is the result: a variable that only a word in a string "
+        "names, and that cannot be pickled, is not sent. A pass that does use "
+        "it raises NameError with its name."
+    ),
+    ("parallelize.py", "_compiled"): (
+        "Warnings are off only while the user's own source is compiled again; "
+        "Python showed them when it compiled it first."
+    ),
+    ("parallelize.py", "_replay"): (
+        "Warnings are off only while clustrix's own few generated lines are "
+        "parsed; they hold a call Python warns about, and nothing of the user's."
+    ),
+    ("loop_workers.py", "add_note"): (
+        "Adding a note to an exception that has no __dict__ and refuses "
+        "__notes__: the note is the remote traceback or the pass, an aid to "
+        "reading the error, and the error itself is raised unchanged either way. Nothing "
+        "the caller acts on is lost."
+    ),
+    ("utils.py", "_payload_import_names"): (
+        "Bytes inside a pickle that begin with a pickle's protocol byte are "
+        "read as a nested pickle for the imports it names; bytes that only "
+        "begin like one (any user bytes value may) hold no imports, and the "
+        "outer pickle's own names are still all read. Nothing is missed "
+        "that a real nested pickle would have named."
+    ),
     ("executor_core.py", "ClusterExecutor.__del__"): (
         "A finaliser runs at an interpreter-defined time or never, possibly "
         "while modules are already torn down. An exception raised from it is "

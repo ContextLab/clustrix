@@ -1,5 +1,12 @@
 [build-system]
-requires = ["setuptools>=64", "setuptools-scm>=6.2", "wheel"]
+# No setuptools-scm. The version is the literal below, so nothing used scm
+# for versioning -- but merely being installed at build time registers its
+# file finder, which put every git-tracked file into the sdist: .claude/,
+# .github/ and all of tests/. What ships is decided by MANIFEST.in.
+# setuptools 83.0.0 fixes CVE-2026-59890: MANIFEST.in exclusions matched
+# without Unicode normalization, so an NFD file name could slip a file the
+# manifest excludes into the sdist. 84.1.0 fixes GHSA-xmj3-9gf7-h52w.
+requires = ["setuptools>=84.1.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -10,8 +17,9 @@ authors = [
 ]
 description = "Seamless distributed computing for Python functions"
 readme = "README.md"
-license = {text = "MIT"}
-# Four hard dependencies -- click, requests, huggingface_hub and python-dotenv
+license = "MIT"
+license-files = ["LICENSE"]
+# Three hard dependencies -- click, huggingface_hub and python-dotenv
 # -- require >=3.10 at their current versions, and paramiko and dill require
 # >=3.9. A ">=3.8" floor was therefore never true: installing on 3.8 or 3.9
 # either fails or silently pins years-old releases. 3.8 has also been
@@ -21,18 +29,20 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers", 
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Distributed Computing",
 ]
 keywords = ["distributed-computing", "cluster", "slurm", "ssh", "huggingface", "parallel"]
 dependencies = [
+    "cryptography>=3.3",  # encrypts what other members of a HuggingFace
+                         # organization could read; paramiko needs it too
     "paramiko>=2.7.0",
     "pyyaml>=5.4.0", 
     "cloudpickle>=3.0.0",  # 2.x cannot ship a by-value package that
@@ -40,10 +50,9 @@ dependencies = [
     # the function's globals (KeyError '__module__' on load)
     "dill>=0.3.4",
     "click>=8.0.0",
-    "requests>=2.25.0",
     # run_job / inspect_job / fetch_job_logs -- the whole Jobs API the
     # huggingface backend is built on -- arrived well after 0.16.
-    "huggingface_hub>=0.34.0",
+    "huggingface_hub>=1.26.0",  # run_job(resource_group_id=...)
     "python-dotenv>=1.0.0",
 ]
 
@@ -73,12 +82,12 @@ dev = [
     "scikit-learn>=1.0",  # tests/test_decorator_real.py trains a real model;
     # it passed locally only because a developer environment happened to
     # have sklearn, and failed in CI where nothing declared it
-    "black==26.3.1",  # pinned - unbounded ">=" let CI pull a newer black (see
-    # #110); 26.3.1 is the first release without GHSA cache-file-write issue
+    "black==26.10.1",  # pinned - unbounded ">=" let CI pull a newer black (see
+    # #110). 26.10.1 fixes CVE-2026-114134 (GHSA-cg8m-r9f2-5wm2), which
+    # pip-audit reports against 26.3.1; it formats this tree identically.
     "flake8>=3.8", 
     "mypy>=0.812",
     "types-PyYAML",
-    "types-requests", 
     "types-paramiko",
     # The notebook widget suite (tests/test_notebook_magic*.py,
     # tests/test_modern_widget*.py, tests/test_widget_fixes.py) imports these at
@@ -90,6 +99,13 @@ dev = [
     # tests/ uses @pytest.mark.timeout and several deadlock regression tests
     # hang forever without it.
     "pytest-timeout>=2.0",
+    # The loop corpus in tests/property/corpus/ draws figures, and its graph
+    # loops use networkx.
+    "matplotlib>=3.5",
+    "networkx>=3.0",
+    # tests/unit/test_property_config_trust.py generates attacker documents
+    # (every shape a reader accepts, every alias) with hypothesis.
+    "hypothesis>=6.100",
     # tests/unit/test_docs_notebook_checker.py drives the docs example
     # checker over notebook targets, and the checker's kernel path imports
     # nbformat/nbclient directly. Without them CI fails with
@@ -113,13 +129,24 @@ dev = [
     # this suite has without declaring; a direct import gets a direct
     # declaration, exactly as psutil above.
     "traitlets>=5.0",
+    # tests/unit/test_packaging_metadata.py builds a real sdist to check what
+    # ships in it.
+    "build>=1.0",
+    # Property-based tests of the trust boundary (#126): tests/unit/
+    # test_property_*.py. Profiles are registered in tests/conftest.py.
+    "hypothesis>=6.100",
+    # The security scanners CI runs (fast_ci.yml, security-scan), so the same
+    # check can be run before a push: bandit over clustrix/ with the
+    # exceptions in [tool.bandit], pip-audit over the installed dependencies.
+    "bandit[toml]>=1.8",  # [toml]: reads [tool.bandit] on Python 3.10
+    "pip-audit>=2.7",
+    # CI runs the suite with `-n logical` (fast_ci.yml, tests.yml).
+    "pytest-xdist>=3.0",
 ]
 test = [
     "pytest>=6.0",
     "pytest-cov>=2.0",
     "coverage>=6.0",
-    "pytest-xdist>=2.0",
-    "pytest-mock>=3.0",
 ]
 docs = [
     "sphinx>=4.0",
@@ -137,8 +164,9 @@ all = [
     # Development dependencies
     "pytest>=6.0",
     "pytest-cov>=2.0",
-    "black==26.3.1",  # pinned - unbounded ">=" let CI pull a newer black (see
-    # #110); 26.3.1 is the first release without GHSA cache-file-write issue
+    "black==26.10.1",  # pinned - unbounded ">=" let CI pull a newer black (see
+    # #110). 26.10.1 fixes CVE-2026-114134 (GHSA-cg8m-r9f2-5wm2), which
+    # pip-audit reports against 26.3.1; it formats this tree identically.
     "flake8>=3.8",
     "mypy>=0.812",
     # Documentation dependencies
@@ -193,10 +221,6 @@ ignore_errors = true
 # then stops searching, so any of those would silently shadow this block --
 # which is exactly what happened for months under #130. Enforced by
 # tests/unit/test_pytest_config.py.
-#
-# testpaths must NOT list tests/integration. Those tests provision billable
-# cloud resources and are gated by tests/integration/conftest.py (#109); naming
-# the directory here would make a bare `pytest` resolve to it.
 testpaths = ["tests"]
 python_files = "test_*.py"
 python_classes = "Test*" 
@@ -204,9 +228,8 @@ python_functions = "test_*"
 # --strict-markers makes an undeclared marker a collection error rather than a
 # warning. Keep it: without it a typo'd marker silently does nothing and the
 # test it decorates stops being selectable with no signal at all.
-# Do NOT add "-n" here without first moving pytest-xdist from the [test] extra
-# into [dev] -- otherwise `pip install -e ".[dev]"` yields an env where pytest
-# cannot start (see #110).
+# No "-n" here: a single test run by name starts faster without workers. CI
+# passes `-n logical` itself.
 addopts = "-v --tb=short --strict-markers"
 # Every marker used anywhere under tests/ must appear here: --strict-markers
 # turns an undeclared marker into a hard collection error. Verify with
@@ -216,17 +239,11 @@ markers = [
     "real_world: marks tests as real world tests (deselect with '-m \"not real_world\"')",
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "unit: marks tests as unit tests",
-    "integration: marks tests as integration tests",
-    "expensive: marks tests that provision billable resources (applied automatically to tests/integration; see #109)",
     "performance: marks performance benchmark tests",
 ]
 # Carried over from the deleted pytest.ini, where it never took effect. These
 # suppress third-party noise only; nothing here hides a warning raised by
 # clustrix itself.
-# NB: markers visual/ssh_required/aws_required/azure_required/gcp_required are
-# deliberately NOT listed. tests/real_world/conftest.py registers them with
-# addinivalue_line at the point they are used, so --strict-markers is satisfied
-# there and they stay scoped to the suite that actually defines them.
 filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::PendingDeprecationWarning",
@@ -235,6 +252,9 @@ filterwarnings = [
 ]
 
 [tool.coverage.run]
+# Branch coverage (#101): a line whose condition only ever went one way is
+# counted as half-tested, not as covered.
+branch = true
 source = ["clustrix"]
 omit = [
     "*/tests/*",
@@ -247,10 +267,15 @@ omit = [
 ]
 
 [tool.coverage.report]
-# A floor, not a target. Measured coverage on the current tree is 68%
-# (7180 statements, 2311 missing); this sits two points under it so an
-# ordinary version-to-version difference across the 3.10/3.11/3.12 matrix
-# cannot turn a green run red, while a real regression still does.
+# A floor, not a target. Set when coverage measured 68% (7180 statements,
+# 2311 missing), two points under it so an ordinary version-to-version
+# difference across the 3.10/3.11/3.12 matrix cannot turn a green run red,
+# while a real regression still does. With branch coverage on (#101) the
+# serial run measured 85.5% on 2026-11-29 (macOS, Python 3.12; 9837
+# statements, 1294 missing, 3596 branches, 376 partial). An earlier 77.9%
+# was a test clearing coverage's tracer (sys.settrace(None)); the autouse
+# fixture keep_the_coverage_tracer in tests/conftest.py now fails such a
+# test. The floor was not raised here.
 #
 # It is deliberately NOT 90. The previous `fail_under = 90` was set against
 # a coverage number nobody could reproduce, so it was removed -- and then
@@ -276,6 +301,17 @@ skip_covered = false
 [tool.coverage.html]
 directory = "htmlcov"
 
-[tool.flake8]
-max-line-length = 88
-extend-ignore = ["E203", "W503"]
+# bandit (#126). Run as `bandit -c pyproject.toml -r clustrix`, which is what
+# fast_ci.yml's security-scan job runs; any finding fails it. Every finding
+# that was judged a false positive carries `# nosec <id>` on its line and a
+# `# bandit <id>: <reason>` comment above it, so each exception is one line
+# wide and says why. Only two checks are skipped outright, and both report an
+# *import*, not a use: B403 (pickle/dill imported) and B404 (subprocess
+# imported). Every use of those modules is still checked, by B301 and
+# B603/B607, and each use is annotated where it stands.
+[tool.bandit]
+skips = ["B403", "B404"]
+
+# flake8 is configured in .flake8, and only there: flake8 does not read
+# pyproject.toml, so a [tool.flake8] table here said 88 columns while every
+# run used .flake8's 120. Enforced by tests/unit/test_packaging_metadata.py.

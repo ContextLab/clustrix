@@ -113,6 +113,7 @@ import doctest
 import importlib
 import inspect
 import io
+import linecache
 import json
 import os
 import signal
@@ -130,6 +131,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 CLUSTER_REQUIRED_RE = re.compile(r"^#\s*cluster-required\b\s*:?\s*(.*)$", re.IGNORECASE)
 FILE_MARKER_RE = re.compile(r"^#\s*([A-Za-z_][A-Za-z0-9_]*\.py)\s*$")
+
+#: A tutorial's configuration file as a notebook names it on GitHub, on a
+#: branch written out or as ``{CLUSTRIX_BRANCH}``. Group 1 is the path in
+#: the repository.
+RAW_CONFIG_URL_RE = re.compile(
+    r"https://raw\.githubusercontent\.com/ContextLab/clustrix/"
+    r"(?:\{CLUSTRIX_BRANCH\}|[A-Za-z0-9._-]+)/"
+    r"(docs/source/tutorials/configs/[A-Za-z0-9._-]+)"
+)
+
+#: The digest a notebook pins its configuration file to.
+PINNED_SHA256_RE = re.compile(r"CONFIG_SHA256\s*=\s*[\"']([^\"']*)[\"']")
 
 
 @dataclass
@@ -572,10 +585,11 @@ def run_block(block: CodeBlock, namespace: dict, scratch_dir: Path) -> Result:
     try:
         os.chdir(scratch_dir)
         with contextlib.redirect_stdout(stdout_buf):
-            code = compile(
-                block.content, f"{block.source_file}:{block.line_no}", "exec"
-            )
-            exec(code, namespace)
+            name = f"{block.source_file}:{block.line_no}"
+            # As IPython does for a cell: parallel=True reads the source.
+            lines = block.content.splitlines(keepends=True)
+            linecache.cache[name] = (len(block.content), None, lines, name)
+            exec(compile(block.content, name, "exec"), namespace)
         return Result(block, "runnable", True, "executed OK")
     except SystemExit as e:
         # A documented example that calls sys.exit() would otherwise terminate
@@ -697,11 +711,43 @@ def _cell_to_python(source: str) -> tuple[str, str]:
 SHELL_ESCAPE_RE = re.compile(r"^\s*!")
 INSTALLER_MAGIC_RE = re.compile(r"^\s*%(pip|conda)\b")
 
+#: The opening line of a block that runs only in Google Colab. The kernel the
+#: checker starts is not Colab, so nothing inside such a block runs there:
+#: the notebooks install clustrix this way, and a ``%pip`` or ``!`` line in
+#: that block cannot change this machine.
+COLAB_GUARD_RE = re.compile(
+    r"""^(\s*)if\s+(["'])google\.colab\2\s+in\s+sys\.modules\s*:\s*$"""
+)
+
+
+def _colab_only_lines(lines: List[str]) -> set[int]:
+    """Indices of the lines inside an ``if "google.colab" in sys.modules:`` block.
+
+    The block is everything indented deeper than its ``if`` line, up to the
+    first non-blank line that is not; an ``else:`` ends it, as it should, since
+    an ``else`` branch runs everywhere except Colab.
+    """
+    guarded: set[int] = set()
+    guard_indent: Optional[int] = None
+    for index, line in enumerate(lines):
+        if guard_indent is not None:
+            if not line.strip() or len(line) - len(line.lstrip()) > guard_indent:
+                guarded.add(index)
+                continue
+            guard_indent = None
+        match = COLAB_GUARD_RE.match(line)
+        if match:
+            guard_indent = len(match.group(1))
+    return guarded
+
 
 def _unsafe_magic_reason(source: str) -> Optional[str]:
     """Why this cell must not be handed to a kernel, or None."""
     lines = source.split("\n")
-    for line in lines:
+    colab_only = _colab_only_lines(lines)
+    for index, line in enumerate(lines):
+        if index in colab_only:
+            continue
         if SHELL_ESCAPE_RE.match(line):
             return f"runs a shell command ({line.strip()[:40]!r})"
         if INSTALLER_MAGIC_RE.match(line):
@@ -722,6 +768,53 @@ def _read_notebook(path: Path) -> dict:
 def _cell_source(cell: dict) -> str:
     source = cell.get("source", "")
     return "".join(source) if isinstance(source, list) else source
+
+
+def _configs_from_this_checkout(source: str) -> str:
+    """``source`` with each tutorial configuration URL replaced by the file in
+    this checkout. A notebook names its configuration on GitHub, which holds
+    what was pushed, not what is being checked; the file here is what CI
+    must test. ``load_config`` and ``load_url`` take a path as well as a URL
+    and check a ``sha256=`` against it the same way."""
+    return RAW_CONFIG_URL_RE.sub(lambda m: (REPO_ROOT / m.group(1)).as_posix(), source)
+
+
+def _config_pin_problems(path: Path) -> List[tuple[int, str]]:
+    """Each cell naming a tutorial configuration must name one that exists
+    and pin it with a ``CONFIG_SHA256`` equal to that file's digest: a
+    changed file with an old digest would fail for every reader."""
+    import hashlib
+
+    problems = []
+    for index, cell in enumerate(_read_notebook(path).get("cells", [])):
+        source = _cell_source(cell)
+        named = RAW_CONFIG_URL_RE.findall(source)
+        if cell.get("cell_type") != "code" or not named:
+            continue
+        pins = PINNED_SHA256_RE.findall(source)
+        if len(named) != 1 or len(pins) != 1:
+            problems.append(
+                (
+                    index,
+                    f"names {len(named)} configuration URL(s) and {len(pins)} "
+                    "CONFIG_SHA256; a cell names one of each",
+                )
+            )
+            continue
+        config = REPO_ROOT / named[0]
+        if not config.is_file():
+            problems.append((index, f"{named[0]} is not in the repository"))
+            continue
+        actual = hashlib.sha256(config.read_bytes()).hexdigest()
+        if pins[0].lower() != actual:
+            problems.append(
+                (
+                    index,
+                    f"CONFIG_SHA256 is {pins[0]}, but {named[0]} has SHA-256 "
+                    f"{actual}; update the notebook",
+                )
+            )
+    return problems
 
 
 def extract_notebook_blocks(target: TargetFile) -> List[CodeBlock]:
@@ -833,6 +926,9 @@ def _execute_notebook(path: Path) -> tuple:
     from nbclient import NotebookClient
 
     notebook = nbformat.read(str(path), as_version=4)
+    for cell in notebook.cells:
+        if cell.cell_type == "code":
+            cell.source = _configs_from_this_checkout(cell.source)
     with tempfile.TemporaryDirectory(prefix="clustrix_nb_jupyter_") as jupyter_root:
         with tempfile.TemporaryDirectory(prefix="clustrix_nb_run_") as workdir:
             with tempfile.TemporaryDirectory(prefix="clustrix_nb_cfg_") as config_dir:
@@ -965,6 +1061,8 @@ def check_notebook(target: TargetFile, blocks: List[CodeBlock]) -> List[Result]:
         results.append(Result(block, mode, passed, detail))
 
     static = [verify_static(block) for block in blocks]
+    for cell_index, detail in _config_pin_problems(target.path):
+        attach(cell_index, "static", False, detail)
 
     raw = {
         index: _cell_source(cell)
@@ -1196,9 +1294,8 @@ def discover_targets() -> List[TargetFile]:
     # Deliberately NOT enforced: the development notes elsewhere under docs/
     # (session logs, design analyses, issue write-ups). Those are historical
     # records of what someone believed at the time, and several contain code
-    # that never ran. Rewriting them would falsify the record; they are
-    # inventoried in the session notes instead. Run with --include-notes to
-    # see them.
+    # that never ran. Rewriting them would falsify the record. Run with
+    # --include-notes to see them.
     docs_root = REPO_ROOT / "docs"
     targets.extend(_discover_under(docs_root / "source"))
 

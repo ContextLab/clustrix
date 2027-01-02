@@ -6,22 +6,29 @@ to disk. Nothing is mocked: a test that wants an editable install creates a real
 ``sys.path`` entry at it.
 """
 
+import importlib
+import importlib.metadata
 import json
 import os
 import subprocess
 import sys
+import threading
 
 import pytest
 
+from clustrix import utils
+from clustrix.config import ClusterConfig, configure
+from clustrix.job_records import canonical_digest
 from clustrix.utils import (
     _canonical_package_name,
-    _conda_env_ready_commands,
     _distribution_records,
-    _parse_conda_env_paths,
-    _select_remote_python,
+    _environment_key,
     _unreproducible_reason,
+    deserialize_function,
+    environment_build_script,
     get_environment_requirements,
     get_unreproducible_requirements,
+    serialize_function,
     unreproducible_module_owners,
 )
 
@@ -191,6 +198,27 @@ def test_a_name_found_twice_keeps_its_unreproducible_reading(fake_site, tmp_path
         sys.path.remove(str(source_tree))
 
 
+def test_a_shadowed_copy_does_not_set_the_pin(fake_site, tmp_path):
+    """Two plain installs of one name: the pin is the copy ``import`` loads.
+
+    This is Colab: numpy 2.x in /usr/local/lib/python3.X/dist-packages, first
+    on sys.path, and Debian's numpy 1.26.4 in /usr/lib/python3/dist-packages,
+    later. Pinning the shadowed 1.26.4 made the worker compile it from source.
+    """
+    write_distribution(fake_site, "shadowpkg", "2.4.6")
+    shadowed_site = tmp_path / "shadowed_site"
+    shadowed_site.mkdir()
+    write_distribution(shadowed_site, "shadowpkg", "1.26.4")
+    sys.path.append(str(shadowed_site))
+    try:
+        assert importlib.metadata.version("shadowpkg") == "2.4.6"
+        print("pinned:", get_environment_requirements().get("shadowpkg"))
+        assert get_environment_requirements()["shadowpkg"] == "2.4.6"
+        assert _distribution_records()["shadowpkg"]["version"] == "2.4.6"
+    finally:
+        sys.path.remove(str(shadowed_site))
+
+
 def test_clustrix_is_never_replicated():
     """clustrix is the machinery running the job, not part of the environment.
 
@@ -236,77 +264,128 @@ def test_egg_info_source_tree_is_reported_as_a_checkout(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# D8: remote Python minor-version skew must be refused
+# D8: the worker's Python is this one's minor version, and never the host's
 # --------------------------------------------------------------------------
 
-
-def test_matching_remote_python_is_selected():
-    probed = [("python3.11", "3.11"), ("python3", "3.11")]
-    assert _select_remote_python(probed, "3.11") == ("python3.11", "3.11")
+PINS = {"dill": "0.4.0", "cloudpickle": "3.1.1", "numpy": "2.1.0", "six": "1.17.0"}
 
 
-def test_matching_remote_python_is_preferred_over_an_earlier_candidate():
-    probed = [("python3.12", "3.12"), ("python3.9", "3.9")]
-    assert _select_remote_python(probed, "3.9") == ("python3.9", "3.9")
-
-
-def test_remote_python_minor_version_skew_is_refused():
-    """A 3.9 cluster cannot load a 3.12 payload; say so instead of trying."""
-    probed = [("python3.9", "3.9"), ("python3", "3.9")]
-    with pytest.raises(RuntimeError) as excinfo:
-        _select_remote_python(probed, "3.12")
-    message = str(excinfo.value)
-    assert "3.9" in message and "3.12" in message
-    assert "bytecode" in message
-
-
-def test_no_remote_python_at_all_is_refused():
-    with pytest.raises(RuntimeError) as excinfo:
-        _select_remote_python([], "3.11")
-    assert "No Python 3 interpreter" in str(excinfo.value)
-
-
-# --------------------------------------------------------------------------
-# D9: a half-built conda environment must not be cached as ready
-# --------------------------------------------------------------------------
-
-
-def test_conda_env_listing_is_parsed_into_prefixes():
-    listing = (
-        "# conda environments:\n"
-        "#\n"
-        "base                  *  /opt/conda\n"
-        "clustrix_venv1_py311_abc /opt/conda/envs/clustrix_venv1_py311_abc\n"
+def build_lines(python_version="3.11", requirements=None, config=None):
+    script = environment_build_script(
+        "/work/job_1", python_version, requirements or PINS, config
     )
-    assert _parse_conda_env_paths(listing) == {
-        "base": "/opt/conda",
-        "clustrix_venv1_py311_abc": "/opt/conda/envs/clustrix_venv1_py311_abc",
-    }
+    print(script)
+    return script.splitlines()
 
 
-def test_readiness_marker_is_stamped_per_environment():
-    commands = _conda_env_ready_commands(["env_one", "env_two"])
-    assert len(commands) == 2
-    for name, command in zip(["env_one", "env_two"], commands):
-        assert command.startswith(f"conda run -n {name} python -c ")
-        assert ".clustrix_ready" in command
-        assert "sys.prefix" in command
+@pytest.mark.parametrize("version", ["3.9", "3.11", "3.13"])
+def test_the_build_asks_for_exactly_the_submitting_minor_version(version):
+    """dill embeds CPython bytecode, which does not load across minor
+    versions, so both environments are created from the version asked for
+    and from no other."""
+    lines = build_lines(version)
+    created = [line for line in lines if '"$_cx_uv" venv ' in line]
+    assert len(created) == 2
+    assert all(f" --python {version} " in line for line in created)
+    assert f'"$_cx_uv" python install --quiet --no-bin {version}' in lines
+
+
+def test_the_build_uses_no_python_conda_or_uv_from_the_host():
+    lines = build_lines()
+    assert "export UV_PYTHON_PREFERENCE=only-managed" in lines
+    assert "export UV_NO_CONFIG=1" in lines
+    text = "\n".join(lines)
+    assert "conda" not in text
+    assert "command -v uv" not in text
+    assert "command -v python" not in text
+    assert " -m venv " not in text
+    # Every uv that runs is the one under the work directory.
+    for line in lines:
+        if " pip install " in line or " venv " in line or " python install " in line:
+            assert '"$_cx_uv"' in line, line
+    assert "_cx_uv_dir=/work/tools/uv-" in text
+
+
+def test_everything_uv_writes_is_kept_under_the_work_directory():
+    lines = build_lines()
+    assert "export UV_CACHE_DIR=/work/tools/uv-cache" in lines
+    assert "export UV_PYTHON_INSTALL_DIR=/work/tools/python" in lines
+
+
+def test_the_pins_are_installed_as_they_are():
+    """No package is swapped for a GPU build, and none is added: the
+    requirements file holds the caller's names at the caller's versions."""
+    lines = build_lines(requirements=dict(PINS, torch="2.5.1", tensorflow="2.18.0"))
+    start = lines.index(next(line for line in lines if "<<'CLUSTRIX_PINS'" in line))
+    end = lines.index("CLUSTRIX_PINS")
+    assert lines[start + 1 : end] == [
+        "numpy==2.1.0",
+        "six==1.17.0",
+        "tensorflow==2.18.0",
+        "torch==2.5.1",
+    ]
+    text = "\n".join(lines)
+    for added in ("cu118", "pytorch-cuda", "cudf", "cuml", "cugraph", "numba"):
+        assert added not in text
+
+
+# --------------------------------------------------------------------------
+# D9: a half-built environment must not be cached as ready
+# --------------------------------------------------------------------------
 
 
 def test_environment_setup_has_no_silent_install_failures():
-    """`pip install X || echo 'Failed to install X'` cached a broken environment."""
-    import inspect
+    """`pip install X || echo 'Failed to install X'` cached a broken
+    environment. Under ``set -e`` every install that is not the one
+    deliberate probe ends the build, and the marker is written after all
+    of them."""
+    config = ClusterConfig(
+        cluster_packages=["extra-one==1.0"],
+        venv_post_install_commands=["python -m extra_one.setup"],
+    )
+    lines = build_lines(config=config)
+    assert lines[0] == "set -e"
+    assert not any("Failed to install" in line for line in lines)
+    assert not any("Post-install command failed" in line for line in lines)
 
-    from clustrix import utils
+    marker = next(i for i, line in enumerate(lines) if line.startswith("touch "))
+    assert lines[marker].endswith("/.clustrix_ready")
+    work = [
+        i
+        for i, line in enumerate(lines)
+        if " pip install " in line or "extra_one.setup" in line
+    ]
+    assert work and max(work) < marker
+    # The only installs allowed to fail are the one-at-a-time probes, which
+    # record the pin they could not install, and the final resolve, which
+    # says so in a line the submitter reads.
+    tolerated = [line for line in lines if " pip install " in line and "||" in line]
+    assert len(tolerated) == 2
+    assert (
+        '--no-deps "$_cx_pin"' in tolerated[0] and ".clustrix_skipped" in tolerated[0]
+    )
+    assert tolerated[1].endswith("|| echo clustrix-dependencies-unresolved")
 
-    source = inspect.getsource(utils.setup_two_venv_environment)
-    assert "echo 'Failed to install" not in source, source
-    assert "echo 'Post-install command failed" not in source, source
-    # The readiness stamp must be the last thing appended, after every install.
-    stamp_at = source.index("_conda_env_ready_commands")
-    join_at = source.index('full_command = " && ".join(commands)')
-    assert stamp_at < join_at
-    assert "pip install" not in source[stamp_at:join_at]
+
+def test_what_the_environment_is_built_from_names_it():
+    """Same inputs, same environment; any input that changes what is
+    installed changes the name, so one is never reused for the other."""
+    base = _environment_key("3.11", PINS, ClusterConfig())
+    assert base == _environment_key("3.11", dict(PINS), ClusterConfig())
+    different = [
+        _environment_key("3.12", PINS, ClusterConfig()),
+        _environment_key("3.11", dict(PINS, six="1.16.0"), ClusterConfig()),
+        _environment_key("3.11", PINS, ClusterConfig(excluded_packages=["six"])),
+        _environment_key("3.11", PINS, ClusterConfig(cluster_packages=["x==1"])),
+        _environment_key(
+            "3.11", PINS, ClusterConfig(venv_post_install_commands=["true"])
+        ),
+        _environment_key(
+            "3.11", PINS, ClusterConfig(replicate_local_environment=False)
+        ),
+    ]
+    assert base not in different
+    assert len(set(different)) == len(different)
 
 
 # --------------------------------------------------------------------------
@@ -361,3 +440,233 @@ def test_payload_using_an_uninstallable_package_is_refused(tmp_path, monkeypatch
     finally:
         sys.path.remove(str(site))
         sys.modules.pop("privatepkg", None)
+
+
+# ---------------------------------------------------------------------------
+# R5: the serializers are pinned even when the environment is not mirrored
+# ---------------------------------------------------------------------------
+
+
+def _serializer_pins():
+    return {name: importlib.metadata.version(name) for name in ("cloudpickle", "dill")}
+
+
+def _minimal_payload():
+    """What ``serialize_function`` reports for a function importing nothing
+    third-party: the serializers are not among what it imports."""
+    from clustrix.utils import serialize_function
+
+    def add(a, b):
+        return a + b
+
+    data = serialize_function(add, (1, 2), {})
+    assert "dill" not in data["required_packages"], data["required_packages"]
+    return data
+
+
+def test_an_unmirrored_environment_still_pins_the_serializers():
+    """With replicate_local_environment=False the build installed `dill`
+    unpinned: whatever the index had that day, not the version that wrote
+    the payload -- and dill's format is not stable across versions."""
+    from clustrix.executor_schedulers import SchedulerManager
+
+    config = ClusterConfig(cluster_type="ssh", replicate_local_environment=False)
+    manager = SchedulerManager(config, connection_manager=None)
+    requirements = manager._job_requirements(_minimal_payload())
+    script = environment_build_script("/w/job_1", "3.12", requirements, config)
+    print(script)
+
+    for name, version in _serializer_pins().items():
+        assert requirements.get(name) == version
+        assert f"{name}=={version}" in script
+    # The pins are part of what names the environment, so a caller with a
+    # different dill is not handed this one.
+    other = dict(requirements, dill="0.0.1")
+    assert _environment_key("3.12", requirements, config) != _environment_key(
+        "3.12", other, config
+    )
+
+
+def test_an_unmirrored_hf_job_still_pins_the_serializers():
+    from clustrix.hf_jobs import HFJobsManager
+
+    config = ClusterConfig(
+        cluster_type="huggingface", replicate_local_environment=False
+    )
+    packages = HFJobsManager(config)._extra_packages(
+        {}, _minimal_payload()["requirements"]
+    )
+    for name, version in _serializer_pins().items():
+        assert f"{name}=={version}" in packages, packages
+
+
+# --------------------------------------------------------------------------
+# Only a package the job would import is refused
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def git_installed(fake_site, monkeypatch):
+    """``gittool``: a real importable package, installed from a git checkout.
+
+    Its ``smuggle`` is in the namespace of every function made by
+    ``in_a_notebook``, as the name a notebook imports is.
+    """
+    (fake_site / "gittool.py").write_text("def smuggle(name):\n    return name\n")
+    write_distribution(
+        fake_site,
+        "gittool",
+        "0.3.0",
+        direct_url={
+            "url": "https://github.com/example/gittool",
+            "vcs_info": {"vcs": "git", "commit_id": "eb777a7"},
+        },
+        top_level=["gittool"],
+    )
+    # The directory is an install, not the user's project.
+    monkeypatch.setattr(
+        utils,
+        "_INSTALLED_ROOTS",
+        utils._INSTALLED_ROOTS + (os.path.realpath(fake_site) + os.sep,),
+    )
+    yield importlib.import_module("gittool")
+    del sys.modules["gittool"]
+
+
+def in_a_notebook(source, **names):
+    """The function ``f`` of ``source``, defined in a notebook's namespace."""
+    namespace = {"__name__": "__main__", **names}
+    exec(source, namespace)
+    return namespace["f"]
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("def f(a, b):\n    return a + b\n", 5),
+        ("def f(a, b):\n    import math\n    return math.hypot(a, b) > 0\n", True),
+        (
+            "def helper(a):\n    return a * 10\n"
+            "def unused():\n    return smuggle('x')\n"
+            "def f(a, b):\n    return helper(a) + b\n",
+            23,
+        ),
+    ],
+)
+def test_a_package_the_notebook_has_and_the_function_does_not_use(
+    git_installed, source, expected
+):
+    function = in_a_notebook(
+        source, gittool=git_installed, smuggle=git_installed.smuggle
+    )
+    sent = serialize_function(function, (2, 3), {})
+    loaded, args, kwargs = deserialize_function(sent)
+    assert loaded(*args, **kwargs) == expected
+    assert "gittool" not in sent["required_packages"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f():\n    return smuggle('x')\n",
+        "def f():\n    return gittool.smuggle('x')\n",
+        "def helper():\n    return smuggle('x')\ndef f():\n    return helper()\n",
+    ],
+)
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"excluded_packages": ["GitTool"]},
+        {"cluster_packages": ["GitTool @ git+https://github.com/example/gittool"]},
+        {"cluster_packages": ["gittool[extra]>=0.3"]},
+    ],
+)
+def test_a_package_the_function_uses_is_refused_unless_told(
+    git_installed, source, setting
+):
+    function = in_a_notebook(
+        source, gittool=git_installed, smuggle=git_installed.smuggle
+    )
+    with pytest.raises(
+        RuntimeError, match="cannot be installed on the cluster: gittool"
+    ):
+        serialize_function(function, (), {})
+    configure(**setting)
+    loaded, _, _ = deserialize_function(serialize_function(function, (), {}))
+    assert loaded() == "x"
+
+
+def test_a_package_reached_through_an_argument_is_refused(git_installed):
+    function = in_a_notebook("def f(g):\n    return g('x')\n")
+    with pytest.raises(RuntimeError, match="gittool"):
+        serialize_function(function, (git_installed.smuggle,), {})
+
+
+# --------------------------------------------------------------------------
+# An environment that joins sys.path while the notebook runs
+# --------------------------------------------------------------------------
+
+
+def install(site, name, version):
+    """A real importable package in ``site``, as an installer leaves it."""
+    package = site / name
+    package.mkdir()
+    (package / "__init__.py").write_text("def double(x):\n    return x * 2\n")
+    dist_info = write_distribution(site, name, version, top_level=[name])
+    (dist_info / "RECORD").write_text(f"{name}/__init__.py,,\n")
+
+
+@pytest.fixture(params=["site-packages", "dist-packages"])
+def later_site(request, tmp_path, monkeypatch):
+    """An installation directory of its own, as davos makes for a project."""
+    site = tmp_path / "projects" / "nb" / "env" / "lib" / request.param
+    site.mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(site))
+    yield site
+    for name in ("smuggledone", "smuggledtwo"):
+        sys.modules.pop(name, None)
+
+
+def test_packages_of_an_environment_added_later_are_installed_code(later_site):
+    install(later_site, "smuggledone", "1.2.3")
+    module = importlib.import_module("smuggledone")
+    assert not utils._is_local_module(module)
+
+    add = in_a_notebook("def f(a, b):\n    return a + b\n", smuggledone=module)
+    sent = serialize_function(add, (2, 3), {})
+    assert "smuggledone" not in sent["required_packages"]
+
+    source = "def f(a):\n    return smuggledone.double(a)\n"
+    for body in (source, source.replace(":\n", ":\n    import smuggledone\n", 1)):
+        uses = in_a_notebook(body, smuggledone=module)
+        sent = serialize_function(uses, (4,), {})
+        assert sent["required_packages"]["smuggledone"] == "1.2.3"
+        loaded, args, kwargs = deserialize_function(sent)
+        assert loaded(*args, **kwargs) == 8
+
+
+def test_a_package_installed_between_two_calls_is_seen(later_site):
+    install(later_site, "smuggledone", "1.2.3")
+    assert get_environment_requirements()["smuggledone"] == "1.2.3"
+    assert "smuggledtwo" not in get_environment_requirements()
+
+    install(later_site, "smuggledtwo", "0.5")
+    importlib.invalidate_caches()
+    uses = in_a_notebook(
+        "def f(a):\n    import smuggledtwo\n    return smuggledtwo.double(a)\n"
+    )
+    sent = serialize_function(uses, (4,), {})
+    assert sent["required_packages"]["smuggledtwo"] == "0.5"
+    assert get_environment_requirements()["smuggledtwo"] == "0.5"
+
+
+def test_a_call_that_uses_such_a_package_can_be_resumed(later_site):
+    """Its key names the package; it does not hash what the package holds."""
+    install(later_site, "smuggledone", "1.2.3")
+    module = importlib.import_module("smuggledone")
+    uses = in_a_notebook(
+        "def f(a):\n    return smuggledone.double(a)\n", smuggledone=module
+    )
+    before = canonical_digest(uses)
+    module.handle = threading.Lock()  # nothing can pickle this
+    assert canonical_digest(uses) == before

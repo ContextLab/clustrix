@@ -1,0 +1,3 @@
+# The configuration tutorial 2 loads into the notebook widget. The
+# notebook pins this file's SHA-256 digest; change one, change both.
+cluster_type: local

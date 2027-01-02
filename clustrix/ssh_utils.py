@@ -11,7 +11,7 @@ import subprocess
 import logging
 import platform
 from pathlib import Path
-from typing import Optional, Tuple, List, Dict, Any
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import paramiko
 from clustrix.config import ClusterConfig
 from clustrix.credential_release import CredentialTarget, hostless_secret_refusal
@@ -61,6 +61,15 @@ class SSHConnectionError(SSHKeySetupError):
 #: ``config``, ``known_hosts``, ``authorized_keys`` or a ``.pub`` file.
 _CLUSTRIX_KEY_NAME = re.compile(r"^id_[A-Za-z0-9]+_clustrix(_.+)?$")
 
+#: One line of a ``.pub`` file. Group 1 is ``<type> <base64>``: the part that
+#: identifies the key, free of every shell metacharacter.
+_PUBLIC_KEY_LINE = re.compile(r"^([A-Za-z0-9@.-]+ [A-Za-z0-9+/]+={0,3})( [^\n]*)?$")
+
+#: Endings that pattern would otherwise accept. ``.pub`` is the public half;
+#: the rest are copies somebody set aside, and a retired key must not be
+#: offered to a host just because its name still starts the right way.
+_NOT_A_PRIVATE_KEY_SUFFIXES = (".pub", ".bak", ".old", ".orig", ".backup", "~")
+
 #: Private key names OpenSSH itself uses by default.
 _STANDARD_KEY_NAMES = [
     "id_rsa",
@@ -89,7 +98,8 @@ def find_ssh_keys() -> List[str]:
         clustrix_names = sorted(
             entry.name
             for entry in ssh_dir.iterdir()
-            if _CLUSTRIX_KEY_NAME.match(entry.name) and not entry.name.endswith(".pub")
+            if _CLUSTRIX_KEY_NAME.match(entry.name)
+            and not entry.name.endswith(_NOT_A_PRIVATE_KEY_SUFFIXES)
         )
     except OSError:
         clustrix_names = []
@@ -122,9 +132,16 @@ def detect_working_ssh_key(
     username: str,
     port: int = 22,
     config: Optional[ClusterConfig] = None,
+    key_files: Sequence[str] = (),
 ) -> Optional[str]:
-    """Check if any existing SSH key already works for this host."""
-    return detect_existing_ssh_key(hostname, username, port, config=config)
+    """Check if any existing SSH key already works for this host.
+
+    ``key_files`` are tried first -- the configured ``key_file``, which
+    need not be in ``~/.ssh``.
+    """
+    return detect_existing_ssh_key(
+        hostname, username, port, config=config, key_files=key_files
+    )
 
 
 def validate_ssh_key(
@@ -167,6 +184,7 @@ def detect_existing_ssh_key(
     username: str,
     port: int = 22,
     config: Optional[ClusterConfig] = None,
+    key_files: Sequence[str] = (),
 ) -> Optional[str]:
     """
     Check if SSH keys already work for the given host.
@@ -181,7 +199,8 @@ def detect_existing_ssh_key(
     Returns:
         Path to working SSH key, or None if no key works
     """
-    ssh_keys = find_ssh_keys()
+    named = [str(Path(k).expanduser()) for k in key_files if k]
+    ssh_keys = named + [k for k in find_ssh_keys() if k not in named]
 
     for key_path in ssh_keys:
         try:
@@ -242,16 +261,19 @@ def generate_ssh_key_pair(
 def generate_ssh_key(
     key_path: str,
     key_type: str = "ed25519",
-    passphrase: str = "",
     comment: Optional[str] = None,
 ) -> Tuple[str, str]:
     """
-    Generate SSH key pair using ssh-keygen.
+    Generate an SSH key pair, without a passphrase, using ssh-keygen.
+
+    The key is for unattended jobs, so it has no passphrase. There used to be
+    a ``passphrase`` parameter that no caller set; it went to ssh-keygen as
+    ``-N <passphrase>``, on the command line, where any local user can read
+    it (``ps``, ``/proc/<pid>/cmdline``). It was removed rather than kept.
 
     Args:
         key_path: Path for the private key file
         key_type: Type of key to generate ('ed25519', 'rsa', 'ecdsa')
-        passphrase: Passphrase for the key (empty for no passphrase)
         comment: Comment for the key (defaults to user@hostname)
 
     Returns:
@@ -262,19 +284,17 @@ def generate_ssh_key(
     """
     try:
         # Ensure ssh-keygen is available
-        subprocess.run(["ssh-keygen", "--help"], capture_output=True, check=False)
+        # bandit B603 B607: argv list, no shell; probes for ssh-keygen by name.
+        subprocess.run(
+            ["ssh-keygen", "--help"], capture_output=True, check=False
+        )  # nosec B603 B607
     except FileNotFoundError:
         raise SSHKeyGenerationError(
             "ssh-keygen not found. Please install OpenSSH client."
         )
 
     # Prepare ssh-keygen command
-    cmd = ["ssh-keygen", "-t", key_type, "-f", key_path]
-
-    if passphrase:
-        cmd.extend(["-N", passphrase])
-    else:
-        cmd.extend(["-N", ""])  # No passphrase
+    cmd = ["ssh-keygen", "-t", key_type, "-f", key_path, "-N", ""]
 
     if comment:
         cmd.extend(["-C", comment])
@@ -284,7 +304,19 @@ def generate_ssh_key(
     key_dir.mkdir(mode=0o700, exist_ok=True)
 
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        # stdin is closed on purpose. When key_path already exists
+        # ssh-keygen asks "Overwrite (y/n)?" and waits; its output is
+        # captured here, so on a terminal that was a silent hang on a
+        # question nobody could see. With no stdin it declines and exits
+        # non-zero, and the key that was there is left alone.
+        # bandit B603: argv list, no shell; ssh-keygen with arguments built above.
+        subprocess.run(  # nosec B603
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
         logger.info(f"Generated SSH key pair: {key_path}")
 
         # Belt and braces, not a fix for a window: ssh-keygen creates
@@ -300,7 +332,9 @@ def generate_ssh_key(
         return key_path, f"{key_path}.pub"
 
     except subprocess.CalledProcessError as e:
-        raise SSHKeyGenerationError(f"Failed to generate SSH key: {e.stderr}")
+        # The refusal to overwrite goes to stdout, everything else to stderr.
+        reason = (e.stderr or e.stdout or "").strip()
+        raise SSHKeyGenerationError(f"Failed to generate SSH key: {reason}")
 
 
 def add_host_key(hostname: str, port: int = 22) -> bool:
@@ -334,7 +368,10 @@ def add_host_key(hostname: str, port: int = 22) -> bool:
             cmd.extend(["-p", str(port)])
         cmd.append(hostname)
 
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        # bandit B603: argv list, no shell; reached only under auto_add, a trusted-only setting.
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=10
+        )  # nosec B603
         if result.returncode == 0 and result.stdout.strip():
             # Append to known_hosts file
             known_hosts_path = _user_known_hosts_path()
@@ -509,6 +546,17 @@ def deploy_public_key(
     except IOError as e:
         raise SSHKeyDeploymentError(f"Cannot read public key file: {e}")
 
+    # ``<type> <base64>`` is what identifies the key in authorized_keys, and
+    # it is interpolated into a remote shell command below -- so it is
+    # checked here against the only shape a public key can have.
+    key_match = _PUBLIC_KEY_LINE.match(public_key_content)
+    if key_match is None:
+        raise SSHKeyDeploymentError(
+            f"{public_key_path} is not an OpenSSH public key "
+            "(expected '<type> <base64> [comment]' on one line)"
+        )
+    key_identity = key_match.group(1)
+
     # Whether OpenSSH and paramiko may offer the identities the user
     # already has -- ``~/.ssh/id_rsa``, ``~/.ssh/id_ed25519``, the running
     # ssh-agent. They are secrets that name no host, so the question is
@@ -542,11 +590,22 @@ def deploy_public_key(
             config=config,
         )
 
-        result = subprocess.run(
+        # No stdin and no controlling terminal. OpenSSH never reads a
+        # password from stdin -- it opens /dev/tty -- so the password this
+        # used to pipe in went nowhere, and from a terminal (``clustrix
+        # ssh-setup``) the user who had just typed their password was shown
+        # a second "user@host's password:" prompt whose answer clustrix
+        # could not see, and which sat there until the timeout below. In a
+        # session of its own ssh has nobody to ask: it succeeds with a key
+        # that already works or fails at once, and the paramiko deployment
+        # below is the one that uses the password.
+        # bandit B603: argv list, no shell; one user@host destination (see ssh_copy_id_command).
+        result = subprocess.run(  # nosec B603
             cmd,
             capture_output=True,
             text=True,
-            input=password if password else None,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
             timeout=30,
         )
 
@@ -607,17 +666,22 @@ def deploy_public_key(
             )
 
         # Create .ssh directory if it doesn't exist
-        stdin, stdout, stderr = client.exec_command(
+        # bandit B601: a constant command.
+        stdin, stdout, stderr = client.exec_command(  # nosec B601
             "mkdir -p ~/.ssh && chmod 700 ~/.ssh"
         )
         stdout.channel.recv_exit_status()  # Wait for command to complete
 
-        # Clean up any existing Clustrix keys first (for key rotation/refresh)
-        # Create backup and clean in multiple steps for reliability
-        cleanup_cmd = """
+        # Drop this key's own earlier line, so a redeploy replaces it rather
+        # than stacking a second copy. Only that line: this used to be
+        # ``grep -v 'Clustrix'``, and since every key clustrix generates says
+        # "generated by Clustrix" in its comment, setting up a second
+        # computer deleted the first computer's key from the cluster.
+        cleanup_cmd = f"""
         if [ -f ~/.ssh/authorized_keys ]; then
             cp ~/.ssh/authorized_keys ~/.ssh/authorized_keys.backup
-            grep -v 'Clustrix' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp || touch ~/.ssh/authorized_keys.tmp
+            grep -vF -- '{key_identity}' ~/.ssh/authorized_keys \\
+                > ~/.ssh/authorized_keys.tmp || touch ~/.ssh/authorized_keys.tmp
             mv ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys
             echo "Cleanup completed"
         else
@@ -625,19 +689,23 @@ def deploy_public_key(
             echo "Created new authorized_keys"
         fi
         """
-        stdin, stdout, stderr = client.exec_command(cleanup_cmd)
+        # bandit B601: key_identity matched _PUBLIC_KEY_LINE before it got here.
+        stdin, stdout, stderr = client.exec_command(cleanup_cmd)  # nosec B601
         cleanup_status = stdout.channel.recv_exit_status()
         cleanup_output = stdout.read().decode().strip()
 
         if cleanup_status == 0:
-            logger.info(f"Cleaned up existing Clustrix keys: {cleanup_output}")
+            logger.info(f"Removed any earlier copy of this key: {cleanup_output}")
         else:
-            logger.warning("Failed to clean up existing keys, proceeding with append")
+            logger.warning(
+                "Failed to remove an earlier copy of this key, proceeding with append"
+            )
 
         # Add new public key to authorized_keys
         escaped_key = public_key_content.replace("'", "'\"'\"'")
         cmd_str = f"echo '{escaped_key}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
-        stdin, stdout, stderr = client.exec_command(cmd_str)
+        # bandit B601: a validated public key, its single quotes escaped.
+        stdin, stdout, stderr = client.exec_command(cmd_str)  # nosec B601
         exit_status = stdout.channel.recv_exit_status()
 
         client.close()
@@ -655,11 +723,34 @@ def deploy_public_key(
         raise SSHKeyDeploymentError(f"Failed to deploy public key: {e}")
 
 
+#: The comment line that marks an ``ssh_config`` block as clustrix's own.
+_SSH_CONFIG_MARKER = "# Clustrix auto-generated entry for "
+
+
+def _ssh_config_host_line(lines: List[str], alias: str) -> Optional[int]:
+    """Index of the ``Host`` line that names ``alias`` exactly, if any.
+
+    ``Host`` takes a whitespace-separated list of patterns and the keyword is
+    case-insensitive. Comparing whole patterns is the point: this used to be
+    ``f"Host {alias}" in content``, so an entry for ``laptop`` meant an alias
+    of ``lap`` was reported as already present and never written.
+    """
+    for index, line in enumerate(lines):
+        fields = line.split("#", 1)[0].replace("=", " ", 1).split()
+        if len(fields) > 1 and fields[0].lower() == "host" and alias in fields[1:]:
+            return index
+    return None
+
+
 def update_ssh_config(
     hostname: str, username: str, key_file: str, alias: str, port: int = 22
 ) -> None:
     """
-    Add or update SSH config entry for cluster.
+    Add clustrix's SSH config entry for a cluster, or bring it up to date.
+
+    An entry clustrix wrote earlier for the same alias is replaced in place.
+    An entry for that alias the user wrote themselves is left exactly as it
+    is, with a warning: it is theirs, and ssh uses the first match anyway.
 
     Args:
         hostname: Target hostname
@@ -673,28 +764,44 @@ def update_ssh_config(
     # Create .ssh directory if it doesn't exist
     ssh_config_path.parent.mkdir(mode=0o700, exist_ok=True)
 
-    # Prepare new config entry
-    config_entry = f"""
-# Clustrix auto-generated entry for {alias}
-Host {alias}
-    HostName {hostname}
-    User {username}
-    IdentityFile {key_file}
-    IdentitiesOnly yes"""
-
+    entry_lines = [
+        f"{_SSH_CONFIG_MARKER}{alias}",
+        f"Host {alias}",
+        f"    HostName {hostname}",
+        f"    User {username}",
+        f"    IdentityFile {key_file}",
+        "    IdentitiesOnly yes",
+    ]
     if port != 22:
-        config_entry += f"\n    Port {port}"
+        entry_lines.append(f"    Port {port}")
 
-    config_entry += "\n"
-
-    # Check if entry already exists
     if ssh_config_path.exists():
-        with open(ssh_config_path, "r") as f:
-            existing_content = f.read()
-
-        # Look for existing entry for this alias
-        if f"Host {alias}" in existing_content:
-            logger.info(f"SSH config entry for {alias} already exists, skipping update")
+        lines = ssh_config_path.read_text(encoding="utf-8").splitlines()
+        host_index = _ssh_config_host_line(lines, alias)
+        if host_index is not None:
+            marker_index = host_index - 1
+            if marker_index < 0 or lines[marker_index] != entry_lines[0]:
+                logger.warning(
+                    f"{ssh_config_path} already has a 'Host {alias}' entry that "
+                    "clustrix did not write; leaving it unchanged"
+                )
+                return
+            # The block is the marker, the Host line and the indented
+            # options under it -- the shape written below, and nothing past
+            # it, so whatever the user put after the block stays theirs.
+            end = host_index + 1
+            while end < len(lines) and lines[end].strip() and lines[end][0].isspace():
+                end += 1
+            if lines[marker_index:end] == entry_lines:
+                logger.info(f"SSH config entry for {alias} is already up to date")
+                return
+            lines[marker_index:end] = entry_lines
+            # Replaced atomically, so an interrupted write cannot leave half
+            # a config behind. The *resolved* path is what is replaced: a
+            # ~/.ssh/config that is a symlink into a dotfiles repository
+            # stays a symlink, and the file it points at is the one updated.
+            write_text_securely(ssh_config_path.resolve(), "\n".join(lines) + "\n")
+            logger.info(f"Updated SSH config entry for {alias}")
             return
 
     # Append new entry.
@@ -707,7 +814,9 @@ Host {alias}
     # creates the file 0600 from the instant it exists and leaves an
     # existing one exactly as the user set it up. ~/.ssh/config holds no
     # secret; ssh only requires that it not be group- or world-writable.
-    write_text_securely(ssh_config_path, config_entry, append=True)
+    write_text_securely(
+        ssh_config_path, "\n" + "\n".join(entry_lines) + "\n", append=True
+    )
     logger.info(f"Added SSH config entry for {alias}")
 
 
@@ -766,24 +875,13 @@ def setup_ssh_keys(
         port = getattr(config, "cluster_port", 22)
 
         # Setting up key authentication *starts* by offering the host every
-        # key already in ``~/.ssh`` (step 1, ``detect_existing_ssh_key``)
-        # and then connecting with whatever else is lying around
-        # (``deploy_public_key``'s manual path). Those are secrets that name
-        # no host, so this is the same decision as route 13 and it is asked
-        # in the same place. A ``./clustrix.yml`` naming ``cluster_host``
-        # reaches here through ``clustrix ssh-setup``, both widgets' "Setup
-        # SSH keys" buttons and ``setup_auth_with_fallback`` -- and offering
-        # the victim's whole key collection to the host that file named is
-        # the leak whether or not a password was released alongside it.
-        try:
-            target = CredentialTarget.for_config(config)
-        except ValueError as exc:
-            result["error"] = str(exc)
-            return result
-        refusal = hostless_secret_refusal(target, config)
-        if refusal:
-            result["error"] = f"not offering your SSH keys to {hostname!r}: {refusal}"
-            return result
+        # key already in ``~/.ssh`` (step 1, ``detect_existing_ssh_key``).
+        # Those are secrets that name no host, and rule 2
+        # (``credential_release.hostless_host_refusal``) lets them go to the
+        # configuration's own ``cluster_host`` -- the host used here, and one
+        # no untrusted file can set: ``read_settings`` removes it at read
+        # (a ``./clustrix.yml`` reaching ``clustrix ssh-setup`` or the
+        # widget's "Set up SSH key" has no host left).
 
         # Step 1: Check if SSH keys already work (unless force_refresh)
         existing_key = None
@@ -840,7 +938,7 @@ def setup_ssh_keys(
 
                 comment = f"{username}@{hostname} (generated by Clustrix on {time.strftime('%Y-%m-%d %H:%M:%S')})"
                 private_key_path, public_key_path = generate_ssh_key(
-                    key_path, key_type, "", comment  # No passphrase for automation
+                    key_path, key_type, comment
                 )
                 logger.info(f"Generated new SSH key: {private_key_path}")
                 details = result.get("details", {})
@@ -935,7 +1033,8 @@ def get_ssh_key_info(key_path: str) -> Dict[str, Any]:
     """
     try:
         # Get key type and fingerprint
-        result = subprocess.run(
+        # bandit B603 B607: argv list, no shell; ssh-keygen -l on a key path.
+        result = subprocess.run(  # nosec B603 B607
             ["ssh-keygen", "-l", "-f", key_path],
             capture_output=True,
             text=True,

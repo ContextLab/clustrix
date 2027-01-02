@@ -1,31 +1,63 @@
+import contextlib
+import copy
 import functools
 import inspect
 import logging
 import os
+import signal
+import sys
 import threading
-from dataclasses import fields
-from typing import Any, Callable, NamedTuple, Optional, Dict, List
+import time as clock
+import weakref
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
-from .config import ClusterConfig, get_config
+from .config import ClusterConfig, default_cores_were_given, get_config
 from .executor import ClusterExecutor
+from .executor_core import JobWaitTimeout
 from .async_executor_simple import AsyncClusterExecutor
-from .local_executor import create_local_executor, is_worker_count
-from .loop_analysis import find_parallelizable_loops
-from .utils import detect_loops, serialize_function
+from . import auto_stage, job_records
+from .loop_workers import (
+    NotPicklable,
+    available_cpus,
+    gpu_pool,
+    in_worker,
+    is_worker_count,
+    shared_pool,
+)
+from .progress import Progress
+from .utils import (
+    gpu_device_groups,
+    local_gpu_devices,
+    one_gpu_per_worker,
+    remote_gpu_devices,
+    PackedFunction,
+    serialize_function,
+)
+
+if TYPE_CHECKING:
+    from .parallelize import LoopPlan, PieceArguments
 
 logger = logging.getLogger(__name__)
+
+#: ``@cluster(data=[...])`` adds paths to the inputs staged for a call and
+#: ``@cluster(no_data=[...])`` removes them; see ``clustrix.auto_stage``.
+INPUT_DATA_OPTIONS = ("data", "no_data")
 
 #: Cluster types that submit work over an API instead of SSH, and therefore
 #: never have a ``cluster_host``.
 HOSTLESS_CLUSTER_TYPES = frozenset({"huggingface"})
-
-#: ``ClusterConfig.default_cores`` as shipped. A value the user never touched
-#: is a resource default rather than an instruction, so it is not reported when
-#: a local route cannot use it; a value they set is (#152). Read off the
-#: dataclass so the two cannot drift apart.
-SHIPPED_DEFAULT_CORES = next(
-    f.default for f in fields(ClusterConfig) if f.name == "default_cores"
-)
 
 #: How many times one ``(where, because)`` reason may be spoken while
 #: ``_warning_reaches_someone`` is unable to confirm that anybody heard it.
@@ -52,7 +84,7 @@ class _CoreRequest(NamedTuple):
 
     value: int
     where: str
-    reported: Dict[tuple, int]
+    reported: Dict[str, int]
 
 
 def cluster(
@@ -62,9 +94,9 @@ def cluster(
     memory: Optional[str] = None,
     time: Optional[str] = None,
     partition: Optional[str] = None,
+    gpus: Optional[int] = None,
     parallel: Optional[bool] = None,
     auto_gpu_parallel: Optional[bool] = None,
-    environment: Optional[str] = None,
     async_submit: Optional[bool] = None,
     **kwargs,
 ):
@@ -72,29 +104,97 @@ def cluster(
     Decorator to execute functions on a cluster.
 
     Args:
-        cores: Number of CPU cores to request
+        cores: Number of CPU cores to request. With ``parallel=True`` on this
+            machine, the number of worker processes the loop is divided
+            among: ``-1``, or neither this nor ``default_cores`` given,
+            means every CPU this process may use. ``-1`` has no meaning for
+            a SLURM job.
         memory: Memory to request (e.g., "8GB")
         time: Time limit (e.g., "01:00:00")
         partition: Cluster partition to use
-        parallel: Whether to parallelize loops automatically
+        gpus: Number of GPUs each job needs. On SLURM it becomes
+            ``--gres=gpu:N`` and the scheduler assigns the devices. On an
+            ``ssh`` host and locally there is no scheduler, so every call
+            first checks that the machine has that many -- of the devices
+            ``CUDA_VISIBLE_DEVICES`` allows, if it is set -- and raises
+            ``ValueError`` if not, whether or not a loop is divided. When
+            one is, each piece is given its own of those devices through
+            ``CUDA_VISIBLE_DEVICES`` and no more pieces run at once than
+            there are devices for. On ``ssh`` a function whose loop is not
+            divided is given the first ``N``; locally it runs in this
+            process and uses whatever it finds. For HuggingFace Jobs choose
+            a GPU ``hf_flavor`` instead. What has been run on real GPUs is
+            listed in ``docs/source/parallel_loops.rst``. Not given,
+            locally, a divided loop's workers are
+            each given one of the GPUs ``nvidia-smi`` lists (and
+            ``CUDA_VISIBLE_DEVICES`` allows), in turn, sharing them when
+            there are more workers than GPUs; with none, nothing is set.
+        parallel: ``True`` says that the passes of the function's loop are
+            independent of each other, and divides the loop: among worker
+            processes on this machine, or among jobs on a cluster. The loop
+            is the first ``for`` statement at the top level of the function,
+            or, without one, the first list, dict or set comprehension that
+            is the value of a statement. A loop that cannot be divided
+            raises ``clustrix.LoopError``, which says what to change; it is
+            never run in order instead. The rules you accept, and what
+            differs from an ordinary call, are in
+            ``docs/source/parallel_loops.rst``. Without it the function runs
+            as it is written, and clustrix does not look at its loops.
         auto_gpu_parallel: NO EFFECT. The client-side GPU path it selected
             never called the decorated function -- it ran a fixed torch
             program per GPU and returned the traces of random matrices as
             the result -- so it was deleted. Passing this warns.
             Parallelize across GPUs inside your own function instead.
-        environment: Name of a conda environment that already exists on
-            the cluster. The function is executed in it -- it replaces
-            the *execution* environment clustrix would otherwise
-            replicate, and takes precedence over that replication;
-            clustrix's own serialization environment is unaffected.
-            Falls back to ``config.conda_env_name``.
+
         async_submit: Whether to submit jobs asynchronously (non-blocking)
-        **kwargs: Additional job parameters
+        **kwargs: ``hf_flavor`` and ``hf_timeout`` override the HuggingFace
+            hardware and time limit for this function. ``data=[...]`` adds
+            paths to the input files staged on an ssh or slurm cluster for
+            each call, and ``no_data=[...]`` keeps a path -- and everything
+            under it -- from being staged (see ``clustrix.auto_stage``).
+            ``inputs=[...]`` names files the function reads without an
+            argument naming them; their content is part of the call key
+            that lets a later identical ssh/slurm/huggingface call take back a job whose
+            result was never delivered (``clustrix.job_records``).
+            ``reuse_results=True`` also takes back an identical
+            call's already *delivered* result -- its job directory is kept
+            for that -- instead of running it again.
+            Any other keyword has no effect and is reported, except
+            ``environment``, which is refused: it named an existing conda
+            environment to run in, and that has been removed.
+
+    A call of the decorated function goes through one more Python frame. A
+    recursive function that calls itself through its decorated name therefore
+    reaches Python's recursion limit at half the depth, and a warning raised
+    with ``stacklevel=2`` names clustrix's file as the caller. ``__code__`` is
+    that of the frame. ``inspect.isgeneratorfunction`` is false of a decorated
+    generator function: a call checks its arguments at once, and may return the
+    handle of an asynchronous call, which no generator function does.
 
     Returns:
         Decorated function that executes on cluster
         If async_submit=True, returns AsyncJobResult for non-blocking execution
+
+    Raises:
+        ValueError: for ``environment=...``, and for a ``cores`` that is not
+            a usable count.
+        clustrix.LoopError: a ``ValueError``; with ``parallel=True``, for a
+            loop that cannot be divided.
     """
+
+    # Refused rather than reported as having no effect. The caller asked for
+    # the job to run in one particular environment, and running it in another
+    # is not that with a warning attached -- and ``configure(conda_env_name=
+    # ...)``, the other spelling of the same request, is refused too.
+    if "environment" in kwargs:
+        raise ValueError(
+            f"@cluster(environment={kwargs['environment']!r}) named an "
+            "existing conda environment to run in, and has been removed. For "
+            "ssh and slurm jobs clustrix always builds the environment "
+            "itself, under remote_work_dir: your Python version and your "
+            "packages at your versions, using nothing installed on the "
+            "cluster. Remove the keyword."
+        )
 
     # A core count that is not a positive integer is a caller error, and it
     # used to be absorbed rather than reported: ``cores=0`` fell through
@@ -104,9 +204,14 @@ def cluster(
     # ran on one core, and not even the cores warning fired (#152). ``True``
     # was a third silent absorption: ``bool`` subclasses ``int``, so it passed
     # the type check and became a request for one worker while ``False`` was
-    # refused -- see ``is_worker_count``.
-    if cores is not None and not is_worker_count(cores):
-        detail = "cores must be a positive integer."
+    # refused -- see ``is_worker_count``. ``-1`` is the one value that is not
+    # a count and is still an answer: every CPU this process may use.
+    every_cpu = type(cores) is int and cores == -1
+    if cores is not None and not every_cpu and not is_worker_count(cores):
+        detail = (
+            "cores must be a positive integer, or -1 for every CPU available "
+            "to this process."
+        )
         if isinstance(cores, bool):
             detail = (
                 "cores must be a positive integer, and a bool is not one -- "
@@ -117,11 +222,13 @@ def cluster(
         )
 
     def decorator(func: Callable) -> Callable:
+        # Only here, so that a program that marks no function never loads
+        # the code that divides loops.
+        loop_plan: Optional["LoopPlan"] = None
+        if parallel:
+            from .parallelize import plan
 
-        # One record per decorated function of the (request, reason) pairs
-        # already reported and how often, so a call in a loop does not repeat
-        # itself. See ``_warn_cores_unused``.
-        cores_reported: Dict[tuple, int] = {}
+            loop_plan = plan(func)
 
         @functools.wraps(func)
         def wrapper(*args, **func_kwargs):
@@ -133,40 +240,56 @@ def cluster(
                 "memory": memory or config.default_memory,
                 "time": time or config.default_time,
                 "partition": partition or config.default_partition,
-                # The per-call value only. `resolve_named_environment` falls
-                # back to `config.conda_env_name` itself, and folding the
-                # fallback in here erased the difference between "the caller
-                # asked for this environment" and "an old configuration file
-                # still names it" -- which is exactly the difference the
-                # migration notice for that field is about (#164).
-                "environment": environment,
+                "gpus": _validated_gpus(gpus),
             }
 
             # Per-job overrides the backends read off job_config. hf_jobs.py
             # already reads hf_flavor/hf_timeout, they were simply never put
             # there, so the documented @cluster(hf_flavor=...) was dropped.
-            passthrough_params = [
-                "hf_token",
-                "hf_username",
-                "hf_flavor",
-                "hf_timeout",
-                "hf_namespace",
-                "key_file",
-            ]
+            # Only the two a backend reads (hf_jobs.py). ``hf_token``,
+            # ``hf_username``, ``hf_namespace`` and ``key_file`` used to be
+            # listed here as well: they were copied into job_config, nothing
+            # ever read them there, and the caller was told nothing. They
+            # are configuration -- set them with configure() -- and passing
+            # one here now gets the "no effect" warning below.
+            passthrough_params = ["hf_flavor", "hf_timeout"]
 
             for param in passthrough_params:
                 if param in kwargs:
                     job_config[param] = kwargs[param]
 
+            # #183: files the function reads that no argument names. Their
+            # content goes into the call key (``job_records.call_key``).
+            if "inputs" in kwargs:
+                job_config["inputs"] = [os.fspath(p) for p in kwargs["inputs"]]
+            # #183: reuse an already delivered result of an identical call.
+            # Never by default: the key cannot see what the function reads
+            # that no argument and no ``inputs`` entry names.
+            if kwargs.get("reuse_results"):
+                job_config["reuse_results"] = True
             # A silently ignored option is worse than a rejected one: the job
             # runs with settings the caller believes they changed.
-            unknown_kwargs = sorted(set(kwargs) - set(passthrough_params))
+            unknown_kwargs = sorted(
+                set(kwargs)
+                - set(passthrough_params)
+                - set(INPUT_DATA_OPTIONS)
+                - {"inputs", "reuse_results"}
+            )
             if unknown_kwargs:
                 logger.warning(
                     "@cluster received unrecognised option(s) %s; they have no "
                     "effect. Recognised extras: %s",
                     ", ".join(unknown_kwargs),
-                    ", ".join(sorted(passthrough_params)),
+                    ", ".join(
+                        sorted(
+                            [
+                                *passthrough_params,
+                                *INPUT_DATA_OPTIONS,
+                                "inputs",
+                                "reuse_results",
+                            ]
+                        )
+                    ),
                 )
 
             # #158: ``default_queue`` outlived its only consumers. ``queue``
@@ -176,6 +299,14 @@ def cluster(
             # parameter at all -- it now lands in ``**kwargs`` and is reported
             # by the warning above -- but a value left behind in a config file
             # or a saved widget profile still has to say that it does nothing.
+            if job_config["gpus"] and config.cluster_type == "huggingface":
+                logger.warning(
+                    "@cluster(gpus=%d) has no effect on HuggingFace Jobs, "
+                    "where the hardware is the flavor: pass hf_flavor=... "
+                    "(and set hf_allow_gpu_flavors=True for one that is billed).",
+                    job_config["gpus"],
+                )
+
             stale_queue = getattr(config, "default_queue", None)
             if stale_queue:
                 logger.warning(
@@ -186,12 +317,35 @@ def cluster(
                 )
 
             # Determine execution mode
+            _refuse_a_backend_with_no_host(config)
             execution_mode = _choose_execution_mode(config, func, args, func_kwargs)
+            _warn_about_backend_options(kwargs, config, execution_mode)
 
-            # Check if function contains loops that can be parallelized
-            should_parallelize = (
-                parallel if parallel is not None else config.auto_parallel
-            )
+            # On this machine, a loop nobody gave a worker count is divided
+            # among every CPU there is. A job elsewhere still asks for the
+            # default_cores it always asked for.
+            if (
+                execution_mode == "local"
+                and cores is None
+                and not default_cores_were_given(config)
+            ):
+                job_config["cores"] = -1
+
+            # "Every CPU available" is a statement about the machine the
+            # caller is on. A scheduler has to be asked for a number, and
+            # ``--cpus-per-task=-1`` is refused by sbatch with a message that
+            # names neither clustrix nor the setting that produced it.
+            if (
+                execution_mode == "remote"
+                and config.cluster_type == "slurm"
+                and job_config["cores"] == -1
+            ):
+                raise ValueError(
+                    "cores=-1 means every CPU available to this process, "
+                    "which a SLURM job cannot be asked for: give "
+                    "@cluster(cores=...) or default_cores the number of CPUs "
+                    "each job needs."
+                )
 
             use_async = (
                 async_submit
@@ -199,24 +353,13 @@ def cluster(
                 else getattr(config, "async_submit", False)
             )
 
-            # #152: ``cores`` asks for N workers. Three routes run the function
-            # exactly once on this machine, where there is no second unit of
-            # work to give a second worker, and the number was simply dropped:
-            # the plain local path, the async local path (one job on a thread),
-            # and ``cluster_type="local"``, which reaches LocalJobManager.
-            requested = _requested_cores(cores, config, cores_reported)
-            if execution_mode == "local" and (use_async or not should_parallelize):
-                _warn_cores_unused(
-                    requested,
-                    "the local backend runs the decorated function once, in "
-                    "this process" + (", on a worker thread" if use_async else ""),
-                )
-            elif execution_mode == "remote" and config.cluster_type == "local":
-                _warn_cores_unused(
-                    requested,
-                    'cluster_type "local" runs the submitted function here '
-                    "as a single unit of work",
-                )
+            # #152: ``cores`` asks for N workers. A local call whose loop is
+            # not divided runs the function once, in this process, where
+            # there is nothing for a second worker to do, and the number used
+            # to be dropped in silence.
+            requested = _requested_cores(cores, config, wrapper)
+            if execution_mode == "local" and loop_plan is None:
+                _warn_cores_unused(requested)
 
             # ``auto_gpu_parallel`` no longer does anything. The path it
             # switched on returned the traces of random matrices instead of
@@ -235,49 +378,151 @@ def cluster(
                     auto_gpu_parallel,
                 )
 
+            # Where no scheduler stands between a GPU request and the
+            # hardware, clustrix is the only thing that can say the request
+            # cannot be met. Every route below goes through this one check,
+            # divided loop or not.
+            gpu_devices = _gpu_devices_for(job_config["gpus"], config, execution_mode)
+            if (
+                gpu_devices is not None
+                and execution_mode != "local"
+                and config.cluster_type == "ssh"
+            ):
+                # Nothing on a plain host limits a job to what it asked for:
+                # without this a gpus=2 job saw all eight devices. A job is
+                # given the first N; each piece of a divided loop is given
+                # its own group instead (``_divide_remotely``).
+                job_config["cuda_visible_devices"] = gpu_device_groups(
+                    gpu_devices, job_config["gpus"], 1
+                )[0]
+
             if execution_mode == "local":
-                if use_async:
-                    # Async local execution
-                    async_executor = _shared_async_executor(config)
-                    return async_executor.submit_job_async(
-                        func, args, func_kwargs, job_config
-                    )
-                elif should_parallelize:
-                    return _execute_local_parallel(
-                        func, args, func_kwargs, job_config, requested=requested
-                    )
+                if loop_plan is None:
+                    call, call_args, call_kwargs = func, args, func_kwargs
                 else:
-                    # Execute locally without parallelization
-                    return func(*args, **func_kwargs)
+                    # The same divided run whether the caller waits for it
+                    # or not: async only moves it onto a thread.
+                    call, call_args, call_kwargs = (
+                        _divide_locally,
+                        (loop_plan, args, func_kwargs, job_config),
+                        dict(
+                            gpu_devices=gpu_devices,
+                            assign_gpus=gpus is None,
+                            # What the caller sets later is for later calls.
+                            settings=copy.deepcopy(config) if use_async else None,
+                        ),
+                    )
+                if use_async:
+                    return _shared_async_executor(config).submit_job_async(
+                        call, call_args, call_kwargs, job_config, run_here=True
+                    )
+                return call(*call_args, **call_kwargs)
             else:
                 # Remote execution
+                if use_async and loop_plan is not None:
+                    raise ValueError(
+                        f"{func.__name__}: parallel=True and async_submit=True "
+                        "cannot be used together on a cluster: an asynchronous "
+                        "call submits one job, and a divided loop is several. "
+                        "Leave out async_submit to divide the loop, or "
+                        "parallel=True to submit the function as one job."
+                    )
+                # Said before anything is packed or sent:
+                # that is when a call looks as if it had hung.
+                progress = Progress(config, getattr(func, "__name__", repr(func)))
+                progress.called()
                 if use_async:
                     # Async execution
                     async_executor = _shared_async_executor(config)
 
-                    return async_executor.submit_job_async(
-                        func, args, func_kwargs, job_config
-                    )
-                else:
-                    # Synchronous execution (original behavior)
-                    executor = ClusterExecutor(config)
-
-                    if should_parallelize:
-                        loop_info = detect_loops(func, args, func_kwargs)
-                        if loop_info:
-                            return _execute_parallel(
-                                executor,
-                                func,
-                                args,
-                                func_kwargs,
-                                job_config,
-                                loop_info,
+                    if config.auto_stage and config.cluster_type in ("ssh", "slurm"):
+                        unstaged = auto_stage.discover(
+                            func,
+                            args,
+                            func_kwargs,
+                            extra=kwargs.get("data", ()),
+                            exclude=kwargs.get("no_data", ()),
+                        )
+                        if unstaged:
+                            logger.warning(
+                                "%s names local input (%s), and inputs are not "
+                                "staged for async_submit=True: the job will "
+                                "only find a path that already exists on the "
+                                "cluster. Call it without async_submit, or put "
+                                "the data there yourself.",
+                                getattr(func, "__name__", repr(func)),
+                                ", ".join(str(c.path) for c in unstaged),
                             )
 
-                    # Execute normally on cluster
-                    return _execute_single(
-                        executor, func, args, func_kwargs, job_config
+                    return async_executor.submit_job_async(
+                        func, args, func_kwargs, job_config, messages=progress
                     )
+                else:
+                    # Synchronous execution. The executor's connection is
+                    # closed when the call ends, however it ends: one left
+                    # to the garbage collector stayed open for as long as
+                    # the traceback of a failed call was kept.
+                    #
+                    # The local files this call names are put where its jobs
+                    # can read them, before anything is serialized: an
+                    # argument may come back pointing at the cluster's copy.
+                    data_plan = auto_stage.DataPlan()
+                    try:
+                        with (
+                            ClusterExecutor(config, progress) as executor,
+                            _sigterm_stops_the_call(),
+                        ):
+                            stages = config.auto_stage and config.cluster_type in (
+                                "ssh",
+                                "slurm",
+                            )
+
+                            def stage(function, given, named):
+                                nonlocal data_plan
+                                if not stages:
+                                    return given, named
+                                executor.connect()
+                                given, named, data_plan = auto_stage.prepare(
+                                    executor.connection_manager,
+                                    config,
+                                    function,
+                                    given,
+                                    named,
+                                    extra=kwargs.get("data", ()),
+                                    exclude=kwargs.get("no_data", ()),
+                                )
+                                job_config["data_links"] = data_plan.links
+                                return given, named
+
+                            if loop_plan is not None:
+                                result = _divide_remotely(
+                                    loop_plan,
+                                    executor,
+                                    args,
+                                    func_kwargs,
+                                    job_config,
+                                    stage,
+                                    gpu_devices,
+                                )
+                            else:
+                                args, func_kwargs = stage(func, args, func_kwargs)
+                                result = _execute_single(
+                                    executor, func, args, func_kwargs, job_config
+                                )
+                            _warn_of_deleted_paths(func, result, config)
+                            progress.finished()
+                            return result
+                    except PermissionError as error:
+                        note = auto_stage.staged_read_only(error, data_plan)
+                        if note is None:
+                            raise
+                        # The same exception, saying why: errno and filename
+                        # are kept for a caller that inspects them.
+                        raise PermissionError(
+                            error.errno,
+                            f"{error.strerror} ({note})",
+                            error.filename,
+                        ) from error
 
         # Store cluster config for access outside execution
         cluster_config = {
@@ -285,15 +530,14 @@ def cluster(
             "memory": memory,
             "time": time,
             "partition": partition,
+            "gpus": gpus,
             "parallel": parallel,
             "auto_gpu_parallel": auto_gpu_parallel,
-            "environment": environment,
             "async_submit": async_submit,
         }
         cluster_config.update(kwargs)
         setattr(wrapper, "_cluster_config", cluster_config)
-
-        return wrapper
+        return _described_as(func, wrapper)
 
     # Handle both @cluster and @cluster() usage
     if _func is None:
@@ -302,6 +546,32 @@ def cluster(
     else:
         # Called as @cluster (without parentheses)
         return decorator(_func)
+
+
+def _described_as(func: Callable, wrapper: Any) -> Callable:
+    """``wrapper`` with the signature and the defaults of ``func``."""
+    if inspect.iscoroutinefunction(func):
+        wrapper = _marked_as_coroutine_function(wrapper)
+    for name in ("__defaults__", "__kwdefaults__"):
+        setattr(wrapper, name, getattr(func, name, None))
+    with contextlib.suppress(TypeError, ValueError):  # not every callable has one
+        wrapper.__signature__ = inspect.signature(func)
+    return wrapper
+
+
+def _marked_as_coroutine_function(wrapper: Any) -> Callable:
+    """``wrapper`` such that ``inspect.iscoroutinefunction`` is true of it, as
+    of the ``async def`` it wraps."""
+    if sys.version_info >= (3, 12):
+        return inspect.markcoroutinefunction(wrapper)
+
+    @functools.wraps(wrapper)
+    async def call(*args, **kwargs):
+        result = wrapper(*args, **kwargs)
+        return await result if inspect.isawaitable(result) else result
+
+    setattr(call, "__wrapped__", wrapper.__wrapped__)
+    return call
 
 
 #: One async executor per process, not one per submission.
@@ -317,12 +587,130 @@ _ASYNC_EXECUTOR: Optional[Any] = None
 
 
 def _shared_async_executor(config):
-    """Return the process-wide async executor, creating it on first use."""
+    """Return the process-wide async executor, creating it on first use.
+
+    The thread pool is shared; the configuration is not frozen with it.
+    ``load_config`` replaces the live configuration object, so the executor
+    is handed the caller's current one every time -- built once and left
+    alone, it decided every later job against whatever was live at the
+    first async call. A job already submitted keeps the configuration it
+    was submitted under (``submit_job_async`` reads it at submission).
+    """
     global _ASYNC_EXECUTOR
     with _ASYNC_EXECUTOR_LOCK:
         if _ASYNC_EXECUTOR is None:
             _ASYNC_EXECUTOR = AsyncClusterExecutor(config)
+        else:
+            _ASYNC_EXECUTOR.config = config
         return _ASYNC_EXECUTOR
+
+
+class _Terminated(SystemExit):
+    """SIGTERM arrived while a call was waiting for jobs it had submitted."""
+
+
+@contextlib.contextmanager
+def _sigterm_stops_the_call() -> Iterator[None]:
+    """Make SIGTERM unwind a remote call, so the jobs it started are cancelled.
+
+    Left alone, SIGTERM ends the process where it stands -- a batch
+    system's time limit, ``kill``, a stopped notebook server -- and every
+    job the call had submitted keeps running on the cluster with nobody to
+    collect it. Inside this block the signal is raised as an exception in
+    the main thread instead, exactly as Ctrl-C is, so the same handlers
+    cancel the jobs. When the block has unwound the previous disposition is
+    put back and the signal is sent again, so the process still ends *by
+    SIGTERM* (status 143 to a shell), not by an exception.
+
+    Only the default disposition is replaced. A handler the program
+    installed is left in charge: if it raises (``sys.exit`` is the usual
+    one), that exception cancels the jobs the same way; if it returns, the
+    program has decided to carry on and so do its jobs. Signal handlers
+    belong to the main thread, so a call made from any other thread is not
+    covered, and neither is ``async_submit=True``, which does not wait --
+    except while Python waits for its jobs at exit
+    (``async_executor_simple._say_what_exit_waits_for`` uses this too).
+
+    A second SIGTERM during the clean-up ends the process at once.
+    **SIGKILL cannot be caught**: after ``kill -9``, or a crash of the
+    interpreter, the jobs are still on the cluster: ``clustrix jobs`` lists
+    their records, ``clustrix cancel KEY`` stops them, and an identical call
+    or ``clustrix.resume(KEY)`` collects their results instead.
+    """
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+    ):
+        yield
+        return
+    received: List[int] = []
+
+    def stop(signum: int, frame: Any) -> None:
+        received.append(signum)
+        signal.signal(signum, signal.SIG_DFL)
+        raise _Terminated(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if received:
+            logger.warning(
+                "Terminated (SIGTERM): the jobs this call had started were "
+                "cancelled."
+            )
+            os.kill(os.getpid(), signal.SIGTERM)
+
+
+_LONGEST_PATH = 4096  # PATH_MAX on Linux
+_LONGEST_EXAMPLE = 200
+
+
+def _paths_in_job_directories(result: Any, limit: int = 10_000) -> List[str]:
+    """Strings and paths in ``result`` (through lists, tuples, sets and
+    dicts) that are paths inside a job directory."""
+    from .executor_schedulers import JOB_PATH_PATTERN
+
+    found: List[str] = []
+    stack = [result]
+    seen = 0
+    while stack and seen < limit:
+        value = stack.pop()
+        seen += 1
+        if isinstance(value, os.PathLike):
+            value = os.fspath(value)
+        if isinstance(value, str):
+            if len(value) <= _LONGEST_PATH and JOB_PATH_PATTERN.fullmatch(value):
+                found.append(value)
+        elif isinstance(value, dict):
+            stack.extend(value.keys())
+            stack.extend(value.values())
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            stack.extend(value)
+    return found
+
+
+def _warn_of_deleted_paths(func: Callable, result: Any, config: Any) -> None:
+    """Say so when a result names files in job directories that are deleted
+    because the job succeeded: the paths come back, the files do not."""
+    if not getattr(config, "cleanup_on_success", False):
+        return
+    paths = _paths_in_job_directories(result)
+    if paths:
+        example = repr(paths[0])
+        if len(example) > _LONGEST_EXAMPLE:
+            example = example[: _LONGEST_EXAMPLE - 3] + "..."
+        logger.warning(
+            "%s returned %d path(s) inside job directories, which are "
+            "deleted when a job succeeds (cleanup_on_success=True), e.g. %s. "
+            "Files a job writes are not brought back: write them under an "
+            "absolute path of your own on the cluster, return their "
+            "contents, or set cleanup_on_success=False.",
+            getattr(func, "__name__", repr(func)),
+            len(paths),
+            example,
+        )
 
 
 def _execute_single(
@@ -331,8 +719,12 @@ def _execute_single(
     args: tuple,
     kwargs: dict,
     job_config: dict,
+    func_data: Optional[dict] = None,
 ) -> Any:
     """Execute function once on cluster.
+
+    ``func_data`` is ``serialize_function(func, args, kwargs)`` when the
+    caller has made it already.
 
     The function the caller wrote is the function that gets serialized. Nothing
     is substituted for it, ever.
@@ -361,137 +753,504 @@ def _execute_single(
     ``serialize_function`` already covers every case they were meant to
     rescue, so there was nothing left to keep.
     """
-    # Serialize function and dependencies
-    func_data = serialize_function(func, args, kwargs)
-
-    # Submit job
-    job_id = executor.submit_job(func_data, job_config)
+    job_id, _ = _submit_or_adopt(
+        executor, func, args, kwargs, job_config, func_data=func_data
+    )
 
     # Wait for completion and get result
-    result = executor.wait_for_result(job_id)
+    try:
+        return executor.wait_for_result(job_id)
+    except (KeyboardInterrupt, SystemExit):
+        # The caller stopped waiting -- Ctrl-C, or SIGTERM (see
+        # ``_sigterm_stops_the_call``). Nobody will collect this job's
+        # result, so it is not left running. A job that *failed*, or one
+        # that outlasted job_wait_timeout, is a different matter and is
+        # not touched.
+        _cancel_abandoned(executor, [job_id])
+        raise
 
-    return result
 
-
-def _execute_parallel(
+def _submit_or_adopt(
     executor: ClusterExecutor,
     func: Callable,
     args: tuple,
     kwargs: dict,
     job_config: dict,
-    loop_info: Dict[str, Any],
-) -> Any:
-    """Execute function with parallelized loops."""
+    piece: Optional[Tuple[int, int]] = None,
+    group: Optional[str] = None,
+    func_data: Optional[dict] = None,
+) -> Tuple[str, Optional[job_records.JobRecord]]:
+    """Submit ``func(*args, **kwargs)``, or take back the job already running it.
 
-    config = get_config()
+    Returns the job id to wait on and the call's job record (``None`` when
+    the call keeps none). Every job a call submits comes through here, a
+    whole function or one piece of a divided loop, so each has its own key;
+    a piece's record also names its loop's ``group`` key. ``func_data`` is
+    ``serialize_function(func, args, kwargs)`` when the caller has made it
+    already.
+    """
+    if func_data is None:
+        func_data = serialize_function(func, args, kwargs)
 
-    # Split work based on loop information
-    work_chunks = _create_work_chunks(
-        func, args, kwargs, loop_info, config.max_parallel_jobs
+    # #183: a call an earlier client submitted and never collected the
+    # result of -- it was killed, the laptop slept, the download failed --
+    # is taken back rather than run again. ssh, slurm and HuggingFace Jobs.
+    record = None
+    job_id = None
+    if job_config.get("reuse_results"):
+        job_records.records_refused()  # says once why nothing is reused here
+    if _keeps_records(executor):
+        try:
+            key: Optional[str] = job_records.call_key(
+                func,
+                getattr(args, "for_key", args),  # a piece of a divided loop
+                kwargs,
+                config=executor.config,
+                job_config=job_config,
+                requirements=func_data["requirements"],
+                inputs=job_config.get("inputs", ()),
+                piece=piece,
+            )
+        except job_records.Unkeyable as error:
+            # A record only saves work; it is never why a call cannot run.
+            logger.warning(
+                "This call keeps no job record, so it cannot be resumed if "
+                "this process dies: %s",
+                error,
+            )
+            key = None
+        if key is not None:
+            record = job_records.JobRecord.load(key, executor.config)
+            reuse = bool(job_config.get("reuse_results"))
+            if record is not None and _belongs_to_a_live_client(record):
+                # Never taken over: the client that owns it delivers it and
+                # removes its directory, and a Ctrl-C here would cancel it.
+                # This call runs its own job, and keeps no record -- the
+                # record is the other client's.
+                logger.info(
+                    "The job recorded for this call (%s) belongs to %s, which "
+                    "is still waiting for it; submitting this call's own job, "
+                    "without a record.",
+                    record.data.get("job_id"),
+                    job_records.owner_name(record.data),
+                )
+                record = key = None
+            elif record is not None:
+                job_id = executor.adopt(record, reuse=reuse)
+                if job_id is not None:
+                    executor.progress.taken_back(job_id)
+            if job_id is None and key is not None:
+                now = job_records.JobRecord.load(key, executor.config)
+                if now is not None and _belongs_to_a_live_client(now):
+                    record = None  # another client took it over first
+                else:
+                    record = job_records.JobRecord.new(
+                        key, executor.config, piece=piece, group=group
+                    )
+
+    # Submit job
+    if job_id is None:
+        job_id = executor.submit_job(func_data, job_config, record)
+    if job_config.get("reuse_results"):
+        # The result has to be there for the next call to reuse.
+        executor.keep_files(job_id)
+    return job_id, record
+
+
+def _keeps_records(executor: ClusterExecutor) -> bool:
+    """Whether calls through ``executor`` keep job records (#183)."""
+    return executor.config.cluster_type in (
+        "ssh",
+        "slurm",
+        "huggingface",
+    ) and job_records.records_are_trusted(executor.config)
+
+
+def _belongs_to_a_live_client(record: job_records.JobRecord) -> bool:
+    """Whether a recorded job is still another client's (or this one's)."""
+    return (
+        record.state in job_records.IN_FLIGHT
+        and job_records.owner_state(record.data) != "gone"
     )
 
-    if not work_chunks:
-        # Nothing was split, so there is nothing to combine. Falling through
-        # would hand _combine_results an empty list and return [] -- a
-        # fabricated answer. Run the function itself instead.
-        return _execute_single(executor, func, args, kwargs, job_config)
 
-    # Submit parallel jobs
-    job_ids = []
-    for chunk in work_chunks:
-        func_data = serialize_function(func, chunk["args"], chunk["kwargs"])
-        job_id = executor.submit_job(func_data, job_config)
-        job_ids.append((job_id, chunk))
+def resume(key: str) -> Any:
+    """Collect the result of the job recorded under ``key`` (#183).
 
-    # Collect results
-    results = []
-    for job_id, chunk in job_ids:
-        result = executor.wait_for_result(job_id)
-        results.append((chunk["index"], result))
+    ``key`` is a call key from :func:`clustrix.jobs`. The record must name
+    the target the current configuration names. A finished job's result is
+    downloaded and HMAC-verified with the recorded key; a running one is
+    waited for, as the call that submitted it would have.
 
-    # Combine results
-    return _combine_results(results, loop_info)
+    Only on the machine that holds the record: the key that authenticates
+    the result is kept in the record and nowhere else, so a result is never
+    collected from what is on the cluster alone. A record copied from the
+    submitting machine (mode 0600, same target) works.
 
-
-def _accepts_chunk_kwargs(func: Callable, names: List[str]) -> bool:
-    """Report whether ``func`` can receive every keyword in ``names``.
-
-    Work chunks are handed to the callee as keyword arguments. A function that
-    declares none of them -- and does not collect ``**kwargs`` -- cannot
-    receive them, so parallelizing would raise
-    ``TypeError: f() got an unexpected keyword argument '...'`` on every chunk.
-    The callers decline instead and let the function run whole, which is the
-    correct answer.
+    Raises:
+        LookupError: no record for ``key`` that may be used with the
+            current configuration on this machine; on Windows always
+            (``job_records.records_refused_on``).
+        ValueError: the record's result was already delivered, or the job
+            was never submitted, failed or was cancelled.
+        RuntimeError: the job failed or its directory is gone from the
+            cluster: call the function again to run it.
     """
-    params = inspect.signature(func).parameters
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return True
-    return all(name in params for name in names)
-
-
-def _create_work_chunks(
-    func: Callable, args: tuple, kwargs: dict, loop_info: Dict, max_jobs: int
-) -> List[Dict]:
-    """Create chunks of work for parallel execution."""
-
-    # This is a simplified implementation
-    # In practice, you'd need sophisticated analysis of the function
-    # to determine how to split loops and iterations
-
-    chunks = []
-    loop_var = loop_info.get("variable")
-    # No default. Guessing the range is how a loop over range(n) came to be
-    # split into ten chunks, returning a tenth of the work with no error.
-    # detect_loops now declines rather than inventing one, so an absent range
-    # means "not parallelizable" and must be treated as such here too.
-    loop_range = loop_info.get("range")
-    if loop_range is None:
-        logger.info(
-            "Not parallelizing %s: the loop's range could not be determined.",
-            getattr(func, "__name__", repr(func)),
+    refused = job_records.records_refused()
+    if refused:
+        raise LookupError(f"No job record {key}: {refused}.")
+    config = get_config()
+    record = job_records.JobRecord.load(key, config)
+    if record is None:
+        target = job_records.target_name(job_records.target_of(config))
+        raise LookupError(
+            f"No job record {key} on this machine for the current "
+            f"configuration ({config.cluster_type} on {target}); "
+            "clustrix.jobs() lists the records here. A result is collected "
+            "only with the key that authenticates it, and that key is kept in "
+            "the record on the machine that submitted the job and nowhere "
+            "else (the job deletes its own copy when it starts), so nothing "
+            "on the cluster lets another machine collect it. To collect it "
+            "here, copy the record from that machine privately -- it holds "
+            f"the key -- to {job_records.record_path(key)} with mode 0600, "
+            "or call the function again."
         )
-        return []
-
-    chunk_kwarg_names = [f"_chunk_range_{loop_var}", "_chunk_index"]
-    if not _accepts_chunk_kwargs(func, chunk_kwarg_names):
-        logger.info(
-            "Not parallelizing %s on the cluster: it takes no %s parameter(s).",
-            getattr(func, "__name__", repr(func)),
-            ", ".join(repr(name) for name in chunk_kwarg_names),
+    if record.state != job_records.SUBMITTED:
+        raise ValueError(
+            f"Job record {key} is {record.state!r}; only a submitted job "
+            "whose result was never delivered can be resumed."
         )
-        return []
+    owner = job_records.owner_state(record.data)
+    if owner in ("live", "this process"):
+        # A record from another machine is taken: copying it here was the
+        # request. One whose client is alive here is not.
+        raise RuntimeError(
+            f"The job recorded under {key} belongs to "
+            f"{'this process' if owner == 'this process' else job_records.owner_name(record.data)}, "
+            "which is still waiting for it; it delivers the result. Resume "
+            "it once that process has ended."
+        )
+    progress = Progress(config, f"resume {key}")
+    with ClusterExecutor(config, progress) as executor, _sigterm_stops_the_call():
+        job_id = executor.adopt(record)
+        if job_id is None:
+            raise RuntimeError(
+                f"The job recorded under {key} cannot be taken back: it "
+                "failed, or its directory is gone. Call the function again "
+                "to run it."
+            )
+        progress.taken_back(job_id)
+        return executor.wait_for_result(job_id)
 
-    chunk_size = max(1, len(loop_range) // max_jobs)
 
-    for i in range(0, len(loop_range), chunk_size):
-        chunk_range = loop_range[i : i + chunk_size]
+def _cancel_abandoned(executor: ClusterExecutor, job_ids: Sequence[str]) -> List[str]:
+    """Cancel jobs whose results nobody is going to collect.
 
-        # Create modified kwargs for this chunk
-        chunk_kwargs = kwargs.copy()
-        chunk_kwargs[f"_chunk_range_{loop_var}"] = chunk_range
-        chunk_kwargs["_chunk_index"] = i // chunk_size
+    Returns the ids of the jobs it cancelled. A job that has already
+    completed or failed is left alone: there is nothing to stop, and on an
+    ssh host its pid may by now belong to some other process. A completed
+    one keeps its record as submitted, so the next identical call takes its
+    result back (#183); a cancelled one's record says cancelled, so the next
+    call submits it again.
+    """
+    cancelled = []
+    for job_id in job_ids:
+        try:
+            status = executor.get_job_status(job_id)
+        except (
+            Exception
+        ) as error:  # noqa: BLE001 - not knowing is no reason to leave it
+            logger.info(
+                "Could not ask for job %s's status before cancelling it (%s); "
+                "cancelling it anyway.",
+                job_id,
+                error,
+            )
+            status = "unknown"
+        if status in ("completed", "failed"):
+            record = executor.records.get(job_id)
+            if record is not None:
+                # Nobody here waits for it any more: the next identical
+                # call in this process takes the finished job back.
+                record.release()
+            continue
+        # Taken before the job is stopped, so a wait for it on another
+        # thread, which sees it fail, does not record it as failed.
+        record = executor.records.pop(job_id, None)
+        try:
+            executor.cancel_job(job_id)
+        except Exception as error:  # noqa: BLE001 - best effort
+            logger.warning("Could not cancel job %s: %s", job_id, error)
+            if record is not None:
+                executor.records[job_id] = record
+            continue
+        if record is not None:
+            record.save(state=job_records.CANCELLED)
+        cancelled.append(job_id)
+    return cancelled
 
-        chunks.append(
-            {
-                "args": args,
-                "kwargs": chunk_kwargs,
-                "index": i // chunk_size,
-                "range": chunk_range,
-            }
+
+#: A divided loop whose jobs took this many times longer than the passes'
+#: own work, and at least ``_OVERHEAD_WORTH_A_WARNING`` seconds, is reported.
+_OVERHEAD_RATIO_WORTH_A_WARNING = 10
+_OVERHEAD_WORTH_A_WARNING = 10.0
+
+
+#: The GPUs an ssh account may use, by ``(host, port, username)``: asked
+#: once per process, not once per call.
+_REMOTE_GPU_DEVICES: Dict[tuple, List[str]] = {}
+
+
+def _gpu_devices_for(gpus: int, config, execution_mode: str) -> Optional[List[str]]:
+    """The devices a call that needs ``gpus`` may use, where clustrix must know.
+
+    ``None`` when no GPU was asked for, and on SLURM and HuggingFace, where
+    the scheduler or the flavor decides. Locally and on an ``ssh`` host
+    nothing else stands
+    between the request and the hardware, so the devices are counted here,
+    before anything runs, and a call that asks for more than there are is
+    refused: a function with no loop, ``cores=1``, ``parallel=False`` and
+    ``async_submit=True`` used to run without a GPU and say nothing.
+
+    On ``ssh`` this is one connection and one remote command, the first
+    time a host is asked in this process; the answer is kept
+    (``_REMOTE_GPU_DEVICES``). The devices are those
+    ``CUDA_VISIBLE_DEVICES`` allows where it is set
+    (:func:`clustrix.utils.usable_gpu_devices`).
+    """
+    if not gpus:
+        return None
+    if execution_mode == "local":
+        devices, where = local_gpu_devices(), "this machine"
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    elif config.cluster_type == "ssh":
+        account = (config.cluster_host, config.cluster_port, config.username)
+        if account not in _REMOTE_GPU_DEVICES:
+            with ClusterExecutor(config) as executor:
+                executor.connect()
+                _REMOTE_GPU_DEVICES[account] = remote_gpu_devices(
+                    executor.connection_manager
+                )
+        devices, where, visible = (
+            _REMOTE_GPU_DEVICES[account],
+            config.cluster_host,
+            None,
+        )
+    else:
+        return None
+    if len(devices) < gpus:
+        allowed = (
+            ""
+            if visible is None
+            else f" (CUDA_VISIBLE_DEVICES={visible!r} is set in this process)"
+        )
+        raise ValueError(
+            f"gpus={gpus} was requested and {len(devices)} GPU(s) were found "
+            f"on {where}{allowed}"
+        )
+    return devices
+
+
+def _validated_gpus(gpus: Optional[int]) -> int:
+    """``gpus`` as a count, refusing what no backend could act on."""
+    if gpus is None:
+        return 0
+    if isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 0:
+        raise ValueError(
+            f"@cluster(gpus={gpus!r}): gpus is the number of GPUs each job "
+            "needs, a whole number of 0 or more"
+        )
+    return gpus
+
+
+def _divide_remotely(
+    plan: "LoopPlan",
+    executor: ClusterExecutor,
+    args: tuple,
+    kwargs: dict,
+    job_config: dict,
+    stage: Callable,
+    gpu_devices: Optional[List[str]] = None,
+) -> Any:
+    """Call the function here, with the pieces of its loop run as jobs.
+
+    Each piece is one job with the resources the caller asked for, so
+    ``@cluster(cores=4, memory="8GB")`` describes *a* job, not the total. The
+    code before and after the loop runs in this process.
+    """
+    name = plan.name
+    pieces = max(1, executor.config.max_parallel_jobs)
+    # A scheduler assigns GPUs to jobs. A plain host has nobody to do that,
+    # so each piece is told which devices are its own, and there are no more
+    # pieces than there are devices for.
+    device_groups: Optional[List[str]] = None
+    if gpu_devices is not None and executor.config.cluster_type == "ssh":
+        groups = gpu_device_groups(gpu_devices, job_config["gpus"], pieces)
+        device_groups, pieces = groups, len(groups)
+
+    def staged(items: Sequence[Any], given: Dict[str, Any]) -> tuple:
+        # The items under the loop variable's name: ``for path in names``
+        # says that the names are paths.
+        target = plan.target or "items"
+        _, named = stage(plan.body, (), {**given, target: items})
+        items = named.pop(target)
+        return items, named
+
+    def dispatch(
+        function: Callable, calls: List["PieceArguments"]
+    ) -> Generator[Any, None, None]:
+        started = clock.perf_counter()
+        logger.info("%s: running its loop as %d job(s).", name, len(calls))
+        executor.progress.divided(len(calls))
+        # Every piece is known to pickle before any is submitted. Its arguments
+        # are pickled again when its job is submitted: all at once, a large
+        # array would be in memory once per piece. The function is the same for
+        # every piece, and is pickled once.
+        packed = None
+        for call in calls:
+            try:
+                packed = packed or PackedFunction(function)
+                serialize_function(function, call, {}, packed)
+            except Exception as error:  # noqa: BLE001 - whatever pickling raises
+                raise call.why_not_sent(error) from error
+        # Keyed with the records secret, so only where records are kept.
+        group = (
+            job_records.group_key(executor.config, function, None, calls)
+            if _keeps_records(executor)
+            else None
+        )
+        job_ids: List[str] = []
+        collected = 0
+        try:
+            for position, call in enumerate(calls):
+                piece_config = job_config
+                if device_groups is not None:
+                    piece_config = {
+                        **job_config,
+                        "cuda_visible_devices": device_groups[position],
+                    }
+                # Each piece has its own key (#183): after an interruption
+                # the next call takes back the pieces that finished or are
+                # still running and submits only the rest.
+                job_id, _ = _submit_or_adopt(
+                    executor,
+                    function,
+                    call,
+                    {},
+                    piece_config,
+                    piece=(position, len(calls)),
+                    group=group,
+                    func_data=serialize_function(function, call, {}, packed),
+                )
+                executor.hold_delivery(job_id)
+                job_ids.append(job_id)
+            worked = 0.0
+            for job_id in job_ids:
+                events, writes, failure, seconds = executor.wait_for_result(job_id)
+                collected += 1
+                worked += seconds
+                if failure is not None:
+                    # Delivered, so that an identical call runs this piece
+                    # again rather than taking its failure back.
+                    executor.deliver([job_id])
+                yield events, writes, failure
+            executor.deliver(job_ids)
+        except JobWaitTimeout:
+            # A job outlasted job_wait_timeout. As for a single job, nothing
+            # is cancelled for that (``ClusterExecutor.wait_for_result``):
+            # it may only be queued, and every job of the loop is left to
+            # finish; an identical call takes the results back (#183).
+            raise
+        except BaseException as error:
+            # A pass failed, a submission failed, the connection was lost, or
+            # the caller interrupted. Every job whose result was not collected
+            # is doing work nobody will use, the one being waited for too.
+            cancelled = _cancel_abandoned(executor, job_ids[collected:])
+            executor.let_go(job_ids[:collected])
+            if cancelled:
+                note = (
+                    f"{name}: the loop's job(s) {', '.join(cancelled)}, still "
+                    "queued or running, were cancelled, because the loop has "
+                    "ended early. Pieces that had finished keep their results "
+                    "for an identical call."
+                )
+                logger.warning("%s", note)
+                if hasattr(error, "add_note"):
+                    error.add_note(note)
+            raise
+        wall = clock.perf_counter() - started
+        if wall - worked >= max(
+            _OVERHEAD_WORTH_A_WARNING, _OVERHEAD_RATIO_WORTH_A_WARNING * worked
+        ):
+            logger.warning(
+                "%s: its loop ran as %d job(s) and took %.1fs, of which the "
+                "passes' own work was %.3fs; the rest was submitting, queueing "
+                "and starting the jobs. Without parallel=True the function "
+                "runs as one job, and a lower max_parallel_jobs makes fewer, "
+                "larger jobs.",
+                name,
+                len(calls),
+                wall,
+                worked,
+            )
+
+    return plan.run(args, kwargs, pieces, dispatch, staged)
+
+
+def _refuse_a_backend_with_no_host(config) -> None:
+    """Raise for a backend that needs a host when none is configured.
+
+    ``configure(cluster_type="slurm")`` with no ``cluster_host`` -- or a
+    0.1 file that left the host out -- used to run every call on this
+    machine and report success: the opposite of what was asked, and the
+    same mistake as a host given with ``cluster_type="local"``, which is
+    refused.
+    """
+    if config.cluster_type in HOSTLESS_CLUSTER_TYPES or config.cluster_type == "local":
+        return
+    if not config.cluster_host:
+        raise ValueError(
+            f"cluster_type={config.cluster_type!r} is configured with no "
+            "cluster_host, so there is nowhere to send the job. Set "
+            "cluster_host (configure(cluster_host=...)), or "
+            "configure(cluster_type='local') to run on this machine."
         )
 
-    return chunks
+
+def _where_a_call_runs(config, execution_mode: str) -> str:
+    """The backend a call went to, as a phrase for a message."""
+    if execution_mode == "local":
+        return "this machine (cluster_type='local')"
+    if config.cluster_type == "huggingface":
+        return "HuggingFace Jobs (cluster_type='huggingface')"
+    return f"{config.cluster_host} (cluster_type={config.cluster_type!r})"
 
 
-def _combine_results(results: List[tuple], loop_info: Dict) -> Any:
-    """Combine results from parallel execution."""
+def _warn_about_backend_options(kwargs: dict, config, execution_mode: str) -> None:
+    """Say where a call ran when an option suggests it was meant elsewhere.
 
-    # Sort by index
-    results.sort(key=lambda x: x[0])
-
-    # For now, just return the list of results
-    # In practice, you'd need to intelligently combine based on the original function
-    return [result[1] for result in results]
+    ``@cluster(cluster_type=...)`` is reported with the other unrecognised
+    options, but "no effect" did not say what to do instead or where the
+    function went; and ``hf_flavor`` off HuggingFace was taken silently.
+    """
+    where = _where_a_call_runs(config, execution_mode)
+    if "cluster_type" in kwargs:
+        logger.warning(
+            "@cluster(cluster_type=%r) does not choose a backend: the backend "
+            "is set with clustrix.configure(cluster_type=...); this call ran "
+            "on %s.",
+            kwargs["cluster_type"],
+            where,
+        )
+    for option in ("hf_flavor", "hf_timeout"):
+        if option in kwargs and config.cluster_type != "huggingface":
+            logger.warning(
+                "@cluster(%s=%r) is ignored: it applies only to HuggingFace "
+                "Jobs, and this call ran on %s.",
+                option,
+                kwargs[option],
+                where,
+            )
 
 
 def _choose_execution_mode(config, func: Callable, args: tuple, kwargs: dict) -> str:
@@ -527,24 +1286,31 @@ def _choose_execution_mode(config, func: Callable, args: tuple, kwargs: dict) ->
     return "remote"
 
 
+#: One record per decorated function of the requests already reported and how
+#: often, so a call in a loop does not repeat itself (``_warn_cores_unused``).
+#: Not in the function: a loop that calls it would be seen to change it.
+_CORES_REPORTED: "weakref.WeakKeyDictionary[Callable, Dict[str, int]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def _requested_cores(
-    cores: Optional[int], config, reported: Dict[tuple, int]
+    cores: Optional[int], config, wrapper: Callable
 ) -> Optional[_CoreRequest]:
     """The worker count the caller asked for, and where they asked for it.
 
     Two places count as asking. ``@cluster(cores=N)`` is the obvious one. A
-    ``default_cores`` the user set with ``configure()`` is the other: it was
-    previously treated as never worth reporting, on the grounds that the
-    shipped default of 4 would then fire a warning on every local call. That
-    reasoning holds for the shipped value and only for it -- someone who wrote
-    ``configure(default_cores=8)`` and got one core in silence has exactly the
-    complaint #152 is about. So the shipped value is compared against, not
-    assumed: only a changed one is an instruction.
+    ``default_cores`` the user set -- with ``configure()``, a constructor or
+    a file -- is the other: someone who wrote ``configure(default_cores=8)``
+    and got one core in silence has exactly the complaint #152 is about. The
+    value nobody set is not an instruction, whatever number it holds
+    (:func:`clustrix.config.default_cores_were_given`).
     """
+    reported = _CORES_REPORTED.setdefault(wrapper, {})
     if cores is not None:
         return _CoreRequest(cores, f"@cluster(cores={cores})", reported)
-    default = getattr(config, "default_cores", None)
-    if default is not None and default != SHIPPED_DEFAULT_CORES:
+    if default_cores_were_given(config):
+        default = config.default_cores
         return _CoreRequest(default, f"configure(default_cores={default})", reported)
     return None
 
@@ -618,7 +1384,7 @@ def _warning_reaches_someone() -> bool:
     )
 
 
-def _warn_cores_unused(request: Optional[_CoreRequest], because: str) -> None:
+def _warn_cores_unused(request: Optional[_CoreRequest]) -> None:
     """Say out loud that a requested worker count is being discarded.
 
     ``@cluster(cores=8)`` reads as "use eight workers". On every local route
@@ -630,15 +1396,14 @@ def _warn_cores_unused(request: Optional[_CoreRequest], because: str) -> None:
     A request of 1 is not a request for a second worker, so nothing is said
     about it: one worker is what every one of these routes already provides.
 
-    Each ``(where, because)`` pair is reported **once per decorated function**
-    once a listener has been confirmed for it (and at most
+    Each request is reported **once per decorated function** once a listener has been confirmed for it (and at most
     ``UNCONFIRMED_REPEAT_LIMIT`` times before that; see below).
     The point of the message is to tell the caller something they did not know;
     repeating it on every iteration of their loop is how a warning gets
     filtered out mentally, and the local path is exactly where a decorated
     function gets called in a tight loop. A different request -- a
     ``configure(default_cores=...)`` changed between calls, say -- is a
-    different pair and speaks again, and every separately decorated function
+    different one and speaks again, and every separately decorated function
     starts with its own empty record.
 
     The budget is spent at **delivery**, not at the attempt. Recording the key
@@ -662,236 +1427,103 @@ def _warn_cores_unused(request: Optional[_CoreRequest], because: str) -> None:
     which the cap does not guard. The failure this fix exists to prevent is
     silence, and the cap cannot cause it.
 
-    The number of keys is not bounded, and deliberately. A key is a pair of
-    short strings, and a new one only appears when the caller changes what they
+    The number of keys is not bounded, and deliberately. A key is a
+    short string, and a new one only appears when the caller changes what they
     asked for between calls; the pathological case is a loop that calls
     ``configure(default_cores=k)`` with a fresh ``k`` every iteration, which
-    retains one small tuple per distinct ``k``. Capping that would mean either
+    retains one short string per distinct ``k``. Capping that would mean either
     dropping keys -- and a dropped key speaks again, which is the repetition
     the throttle exists to stop -- or refusing to report a genuinely new
     request. Neither trade is worth a few hundred bytes.
     """
     if request is None or request.value <= 1:
         return
-    key = (request.where, because)
-    spoken = request.reported.get(key, 0)
+    spoken = request.reported.get(request.where, 0)
     if spoken == _HEARD:
         return
     if _warning_reaches_someone():
-        request.reported[key] = _HEARD
+        request.reported[request.where] = _HEARD
     elif spoken >= UNCONFIRMED_REPEAT_LIMIT:
         return
     else:
-        request.reported[key] = spoken + 1
+        request.reported[request.where] = spoken + 1
     logger.warning(
-        "%s has no effect here: %s. Locally, cores bounds the worker pool only "
-        "when parallel=True finds a parallelizable loop and the function "
-        "accepts the matching _parallel_<var> keyword -- and even there it is "
-        "an upper bound, not a promise that many workers will be busy.",
+        "%s has no effect here: the local backend runs the decorated function "
+        "once, in this process. Locally, cores is the number of worker "
+        "processes the loop of a function marked parallel=True is divided "
+        "among.",
         request.where,
-        because,
     )
 
 
-def _execute_local_parallel(
-    func: Callable,
+def _divide_locally(
+    plan: "LoopPlan",
     args: tuple,
     kwargs: dict,
     job_config: dict,
-    requested: Optional[_CoreRequest] = None,
+    gpu_devices: Optional[List[str]] = None,
+    assign_gpus: bool = False,
+    settings: Optional[ClusterConfig] = None,
 ) -> Any:
+    """Call the function here, with the pieces of its loop in worker processes.
+
+    ``cores`` is the number of workers (``-1``: every CPU this process may
+    use). One worker is still a worker: a loop does not mean one thing with
+    ``cores=1`` and another with ``cores=8``.
+
+    ``gpu_devices`` are the devices a ``gpus=N`` request may use, ``N`` to
+    a worker. ``assign_gpus`` -- no ``gpus`` was given -- gives each worker
+    one of the GPUs this process may use, in turn, when there are any
+    (:func:`clustrix.utils.one_gpu_per_worker`); the number of workers is
+    still the number of CPUs.
+
+    ``settings`` are what a pass finds as clustrix's configuration, if not
+    those in force when the loop starts.
     """
-    Execute function locally with parallelization.
+    from .parallelize import run_here
 
-    This is the one local route where ``cores`` changes what happens: it sizes
-    the worker pool and, through it, the number of work chunks. What it does
-    *not* do is create parallelism on its own. The pool is a bound -- the work
-    is a queue, and a chunk that costs microseconds can be pulled by the first
-    worker to reach it before its siblings have finished starting, so a run
-    with ``cores=8`` may still be observed doing its work in fewer than eight
-    processes. Wider is available; wider is not guaranteed.
-
-    Args:
-        func: Function to execute
-        args: Function arguments
-        kwargs: Function keyword arguments
-        job_config: Job configuration
-        requested: What the caller asked for and where, or ``None`` if they
-            asked for nothing. ``job_config["cores"]`` cannot answer that -- it
-            has already been merged with ``config.default_cores`` -- and every
-            route out of this function that declines to split the work
-            discards the request (#152).
-
-    Returns:
-        Function result
-    """
-    name = getattr(func, "__name__", repr(func))
-
-    # Find parallelizable loops
-    parallelizable_loops = find_parallelizable_loops(func, args, kwargs)
-
-    if not parallelizable_loops:
-        # No parallelizable loops found, execute normally
-        _warn_cores_unused(requested, f"no parallelizable loop was found in {name}")
-        return func(*args, **kwargs)
-
-    # Use the first parallelizable loop
-    loop_info = parallelizable_loops[0]
-
-    # Create local executor
-    max_workers = job_config.get("cores", 4)
-    local_executor = create_local_executor(
-        max_workers=max_workers, func=func, args=args, kwargs=kwargs
-    )
-
-    try:
-        with local_executor:
-            # Create work chunks for the loop
-            work_chunks = _create_local_work_chunks(
-                func, args, kwargs, loop_info, local_executor.max_workers
-            )
-
-            if not work_chunks:
-                # Fallback to normal execution
-                _warn_cores_unused(
-                    requested, f"the work in {name} was not split into chunks"
-                )
-                return func(*args, **kwargs)
-
-            # Execute in parallel
-            results = local_executor.execute_parallel(func, work_chunks)
-
-            # Combine results
-            return _combine_local_results(results, loop_info)
-
-    except TypeError:
-        # The callee could not receive the chunk it was handed. Work chunks are
-        # only built for functions whose signature accepts them, so reaching
-        # here means clustrix built a call the function cannot answer -- a bug
-        # in this module, not a runtime condition. Absorbing it is what let
-        # local parallelization silently never happen; let it surface.
-        raise
-    except Exception as e:
-        # Fallback to normal execution on error
-        logger.warning(
-            f"Local parallel execution failed, falling back to sequential: {e}"
-        )
-        _warn_cores_unused(
-            requested, f"parallel execution of {name} fell back to sequential"
-        )
-        return func(*args, **kwargs)
-
-
-def _create_local_work_chunks(
-    func: Callable,
-    args: tuple,
-    kwargs: dict,
-    loop_info,
-    max_workers: Optional[int] = None,
-) -> List[Dict]:
-    """
-    Create work chunks for local parallel execution.
-
-    Args:
-        func: Function to execute
-        args: Function arguments
-        kwargs: Function keyword arguments
-        loop_info: Information about the loop to parallelize
-        max_workers: How many workers the pool will have. ``None`` means the
-            caller does not know, and the machine's width is used instead.
-
-    Returns:
-        List of work chunks
-    """
-    chunks = []
-
-    # Get range information
-    if hasattr(loop_info, "range_info") and loop_info.range_info:
-        range_info = loop_info.range_info
-        start = range_info["start"]
-        stop = range_info["stop"]
-        step = range_info["step"]
-
-        # Create range object
-        loop_range = range(start, stop, step)
-        variable = loop_info.variable
-
-    elif hasattr(loop_info, "to_dict"):
-        # New loop info format
-        loop_dict = loop_info.to_dict()
-        range_info = loop_dict.get("range_info")
-        if range_info:
-            loop_range = range(
-                range_info["start"], range_info["stop"], range_info["step"]
-            )
-            variable = loop_dict["variable"]
-        else:
-            return []  # Can't parallelize without range info
-    else:
-        # Legacy format. As above: an unknown range is a refusal, not a ten.
-        loop_range = loop_info.get("range")
-        variable = loop_info.get("variable", "i")
-        if loop_range is None:
-            return []
-
-    if not variable or len(loop_range) == 0:
-        return []
-
-    name = f"_parallel_{variable}"
-    if not _accepts_chunk_kwargs(func, [name]):
+    if in_worker():
+        # This call is itself in a pass of a loop that is divided among
+        # workers. Dividing again would start ``cores`` processes in each of
+        # them for the same CPUs.
         logger.info(
-            "Not parallelizing %s locally: it takes no %r parameter.",
-            getattr(func, "__name__", repr(func)),
-            name,
+            "%s: its loop runs as one piece, in this process, because the call "
+            "is inside a loop that is already divided.",
+            plan.name,
         )
-        return []
+        return plan.run(args, kwargs, 1, run_here)
 
-    # Aim for two chunks per worker: one each leaves nothing to pick up when
-    # they finish at different times. The count follows the pool the caller
-    # asked for, not the machine. Deriving it from ``os.cpu_count()`` capped
-    # every run at the machine's width, so on a two-core box
-    # ``@cluster(cores=16)`` produced four chunks and twelve of the sixteen
-    # workers it sized had nothing they could ever pull (#152).
-    workers = max_workers or os.cpu_count() or 1
-    chunk_size = max(1, len(loop_range) // (workers * 2))
+    cores = job_config["cores"]
+    workers = available_cpus() if cores == -1 else min(cores, available_cpus())
+    if gpu_devices is not None:
+        # One worker per group of devices, each started seeing only its own.
+        groups = gpu_device_groups(gpu_devices, job_config["gpus"], workers)
+        workers = len(groups)
+        pool = gpu_pool(groups)
+    else:
+        shared = one_gpu_per_worker(local_gpu_devices() if assign_gpus else [], workers)
+        if shared:
+            logger.info(
+                "%s: its loop is divided among %d worker processes, given "
+                "CUDA_VISIBLE_DEVICES %s in turn; pass gpus=N to give each "
+                "worker N devices of its own.",
+                plan.name,
+                workers,
+                ", ".join(shared),
+            )
+        pool = gpu_pool(shared) if shared else shared_pool(workers)
 
-    # Create chunks
-    for i in range(0, len(loop_range), chunk_size):
-        chunk_range = list(loop_range[i : i + chunk_size])
+    def dispatch(
+        function: Callable, calls: List["PieceArguments"]
+    ) -> Generator[Any, None, None]:
+        logger.info("%s: running its loop as %d pieces.", plan.name, len(calls))
+        with contextlib.closing(
+            pool.imap(function, calls, workers, calls[0].dumps, settings)
+        ) as outcomes:
+            try:
+                for events, writes, failure, _ in outcomes:
+                    yield events, writes, failure
+            except NotPicklable as error:
+                raise calls[0].why_not_sent(error.__cause__ or error) from error
 
-        # Create modified kwargs for this chunk
-        chunk_kwargs = kwargs.copy()
-        chunk_kwargs[name] = chunk_range
-
-        chunks.append({"args": args, "kwargs": chunk_kwargs})
-
-    return chunks
-
-
-def _combine_local_results(results: List[Any], loop_info) -> Any:
-    """
-    Combine results from local parallel execution.
-
-    Args:
-        results: List of results from parallel execution
-        loop_info: Information about the parallelized loop
-
-    Returns:
-        Combined result
-    """
-    # For now, flatten list results or return as-is
-    if not results:
-        return None
-
-    if len(results) == 1:
-        return results[0]
-
-    # If all results are lists, concatenate them
-    if all(isinstance(r, list) for r in results):
-        combined = []
-        for result in results:
-            combined.extend(result)
-        return combined
-
-    # Otherwise return the list of results
-    return results
+    return plan.run(args, kwargs, workers, dispatch)

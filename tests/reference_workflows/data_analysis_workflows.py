@@ -205,7 +205,7 @@ def test_numpy_computation_workflow():
             }
 
             # Test for normality
-            _, p_value = kstest(noise, "norm", args=(np.mean(noise), np.std(noise)))
+            _, p_value = kstest(noise, norm.cdf, args=(np.mean(noise), np.std(noise)))
             stats_results["noise_is_normal"] = p_value > 0.05
 
             # Autocorrelation

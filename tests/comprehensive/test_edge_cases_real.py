@@ -7,6 +7,7 @@ using actual infrastructure without mocks.
 
 import pytest
 import os
+import socket
 import sys
 import time
 import tempfile
@@ -16,6 +17,18 @@ from pathlib import Path
 from clustrix import cluster, configure
 from clustrix.config import ClusterConfig
 from clustrix.executor import ClusterExecutor
+
+
+def _closed_port() -> int:
+    """A TCP port on 127.0.0.1 that nothing is listening on right now.
+
+    Asked of the kernel rather than assumed: a fixed number is only closed
+    until something opens it, and 2222 -- which this module used to name --
+    is where a local test sshd conventionally listens.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 class TestSerializationEdgeCases:
@@ -84,7 +97,7 @@ if __name__ == "__main__":
         executed locally (no cluster_host configured, so it's a direct
         in-process call) and when actually pushed through serialization.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         func = cluster(cores=1)(lambda x: x * 2)
         assert func(5) == 10
@@ -103,7 +116,7 @@ if __name__ == "__main__":
 
         Functions with closures are challenging to serialize.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         def outer_function(multiplier):
             @cluster(cores=2, memory="2GB")
@@ -130,7 +143,7 @@ if __name__ == "__main__":
 
         Methods need special handling for serialization.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         class DataProcessor:
             def __init__(self, scale_factor):
@@ -156,7 +169,7 @@ if __name__ == "__main__":
 
         Large data can cause memory issues or timeouts.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=4, memory="8GB")
         def process_large_data(size_mb):
@@ -188,7 +201,7 @@ if __name__ == "__main__":
 
         Circular references can cause infinite loops in serialization.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=1, memory="2GB")
         def process_graph(num_nodes):
@@ -244,7 +257,7 @@ class TestResourceLimitEdgeCases:
         for, silently (#152). A worker count of zero is a caller error, and is
         now refused where it is written.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         with pytest.raises(ValueError, match="positive integer"):
 
@@ -258,7 +271,7 @@ class TestResourceLimitEdgeCases:
 
         Requests beyond system capacity should be handled gracefully.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=9999, memory="10000GB")
         def excessive_resources():
@@ -285,7 +298,7 @@ class TestResourceLimitEdgeCases:
 
         Different systems use different memory formats.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         memory_formats = [
             "1GB",
@@ -330,44 +343,23 @@ class TestNetworkEdgeCases:
 
         Network timeouts should be handled gracefully.
 
-        `connection_timeout` is not a real ClusterConfig field (the actual
-        field is `ssh_connect_timeout`, default 30s) -- setting it here just
-        creates an unused attribute, direct attribute assignment on a
-        dataclass instance never validates against declared fields. Worse:
-        `ClusterExecutor.connect()` -> `setup_ssh_connection()`
-        (clustrix/executor_connections.py) never passes a `timeout` to
-        `paramiko.SSHClient.connect()` at all, so `ssh_connect_timeout` isn't
-        honored on this path either -- see the defect note in this sweep's
-        report. Without *some* bound, connecting to a black-holed address
-        (TEST-NET-1) can hang past any reasonable test timeout, as it did
-        here (observed hanging >20s).
-
-        `socket.setdefaulttimeout()` is the real fix available from a test:
-        paramiko's `connect()` falls back to `socket.create_connection(...,
-        timeout=None)`, and a freshly constructed socket with no explicit
-        timeout inherits the *process-wide* default timeout. This is not a
-        mock -- it is the standard library's own real, global timeout knob,
-        exercised against a real (blocked) TCP connection attempt.
+        ``ssh_connect_timeout`` bounds the wait for a host that never answers
+        (TEST-NET-1 is black-holed on most networks, refused on others). The
+        attempt is a real TCP connection; nothing is mocked.
         """
         config = ClusterConfig()
         config.cluster_type = "ssh"
         config.cluster_host = "192.0.2.1"  # TEST-NET-1 (should never respond)
         config.cluster_port = 22
         config.username = "testuser"
+        config.ssh_connect_timeout = 5
 
         executor = ClusterExecutor(config)
 
-        import socket
-
-        previous_timeout = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(5)
-        try:
-            start = time.time()
-            with pytest.raises((TimeoutError, ConnectionError, OSError)):
-                executor.connect()
-            duration = time.time() - start
-        finally:
-            socket.setdefaulttimeout(previous_timeout)
+        start = time.time()
+        with pytest.raises((TimeoutError, ConnectionError, OSError)):
+            executor.connect()
+        duration = time.time() - start
 
         # Should timeout within reasonable time
         assert duration < 10  # Should timeout within 10 seconds
@@ -379,7 +371,8 @@ class TestNetworkEdgeCases:
 
         Connections that drop during execution.
 
-        Nothing listens on localhost:2222, so the real submission attempt
+        Nothing listens on the port used here (``_closed_port`` asks the
+        kernel for one), so the real submission attempt
         raises `paramiko.ssh_exception.NoValidConnectionsError` -- an
         `OSError` subclass, but NOT a `ConnectionError` subclass (Python's
         `ConnectionError` covers only `BrokenPipeError`/
@@ -405,8 +398,8 @@ class TestNetworkEdgeCases:
         """
         configure(
             cluster_type="ssh",
-            cluster_host="localhost",
-            cluster_port=2222,
+            cluster_host="127.0.0.1",
+            cluster_port=_closed_port(),
             username="testuser",
             password="testpass",
         )
@@ -430,14 +423,11 @@ class TestNetworkEdgeCases:
 
             return {"completed": len(results), "sum": sum(results)}
 
-        # Test with retries
-        try:
-            result = flaky_network_task(10)
-            assert result["completed"] <= 10
-        except OSError:
-            # Expected if network issues occur (no SSH server on
-            # localhost:2222 in this environment)
-            pass
+        # The port is closed, so there is exactly one possible outcome. This
+        # used to accept a result *or* an OSError, which was only ever right
+        # by accident of what happened to be listening on a fixed port.
+        with pytest.raises(OSError):
+            flaky_network_task(10)
 
     def test_large_data_transfer(self):
         """
@@ -445,7 +435,7 @@ class TestNetworkEdgeCases:
 
         Large data transfers can fail or timeout.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=2, memory="4GB")
         def generate_large_output(size_mb):
@@ -498,7 +488,9 @@ class TestConcurrencyEdgeCases:
         correctness under real concurrent execution, not artificial
         serialization.
         """
-        configure(cluster_type="local", max_parallel_jobs=3)  # Limit parallel jobs
+        configure(
+            cluster_type="local", cluster_host=None, max_parallel_jobs=3
+        )  # Limit parallel jobs
 
         @cluster(cores=1, memory="512MB")
         def quick_task(task_id):
@@ -540,7 +532,7 @@ class TestConcurrencyEdgeCases:
 
         Concurrent access to shared resources needs proper handling.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         # Shared file for testing race conditions
         with tempfile.NamedTemporaryFile(mode="w", delete=False) as f:
@@ -598,7 +590,7 @@ class TestConcurrencyEdgeCases:
 
         Ensure system handles potential deadlocks.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=2, memory="2GB", timeout=10)
         def potential_deadlock():
@@ -665,7 +657,7 @@ class TestErrorRecoveryEdgeCases:
 
         Some tasks succeed while others fail.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=2, memory="2GB")
         def task_with_partial_failures(items):
@@ -714,7 +706,7 @@ class TestErrorRecoveryEdgeCases:
         unrecognized kwarg to `configure()` raises `ValueError: Unknown
         configuration parameter`, which is what actually failed here.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         temp_files = []
 
@@ -748,7 +740,7 @@ class TestErrorRecoveryEdgeCases:
 
         Jobs should handle signals gracefully.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=1, memory="1GB")
         def interruptible_task(duration):
@@ -789,7 +781,7 @@ class TestPlatformSpecificEdgeCases:
 
         Windows vs Unix path handling.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=1, memory="1GB")
         def handle_paths(paths):
@@ -837,6 +829,7 @@ class TestPlatformSpecificEdgeCases:
         """
         configure(
             cluster_type="local",
+            cluster_host=None,
             environment_variables={
                 "TEST_VAR": "test_value",
                 "PATH_VAR": "$PATH:/custom/path",
@@ -876,7 +869,7 @@ class TestPlatformSpecificEdgeCases:
 
         Different platforms use different line endings.
         """
-        configure(cluster_type="local")
+        configure(cluster_type="local", cluster_host=None)
 
         @cluster(cores=1, memory="1GB")
         def process_text_file(content, line_ending):

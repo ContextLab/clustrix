@@ -7,7 +7,6 @@ import socket
 import tempfile
 import os
 from pathlib import Path
-import stat
 
 from clustrix.filesystem import (
     ClusterFilesystem,
@@ -23,7 +22,8 @@ from clustrix.filesystem import (
     FileInfo,
     DiskUsage,
 )
-from clustrix.config import ClusterConfig, configure
+from clustrix.config import ClusterConfig, configure, get_config
+from tests.markers import needs_permission_denial
 from tests.ssh_server import LocalSSHServer
 
 #: A real password for a real server that lives for one test.
@@ -487,6 +487,64 @@ class TestErrorHandling:
         files = fs.ls(".")
         assert files == []
 
+    @needs_permission_denial
+    def test_a_directory_that_may_not_be_read_lists_as_empty(self, tmp_path):
+        """A real ``chmod 000`` directory, and the documented answer for it.
+
+        The version of this in ``test_filesystem_hybrid.py`` accepted a
+        list, a ``PermissionError`` or any ``OSError`` -- every outcome
+        there is. ``ls`` documents one: an unreadable directory lists as
+        empty, exactly as a missing one does.
+        """
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        (locked / "inside.txt").write_text("x")
+        locked.chmod(0o000)
+        fs = ClusterFilesystem(
+            ClusterConfig(cluster_type="local", local_work_dir=str(tmp_path))
+        )
+        try:
+            assert fs.ls("locked") == []
+            assert fs.exists("locked/inside.txt") is False
+            assert fs.find("*.txt") == []
+        finally:
+            locked.chmod(0o755)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "file with spaces.txt",
+            "file@#$%.txt",
+            "-leading-dash.txt",
+            "semi;colon && echo.txt",
+            "ünïcödé.txt",
+            "a" * 200 + ".txt",
+        ],
+    )
+    def test_awkward_local_file_names_are_just_names(self, tmp_path, name):
+        (tmp_path / name).write_bytes(bytes(range(256)))
+        fs = ClusterFilesystem(
+            ClusterConfig(cluster_type="local", local_work_dir=str(tmp_path))
+        )
+
+        assert fs.ls(".") == [name]
+        assert fs.exists(name) and fs.isfile(name) and not fs.isdir(name)
+        assert fs.stat(name).size == 256
+        assert fs.stat(name).name == name
+        assert fs.find("*.txt") == [name]
+        assert fs.glob("*.txt") == [name]
+        assert fs.du(".") == DiskUsage(256, 1)
+
+    def test_a_name_too_long_for_any_filesystem_does_not_exist(self, tmp_path):
+        fs = ClusterFilesystem(
+            ClusterConfig(cluster_type="local", local_work_dir=str(tmp_path))
+        )
+
+        assert fs.exists("a" * 5000) is False
+        assert fs.isfile("a" * 5000) is False
+        with pytest.raises(OSError):
+            fs.stat("a" * 5000)
+
     def test_remote_connection_failure(self):
         """A host that is not listening really fails, and fails quickly.
 
@@ -507,6 +565,116 @@ class TestErrorHandling:
             password="invalid-password",
             remote_work_dir="/tmp",
             ssh_connect_timeout=5,
+        )
+        fs = ClusterFilesystem(config)
+
+        with pytest.raises(OSError):
+            fs.ls(".")
+
+
+def _closed_port() -> int:
+    """A real port number with nothing listening on it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class TestRunningOnTheClusterItself:
+    """Asked from the cluster's own login node, the files are simply here.
+
+    ``ClusterFilesystem`` notices when the configured ``cluster_host`` is the
+    machine it is running on and the remote working directory is visible,
+    and reads the disk directly instead of opening an SSH connection to
+    itself. ``tests/test_packaging_integration.py`` gestured at this by
+    patching ``socket.gethostname`` and asserting a ZIP file existed.
+
+    Nothing is patched here: the configured host is this machine's real
+    hostname, and no SSH server is listening for it -- so an answer can
+    only have come from the local disk.
+    """
+
+    @pytest.fixture
+    def work_dir(self, tmp_path):
+        work = tmp_path / "scratch"
+        (work / "data").mkdir(parents=True)
+        (work / "data" / "one.csv").write_text("1")
+        (work / "top.txt").write_text("22")
+        return work
+
+    def _on_this_host(self, work_dir, **overrides):
+        settings = dict(
+            cluster_type="slurm",
+            cluster_host=socket.gethostname(),
+            username="testuser",
+            remote_work_dir=str(work_dir),
+            ssh_connect_timeout=5,
+        )
+        settings.update(overrides)
+        return ClusterConfig(**settings)
+
+    def test_paths_resolve_against_the_cluster_working_directory(
+        self, work_dir, tmp_path, monkeypatch
+    ):
+        """The same relative path must mean the same file on and off the cluster.
+
+        Off the cluster ``ls("data")`` is ``<remote_work_dir>/data``. On it,
+        the switch to local operations also switched the base directory to
+        the current directory, so the same call listed a different place.
+        """
+        elsewhere = tmp_path / "somewhere-else"
+        (elsewhere / "data").mkdir(parents=True)
+        (elsewhere / "data" / "wrong.csv").write_text("x")
+        monkeypatch.chdir(elsewhere)
+        fs = ClusterFilesystem(self._on_this_host(work_dir))
+
+        assert fs.ls(".") == ["data", "top.txt"]
+        assert fs.ls("data") == ["one.csv"]
+        assert fs.find("*.csv") == ["data/one.csv"]
+        assert fs.stat("top.txt").size == 2
+        assert fs.exists("data/wrong.csv") is False
+        assert fs.du(".") == DiskUsage(3, 2)
+
+    def test_looking_at_files_does_not_change_where_jobs_run(self, work_dir):
+        """A filesystem query must not rewrite the caller's configuration.
+
+        Detection used to set ``config.cluster_type = "local"`` on the
+        object it was handed -- and the convenience functions hand it the
+        global configuration. So on a login node one ``cluster_ls()`` turned
+        every later ``@cluster`` call from a SLURM submission into a
+        function run in the login node's own Python process.
+        """
+        configure(
+            cluster_type="slurm",
+            cluster_host=socket.gethostname(),
+            username="testuser",
+            remote_work_dir=str(work_dir),
+        )
+
+        assert cluster_ls(".") == ["data", "top.txt"]
+        assert cluster_exists("top.txt") is True
+
+        assert get_config().cluster_type == "slurm"
+
+    def test_a_working_directory_that_is_not_here_is_asked_for_over_ssh(self, tmp_path):
+        """Same name, no shared filesystem: this is not the cluster's disk."""
+        config = self._on_this_host(
+            tmp_path / "not-mounted-here", cluster_port=_closed_port()
+        )
+        fs = ClusterFilesystem(config)
+
+        with pytest.raises(OSError):
+            fs.ls(".")
+
+    def test_another_host_is_asked_over_ssh_even_if_the_path_exists_here(
+        self, work_dir
+    ):
+        """A path that happens to exist locally says nothing about that host.
+
+        The laptop-on-the-VPN case: ``/scratch`` exists on both machines and
+        they are different directories.
+        """
+        config = self._on_this_host(
+            work_dir, cluster_host="127.0.0.1", cluster_port=_closed_port()
         )
         fs = ClusterFilesystem(config)
 
@@ -728,6 +896,99 @@ class TestLocalAndRemoteAgree:
             assert there.permissions == here.permissions
             assert int(there.modified) == int(here.modified)
 
+    @pytest.mark.parametrize(
+        "pattern", ["*.csv", "*", "*.txt", "delta.*", ".*", "absent*", "d*"]
+    )
+    def test_find_agrees_about_which_files_match(self, both, pattern):
+        """``find`` is "files named like this, at any depth" on both sides.
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+        The tree has a *directory* called ``dir.csv`` and directories whose
+        names start with ``d``. The remote side runs ``find -type f``; the
+        local side used ``Path.rglob`` and returned the directories too, so
+        the same call gave a different answer depending on where it ran.
+        """
+        local, remote = both
+
+        found_locally, found_remotely = local.find(pattern), remote.find(pattern)
+
+        print(f"{pattern!r}: local {found_locally} remote {found_remotely}")
+        assert found_locally == found_remotely
+        assert "dir.csv" not in found_locally
+        assert "data" not in found_locally
+
+    @pytest.mark.parametrize("pattern", ["*.csv", "*", "d*", "absent*"])
+    def test_count_files_agrees_and_counts_what_find_returns(self, both, pattern):
+        local, remote = both
+
+        assert local.count_files(".", pattern) == remote.count_files(".", pattern)
+        assert local.count_files(".", pattern) == len(local.find(pattern))
+
+    def test_find_agrees_about_a_subdirectory(self, both):
+        local, remote = both
+
+        assert local.find("*.csv", "data") == remote.find("*.csv", "data")
+        assert local.find("*.csv", "data") == ["deep/delta.csv", "gamma.csv"]
+
+    def test_find_and_count_agree_about_symlinks(self, both, tree):
+        (tree / "link.csv").symlink_to(tree / "alpha.csv")
+        (tree / "linked_dir").symlink_to(tree / "data", target_is_directory=True)
+        local, remote = both
+
+        print("local:", local.find("*.csv"), "remote:", remote.find("*.csv"))
+        assert local.find("*.csv") == remote.find("*.csv")
+        assert local.count_files(".", "*") == remote.count_files(".", "*")
+
+    def test_predicates_agree(self, both, tree):
+        (tree / "link.csv").symlink_to(tree / "alpha.csv")
+        (tree / "dangling").symlink_to(tree / "nowhere")
+        local, remote = both
+
+        for name in ("alpha.csv", "data", "dir.csv", "absent", "link.csv", "dangling"):
+            answers = [
+                (fs.exists(name), fs.isfile(name), fs.isdir(name))
+                for fs in (local, remote)
+            ]
+            print(name, answers)
+            assert answers[0] == answers[1], name
+
+    def test_ls_agrees(self, both):
+        local, remote = both
+
+        for directory in (".", "data", "data/deep", "absent", "alpha.csv"):
+            assert local.ls(directory) == remote.ls(directory), directory
+
+
+def test_a_remote_filesystem_does_not_look_up_this_hosts_name(tmp_path):
+    """socket.getfqdn() is a reverse-DNS query that takes ~30 s where it times
+    out (macOS off the network, some VPNs, GitHub's macOS runners), and it
+    ran for every ClusterFilesystem: half of macOS CI's 45 minutes. It only
+    matters when the remote work directory is also visible here."""
+    from clustrix import filesystem
+
+    filesystem._this_hosts_fqdn.cache_clear()
+    for i in range(3):
+        ClusterFilesystem(
+            ClusterConfig(
+                cluster_type="ssh",
+                cluster_host="login.example.invalid",
+                username="u",
+                remote_work_dir=str(tmp_path / "not-here" / str(i)),
+            )
+        )
+    info = filesystem._this_hosts_fqdn.cache_info()
+    print(info)
+    assert info.misses == 0 and info.hits == 0
+
+    # With the work directory visible here, the name is asked -- once.
+    for _ in range(3):
+        ClusterFilesystem(
+            ClusterConfig(
+                cluster_type="ssh",
+                cluster_host="login.example.invalid",
+                username="u",
+                remote_work_dir=str(tmp_path),
+            )
+        )
+    info = filesystem._this_hosts_fqdn.cache_info()
+    print(info)
+    assert info.misses == 1 and info.hits == 2

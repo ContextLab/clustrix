@@ -23,11 +23,11 @@ from pathlib import Path
 def get_coverage_percentage(coverage_file_path):
     """Extract coverage percentage from coverage.json file."""
     try:
-        with open(coverage_file_path, 'r') as f:
+        with open(coverage_file_path, "r") as f:
             coverage_data = json.load(f)
-        
+
         # Get total coverage percentage
-        total_coverage = coverage_data['totals']['percent_covered']
+        total_coverage = coverage_data["totals"]["percent_covered"]
         return round(total_coverage)
     except (FileNotFoundError, KeyError, json.JSONDecodeError) as e:
         print(f"Error reading coverage file: {e}")
@@ -53,23 +53,23 @@ def get_badge_color(coverage_percent):
 def update_readme_badge(readme_path, coverage_percent):
     """Update the coverage badge in README.md with the new percentage."""
     try:
-        with open(readme_path, 'r') as f:
+        with open(readme_path, "r") as f:
             content = f.read()
-        
+
         # Pattern to match the entire coverage badge line
-        badge_pattern = r'\[!\[Coverage\]\(https://img\.shields\.io/badge/coverage-\d+%25-[^)]+\.svg\)\]\([^)]+\)'
-        
+        badge_pattern = r"\[!\[Coverage\]\(https://img\.shields\.io/badge/coverage-\d+%25-[^)]+\.svg\)\]\([^)]+\)"
+
         # Get appropriate color for the coverage
         color = get_badge_color(coverage_percent)
-        
+
         # Create new badge line
-        new_badge_line = f'[![Coverage](https://img.shields.io/badge/coverage-{coverage_percent}%25-{color}.svg)](https://github.com/ContextLab/clustrix/actions/workflows/tests.yml)'
-        
+        new_badge_line = f"[![Coverage](https://img.shields.io/badge/coverage-{coverage_percent}%25-{color}.svg)](https://github.com/ContextLab/clustrix/actions/workflows/tests.yml)"
+
         # Replace the badge
         new_content = re.sub(badge_pattern, new_badge_line, content)
-        
+
         if new_content != content:
-            with open(readme_path, 'w') as f:
+            with open(readme_path, "w") as f:
                 f.write(new_content)
             print(f"✅ Updated coverage badge to {coverage_percent}% ({color})")
             return True
@@ -77,7 +77,9 @@ def update_readme_badge(readme_path, coverage_percent):
             # Check if badge was found by testing if the pattern matches
             match = re.search(badge_pattern, content)
             if match:
-                print(f"ℹ️  Coverage badge already shows {coverage_percent}% - no update needed")
+                print(
+                    f"ℹ️  Coverage badge already shows {coverage_percent}% - no update needed"
+                )
                 print(f"🔍 Found badge: {match.group()}")
                 return True  # Success - no change needed
             else:
@@ -93,7 +95,7 @@ def update_readme_badge(readme_path, coverage_percent):
                 print("    Add a badge matching the documented pattern to have")
                 print("    it kept up to date automatically.")
                 return True
-            
+
     except Exception as e:
         print(f"❌ Error updating README: {e}")
         return False
@@ -104,32 +106,32 @@ def main():
     # Get script directory and project root
     script_dir = Path(__file__).parent
     project_root = script_dir.parent.parent
-    
+
     # Paths
     coverage_file = project_root / "coverage.json"
     readme_file = project_root / "README.md"
-    
+
     # Check if files exist
     if not coverage_file.exists():
         print(f"❌ Coverage file not found: {coverage_file}")
         sys.exit(1)
-        
+
     if not readme_file.exists():
         print(f"❌ README file not found: {readme_file}")
         sys.exit(1)
-    
+
     # Get coverage percentage
     coverage_percent = get_coverage_percentage(coverage_file)
     if coverage_percent is None:
         print("❌ Failed to extract coverage percentage")
         sys.exit(1)
-    
+
     print(f"📊 Current coverage: {coverage_percent}%")
     print(f"🔍 Looking for coverage badge in: {readme_file}")
-    
+
     # Update README badge
     success = update_readme_badge(readme_file, coverage_percent)
-    
+
     if success:
         print("✅ Coverage badge updated successfully!")
         sys.exit(0)

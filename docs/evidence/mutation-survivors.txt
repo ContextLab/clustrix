@@ -1,0 +1,40 @@
+Mutation testing of loop division
+=================================
+
+Command:  python scripts/mutate_loops.py --sample 48 --seed 11 --jobs 3
+Date:     2026-12-31
+Modules:  clustrix/parallelize.py, clustrix/loop_piece.py
+
+This is a random sample of 48 single changes, not all of them. The tests of
+the two modules were run against each.
+
+  39  failed a test
+   1  did not end in 900 s (`root = root.value` dropped: an endless loop)
+   8  passed every test
+
+Of the 8, 6 were gaps in the tests. Each now fails a test in
+tests/unit/test_divided_loops.py, checked with --only:
+
+  `return self._merge(ends)` dropped, for a `match` statement;
+  `if after is None` changed to `is 0`: code after a `continue`;
+  `if node.target.id not in hidden` negated: `+=` in a nested function
+      test_names_are_followed_through_these_statements
+  `name not in parameters` changed to `in`: a name with no value before the loop
+      test_a_name_with_no_value_before_the_loop_has_none_in_a_pass
+  the caller's `warnings.defaultaction` ignored
+      test_the_caller_s_default_action_holds_in_a_pass
+  "nothing but what is printed" missing from explain()
+      test_explain_says_when_a_loop_collects_nothing
+
+An earlier, unfinished sample had one more (`return set().union(*reached)`
+dropped in `_merge`); test_a_name_that_only_some_passes_set_is_not_refused
+fails on it.
+
+2 are left:
+
+  parallelize.py, `len(text) <= 60` changed to `<`
+      Where a long statement is shortened in a message. Only the wording of a
+      message with exactly 60 characters changes.
+  parallelize.py, `continue` dropped after a tuple of plain values
+      Such a tuple may then be compared before and after the loop. It cannot
+      change, so only time is lost.

@@ -1,229 +1,379 @@
-Notebook Magic Commands
-=======================
+Notebook magics and the widget
+==============================
 
-.. currentmodule:: clustrix.notebook_magic
+Install the widget's dependencies with ``pip install "clustrix[widget]"``.
 
-Clustrix integrates with Jupyter notebooks through an IPython magic command and
-an interactive widget.
+Magics
+------
 
-Magic Commands
---------------
+.. code-block:: ipython
 
-%%remote
+   %load_ext clustrix
+
+``%load_ext clustrix`` registers the magics below and puts ``cluster``,
+``configure`` and ``get_config`` in the notebook's namespace if those names
+are free. ``import clustrix`` also registers the magics. Neither displays
+anything.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Magic
+     - Effect
+   * - ``%%remote``
+     - Shows the configuration widget, then runs the rest of the cell as
+       ordinary code.
+   * - ``%clustrix status``
+     - Prints the backend ``@cluster`` would use now and its default
+       resources; for ``ssh`` and ``slurm`` also the host, user and work
+       directory. The backend is the one in effect, not the ``cluster_type``
+       field: an ``ssh`` or ``slurm`` configuration with
+       ``prefer_local_parallel`` set is reported as ``local
+       (prefer_local_parallel is set; cluster_type is 'slurm')``. One with no
+       ``cluster_host`` is reported as ``backend : none -- a call raises:``
+       followed by the ``ValueError`` a ``@cluster`` call made under it
+       raises. Returns nothing.
+       ``%clustrix`` alone does the same.
+   * - ``%clustrix config``
+     - Prints the same summary and returns the ``ClusterConfig``.
+   * - ``%clustrix config <profile>``
+     - Makes a saved profile the live configuration. The profile replaces
+       the configuration; it is not merged into it.
+   * - ``%clustrix load <file>``
+     - Loads a YAML or JSON configuration file.
+   * - ``%%clusterfy``
+     - Deprecated alias for ``%%remote``. It works and emits a
+       ``DeprecationWarning``.
+
+Every form except ``status`` returns the resulting ``ClusterConfig`` (IPython
+shows it as the result of the line). Something you named that cannot be used
+raises, whichever form named it: ``%clustrix load`` of a file that is missing
+(``FileNotFoundError``) or will not load, and ``%clustrix config`` of a
+profile that does not exist (``ValueError``, listing the ones that do). The
+cell stops there rather than running on the configuration you meant to
+replace. A line that is not a command only prints the usage and returns
+``None``. From a real IPython session, with the returned values left out:
+
+.. code-block:: text
+
+   In [1]: %load_ext clustrix
+
+   In [2]: %clustrix status
+   backend      : local
+   resources    : every CPU (12 here), 8GB, 01:00:00
+
+   In [3]: %clustrix config nope
+   ...
+   ValueError: No profile named 'nope'. Available: HuggingFace Jobs (CPU), HuggingFace Jobs (GPU), Local (all CPUs), SLURM cluster, SSH remote machine
+
+   In [4]: c = %clustrix config SSH remote machine
+   ✅ Applied profile 'SSH remote machine'
+
+   In [5]: print(c.cluster_type, c.default_cores, c.cluster_host)
+   ssh 4 None
+
+   In [6]: %clustrix frobnicate
+   ❌ Unknown command 'frobnicate'. Try: status | config | config <profile> | load <file>
+
+Setting the environment variable ``CLUSTRIX_AUTO_WIDGET=1`` before importing
+Clustrix makes the widget appear on import. By default it does not.
+
+The widget
+----------
+
+There is one widget, :class:`clustrix.ModernClustrixWidget`.
+
+.. image:: ../_static/widget/first-run.png
+   :alt: The widget on first use: the Local (all CPUs) profile, Local selected, not applied
+   :width: 640px
+
+The pictures on this page were taken in a real Jupyter Notebook 7 session by
+``scripts/render_widget_screenshots.py``, which presses the widget's own
+buttons; the connection pictures are against the single-node test cluster
+of ``scripts/setup_local_slurm.sh`` (``clx@127.0.0.1:2222``). The widget
+takes its colours from the notebook's theme:
+
+.. image:: ../_static/widget/widget-slurm.png
+   :alt: The same form in the dark theme with SLURM selected, which adds the Partition field
+   :width: 640px
+
+Three things are kept apart
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* **The live configuration**: what ``@cluster`` uses now. The header names
+  it ("@cluster currently runs on ...").
+* **Saved profiles**: named configurations on disk.
+* **The form**: a *draft* of the selected profile. Editing a field changes
+  neither the profile nor the live configuration.
+
+**Apply** saves the draft to the profile and makes it the live configuration
+in one step. **Revert** discards the draft. A draft survives switching to
+another profile and back for as long as the widget exists.
+
+Two indicators
+~~~~~~~~~~~~~~
+
+* The pill in the header says only whether the form is what ``@cluster`` is
+  using: *applied* or *not applied*.
+* The pill beside the **Result** console reports the outcome of the last
+  action (for example *connected*, *unknown host*, *export failed*).
+
+Controls
 ~~~~~~~~
 
-``%%remote`` displays the configuration widget. Any code in the rest of the
-cell is executed afterwards.
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
 
-**Usage:**
+   * - Control
+     - What it does
+   * - Saved profile, Rename to, Duplicate, Delete
+     - Choose, rename, copy and remove profiles. Five are provided at first:
+       Local (all CPUs), SLURM cluster, SSH remote machine, HuggingFace
+       Jobs (CPU) and HuggingFace Jobs (GPU). **Duplicate** copies
+       what is on screen except a password or token that was entered: those
+       are not copied, are no longer held afterwards, and the result panel
+       says so.
+   * - Where to run
+     - One tile per supported backend: Local, SSH, SLURM, Hugging Face. The
+       tiles are built from ``clustrix.config.SUPPORTED_CLUSTER_TYPES``.
+   * - CPUs per job, Memory per job, Time limit per job
+     - ``default_cores``, ``default_memory``, ``default_time``. On Local,
+       CPUs is the number of worker processes a divided loop uses; ``-1``
+       means every CPU. Left empty, the field leaves ``default_cores``
+       unset, and its placeholder says what that means: every CPU on Local,
+       4 for each SSH or SLURM job. A number typed there is applied as
+       given, so a Local profile applied with 4 uses 4 workers, not every
+       CPU.
+   * - Partition
+     - ``default_partition`` (SLURM only).
+   * - Host, Port, Username
+     - ``cluster_host``, ``cluster_port``, ``username`` (SSH and SLURM).
+   * - Password
+     - Used for this session only. Never written to a profile.
+   * - ...or the environment variable that holds the password
+     - ``password_env_var``.
+   * - SSH key file
+     - ``key_file``. Blank means the SSH agent and the default keys.
+   * - Set up SSH key
+     - Generates a key and installs it on the host, using the password above
+       once. "Replace a key that already works" forces a new key.
+   * - Directory on the host for job files
+     - ``remote_work_dir``.
+   * - Namespace, Hardware, Time limit per job, Token
+     - HuggingFace Jobs: ``hf_namespace``, ``hf_flavor``,
+       ``hf_job_timeout``, and a token used for this session only.
+   * - Allow GPU hardware, which is billed per second
+     - ``hf_allow_gpu_flavors``.
+   * - Test connection
+     - Connects and authenticates through the same code a job uses, without
+       running a job.
+   * - Run test job
+     - Runs one small job end to end and shows where it ran. The job installs
+       none of your local packages.
+   * - Find my groups
+     - Hugging Face only. Looks up the resource groups the account has in the
+       namespace: one is filled in, several are offered in a list.
+   * - Trust this host
+     - Appears when a connection is refused because the host is unknown; see
+       below.
 
-.. code-block:: ipython3
+**Advanced settings** adds: "Install my local packages on the
+worker" (``replicate_local_environment``; until you change it, it shows the
+default of the chosen backend, off for Hugging Face), "Delete job files on the host
+after success" (``cleanup_on_success``), Packages to install for the job
+(``cluster_packages``, one per line), Modules to load, the two
+environment-variable fields described below, Shell commands to run before
+the job, and the profiles file with **Export** and **Import**.
 
-   %%remote
+Variables for the job go in one of two fields, side by side, and which one
+decides what happens to the value:
 
-Importing ``clustrix`` registers the magic but does **not** display the widget.
-A library should not inject UI as a side effect of being imported, and an
-import that displayed the widget would also put a second copy of it next to
-any explicit ``%%remote`` or ``display()`` call. Set
-``CLUSTRIX_AUTO_WIDGET=1`` if you want display-on-import anyway.
+.. list-table::
+   :header-rows: 1
+   :widths: 24 38 38
 
-%%clusterfy (deprecated)
-~~~~~~~~~~~~~~~~~~~~~~~~
+   * -
+     - Environment variables
+     - Secret environment variables
+   * - Setting
+     - ``plain_environment_variables``
+     - ``environment_variables``
+   * - In the field
+     - shown exactly as typed
+     - ``NAME=••••`` once the field is left
+   * - On **Apply**
+     - saved in the profile, in plain text
+     - kept in memory for this session; never written
+   * - Export / Import
+     - travel with the profile
+     - not in the file
+   * - **Duplicate**
+     - copied to the new profile
+     - not copied, and no longer held
+   * - Notebook saved with widget state
+     - in the ``.ipynb``
+     - names only
 
-``%%clusterfy`` is an alias for ``%%remote``. It works, and it emits a
-``DeprecationWarning``.
+Both take ``NAME=value``, one per line. Put ``OMP_NUM_THREADS=4`` in the
+first and ``DB_PASSWORD=...`` in the second; nothing secret belongs in the
+first, because it is saved and displayed. A line in the first field that is
+not ``NAME=value`` is outlined and quoted in the result console, and Apply
+is refused until it is fixed.
 
-Widget Interface
-----------------
+A name may be in both fields. The job gets the value from **Secret
+environment variables**; the other stays in the profile and is used when no
+secret one is held -- in a later session, for instance. The widget says so
+in the result console when the second field is left and again on Apply. It
+says the same of a name written twice in the first field, where the last
+line wins.
 
-``%%remote`` shows :class:`clustrix.modern_notebook_widget.ModernClustrixWidget`.
+.. image:: ../_static/widget/advanced.png
+   :alt: The advanced settings expanded under an SSH form that Apply refused as invalid
+   :width: 640px
 
-.. autoclass:: clustrix.modern_notebook_widget.ModernClustrixWidget
-   :members: display, get_widget, set_status
-   :show-inheritance:
+**Export** writes every saved profile to the named file, without
+credentials and without edits that have not been applied. **Import**
+replaces every profile with the ones in the file. A bare file name is
+resolved inside the Clustrix configuration directory.
 
-**Sections:**
+A host seen for the first time
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- **Profile**: the active profile, and the configuration file that Save and
-  Load use. New profiles are added with ``+`` and removed with ``-``.
-- **Resources**: cluster type, CPUs, memory, walltime.
-- **Connection** (``ssh``, ``slurm`` only): host, port,
-  username, SSH key file, password, remote work directory, an environment
-  variable to read the password from, and an "Auto setup SSH keys" button.
-- **HuggingFace Jobs** (``huggingface`` only): namespace, flavor, token, and an
-  "Allow paid GPU flavors" checkbox. GPU flavors bill by the second, so that
-  box has to be ticked before one is accepted.
-- **Actions**: "Test connection", "Test job submission", "Apply".
-- **Advanced**: package manager, Python executable, whether to replicate the
-  local environment, environment variables, module loads, pre-execution
-  commands.
-- **Output**: where the test buttons and errors report.
+Host keys are verified (:ref:`host-key-verification`). When the host is not
+in ``known_hosts``, the widget shows the fingerprint of the key the host
+offered and a **Trust this host** button. Pressing it records exactly that
+key in ``~/.ssh/known_hosts`` and tries again. Check the fingerprint against
+the one your cluster's administrators publish before pressing it.
 
-The cluster type dropdown offers ``local``, ``ssh``, ``slurm`` and
-``huggingface`` -- the contents of
-:data:`clustrix.config.SUPPORTED_CLUSTER_TYPES`, and nothing else. There are
-no PBS, SGE, Kubernetes, AWS, GCP, Azure or Lambda Cloud entries, and no
-``k8s_*`` settings, because Clustrix does not support those backends. Each is
-planned for a future release under its own tracking issue -- see
-:ref:`removed-backends`.
+.. image:: ../_static/widget/unknown-host.png
+   :alt: Test connection to an unknown host: the SHA256 fingerprint it offered and the Trust this host button
+   :width: 640px
 
-"Apply" calls :func:`clustrix.configure` with the widget's values, so
-subsequent ``@cluster`` functions use them.
+After **Trust this host** the connection is retried and the console names
+the ``known_hosts`` file the key was recorded in:
 
-Where the widget saves
-~~~~~~~~~~~~~~~~~~~~~~
+.. image:: ../_static/widget/trusted.png
+   :alt: After Trust this host: connected, and the key recorded in known_hosts
+   :width: 640px
 
-Save and Load use the filename in the Profile row, resolved against the
-clustrix configuration directory -- ``~/.clustrix`` unless
-``CLUSTRIX_CONFIG_DIR`` says otherwise. Set that variable in tests and in CI,
-or the Save button writes into your real configuration.
+``ssh_host_key_policy`` and ``hf_image`` are never applied from a profile.
 
-ClusterfyMagics
-~~~~~~~~~~~~~~~
+.. _security-note:
 
-.. autoclass:: ClusterfyMagics
-   :members:
-   :undoc-members:
-   :show-inheritance:
+Security note
+~~~~~~~~~~~~~
 
-A second widget class
-~~~~~~~~~~~~~~~~~~~~~
+The widget never writes a password, a token or a secret environment variable
+to a profile or to an exported file. (What is typed into the plain
+**Environment variables** field is written to both, and to a notebook saved
+with widget state: that is what the field is for, and its help line says
+so.) The notebook file is a different matter. If
+JupyterLab's **Settings → Save Widget State Automatically** is on, the state
+of every widget -- whatever is *in* each field -- is stored in the ``.ipynb``
+file when the notebook is saved, where anyone who can read the file, or a
+repository it is committed to, can read it. So the widget does not leave a
+secret in a field:
 
-.. autoclass:: EnhancedClusterConfigWidget
-   :members:
-   :undoc-members:
-   :show-inheritance:
+Password and Token
+   When you leave the field, what you typed is moved into the kernel's
+   memory and the field is emptied; its placeholder changes to ``entered;
+   kept in memory only``. A **Forget** button appears beside the field
+   while something is held and drops it. The field is always empty, so
+   emptying it does not forget anything -- the button does.
 
-   A separate widget implementation, kept importable, along with
-   :data:`DEFAULT_CONFIGS`. ``%%remote`` displays
-   :class:`~clustrix.modern_notebook_widget.ModernClustrixWidget` instead.
-   Any template this one offers that names a cluster type outside
-   :data:`clustrix.config.SUPPORTED_CLUSTER_TYPES` cannot be dispatched by the
-   executor; see :ref:`removed-backends`.
+Secret environment variables
+   When you leave the field, each value is moved into memory and its line
+   is rewritten as ``NAME=••••``. The names stay readable; a value is never
+   shown again. To edit:
 
-   **Renaming onto a name that is taken is refused.** Typing a name another
-   configuration in the dropdown already has leaves both of them exactly as
-   they were and reports which one holds the name, in the Status & Output
-   area. It used to overwrite that configuration in silence, which was
-   unrecoverable: ``password`` and ``hf_token`` are omitted from every saved
-   file, so a configuration holding either exists only in the session. To
-   reuse a name, delete the configuration that has it first. The name box
-   keeps what you typed and the selection does not move, so carrying on
-   typing to a free name renames the configuration you were editing.
+   * leave a masked line alone and it keeps its value;
+   * replace everything after the ``=`` to give a variable a new value;
+   * delete a line to remove the variable; add a line to add one;
+   * change the name on a masked line to rename the variable (one at a
+     time: two renamed in one edit cannot be matched to their values and
+     are reported as having none).
 
-.. Documented from the module that defines it, not from the one that
-   re-exports it: autodoc only picks up the ``#:`` comment at the definition
-   site, so pointing at ``clustrix.notebook_magic`` made it fall back to
-   ``dict.__doc__`` -- whose own ``**kwargs`` and indented body are not valid
-   RST and produced four build warnings.
+   Typing *into* the dots changes nothing and says so. A line that is not
+   ``NAME=value`` is removed and reported without being shown back, in case
+   it was a secret pasted on its own. One exception: a line that is a
+   single valid name with no ``=`` (``DB_PASSWORD``) is kept as typed, on
+   the reading that it is a name whose value is still to come -- so a secret
+   that happens to look like a name, typed on a line by itself, **is** left
+   in the field. Type ``NAME=value``.
 
-.. autodata:: clustrix.notebook_magic_config.DEFAULT_CONFIGS
-   :no-value:
+With the setting on, a notebook saved after typing a password, a token and
+variables into the widget in a real Jupyter Notebook 7 contained none of
+the typed values (it does contain the variable *names*). That was checked in
+one browser, in the light theme only. With the two variable fields, a
+notebook saved the same way contained what was typed into **Environment
+variables** and none of the values typed into **Secret environment
+variables**; that was checked in headless Chromium against Jupyter
+Notebook 7, in the light and the dark theme.
 
-   Configuration templates for the widget above, keyed by display name
-   (``'Local Single-core'``, ``'University SLURM Cluster'``, ...). Entries hold
-   plain :class:`~clustrix.config.ClusterConfig` field names; there is no
-   ``name`` or ``description`` key.
+What still applies: a secret typed anywhere else in a notebook -- a code
+cell, another widget -- is saved like any other text. If a notebook was
+saved with a secret in it, clear its outputs and widget state and change
+the secret. An SSH key, the secret environment-variable field, ``HF_TOKEN`` and
+``hf auth login`` avoid typing one at all.
 
-Extension Loading
------------------
-
-.. autofunction:: load_ipython_extension
-
-   Registers the magic commands with an IPython instance. Called automatically
-   when clustrix is imported in a Jupyter environment.
-
-   **Parameters:**
-
-   - ``ipython``: The IPython instance to register the magic command with
-
-Requirements
-------------
-
-The notebook magic functionality requires:
-
-- ``IPython`` - For magic command support
-- ``ipywidgets`` - For the interactive widget interface
-- ``PyYAML`` - For YAML configuration file support
-
-**Installation:**
-
-.. code-block:: bash
-
-   pip install clustrix[widget]
-   # or
-   pip install ipywidgets pyyaml
-
-Usage Examples
---------------
-
-Displaying the widget
-~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: ipython3
-
-   %%remote
-
-Programmatic Access
-~~~~~~~~~~~~~~~~~~~
+In code
+-------
 
 .. code-block:: python
 
-   from clustrix.modern_notebook_widget import ModernClustrixWidget
+   from clustrix import ModernClustrixWidget
 
    widget = ModernClustrixWidget()
-   widget.display()
+   print(sorted(widget.widgets)[:5])
+   print(widget.widgets["cluster_type"].value)
+   container = widget.get_widget()   # the ipywidgets container; display it yourself
 
-Or, equivalently:
+.. code-block:: text
+
+   ['add_profile_btn', 'advanced_section', 'advanced_toggle', 'applied_pill', 'apply_btn']
+   local
+
+A profile can be loaded into the form from an ``https://`` URL, and
+applied, from code:
 
 .. code-block:: python
 
-   from clustrix.notebook_magic import display_config_widget
+   # cluster-required: fetches a file from the network
+   from clustrix import ModernClustrixWidget
 
-   display_config_widget()
+   form = ModernClustrixWidget()
+   form.load_url("https://example.org/lab/clustrix.yml")   # shows it; applies nothing
+   # or, pinned to the file's SHA-256 digest, so that it is trusted:
+   # form.load_url(url, sha256="b11d3f9a...")
+   form.display()
+   form.apply()   # exactly what the Apply button does
 
-Save and Load Configurations
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``load_url`` imports the file as a profile named after it (``clustrix`` here)
+and selects it; loading the same file again replaces that profile rather
+than adding a copy, unless it has settings the file does not make.
+Without ``sha256=`` the profile is untrusted, and stays so after a restart:
+what a URL configuration may not set, and why a host it names is not logged
+in to with your credentials, is in :ref:`configuration from a URL
+<config-from-a-url>`. With ``sha256=`` the download must have that digest,
+and the profile is then trusted as ``configure()`` is; the tutorials load
+their configurations this way. ``apply()`` raises
+``RuntimeError`` when the form is not applied, and the Result box says why.
 
-1. **Save**: writes the current profile to the named configuration file
-2. **Load**: reads profiles back from it
-3. **File Formats**: YAML and JSON, detected from the file extension
+``clustrix.configurator()`` displays a new widget and returns ``None``.
+``clustrix.configurator(url)`` does the same with the configuration at ``url``
+in the form, through ``load_url``; ``sha256=`` pins it. A problem with the file
+is shown in the Result box instead of being raised.
+``create_modern_cluster_widget()`` returns the container without displaying it.
 
-.. autofunction:: clustrix.notebook_magic_config.load_config_from_file
+.. autoclass:: clustrix.ModernClustrixWidget
+   :members: get_widget, display, set_status, load_url, show_url, apply
+   :no-undoc-members:
+   :no-special-members:
 
-   Who chose the path decides what a failure means, and the two answers are
-   deliberately different:
+.. autofunction:: clustrix.configurator
 
-   * A file you **name** is a file you chose, so a path that does not exist,
-     one you cannot read, or one that does not parse **raises** --
-     :class:`FileNotFoundError`, :class:`PermissionError`,
-     ``yaml.YAMLError`` or :class:`json.JSONDecodeError`, the same errors
-     :func:`clustrix.config.load_config` raises for the same file.
-   * A file clustrix **discovered** by searching the standard locations
-     (``discovered=True``, which is what the widget's own scan passes) is
-     best effort: an unreadable one is skipped so that it cannot take the
-     widget's other profiles down with it, and the reason is written to the
-     ``clustrix.notebook_magic_config`` logger at ``WARNING``.
+.. autofunction:: clustrix.create_modern_cluster_widget
 
-   .. note::
-
-      **Behaviour change.** The named case used to return an empty mapping
-      for *every* failure.
-      That made a typo, a permissions problem and malformed YAML all report
-      identically to a file that genuinely holds no configurations, and the
-      widget offered the result as a valid, blank profile. If you were
-      relying on the old behaviour, pass ``discovered=True`` -- but read the
-      log, because an empty result now no longer means the file was empty.
-
-Notes
------
-
-- The magic command is registered when importing clustrix in a Jupyter
-  environment; the widget is not displayed until you ask for it
-- Widget state is preserved during the notebook session
-- Configurations can be shared between team members via saved files
-- The widget works in both JupyterLab and Jupyter Notebook. Its colours resolve
-  through JupyterLab's ``--jp-*`` theme variables, so it follows the notebook
-  theme rather than carrying a separate dark stylesheet
-- The widget does not validate that a cluster type is one that works. Consult
-  the supported cluster types table before relying on a backend
+.. autofunction:: clustrix.load_ipython_extension

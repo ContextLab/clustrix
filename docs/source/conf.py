@@ -113,7 +113,13 @@ intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "numpy": ("https://numpy.org/doc/stable/", None),
     "pandas": ("https://pandas.pydata.org/docs/", None),
+    "ipywidgets": ("https://ipywidgets.readthedocs.io/en/stable/", None),
 }
+
+# sphinx-autodoc-typehints writes ``Union[...]`` as a ``py:data`` reference,
+# and the current Python inventory files ``typing.Union`` as a ``py:class``,
+# so ``sphinx -n`` cannot resolve it. The annotation itself still renders.
+nitpick_ignore = [("py:data", "typing.Union")]
 
 # nbsphinx settings
 nbsphinx_execute = "never"  # Don't execute notebooks during build

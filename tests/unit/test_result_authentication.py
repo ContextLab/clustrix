@@ -66,6 +66,10 @@ class LocalTransport:
     def download_file(self, remote, local):
         shutil.copy(remote, local)
 
+    def read_remote_file(self, remote, max_bytes, what):
+        """The size bound is tested over real SFTP in test_result_size_is_bounded."""
+        return Path(remote).read_bytes()
+
     def execute_remote_command(self, command, check=False):
         self.commands.append(command)
         # Mirrors `cat <file> 2>/dev/null`: the shell prints nothing and
@@ -265,17 +269,56 @@ class TestVerificationFailsClosed:
 
 
 # --------------------------------------------------------------------------
-# The worker half: the generated programs really do sign what they write.
-# These run the emitted Python for real, in a subprocess.
+# The worker half: the generated job body really does sign what it writes.
+# These run the emitted bash for real, through two real virtualenvs.
 # --------------------------------------------------------------------------
 
 
-def _single_venv_program(config=None) -> str:
-    """The `python -c` program out of the generated single-venv job script."""
-    lines = job_execution_lines("/does/not/matter", config or ClusterConfig())
-    start = next(i for i, line in enumerate(lines) if line.rstrip().endswith('-c "'))
-    end = next(i for i, line in enumerate(lines) if i > start and line == '"')
-    return "\n".join(lines[start + 1 : end])
+def _virtualenv(path: Path, *, with_this_environments_packages: bool) -> Path:
+    """A real virtualenv; optionally one that can import what this one can."""
+    import site
+    import venv
+
+    # Links, as ``python -m venv`` makes on POSIX: a copied interpreter does
+    # not find a libpython kept beside it (a uv-managed CPython on macOS).
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(path)
+    if with_this_environments_packages:
+        made = subprocess.run(
+            [
+                str(path / "bin" / "python"),
+                "-c",
+                "import site; print(site.getsitepackages()[0])",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (Path(made) / "this_environment.pth").write_text(
+            "\n".join(site.getsitepackages()) + "\n"
+        )
+    return path
+
+
+@pytest.fixture(scope="module")
+def environments(tmp_path_factory):
+    """The two environments a job runs through, as real virtualenvs."""
+    if sys.platform == "win32":
+        pytest.skip(
+            "the job body is bash for a POSIX host (it runs <venv>/bin/python); "
+            "Windows' bash is the WSL launcher, which has no distribution on a "
+            "GitHub runner, and a Windows venv has Scripts\\python.exe"
+        )
+    root = tmp_path_factory.mktemp("envs")
+    return (
+        _virtualenv(root / "venv1_serialization", with_this_environments_packages=True),
+        _virtualenv(root / "venv2_execution", with_this_environments_packages=True),
+    )
+
+
+def _job_body(venv1: Path, venv2: Path, directory: Path = Path("/e/job")) -> str:
+    """What a job script runs: key capture, then the three stages."""
+    venv_info = {"venv1_path": str(venv1), "venv2_path": str(venv2)}
+    return "\n".join(job_execution_lines(str(directory), venv_info, []))
 
 
 def _write_function_data(directory: Path, func, args=(), kwargs=None) -> None:
@@ -284,10 +327,18 @@ def _write_function_data(directory: Path, func, args=(), kwargs=None) -> None:
         pickle.dump(data, handle, protocol=4)
 
 
-def _run_worker(directory: Path, program: str, key: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ, CLUSTRIX_RESULT_KEY=key)
+def _run_worker(directory: Path, venvs, key: str) -> subprocess.CompletedProcess:
+    """Run the job body the way a job script does.
+
+    The key is where the submitter leaves it, ``.clustrix_result_key`` in the
+    job directory with mode 0600, and nowhere else: not in the environment.
+    """
+    key_file = directory / ".clustrix_result_key"
+    key_file.write_text(key)
+    key_file.chmod(0o600)
+    env = {k: v for k, v in os.environ.items() if k != "CLUSTRIX_RESULT_KEY"}
     return subprocess.run(
-        [sys.executable, "-c", program],
+        ["bash", "-c", _job_body(*venvs, directory=directory)],
         cwd=directory,
         env=env,
         capture_output=True,
@@ -305,9 +356,11 @@ def _read_the_key():
 
 
 class TestGeneratedWorkerSignsWhatItWrites:
-    def test_error_pkl_is_written_with_a_verifiable_signature(self, tmp_path):
+    def test_error_pkl_is_written_with_a_verifiable_signature(
+        self, tmp_path, environments
+    ):
         _write_function_data(tmp_path, _boom)
-        result = _run_worker(tmp_path, _single_venv_program(), KEY)
+        result = _run_worker(tmp_path, environments, KEY)
 
         assert result.returncode != 0, result.stdout
         blob = (tmp_path / "error.pkl").read_bytes()
@@ -316,9 +369,11 @@ class TestGeneratedWorkerSignsWhatItWrites:
         verify_signed_payload(blob, tag, KEY, "worker")
         assert isinstance(dill.loads(blob)["exception"], ValueError)
 
-    def test_result_pkl_is_written_with_a_verifiable_signature(self, tmp_path):
+    def test_result_pkl_is_written_with_a_verifiable_signature(
+        self, tmp_path, environments
+    ):
         _write_function_data(tmp_path, _read_the_key)
-        result = _run_worker(tmp_path, _single_venv_program(), KEY)
+        result = _run_worker(tmp_path, environments, KEY)
 
         assert result.returncode == 0, result.stderr
         blob = (tmp_path / "result.pkl").read_bytes()
@@ -327,11 +382,11 @@ class TestGeneratedWorkerSignsWhatItWrites:
         )
 
     def test_the_key_is_gone_from_the_environment_before_the_function_runs(
-        self, tmp_path
+        self, tmp_path, environments
     ):
         """V5 on the SSH path: anything in the job could forge a result."""
         _write_function_data(tmp_path, _read_the_key)
-        result = _run_worker(tmp_path, _single_venv_program(), KEY)
+        result = _run_worker(tmp_path, environments, KEY)
 
         assert result.returncode == 0, result.stderr
         blob = (tmp_path / "result.pkl").read_bytes()
@@ -339,6 +394,95 @@ class TestGeneratedWorkerSignsWhatItWrites:
             blob, (tmp_path / "result.pkl.hmac").read_text(), KEY, "worker"
         )
         assert dill.loads(blob) is None, "the function could still read the key"
+
+    def test_the_function_can_reach_the_key_by_no_route(self, tmp_path, environments):
+        """R1: the function runs with no key in its environment, its globals
+        or any file it can open -- and the result is still signed.
+
+        Runs the whole job body the way a job script does: the key is in
+        ``.clustrix_result_key`` in the job directory, as the submitter
+        leaves it.
+        """
+        _write_function_data(
+            tmp_path, _hunt_for_the_key, (hashlib.sha256(KEY.encode()).hexdigest(),)
+        )
+        result = _run_worker(tmp_path, environments, KEY)
+        key_file = tmp_path / ".clustrix_result_key"
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        blob = (tmp_path / "result.pkl").read_bytes()
+        verify_signed_payload(
+            blob, (tmp_path / "result.pkl.hmac").read_text(), KEY, "worker"
+        )
+        found = dill.loads(blob)
+        print("routes the function found the key by:", found)
+        assert found == [], f"the function could reach the key: {found}"
+        assert not key_file.exists(), "the key file outlived the job"
+
+    def test_a_failing_function_is_signed_without_holding_the_key(
+        self, tmp_path, environments
+    ):
+        """error.pkl is signed by stage 3, after the function has exited."""
+        _write_function_data(tmp_path, _boom)
+        result = _run_worker(tmp_path, environments, KEY)
+
+        assert result.returncode != 0, result.stdout
+        blob = (tmp_path / "error.pkl").read_bytes()
+        verify_signed_payload(
+            blob, (tmp_path / "error.pkl.hmac").read_text(), KEY, "worker"
+        )
+        assert isinstance(dill.loads(blob)["exception"], ValueError)
+        assert dill.loads(blob)["stage"] == "venv2_execute"
+
+    def test_a_function_that_exits_leaves_its_status_and_nothing_signed(
+        self, tmp_path, environments
+    ):
+        """A function that calls sys.exit writes no report; stage 3 must not
+        invent one, and the script must end with the function's status."""
+        _write_function_data(tmp_path, _exit_with_seven)
+        result = _run_worker(tmp_path, environments, KEY)
+
+        assert result.returncode == 7, result.stdout + result.stderr
+        assert not (tmp_path / "result.pkl").exists()
+        assert not (tmp_path / "error.pkl").exists()
+
+
+def _exit_with_seven():
+    sys.exit(7)
+
+
+def _hunt_for_the_key(key_digest):
+    """Every route by which code inside the job could read the signing key.
+
+    Given only the key's SHA-256, so that the function's own bytes (which
+    are in the job directory) do not contain the key and count as a find.
+    """
+    import __main__
+    import glob as _glob
+    import hashlib as _hashlib
+    import re as _re
+
+    def holds_key(text):
+        return any(
+            _hashlib.sha256(token.encode()).hexdigest() == key_digest
+            for token in _re.findall(r"[0-9a-f]{64}", str(text))
+        )
+
+    found = []
+    for name, value in os.environ.items():
+        if holds_key(value):
+            found.append(f"environment variable {name}")
+    for name, value in vars(__main__).items():
+        if isinstance(value, (str, bytes)) and holds_key(value):
+            found.append(f"__main__.{name}")
+    for path in _glob.glob(".*") + _glob.glob("*"):
+        try:
+            with open(path, errors="replace") as handle:
+                if holds_key(handle.read()):
+                    found.append(f"file {path}")
+        except OSError:
+            pass
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -378,45 +522,28 @@ class TestAnUnsignedResultIsRefused:
 
 
 class TestSerializerRequirementIsExplicit:
-    def test_single_venv_program_refuses_to_fall_back_to_stdlib_pickle(self, tmp_path):
+    def test_the_job_body_refuses_to_fall_back_to_stdlib_pickle(
+        self, tmp_path, environments
+    ):
         """Without dill or cloudpickle it used to reach pickle.loads(dill bytes)."""
-        program = _single_venv_program()
-        assert "_argser = dill or cloudpickle or pickle" not in program
-
-        _write_function_data(tmp_path, _read_the_key)
-        # Hide both serializers from the child by pointing it at a sitecustomize
-        # that blocks the imports -- a real interpreter without them.
-        blocker = tmp_path / "blocker"
-        blocker.mkdir()
-        # find_spec, not find_module: the legacy finder API was removed in
-        # Python 3.12, so a find_module-based blocker is simply ignored there
-        # and the child imports dill perfectly well -- the test then passes
-        # vacuously on <=3.11 and fails on 3.12 for the wrong reason.
-        (blocker / "sitecustomize.py").write_text(textwrap.dedent("""
-                import sys
-                class _Block:
-                    def find_spec(self, name, path=None, target=None):
-                        if name in ("dill", "cloudpickle"):
-                            raise ImportError(name)
-                        return None
-                sys.meta_path.insert(0, _Block())
-                """))
-        env = dict(os.environ, CLUSTRIX_RESULT_KEY=KEY, PYTHONPATH=str(blocker))
-        result = subprocess.run(
-            [sys.executable, "-c", program],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
+        # A real serialization environment with neither serializer in it.
+        bare = _virtualenv(
+            tmp_path / "venv1_serialization", with_this_environments_packages=False
         )
+        body = _job_body(bare, environments[1])
+        assert "_argser = dill or cloudpickle or pickle" not in body
+
+        job = tmp_path / "job"
+        job.mkdir()
+        _write_function_data(job, _read_the_key)
+        result = _run_worker(job, (bare, environments[1]), KEY)
 
         assert result.returncode != 0
         assert "pip install dill" in result.stderr, result.stderr
+        assert not (job / "result.pkl").exists()
 
     def test_two_venv_preamble_says_why_instead_of_using_pickle(self):
-        from clustrix.utils import generate_two_venv_execution_commands
-
-        script = "\n".join(generate_two_venv_execution_commands("/j", None, None))
+        script = _job_body(Path("/e/venv1"), Path("/e/venv2"))
         assert "_ser = pickle" not in script
         assert "pip install dill" in script
 

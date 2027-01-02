@@ -10,17 +10,13 @@ import logging
 from pathlib import Path
 from typing import Dict, Mapping, Optional, List, Any
 from abc import ABC, abstractmethod
-from .config import get_config_dir, write_text_securely  # noqa: F401
-
-# Try to import python-dotenv. ``dotenv_values`` is used rather than
-# ``load_dotenv``: the latter copies the whole file into ``os.environ``,
-# which is the process-wide export this module deliberately does not do.
-try:
-    from dotenv import dotenv_values
-
-    HAS_DOTENV = True
-except ImportError:
-    HAS_DOTENV = False
+from .config import (  # noqa: F401
+    config_dir_is_default,
+    default_config_dir,
+    get_config_dir,
+    read_settings,
+    write_text_securely,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +47,15 @@ PROVIDER_ENV_NAMES: Dict[str, Dict[str, tuple]] = {
     },
 }
 
+#: The field holding a host a credential file named without authority to
+#: vouch for it (a ``.env`` outside ``~/.clustrix``): the secret may go to
+#: no other host, and to this one only if rule 2 of
+#: ``credential_release.stored_credential_is_for_config`` allows it.
+ONLY_HOST = "only_host"
+
+#: The fields of a credential set that a host it names authorises.
+_SECRET_CREDENTIAL_FIELDS = ("password", "private_key_path", "token")
+
 
 def resolve_provider_credentials(
     values: Mapping[str, Optional[str]], provider: str
@@ -65,9 +70,6 @@ def resolve_provider_credentials(
     Returns ``None`` when nothing for the provider is configured, so that
     "not configured" is distinguishable from "configured with defaults".
     """
-    if provider == "local":
-        return {"type": "local"}  # local execution needs no real credentials
-
     names = PROVIDER_ENV_NAMES.get(provider)
     if names is None:
         return None
@@ -96,22 +98,34 @@ def parse_env_file(path: Path) -> Dict[str, str]:
     happened to run afterwards, and made one test pass in CI (no ``.env``
     present) while failing on any developer machine that had one -- an
     asymmetry CI cannot see.
-    """
-    if HAS_DOTENV:
-        return {k: v for k, v in dotenv_values(path).items() if v is not None}
 
-    logger.debug("python-dotenv not available, parsing %s manually", path)
-    values: Dict[str, str] = {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    key, value = line.split("=", 1)
-                    values[key.strip()] = value.strip().strip('"').strip("'")
-    except Exception as e:
-        logger.debug(f"Failed to read .env file: {e}")
-    return values
+    **Values are literal.** ``interpolate=False``: with interpolation on, a
+    password containing ``${HOME}`` came back as the home directory, and a
+    credential file is a list of secrets, not a shell script.
+    """
+    if not Path(path).is_file():
+        return {}
+    return read_settings(path, found=True, dotenv=True).document
+
+
+def format_env_assignment(key: str, value: str) -> str:
+    """One ``KEY='value'`` line that :func:`parse_env_file` reads back exactly.
+
+    An unquoted ``KEY=value`` is not a faithful way to write a secret: the
+    parser stops at `` #``, strips surrounding whitespace and removes a
+    matching pair of quotes, so ``pa ss #word`` was stored as ``pa ss``.
+    Single quotes keep everything literal; inside them the parser undoes
+    exactly two escapes, ``\\\\`` and ``\\'``, so those are the two applied.
+
+    A line break cannot be represented on one line and is refused rather
+    than written as something else.
+    """
+    if any(character in value for character in "\n\r\x00"):
+        raise ValueError(
+            f"{key} contains a line break or NUL, which a .env file cannot hold"
+        )
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return f"{key}='{escaped}'"
 
 
 class CredentialSource(ABC):
@@ -154,8 +168,46 @@ class DotEnvCredentialSource(CredentialSource):
         if not self.is_available():
             return None
 
-        values = {**parse_env_file(self.env_file_path), **os.environ}
-        return resolve_provider_credentials(values, provider)
+        # One read: the bytes and the trust come from the same Origin.
+        settings = read_settings(self.env_file_path, found=True, dotenv=True)
+        in_file = settings.document
+        credentials = resolve_provider_credentials({**in_file, **os.environ}, provider)
+        if credentials is None:
+            return None
+        # The host a credential names is the user authorising that host to
+        # receive the secret (rule 1 of ``stored_credential_is_for_config``),
+        # so it may come only from the file the secret came from. An
+        # inherited ``SSH_HOST`` -- a repository's ``.envrc`` or ``Makefile``
+        # -- used to override the file's and so pointed the file's password
+        # at a host nobody wrote down; and a file's ``SSH_HOST`` does not
+        # vouch for a secret an export overrode. The file's own values decide,
+        # never the merged mapping: an exported ``SSH_HOST=''`` removed the
+        # host from it and so skipped the restriction below.
+        from_file = resolve_provider_credentials(in_file, provider) or {}
+        credentials.pop("host", None)
+        # Only a ``.env`` *file* in a trusted directory (``~/.clustrix``, a
+        # listed one, never one below them) may name a host. A ``.env`` in an
+        # unlisted directory ``$CLUSTRIX_CONFIG_DIR`` names sits where an
+        # inherited variable --
+        # a repository's ``.envrc`` -- chose, beside the config.yml that names
+        # the host, so its ``SSH_HOST`` would be the file vouching for itself.
+        # Its secrets still count, as secrets that name no host -- but the
+        # host it names still *restricts* them (``ONLY_HOST``): dropping it
+        # outright let them go to any host chosen in Python, including one
+        # the file did not name. It may never vouch, only restrict.
+        if not settings.origin.trusted:
+            if not set(credentials) - {"port"}:
+                return None
+            if from_file.get("host"):
+                credentials[ONLY_HOST] = from_file["host"]
+            return credentials
+        secrets_from_file = all(
+            credentials.get(name) == from_file.get(name)
+            for name in _SECRET_CREDENTIAL_FIELDS
+        )
+        if from_file.get("host") and secrets_from_file:
+            credentials["host"] = from_file["host"]
+        return credentials if set(credentials) - {"port"} else None
 
     def list_available_providers(self) -> List[str]:
         """List providers that have credentials available in .env file."""
@@ -163,7 +215,6 @@ class DotEnvCredentialSource(CredentialSource):
         providers = [
             "ssh",
             "huggingface",
-            "local",
         ]
 
         for provider in providers:
@@ -181,8 +232,18 @@ class EnvironmentCredentialSource(CredentialSource):
         return True
 
     def get_credentials(self, provider: str) -> Optional[Dict[str, str]]:
-        """Get credentials from environment variables."""
-        return resolve_provider_credentials(os.environ, provider)
+        """Get credentials from environment variables.
+
+        Never a host: an inherited ``SSH_HOST`` is not the user naming who
+        may receive the secret, so a credential from here names no host and
+        is released only to a ``cluster_host`` the user chose. See
+        :meth:`DotEnvCredentialSource.get_credentials`.
+        """
+        credentials = resolve_provider_credentials(os.environ, provider)
+        if credentials is None:
+            return None
+        credentials.pop("host", None)
+        return credentials if set(credentials) - {"port"} else None
 
     def list_available_providers(self) -> List[str]:
         """List providers that have credentials available in environment."""
@@ -190,7 +251,6 @@ class EnvironmentCredentialSource(CredentialSource):
         providers = [
             "ssh",
             "huggingface",
-            "local",
         ]
 
         for provider in providers:
@@ -292,6 +352,13 @@ class FlexibleCredentialManager:
             EnvironmentCredentialSource(),
             GitHubActionsCredentialSource(),
         ]
+        # Under a redirect, ``~/.clustrix/.env`` is still the user's own and
+        # the only file whose ``SSH_HOST`` vouches for a host, so it is read
+        # first: that is where a refusal sends the user.
+        if config_dir is None and not config_dir_is_default():
+            self.__sources.insert(
+                0, DotEnvCredentialSource(default_config_dir() / ".env")
+            )
 
         # Ensure setup is complete
         self._ensure_setup()
@@ -331,7 +398,13 @@ class FlexibleCredentialManager:
 # Created automatically - uncomment and add your credentials below
 # File permissions: 600 (owner read/write only)
 #
-# Priority order: .env file → environment variables → GitHub Actions
+# Precedence: a variable set in your environment overrides the same name in
+# this file; this file supplies everything the environment does not set;
+# GitHub Actions secrets are consulted last.
+#
+# Values are read literally -- nothing is expanded, so ${HOME} stays ${HOME}.
+# Put a value in single quotes if it contains spaces, '#' or quotes, writing
+# \\' for a single quote and \\\\ for a backslash inside it.
 
 # ============================================================================
 # SSH Cluster Credentials (for ssh and slurm clusters)
@@ -536,7 +609,6 @@ class FlexibleCredentialManager:
         providers = [
             "ssh",
             "huggingface",
-            "local",
         ]
         for provider in providers:
             source_name, field_names = self._configured_fields(provider)

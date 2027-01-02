@@ -1,9 +1,28 @@
-"""Modern notebook widget with profile management and horizontal layout."""
+"""The notebook configuration widget: choose where ``@cluster`` runs.
 
+What the widget does lives here; how it looks lives in ``widget_style``.
+"""
+
+import contextlib
+import html
+import io
 import logging
 import os
 import re
-from typing import Optional, Dict, Any, List, TYPE_CHECKING
+import ssl
+import warnings
+from contextlib import contextmanager
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    TYPE_CHECKING,
+)
 
 if TYPE_CHECKING:
     import ipywidgets as widgets
@@ -21,23 +40,47 @@ import json
 
 import yaml
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from .config import (
+    DEFAULT_CLUSTER_TYPE,
     ClusterConfig,
     SUPPORTED_CLUSTER_TYPES,
-    config_source_for_discovered_path,
+    config_document,
+    UndecodableConfigError,
+    display_location,
+    read_settings,
     configure,
+    default_cores_were_given,
+    display_url,
     get_config,
     get_config_dir,
+    mirrors_local_environment,
+    replication_was_given,
+    shown_key,
     split_config_kwargs,
+    split_plain_environment_variable,
 )
 from .utils import MEMORY_PATTERN
-from .profile_manager import ProfileManager, _mkdir_private
-from .auth_manager import AuthenticationManager
-from .validation import validate_cluster_auth, validate_ssh_key_auth
+from .profile_manager import (
+    NOT_APPLIED_FROM_A_PROFILE,
+    ProfileManager,
+    _mkdir_private,
+)
+from .hf_jobs import DEFAULT_FLAVOR as HF_DEFAULT_FLAVOR
+from .hf_jobs import (
+    AUTO_RESOURCE_GROUP,
+    CLONE_ENVIRONMENT_LABEL,
+    PACKAGES_LABEL,
+    RESOURCE_GROUP_FIELD_LABEL,
+    HFJobsManager,
+    SeveralResourceGroupsError,
+    job_namespace,
+)
+from .ssh_security import HostKeyVerificationError, trust_offered_host_key
 from .widget_controls import set_choice
+from .widget_style import STYLESHEET
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +102,7 @@ WIDGET_MANAGED_FIELDS = frozenset(
         "default_cores",
         "default_memory",
         "default_time",
+        "default_partition",
         "cluster_host",
         "cluster_port",
         "username",
@@ -68,20 +112,44 @@ WIDGET_MANAGED_FIELDS = frozenset(
         "use_env_password",
         "remote_work_dir",
         "hf_namespace",
+        "hf_resource_group_id",
         "hf_flavor",
+        "hf_job_timeout",
         "hf_token",
         "hf_allow_gpu_flavors",
-        "package_manager",
-        "python_executable",
         "replicate_local_environment",
+        "cleanup_on_success",
+        "plain_environment_variables",
         "environment_variables",
         "module_loads",
         "pre_execution_commands",
+        "cluster_packages",
     }
 )
 
 
-#: The function the "Test job submission" button runs on the cluster. Kept as
+#: Where a Hugging Face job runs when no namespace is set: HfApi.run_job
+#: takes ``namespace=None`` as ``whoami()["name"]``.
+# bandit B105: a UI label, not a password.
+HF_TOKEN_ACCOUNT = "the token's own account"  # nosec B105
+
+
+#: What an empty secret field says, and what it says once something has been
+#: entered and moved out of it.
+SECRET_PLACEHOLDERS = {
+    # bandit B105: a UI placeholder, not a password.
+    "password": "this session only, never saved",  # nosec B105
+    # bandit B105: a UI placeholder, not a token.
+    "hf_token": "blank: HF_TOKEN or `hf auth login`",  # nosec B105
+}
+# bandit B105: a UI label, not a password.
+SECRET_HELD = "entered; kept in memory only"  # nosec B105
+
+
+#: A shell-safe environment variable name.
+ENVIRONMENT_VARIABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+#: The function the "Run test job" button runs on the cluster. Kept as
 #: source, not as a def, because it has to survive being shipped to a worker
 #: that has never heard of clustrix (see utils.make_portable_function).
 _TEST_JOB_SOURCE = '''
@@ -101,11 +169,324 @@ def test_job():
 '''
 
 
+#: One line per backend saying what choosing it means. Shown under the
+#: selector, because the four names alone do not say where the code will run
+#: or who pays for it.
+BACKEND_DESCRIPTIONS = {
+    "local": (
+        "Runs on this machine. The loop of a function marked parallel=True is "
+        "divided among worker processes, one for each of the CPUs asked for "
+        "below (empty or -1: every CPU). NVIDIA GPUs are given to them in turn. "
+        "Memory and time limits are not enforced here."
+    ),
+    "ssh": "Runs on one remote machine over SSH, with no scheduler.",
+    "slurm": "Submits a batch job to a SLURM scheduler over SSH.",
+    "huggingface": (
+        "Runs in a HuggingFace Jobs container, billed to the namespace below."
+    ),
+}
+
+#: How each backend is written on its tile: (name, the few words under it).
+#: A backend added to SUPPORTED_CLUSTER_TYPES without an entry here still
+#: gets a tile, labelled with its raw name.
+BACKEND_TILES = {
+    "local": ("Local", "This machine"),
+    "ssh": ("SSH", "One remote host"),
+    "slurm": ("SLURM", "Batch scheduler"),
+    "huggingface": ("Hugging Face", "Cloud containers"),
+}
+
+#: Controls whose values make up the configuration on screen. Editing any of
+#: them makes the form differ from what ``@cluster`` is using.
+FORM_CONTROLS = (
+    "cluster_type",
+    "cpus",
+    "ram",
+    "time",
+    "partition",
+    "host",
+    "port",
+    "username",
+    "ssh_key_file",
+    "password",
+    "local_env_var",
+    "home_dir",
+    "hf_namespace",
+    "hf_resource_group",
+    "hf_flavor",
+    "hf_timeout",
+    "hf_token",
+    "hf_allow_gpu",
+    "clone_env",
+    "cleanup",
+    "plain_env_vars",
+    "env_vars",
+    "modules",
+    "packages",
+    "pre_exec_commands",
+)
+
+#: Hardware the HuggingFace section offers, cheapest first. Not exhaustive and
+#: not validated: a saved flavor that is not listed is added to the menu when
+#: it is loaded (see widget_controls.set_choice).
+HF_FLAVORS = (
+    "cpu-basic",
+    "cpu-upgrade",
+    "cpu-performance",
+    "cpu-xl",
+    "t4-small",
+    "t4-medium",
+    "l4x1",
+    "a10g-small",
+    "a100-large",
+    "h200",
+)
+
+STATUS_STATES = ("idle", "busy", "ok", "error")
+
+#: Above this, a core count is a typo rather than a request.
+MAX_PLAUSIBLE_CORES = 4096
+
+#: ``default_cores`` as nobody set it: every CPU for a local loop, four for
+#: each ssh or slurm job (``config._CoresNotGiven``). An empty CPUs field.
+UNSET_CORES = ClusterConfig().default_cores
+
+#: ``replicate_local_environment`` as nobody set it: the checkbox then shows
+#: what the backend on screen does (``config.mirrors_local_environment``).
+UNSET_REPLICATION = ClusterConfig().replicate_local_environment
+
+
+def _cores_given(value: Any) -> bool:
+    """Whether a ``default_cores`` value is one somebody chose.
+
+    :func:`clustrix.config.default_cores_were_given` asks this of a
+    configuration; the form also holds values that are not on one yet.
+    """
+    return type(value) is not type(UNSET_CORES)
+
+
+def _comparable(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """``data`` as compared for "the same settings".
+
+    The unset ``default_cores`` equals 4 under ``==``, but only a 4 that was
+    written caps a local loop at four workers, so the two must not compare
+    equal: Revert, the header pill and adopting the live configuration all
+    ask this question. The unset ``replicate_local_environment`` equals
+    ``True`` in the same way, and is not that on HuggingFace.
+    """
+    cores = data.get("default_cores")
+    mirror = data.get("replicate_local_environment")
+    return {
+        **data,
+        "default_cores": (_cores_given(cores), cores),
+        "replicate_local_environment": (replication_was_given(mirror), mirror),
+    }
+
+
+def _is_walltime(text: str) -> bool:
+    """True for ``MM``, ``MM:SS``, ``HH:MM:SS`` or ``D-HH[:MM[:SS]]``."""
+    match = re.fullmatch(r"(?:(\d+)-)?(\d+)(?::(\d{1,2}))?(?::(\d{1,2}))?", text)
+    if not match:
+        return False
+    return all(part is None or int(part) < 60 for part in match.groups()[2:])
+
+
+#: The two environment-variable fields, by the names on their labels. Every
+#: message about either says which one it means in these words.
+PLAIN_ENVIRONMENT_LABEL = "Environment variables"
+# bandit B105: a UI label, not a password.
+SECRET_ENVIRONMENT_LABEL = "Secret environment variables"  # nosec B105
+
+#: The line under each of the two fields: where its contents go.
+PLAIN_ENVIRONMENT_HINT = (
+    "<b>Saved</b> in the profile file and shown here as typed, so put "
+    "nothing secret in it."
+)
+SECRET_ENVIRONMENT_HINT = (
+    # bandit B105: a UI hint, not a password.
+    "<b>Never saved.</b> Held in memory for this session and masked once you "  # nosec B105
+    "leave the field. Delete a line to forget it."
+)
+
+#: What the secret environment-variable field shows in place of a value it
+#: holds.
+ENVIRONMENT_MASK = "\u2022\u2022\u2022\u2022"
+
+#: Said when a line had to be dropped without being shown back.
+ENVIRONMENT_LINE_REMOVED = (
+    f"A line in {SECRET_ENVIRONMENT_LABEL} was not NAME=value. It was removed "
+    "without being shown again, in case it was a secret: write it as "
+    "NAME=value."
+)
+
+
+def _merge_environment_edit(
+    text: str, held: Mapping[str, Optional[str]]
+) -> Tuple[Dict[str, Optional[str]], List[str]]:
+    """Fold what is now in the secret-variable field into what is held.
+
+    The field never shows a value back: once a line is committed its value
+    is kept in memory and the line reads ``NAME=\u2022\u2022\u2022\u2022`` (see
+    ``ModernClustrixWidget._environment``). So the text that arrives here
+    is a mix of masked lines and freshly typed ones, and each line means:
+
+    ``NAME=<mask>``
+        unchanged -- ``NAME`` keeps the value held for it. If nothing is
+        held under that name but exactly one held name is missing from the
+        text, the line is that variable renamed and takes its value.
+    ``NAME=anything else``
+        a new variable, or a new value for ``NAME``. ``NAME=`` is an empty
+        value. A value that still has mask characters in it is a mask that
+        was typed into, not a value: what was held stays.
+    ``NAME``
+        a name with no value yet; kept on screen and reported.
+    anything else without ``=``
+        removed, and said to have been: it cannot be told from a secret.
+
+    A held name that no line mentions was deleted. Names are kept as typed,
+    valid or not, so a mistyped one can be corrected in place;
+    ``_environment_problems`` is what objects to them.
+
+    Returns the new mapping, in the order of the lines (``None`` for a name
+    without a value), and what the user has to be told.
+    """
+    merged: Dict[str, Optional[str]] = {}
+    notes: List[str] = []
+    orphans: List[str] = []
+    for line in text.splitlines():
+        entry = line.strip()
+        if not entry:
+            continue
+        name, separator, value = entry.partition("=")
+        name = name.strip()
+        if not separator:
+            if ENVIRONMENT_VARIABLE_NAME.match(entry):
+                merged[entry] = None
+            elif ENVIRONMENT_LINE_REMOVED not in notes:
+                notes.append(ENVIRONMENT_LINE_REMOVED)
+        elif value == ENVIRONMENT_MASK:
+            if held.get(name) is None:
+                orphans.append(name)
+            merged[name] = held.get(name)
+        elif ENVIRONMENT_MASK[0] in value:
+            merged[name] = held.get(name)
+            notes.append(
+                f"{name}: the dots stand for a value that is held, not for "
+                "text to edit. To change it, replace everything after the = "
+                "with the new value. Nothing was changed."
+            )
+        else:
+            merged[name] = value
+    gone = [
+        name for name, value in held.items() if value is not None and name not in merged
+    ]
+    if len(orphans) == 1 and len(gone) == 1:
+        merged[orphans[0]] = held[gone[0]]
+    return merged, notes
+
+
+def _environment_problems(held: Mapping[str, Optional[str]]) -> List[str]:
+    """What is wrong with the variables held, in words that name no value."""
+    problems = []
+    for name, value in held.items():
+        if not ENVIRONMENT_VARIABLE_NAME.match(name):
+            problems.append(
+                f"{SECRET_ENVIRONMENT_LABEL}: the name {name!r} is not "
+                "NAME=value with a name made of letters, digits and "
+                "underscores"
+            )
+        elif value is None:
+            problems.append(
+                f"{SECRET_ENVIRONMENT_LABEL}: {name} has no value: write "
+                f"{name}=value"
+            )
+    return problems
+
+
+def _plain_environment_lines(text: str) -> List[str]:
+    """The entries typed into the plain-variable field, one per line."""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _plain_environment_names(lines: Iterable[str]) -> List[str]:
+    """The name each well-formed ``NAME=value`` line sets, in order."""
+    names = []
+    for line in lines:
+        try:
+            names.append(split_plain_environment_variable(line)[0])
+        except ValueError:
+            continue  # reported by _plain_environment_problems
+    return names
+
+
+def _plain_environment_problems(lines: Iterable[str]) -> List[str]:
+    """What is wrong with the plain variables, quoting each bad line.
+
+    The line is shown back: this field is saved and displayed as typed, so
+    nothing in it is being kept out of sight.
+    """
+    problems = []
+    for line in lines:
+        try:
+            split_plain_environment_variable(line)
+        except ValueError:
+            problems.append(
+                f"{PLAIN_ENVIRONMENT_LABEL}: the line {line!r} is not "
+                "NAME=value with a name made of letters, digits and "
+                "underscores"
+            )
+    return problems
+
+
+def _names_in_words(names: List[str]) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _repeated_name_notes(plain: List[str], secret: Mapping[str, Any]) -> List[str]:
+    """What the user should know about a name that is set more than once.
+
+    Nothing here is an error -- the configuration accepts both -- but one of
+    the two values is not the one the job gets, and that must not be a
+    surprise.
+    """
+    notes = []
+    repeated = sorted({name for name in plain if plain.count(name) > 1})
+    if repeated:
+        notes.append(
+            f"{_names_in_words(repeated)}: set more than once in "
+            f"{PLAIN_ENVIRONMENT_LABEL}. The job gets the last one."
+        )
+    shared = [name for name in dict.fromkeys(plain) if name in secret]
+    if shared:
+        notes.append(
+            f"{_names_in_words(shared)}: set in both {PLAIN_ENVIRONMENT_LABEL} "
+            f"and {SECRET_ENVIRONMENT_LABEL}. The job gets the secret value; "
+            "the other is saved with the profile and used only when no secret "
+            "one is held."
+        )
+    return notes
+
+
 class ModernClustrixWidget:
-    """Modern cluster configuration widget with profile management."""
+    """Notebook form for choosing where ``@cluster`` runs.
+
+    ``self.widgets`` maps a name to each control, so code and tests can read
+    or set a field without walking the layout; ``get_widget()`` returns the
+    one container that holds them all.
+
+    Three states are kept apart, because confusing them is how a form like
+    this misleads:
+
+    * what ``@cluster`` is using -- the live configuration, named in the
+      header and compared against by the *applied* pill;
+    * what each profile holds on disk;
+    * what is on screen, a **draft** of the selected profile. Editing never
+      changes a profile; **Apply** does, and makes it live in the same step.
+      A draft survives switching to another profile and back, for the life
+      of the widget, and **Revert** throws it away.
+    """
 
     def __init__(self, profile_manager: Optional[ProfileManager] = None):
-        """Initialize the modern widget."""
         if not IPYTHON_AVAILABLE:
             raise ImportError(
                 "IPython and ipywidgets are required for the widget interface"
@@ -115,1421 +496,981 @@ class ModernClustrixWidget:
         # Set while the widget is writing values into its own controls, so the
         # resulting change events are not mistaken for edits by the user.
         self._suspend_profile_capture = False
+        # Unapplied edits, per profile name, as _config_data_from_widgets
+        # produced them. Held in memory only.
+        self._drafts: Dict[str, Dict[str, Any]] = {}
+        #: What was typed into a secret field. It is moved here, and the
+        #: field emptied, as soon as the browser reports it: Jupyter can save
+        #: the form's state into the notebook file ("Save Widget State
+        #: Automatically"), and a password left in the field would be saved
+        #: with it, in plain text.
+        self._secrets: Dict[str, str] = {key: "" for key in SECRET_PLACEHOLDERS}
+        #: The secret environment variables, by name as typed, in the order
+        #: typed; ``None`` for a name still waiting for its value. Held here
+        #: for the same reason as ``_secrets`` -- ``DB_PASSWORD=...`` is a
+        #: password -- while the field shows each name with its value
+        #: masked. A name is not a secret and stays readable; a value never
+        #: goes back into the field. The *plain* variables are not here:
+        #: they live in their own field like any other text.
+        self._environment: Dict[str, Optional[str]] = {}
+        #: What the last edit of that field did that the user has to be
+        #: told once: a line removed, a mask typed into.
+        self._environment_notes: List[str] = []
+        # Set while the masked text is being written into the field.
+        self._writing_environment = False
+        # What the form read as just after the selected profile was loaded.
+        self._baseline: Dict[str, Any] = {}
+        # The refused connection whose host key the user is being asked
+        # about, and the button to press again once it is trusted.
+        self._untrusted_host: Optional[HostKeyVerificationError] = None
+        self._retry_after_trust: Optional[str] = None
+        # The profile whose deletion is awaiting a second click.
+        self._delete_armed_for: Optional[str] = None
+        # The settings with no control that the last Apply took from its
+        # profile, so the next Apply of another profile can take them back.
+        self._carried_by_last_apply: Dict[str, Any] = {}
+        # Whether the profile on screen set no flavor at all (neither
+        # hf_flavor nor its older spelling hf_hardware) and nobody has chosen
+        # one in the menu since; see _config_data_from_widgets.
+        self._packages_with_options: List[Any] = []
+        self._flavor_unset = True
+        # Whether the profile on screen, or the user since, chose whether the
+        # local packages are installed; if not, the backend decides.
+        self._replication_given = False
         self.widgets: Dict[str, Any] = {}
-        self.auth_manager: Optional[AuthenticationManager] = None
 
-        # State tracking
-        self.advanced_settings_visible = False
-        self.current_cluster_type = "local"
-
-        self._create_widgets()
+        self._create_controls()
+        self._container = self._create_layout()
         self._setup_observers()
         self._adopt_live_configuration()
         self._update_ui_for_cluster_type()
+        self._refresh_state()
+
+    # -- construction ----------------------------------------------------
+
+    @staticmethod
+    def _text(description: str, placeholder: str = "", mono: bool = False):
+        control = widgets.Text(
+            description=description,
+            placeholder=placeholder,
+            # Commit on blur or Enter rather than on every keystroke: each
+            # commit re-evaluates the whole form.
+            continuous_update=False,
+        )
+        control.add_class("cx-field")
+        if mono:
+            control.add_class("cx-mono")
+        return control
+
+    @staticmethod
+    def _button(label: str, tooltip: str, primary: bool = False):
+        button = widgets.Button(description=label, tooltip=tooltip)
+        if primary:
+            button.add_class("cx-primary")
+        return button
+
+    def _create_controls(self) -> None:
+        """Create every control, named, with no layout decisions."""
+        w = self.widgets
+
+        # Profile
+        w["profile_dropdown"] = widgets.Dropdown(
+            description="Saved profile",
+            options=self.profile_manager.get_profile_names(),
+            value=self.profile_manager.active_profile,
+        )
+        w["profile_name"] = self._text("Rename to")
+        w["profile_name"].value = self.profile_manager.active_profile or ""
+        w["add_profile_btn"] = self._button(
+            "Duplicate", "Save what is on screen as a new profile"
+        )
+        w["revert_btn"] = self._button(
+            "Revert", "Discard the edits on screen and show the profile as saved"
+        )
+        w["remove_profile_btn"] = self._button("Delete", "Delete this profile")
+        w["remove_profile_btn"].add_class("cx-danger")
+        w["profile_state"] = widgets.HTML()
+        w["profile_state"].add_class("cx-hint")
+        # Typeable, so a file that does not exist yet can be saved to, and a
+        # picker over the bundles that do exist, so loading one does not mean
+        # remembering where it went.
+        w["config_filename"] = widgets.Combobox(
+            description="Profiles file (to move profiles between machines)",
+            value=DEFAULT_PROFILE_STORE,
+            options=self._discover_config_files(),
+            placeholder=f"{DEFAULT_PROFILE_STORE}, or a path",
+            ensure_option=False,
+            continuous_update=False,
+        )
+        w["save_btn"] = self._button(
+            "Export", "Write every saved profile to this file (no credentials)"
+        )
+        w["load_btn"] = self._button(
+            "Import", "Replace every profile with the ones in this file"
+        )
+
+        # Backend and resources
+        w["cluster_type"] = widgets.ToggleButtons(
+            options=[
+                (BACKEND_TILES.get(name, (name, ""))[0], name)
+                for name in SUPPORTED_CLUSTER_TYPES
+            ],
+            value="local",
+            tooltips=[
+                BACKEND_TILES.get(name, (name, ""))[1]
+                for name in SUPPORTED_CLUSTER_TYPES
+            ],
+        )
+        w["cluster_type"].add_class("cx-backend")
+        w["backend_hint"] = widgets.HTML()
+        w["backend_hint"].add_class("cx-hint")
+        # Text, not IntText: an IntText always holds a number, so an unset
+        # default_cores opened as 4 and Apply made it a real 4. Empty means
+        # unset; the placeholder says what that means for the backend.
+        w["cpus"] = self._text("CPUs per job")
+        w["ram"] = self._text("Memory per job", "e.g. 16GB")
+        w["time"] = self._text("Time limit per job", "HH:MM:SS")
+        w["partition"] = self._text("Partition", "the scheduler's default")
+
+        # SSH connection (ssh and slurm)
+        w["host"] = self._text("Host", "login.cluster.example.edu")
+        w["port"] = widgets.IntText(description="Port", value=22)
+        w["username"] = self._text("Username")
+        w["ssh_key_file"] = self._text(
+            "SSH key file", "blank: ssh-agent and default keys", mono=True
+        )
+        w["password"] = self._secret_field("password", "Password")
+        w["password_forget"] = self._forget_button("password", "password")
+        w["local_env_var"] = self._text(
+            "…or the environment variable that holds the password",
+            "MY_CLUSTER_PASSWORD",
+            mono=True,
+        )
+        w["home_dir"] = self._text(
+            "Directory on the host for job files",
+            ClusterConfig().remote_work_dir,
+            mono=True,
+        )
+        w["auto_setup_ssh"] = self._button(
+            "Set up SSH key",
+            "Generate a key and install it on the host, using the password "
+            "above once",
+        )
+        w["refresh_keys"] = widgets.Checkbox(
+            description="Replace a key that already works", value=False, indent=False
+        )
+
+        # HuggingFace Jobs
+        w["hf_namespace"] = self._text("Namespace", "your username, or an organisation")
+        w["hf_resource_group"] = self._text(
+            RESOURCE_GROUP_FIELD_LABEL,
+            f"optional: whose monthly limit applies, or {AUTO_RESOURCE_GROUP}",
+        )
+        w["hf_group_find"] = self._button(
+            "Find my groups", "Look up this account's groups in the namespace above"
+        )
+        w["hf_group_choice"] = widgets.Dropdown(description="Your resource groups")
+        w["hf_group_choice"].layout.display = "none"
+        w["hf_flavor"] = widgets.Dropdown(
+            description="Hardware", options=list(HF_FLAVORS), value=HF_FLAVORS[0]
+        )
+        w["hf_timeout"] = self._text("Time limit per job", "e.g. 30m, 2h")
+        w["hf_token"] = self._secret_field(
+            "hf_token", "Token (this session only, never saved)"
+        )
+        w["hf_token_forget"] = self._forget_button("hf_token", "token")
+        w["hf_allow_gpu"] = widgets.Checkbox(
+            description="Allow GPU hardware, which is billed per second",
+            value=False,
+            indent=False,
+        )
+
+        # Advanced
+        w["clone_env"] = widgets.Checkbox(
+            description=CLONE_ENVIRONMENT_LABEL,
+            value=True,
+            indent=False,
+        )
+        w["cleanup"] = widgets.Checkbox(
+            description="Delete job files on the host after success",
+            value=True,
+            indent=False,
+        )
+        # Two fields, because one cannot be both readable and safe: what is
+        # typed into the first is saved and shown, what is typed into the
+        # second is neither.
+        w["plain_env_vars"] = widgets.Textarea(
+            description=PLAIN_ENVIRONMENT_LABEL,
+            placeholder="NAME=value, one per line",
+            rows=3,
+            continuous_update=False,
+        )
+        w["plain_env_hint"] = widgets.HTML(PLAIN_ENVIRONMENT_HINT)
+        w["env_vars"] = widgets.Textarea(
+            description=SECRET_ENVIRONMENT_LABEL,
+            placeholder="NAME=value, one per line; never saved",
+            rows=3,
+            # One report when the field is left: its values are moved out
+            # and masked on that report, which must not happen mid-word.
+            continuous_update=False,
+        )
+        w["env_vars"].observe(self._on_environment_edit, names="value")
+        w["env_hint"] = widgets.HTML(SECRET_ENVIRONMENT_HINT)
+        for key in ("plain_env_hint", "env_hint"):
+            w[key].add_class("cx-hint")
+        w["modules"] = self._text(
+            "Modules to load", "space-separated, e.g. python/3.11 cuda", mono=True
+        )
+        w["packages"] = widgets.Textarea(
+            description=PACKAGES_LABEL,
+            placeholder="one per line, e.g. torch==2.15.0",
+            rows=3,
+            continuous_update=False,
+        )
+        w["pre_exec_commands"] = widgets.Textarea(
+            description="Shell commands to run before the job",
+            placeholder="one per line, e.g. source ~/setup.sh",
+            rows=3,
+            continuous_update=False,
+        )
+
+        # Actions and feedback
+        w["advanced_toggle"] = self._button(
+            "Advanced settings", "Show or hide environment and module settings"
+        )
+        w["test_connect_btn"] = self._button(
+            "Test connection", "Connect and authenticate, without running a job"
+        )
+        w["test_submit_btn"] = self._button(
+            "Run test job", "Run one tiny job end to end and show where it ran"
+        )
+        w["apply_btn"] = self._button(
+            "Apply",
+            "Save this profile and make @cluster use it from now on",
+            primary=True,
+        )
+        w["trust_host_btn"] = self._button(
+            "Trust this host",
+            "Record the host key shown above in known_hosts, then try again",
+        )
+        w["trust_host_btn"].layout.display = "none"
+        w["applied_pill"] = widgets.HTML()
+        w["status_pill"] = widgets.HTML()
+        w["in_use"] = widgets.HTML()
+        w["output"] = widgets.Output()
+        w["output"].add_class("cx-output")
+
+        for key in (
+            "profile_dropdown",
+            "config_filename",
+            "cpus",
+            "port",
+            "password",
+            "hf_flavor",
+            "hf_group_choice",
+            "hf_token",
+            "plain_env_vars",
+            "env_vars",
+            "packages",
+            "pre_exec_commands",
+        ):
+            w[key].add_class("cx-field")
+        for key in ("refresh_keys", "hf_allow_gpu", "clone_env", "cleanup"):
+            w[key].add_class("cx-check")
+
+    @staticmethod
+    def _row(*cells: Tuple[Any, str]):
+        """A wrapping row. Each cell is ``(control, flex)``.
+
+        ``flex`` is a CSS ``grow shrink basis`` triple: the basis is the width
+        below which the cell wraps to its own line, so the form reflows in a
+        narrow panel instead of clipping.
+        """
+        for control, flex in cells:
+            control.layout.flex = flex
+        row = widgets.Box([control for control, _ in cells])
+        row.add_class("cx-row")
+        return row
+
+    def _with_forget(self, key: str):
+        """A secret field with its Forget button beside it."""
+        self.widgets[key].layout.flex = "1 1 auto"
+        box = widgets.Box([self.widgets[key], self.widgets[f"{key}_forget"]])
+        box.add_class("cx-secret")
+        return box
+
+    def _with_hint(self, key: str, hint_key: str):
+        """A field with its one line of explanation directly under it."""
+        box = widgets.Box([self.widgets[key], self.widgets[hint_key]])
+        box.add_class("cx-stack")
+        return box
+
+    @staticmethod
+    def _group(*buttons: Any):
+        """Buttons that stay together when the row around them wraps."""
+        group = widgets.Box(list(buttons))
+        group.add_class("cx-group")
+        return group
+
+    @staticmethod
+    def _section(heading: str, *children: Any):
+        title = widgets.HTML(f"<div class='cx-heading'>{html.escape(heading)}</div>")
+        section = widgets.VBox([title, *children])
+        section.add_class("cx-section")
+        return section
+
+    def _create_layout(self):
+        """Arrange the controls. The only place that knows what goes where."""
+        w = self.widgets
+        fixed = "0 0 auto"
+
+        brand = widgets.Box(
+            [widgets.HTML("<span class='cx-title'>Clustrix</span>"), w["in_use"]]
+        )
+        brand.add_class("cx-brand")
+        header = widgets.Box([brand, w["applied_pill"]])
+        header.add_class("cx-header")
+
+        profile = self._section(
+            "Profile",
+            self._row(
+                (w["profile_dropdown"], "2 1 190px"),
+                (w["profile_name"], "2 1 190px"),
+                (
+                    self._group(
+                        w["add_profile_btn"], w["revert_btn"], w["remove_profile_btn"]
+                    ),
+                    fixed,
+                ),
+            ),
+            w["profile_state"],
+        )
+
+        w["resources_row"] = self._row(
+            (w["cpus"], "1 1 110px"),
+            (w["ram"], "1 1 110px"),
+            (w["time"], "1 1 110px"),
+            (w["partition"], "1 1 110px"),
+        )
+        resources = self._section(
+            "Where to run",
+            self._row((w["cluster_type"], "1 1 100%")),
+            w["backend_hint"],
+            w["resources_row"],
+        )
+
+        w["remote_section"] = self._section(
+            "SSH connection",
+            self._row(
+                (w["host"], "3 1 240px"),
+                (w["port"], "0 1 80px"),
+                (w["username"], "2 1 140px"),
+            ),
+            self._row(
+                (self._with_forget("password"), "1 1 240px"),
+                (w["local_env_var"], "1 1 240px"),
+            ),
+            self._row((w["ssh_key_file"], "1 1 240px")),
+            self._row((w["auto_setup_ssh"], fixed), (w["refresh_keys"], "1 1 240px")),
+            self._row((w["home_dir"], "1 1 240px")),
+        )
+
+        w["hf_section"] = self._section(
+            "HuggingFace Jobs",
+            self._row(
+                (w["hf_namespace"], "2 1 200px"),
+                (w["hf_flavor"], "1 1 140px"),
+                (w["hf_timeout"], "1 1 140px"),
+            ),
+            self._row(
+                (w["hf_resource_group"], "1 1 240px"),
+                (w["hf_group_find"], fixed),
+                (w["hf_group_choice"], "1 1 240px"),
+            ),
+            self._row((self._with_forget("hf_token"), "1 1 240px")),
+            self._row((w["hf_allow_gpu"], "1 1 240px")),
+        )
+
+        w["environment_row"] = self._row(
+            (self._with_hint("plain_env_vars", "plain_env_hint"), "1 1 240px"),
+            (self._with_hint("env_vars", "env_hint"), "1 1 240px"),
+        )
+        w["environment_row"].add_class("cx-pair")
+        w["advanced_section"] = self._section(
+            "Advanced",
+            self._row((w["clone_env"], "1 1 240px"), (w["cleanup"], "1 1 240px")),
+            self._row((w["packages"], "1 1 240px")),
+            self._row((w["modules"], "1 1 240px")),
+            w["environment_row"],
+            self._row((w["pre_exec_commands"], "1 1 240px")),
+            self._row(
+                (w["config_filename"], "1 1 240px"),
+                (self._group(w["save_btn"], w["load_btn"]), fixed),
+            ),
+        )
+        w["advanced_section"].layout.display = "none"
+
+        action_row = widgets.Box(
+            [
+                w["advanced_toggle"],
+                self._group(
+                    w["test_connect_btn"], w["test_submit_btn"], w["apply_btn"]
+                ),
+            ]
+        )
+        action_row.add_class("cx-row")
+        action_row.add_class("cx-actions")
+        result_bar = widgets.Box(
+            [widgets.HTML("<div class='cx-heading'>Result</div>"), w["status_pill"]]
+        )
+        result_bar.add_class("cx-result-bar")
+        actions = widgets.VBox(
+            [action_row, result_bar, w["output"], w["trust_host_btn"]]
+        )
+        actions.add_class("cx-section")
+        w["trust_host_btn"].layout.margin = "10px 0 0 0"
+        w["trust_host_btn"].layout.align_self = "flex-start"
+
+        body = widgets.VBox(
+            [
+                profile,
+                resources,
+                w["remote_section"],
+                w["hf_section"],
+                w["advanced_section"],
+                actions,
+            ]
+        )
+        body.add_class("cx-body")
+
+        # The stylesheet travels inside the widget, so it arrives wherever
+        # the widget is displayed. It used to be emitted with display() from
+        # the constructor, which put it in whichever cell happened to
+        # *construct* the widget -- and nowhere at all when that cell's
+        # output was cleared.
+        container = widgets.VBox([widgets.HTML(STYLESHEET), header, body])
+        container.add_class("clustrix-widget")
+        return container
+
+    def _setup_observers(self) -> None:
+        w = self.widgets
+        w["profile_dropdown"].observe(self._on_profile_change, names="value")
+        w["profile_name"].observe(self._on_rename_profile, names="value")
+        w["add_profile_btn"].on_click(self._on_add_profile)
+        w["revert_btn"].on_click(self._on_revert_profile)
+        w["remove_profile_btn"].on_click(self._on_remove_profile)
+        w["save_btn"].on_click(self._on_save_config)
+        w["load_btn"].on_click(self._on_load_config)
+        w["cluster_type"].observe(self._on_cluster_type_change, names="value")
+        w["advanced_toggle"].on_click(self._on_toggle_advanced)
+        w["auto_setup_ssh"].on_click(self._on_auto_setup_ssh)
+        w["test_connect_btn"].on_click(self._on_test_connect)
+        w["test_submit_btn"].on_click(self._on_test_submit)
+        w["apply_btn"].on_click(self._on_apply_config)
+        w["trust_host_btn"].on_click(self._on_trust_host)
+        w["hf_group_find"].on_click(self._on_find_groups)
+        w["hf_group_choice"].observe(self._on_group_chosen, names="value")
+        for key in FORM_CONTROLS:
+            w[key].observe(self._on_field_edit, names="value")
+
+    # -- display ---------------------------------------------------------
+
+    def get_widget(self) -> "widgets.Widget":
+        """The widget's single container, for ``display()``."""
+        return self._container
+
+    def display(self) -> None:
+        """Display the widget in the notebook."""
+        display(self._container)
+
+    @staticmethod
+    def _pill(state: str, text: str) -> str:
+        if state not in STATUS_STATES:
+            raise ValueError(
+                f"Unknown status state {state!r}; expected one of {STATUS_STATES}"
+            )
+        return f"<span class='cx-pill cx-pill-{state}'>{html.escape(text)}</span>"
+
+    def set_status(self, state: str, text: str) -> None:
+        """Report the outcome of the last action, beside the console.
+
+        This is *not* the header pill. That one answers a different question
+        -- is what is on screen what ``@cluster`` is using? -- and a green
+        "connected" up there read as "applied" when nothing had been.
+        """
+        self.widgets["status_pill"].value = self._pill(state, text)
+        output = self.widgets["output"]
+        for other in STATUS_STATES:
+            output.remove_class(f"cx-state-{other}")
+        output.add_class(f"cx-state-{state}")
+
+    def _clear_result(self) -> None:
+        """Forget the last action's outcome: the form it described has changed."""
+        self.widgets["status_pill"].value = ""
+        output = self.widgets["output"]
+        output.clear_output()
+        for other in STATUS_STATES:
+            output.remove_class(f"cx-state-{other}")
+        self._forget_untrusted_host()
+        self.widgets["hf_group_choice"].layout.display = "none"
+
+    def _forget_untrusted_host(self) -> None:
+        self._untrusted_host = None
+        self._retry_after_trust = None
+        self.widgets["trust_host_btn"].layout.display = "none"
+
+    def _show_configuration_in_use(self) -> None:
+        """Say in the header what ``@cluster`` will do right now."""
+        live = get_config()
+        if live.cluster_type == "huggingface":
+            where = f"Hugging Face ({job_namespace(live) or HF_TOKEN_ACCOUNT})"
+        elif live.cluster_type in ("ssh", "slurm") and live.cluster_host:
+            where = f"{live.cluster_type} on {live.cluster_host}"
+        else:
+            # ssh or slurm with no host runs on this machine, exactly as
+            # `local` does (see decorator._choose_execution_mode), so say what
+            # will happen rather than echo a backend name that will not.
+            where = "this machine"
+        self.widgets["in_use"].value = (
+            "<span class='cx-in-use'>@cluster currently runs on "
+            f"<b>{html.escape(where)}</b></span>"
+        )
+
+    def _form_matches_live_configuration(self) -> bool:
+        """True when pressing Apply would change nothing ``@cluster`` does."""
+        settings, _ = split_config_kwargs(
+            self._config_data_for_backend(), reset_fields=WIDGET_MANAGED_FIELDS
+        )
+        live = _comparable(asdict(get_config()))
+        return all(live[name] == value for name, value in _comparable(settings).items())
+
+    def _is_edited(self) -> bool:
+        """True when the form differs from the selected profile as saved."""
+        return _comparable(self._config_data_from_widgets()) != _comparable(
+            self._baseline
+        )
+
+    def _refresh_state(self) -> None:
+        """Bring every indicator in line with the form, the profile and live."""
+        w = self.widgets
+        self._show_configuration_in_use()
+        if self._form_matches_live_configuration():
+            w["applied_pill"].value = self._pill("ok", "in use")
+        else:
+            w["applied_pill"].value = self._pill("idle", "not applied")
+
+        edited = self._is_edited()
+        w["revert_btn"].disabled = not edited
+        w["profile_state"].value = (
+            "Edited. <b>Apply</b> saves these changes to the profile and uses "
+            "them; <b>Revert</b> discards them."
+            if edited
+            else ""
+        )
+        w["remove_profile_btn"].disabled = (
+            len(self.profile_manager.get_profile_names()) <= 1
+        )
+        self._disarm_delete()
+
+    def _split_user_at_host(self) -> None:
+        """Accept ``alice@login.example.edu`` typed or pasted into Host."""
+        w = self.widgets
+        user, at, host = str(w["host"].value).strip().rpartition("@")
+        if not at or not user or not host:
+            return
+        self._suspend_profile_capture = True
+        try:
+            w["host"].value = host
+            w["username"].value = user
+        finally:
+            self._suspend_profile_capture = False
+
+    def _on_field_edit(self, change) -> None:
+        if self._suspend_profile_capture:
+            return
+        if change.get("owner") is self.widgets["host"]:
+            self._split_user_at_host()
+        if change.get("owner") is self.widgets["hf_flavor"]:
+            # A flavor chosen in the menu is saved even when it is the one
+            # an unset profile was showing.
+            self._flavor_unset = False
+        if change.get("owner") is self.widgets["clone_env"]:
+            self._replication_given = True
+        # Whatever the console says was about the form as it was.
+        self._clear_result()
+        self._mark_invalid(())
+        owner = change.get("owner")
+        if owner is self.widgets["env_vars"] and self._environment_notes:
+            self._report("error", "check the variables", *self._environment_notes)
+            self._mark_invalid(("env_vars",))
+        elif owner in (self.widgets["env_vars"], self.widgets["plain_env_vars"]):
+            overlap = self._environment_overlap_notes()
+            if overlap:
+                self._report("idle", "same name twice", *overlap)
+        self._refresh_state()
+
+    def _update_ui_for_cluster_type(self) -> None:
+        """Show the controls the chosen backend reads, and say what it does."""
+        w = self.widgets
+        cluster_type = w["cluster_type"].value
+
+        def show(key: str, visible: bool) -> None:
+            w[key].layout.display = None if visible else "none"
+
+        if not self._replication_given:
+            self._show_replication(UNSET_REPLICATION)
+        show("remote_section", cluster_type in ("ssh", "slurm"))
+        show("hf_section", cluster_type == "huggingface")
+        # HuggingFace Jobs takes its size from the hardware choice and its
+        # limit from its own timeout; CPUs, memory and walltime are not read.
+        show("resources_row", cluster_type != "huggingface")
+        show("partition", cluster_type == "slurm")
+        # Nothing to connect to, and a job "here" proves nothing.
+        show("test_connect_btn", cluster_type != "local")
+        w["cpus"].placeholder = (
+            "all CPUs" if cluster_type == "local" else str(int(UNSET_CORES))
+        )
+        w["backend_hint"].value = html.escape(
+            BACKEND_DESCRIPTIONS.get(cluster_type, "")
+        )
+
+    def _show_replication(self, value: Any) -> None:
+        """Tick the local-packages box if a job of the backend on screen gets
+        them, ``value`` being the setting."""
+        shown = ClusterConfig(
+            cluster_type=self.widgets["cluster_type"].value,
+            replicate_local_environment=value,
+        )
+        previous = self._suspend_profile_capture
+        self._suspend_profile_capture = True
+        try:
+            self.widgets["clone_env"].value = mirrors_local_environment(shown)
+        finally:
+            self._suspend_profile_capture = previous
+        self._replication_given = replication_was_given(value)
+
+    def _on_cluster_type_change(self, change) -> None:
+        self._update_ui_for_cluster_type()
+
+    def _on_toggle_advanced(self, button) -> None:
+        section = self.widgets["advanced_section"]
+        opening = section.layout.display == "none"
+        section.layout.display = None if opening else "none"
+        self.widgets["advanced_toggle"].description = (
+            "Hide advanced settings" if opening else "Advanced settings"
+        )
+
+    #: Buttons that start something. While one runs they are all disabled:
+    #: the kernel is busy, and a click then would queue silently behind it.
+    ACTION_BUTTONS = (
+        "apply_btn",
+        "test_connect_btn",
+        "test_submit_btn",
+        "auto_setup_ssh",
+        "save_btn",
+        "load_btn",
+        "add_profile_btn",
+        "remove_profile_btn",
+        "revert_btn",
+        "trust_host_btn",
+        "hf_group_find",
+    )
+
+    @contextmanager
+    def _action(self, key: str, busy_label: str, busy_status: str) -> Iterator[None]:
+        """Run the action behind button ``key``: clear, show progress, restore.
+
+        The console is cleared first so the result on screen is always the
+        result of the button just pressed.
+        """
+        w = self.widgets
+        self._clear_result()
+        button = w[key]
+        original = button.description
+        was_disabled = {name: w[name].disabled for name in self.ACTION_BUTTONS}
+        for name in self.ACTION_BUTTONS:
+            w[name].disabled = True
+        button.description = busy_label
+        self.set_status("busy", busy_status)
+        try:
+            with w["output"]:
+                yield
+        finally:
+            button.description = original
+            for name, disabled in was_disabled.items():
+                w[name].disabled = disabled
+            self._refresh_state()
+
+    def _report(self, state: str, status: str, *lines: str) -> None:
+        """Replace the console's contents with ``lines`` and say how it went."""
+        self._clear_result()
+        with self.widgets["output"]:
+            print("\n".join(lines))
+        self.set_status(state, status)
 
     def _adopt_live_configuration(self) -> None:
         """Open showing the configuration clustrix is actually using.
 
-        The widget only ever *wrote* on Apply: it never read `get_config()`, so
-        a session that had already called `configure(cluster_type="huggingface",
-        ...)` still opened on "Local single-core" with a blank namespace. The
-        displayed state contradicted the library's, and Apply would then
-        overwrite the real configuration with the defaults on screen.
-
-        A configuration that differs from the shipped defaults becomes its own
-        profile, so it is visible in the dropdown next to the templates rather
-        than silently replacing one.
+        A session that had already called ``configure(...)`` must not open on
+        an unrelated profile: the form would contradict the library, and
+        Apply would overwrite the real configuration with whatever happened
+        to be on screen. A live configuration that differs from the shipped
+        defaults becomes its own profile, visible in the dropdown next to
+        the templates.
         """
         live = get_config()
-        self._suspend_profile_capture = True
-        try:
-            if asdict(live) != asdict(ClusterConfig()):
-                # Never overwrite a profile of this name left by an earlier
-                # session: it may hold a token and settings the live config
-                # does not, and losing those to merely opening the widget is
-                # the worst kind of surprise.
+        if _comparable(asdict(live)) != _comparable(asdict(ClusterConfig())):
+            # Never overwrite a profile of this name left by an earlier
+            # session: it may hold settings the live config does not. One
+            # that holds exactly what this one would save is the same
+            # profile, and is reused. Compared as saved, because a profile
+            # comes back without the secrets the live configuration holds,
+            # and comparing those made every opening add another profile.
+            def as_saved(config: ClusterConfig) -> Dict[str, Any]:
+                return _comparable(config_document(config))
+
+            existing = self.profile_manager.get_profile_names()
+            earlier = [
+                n
+                for n in existing
+                if n == LIVE_PROFILE_NAME or n.startswith(f"{LIVE_PROFILE_NAME} (")
+            ]
+            name = next(
+                (
+                    n
+                    for n in earlier
+                    if as_saved(self.profile_manager.load_profile(n)) == as_saved(live)
+                ),
+                "",
+            )
+            if not name:
                 name = LIVE_PROFILE_NAME
-                existing = self.profile_manager.get_profile_names()
-                if name in existing and asdict(
-                    self.profile_manager.load_profile(name)
-                ) != asdict(live):
-                    suffix = 2
-                    while f"{name} ({suffix})" in existing:
-                        suffix += 1
-                    name = f"{name} ({suffix})"
-                self.profile_manager.save_profile(name, live)
-                # set_active_profile, not assignment: assigning left the store
-                # recording the previous active profile.
-                self.profile_manager.set_active_profile(name)
-                self._update_profile_dropdown()
-                self._load_config_to_widgets(live)
-                return
+                suffix = 2
+                while name in existing:
+                    name = f"{LIVE_PROFILE_NAME} ({suffix})"
+                    suffix += 1
+            self._save_profile(name, live)
+            self._show_profile(name)
+        elif self.profile_manager.active_profile:
+            self._show_profile(self.profile_manager.active_profile)
 
-            active = self.profile_manager.get_active_profile()
-            if active is not None:
-                self._load_config_to_widgets(active)
-        finally:
-            self._suspend_profile_capture = False
+    # -- profiles ----------------------------------------------------------
 
-    def _inject_css_styles(self) -> None:
-        """Inject the widget stylesheet.
+    def _save_profile(self, name: str, config: ClusterConfig) -> None:
+        """Save ``config`` as profile ``name``.
 
-        Every colour, font and size below resolves through a ``--jp-*``
-        custom property that JupyterLab (and Notebook 7, which shares the
-        theme package) already defines, with a literal fallback for the
-        rare host that does not. That single decision buys three things
-        the previous stylesheet had to fight for:
-
-        * **Dark mode works for free.** JupyterLab redefines these tokens
-          when the theme changes, so the widget follows instead of needing
-          a second, hand-maintained dark stylesheet.
-        * **No network at import time.** The old sheet pulled Lexend Deca
-          from ``fonts.googleapis.com``, which fails on an air-gapped
-          cluster login node and phones out everywhere else. The notebook's
-          own UI font is already the right font.
-        * **It looks like part of the notebook.** Hardcoded ``#333366``
-          buttons read as a foreign object pasted into JupyterLab's chrome.
-
-        Nothing here uses ``!important`` except where it must override an
-        inline style that ipywidgets writes itself.
+        ProfileManager warns, once, that secrets are not written to disk. In
+        a notebook a warning lands as a red block above the form, away from
+        where the user is looking, so that one warning is taken out of the
+        stream here and said in the console instead -- by
+        ``_session_only_note``, on every Apply rather than once. Any other
+        warning is passed on untouched.
         """
-        css = """
-        <style>
-        .clustrix-widget {
-            --cx-fg:        var(--jp-ui-font-color1, rgba(0,0,0,.87));
-            --cx-fg-muted:  var(--jp-ui-font-color2, rgba(0,0,0,.54));
-            --cx-fg-faint:  var(--jp-ui-font-color3, rgba(0,0,0,.38));
-            --cx-bg:        var(--jp-layout-color1, #fff);
-            --cx-bg-sunken: var(--jp-layout-color2, #eee);
-            --cx-border:    var(--jp-border-color1, #bdbdbd);
-            --cx-rule:      var(--jp-border-color2, #e0e0e0);
-            --cx-accent:    var(--jp-brand-color1, #1976d2);
-            --cx-focus:     var(--jp-brand-color3, #bbdefb);
-            --cx-ok:        var(--jp-success-color1, #388e3c);
-            --cx-err:       var(--jp-error-color1, #d32f2f);
-            --cx-warn:      var(--jp-warn-color1, #f57c00);
-            --cx-font:      var(--jp-ui-font-family, system-ui,
-                            -apple-system, "Segoe UI", helvetica, arial, sans-serif);
-            --cx-mono:      var(--jp-code-font-family, ui-monospace, SFMono-Regular, Menlo, monospace);
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.profile_manager.save_profile(name, config)
+        for warning in caught:
+            if "Profiles are not a credential store" not in str(warning.message):
+                warnings.warn_explicit(
+                    warning.message,
+                    warning.category,
+                    warning.filename,
+                    warning.lineno,
+                )
 
-            font-family: var(--cx-font);
-            font-size: var(--jp-ui-font-size1, 13px);
-            color: var(--cx-fg);
-            background: var(--cx-bg);
-            border: 1px solid var(--cx-rule) !important;
-            border-radius: 4px !important;
-            max-width: 780px;
-            overflow: hidden;
-        }
-        .clustrix-widget * { font-family: var(--cx-font); }
+    def _session_only_note(self) -> Optional[str]:
+        """Name what Apply did *not* write to disk, if anything.
 
-        /* Header -------------------------------------------------------- */
-        .clustrix-header {
-            padding: 10px 14px !important;
-            border-bottom: 1px solid var(--cx-rule);
-            background: var(--cx-bg-sunken);
-            box-sizing: border-box;
-        }
-        .clustrix-brand { font-weight: 600; font-size: 13px; }
-        .clustrix-brand-sep { color: var(--cx-fg-faint); margin: 0 7px; }
-        .clustrix-brand-sub { color: var(--cx-fg-muted); font-size: 12px; }
-
-        .clustrix-pill {
-            display: inline-block;
-            padding: 2px 9px;
-            border-radius: 10px;
-            font-size: 11px;
-            font-weight: 500;
-            line-height: 1.5;
-        }
-        .clustrix-pill::before {
-            content: "";
-            display: inline-block;
-            width: 8px; height: 8px;
-            border-radius: 50%;
-            background: currentColor;
-            margin-right: 6px;
-            vertical-align: -1px;
-        }
-        /* color-mix keeps the tint derived from the theme token instead of a
-           frozen light-theme wash that stays pale on a dark background. */
-        .clustrix-pill-idle  { background: var(--cx-bg); color: var(--cx-fg-muted); }
-        .clustrix-pill-busy  {
-            color: var(--cx-warn);
-            background: color-mix(in srgb, var(--cx-warn) 16%, var(--cx-bg));
-        }
-        .clustrix-pill-ok    {
-            color: var(--cx-ok);
-            background: color-mix(in srgb, var(--cx-ok) 16%, var(--cx-bg));
-        }
-        .clustrix-pill-error {
-            color: var(--cx-err);
-            background: color-mix(in srgb, var(--cx-err) 16%, var(--cx-bg));
-        }
-
-        /* Body and sections --------------------------------------------- */
-        .clustrix-body {
-            padding: 14px !important;
-            box-sizing: border-box;
-            overflow-x: hidden;
-        }
-        /* ipywidgets gives every box a default min-width, which makes a row
-           wider than its container and puts a scrollbar inside the card. */
-        .clustrix-widget .widget-box,
-        .clustrix-widget .widget-hbox,
-        .clustrix-widget .widget-vbox { min-width: 0 !important; }
-        .clustrix-row { max-width: 100%; overflow: hidden; }
-        /* ipywidgets checkboxes carry their own padding and a min-width that
-           together overflow a full-width container, leaving a scrollbar. */
-        .clustrix-widget .widget-checkbox {
-            width: auto !important;
-            max-width: 100%;
-            overflow: hidden;
-        }
-        .clustrix-section { margin-bottom: 16px !important; }
-        .clustrix-section:last-child { margin-bottom: 0 !important; }
-
-        .clustrix-section-heading {
-            font-size: 10px;
-            font-weight: 600;
-            letter-spacing: .08em;
-            text-transform: uppercase;
-            color: var(--cx-fg-faint);
-            margin: 0 0 7px 0;
-        }
-        .clustrix-field-label {
-            font-size: 11px;
-            color: var(--cx-fg-muted);
-            margin: 0 0 3px 0;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            min-height: 15px;
-        }
-        .clustrix-row > .widget-vbox { margin-right: 8px !important; }
-        .clustrix-row > .widget-vbox:last-child { margin-right: 0 !important; }
-
-        /* Fields --------------------------------------------------------- */
-        .clustrix-widget .widget-text input,
-        .clustrix-widget .widget-password input,
-        .clustrix-widget .widget-dropdown select,
-        .clustrix-widget .widget-combobox input {
-            height: 26px !important;
-            min-height: 26px !important;
-            padding: 0 7px !important;
-            font-size: 13px !important;
-            line-height: 26px !important;
-            color: var(--cx-fg);
-            background: var(--cx-bg);
-            border: 1px solid var(--cx-border) !important;
-            border-radius: 3px !important;
-            box-sizing: border-box;
-        }
-        .clustrix-widget .widget-text,
-        .clustrix-widget .widget-password,
-        .clustrix-widget .widget-dropdown,
-        .clustrix-widget .widget-combobox {
-            height: 26px !important;
-            min-height: 26px !important;
-        }
-        .clustrix-widget .widget-text input:focus,
-        .clustrix-widget .widget-password input:focus,
-        .clustrix-widget .widget-dropdown select:focus {
-            outline: 2px solid var(--cx-focus);
-            border-color: var(--cx-accent) !important;
-        }
-        /* ipywidgets renders every control with a label slot; the labels are
-           our own HTML above the field, so reclaim the space. */
-        /* Our own labels sit above each field, so ipywidgets' label slot is
-           dead space -- except in the Advanced panel, where some controls
-           still carry a description. Those must follow the theme: ipywidgets
-           colours them from --jp-widgets-label-color, which stays black on a
-           dark background. */
-        .clustrix-widget .widget-label:empty { display: none !important; }
-        .clustrix-widget .widget-label { color: var(--cx-fg-muted) !important; }
-
-        /* Advanced panel ------------------------------------------------- */
-        .clustrix-advanced { border-top: 1px solid var(--cx-rule); padding-top: 12px !important; }
-        .clustrix-advanced .widget-gridbox { max-width: 100%; overflow-x: auto; }
-        .clustrix-advanced textarea {
-            background: var(--cx-bg);
-            color: var(--cx-fg);
-            border: 1px solid var(--cx-border) !important;
-            border-radius: 3px !important;
-            font-family: var(--cx-mono) !important;
-            font-size: 12px !important;
-        }
-        .clustrix-widget .clustrix-mono input { font-family: var(--cx-mono) !important; font-size: 12px !important; }
-
-        /* Buttons -------------------------------------------------------- */
-        .clustrix-widget .widget-button {
-            height: 26px !important;
-            min-height: 26px !important;
-            padding: 0 11px !important;
-            font-size: 12px !important;
-            font-weight: 400 !important;
-            border-radius: 3px !important;
-            box-shadow: none !important;
-        }
-        .clustrix-widget .widget-button.clustrix-button {
-            background-color: var(--cx-accent) !important;
-            color: #fff !important;
-            border: 1px solid var(--cx-accent) !important;
-        }
-        .clustrix-widget .widget-button.clustrix-button:hover { filter: brightness(1.12); }
-        .clustrix-widget .widget-button.clustrix-button-secondary {
-            background-color: var(--cx-bg) !important;
-            color: var(--cx-fg) !important;
-            border: 1px solid var(--cx-border) !important;
-        }
-        .clustrix-widget .widget-button.clustrix-button-secondary:hover {
-            background-color: var(--cx-bg-sunken) !important;
-        }
-        /* Square icon buttons (+, -). The 11px side padding that suits a
-           worded button leaves a 30px one with 8px of room, so "+" rendered
-           as "+...". */
-        .clustrix-widget .widget-button.clustrix-button-icon {
-            padding: 0 !important;
-            width: 26px !important;
-            min-width: 26px !important;
-            font-size: 14px !important;
-            line-height: 1 !important;
-        }
-
-        /* Actions row ---------------------------------------------------- */
-        .clustrix-actions {
-            border-top: 1px solid var(--cx-rule);
-            padding-top: 12px !important;
-            margin-bottom: 16px !important;
-        }
-        .clustrix-actions .widget-button { margin-left: 6px !important; }
-        .clustrix-actions > .widget-button:first-child { margin-left: 0 !important; }
-
-        /* Output ---------------------------------------------------------
-           Framed and given a floor height so an idle widget reads as a
-           console waiting for something rather than as a broken layout. */
-        .clustrix-output-panel .widget-output {
-            background: var(--cx-bg-sunken);
-            border: 1px solid var(--cx-rule);
-            border-radius: 3px;
-            padding: 9px 11px;
-            min-height: 46px;
-            max-height: 260px;
-            overflow: auto;
-            box-sizing: border-box;
-            width: 100%;
-        }
-        /* ipywidgets always renders a .jp-OutputArea child, so :empty on the
-           container never matches. The placeholder hangs off the empty output
-           AREA instead, which really is childless until something is printed. */
-        .clustrix-output-panel .jp-OutputArea:empty::before {
-            content: "Results from Test connect, Test submit and Apply appear here.";
-            font-family: var(--cx-font);
-            font-size: 12px;
-            color: var(--cx-fg-faint);
-        }
-        .clustrix-output-panel .jp-OutputArea-output,
-        .clustrix-output-panel .jp-OutputArea-output pre {
-            background: transparent !important;
-            font-family: var(--cx-mono) !important;
-            font-size: 12px !important;
-            line-height: 1.65 !important;
-            color: var(--cx-fg) !important;
-            padding: 0 !important;
-            margin: 0 !important;
-        }
-        .clustrix-output-panel .jp-OutputArea-prompt { display: none !important; }
-        .clustrix-status-ok  { color: var(--cx-ok); }
-        .clustrix-status-err { color: var(--cx-err); }
-        </style>
+        Passwords, tokens and the secret environment variables are withheld
+        from the profile store: clustrix cannot tell a setting from a
+        credential in a variable's value, so it writes none of them. The
+        plain environment variables are written, and are not named here.
         """
-        # Display CSS
-        from IPython.display import HTML
-
-        display(HTML(css))
-
-    def _create_widgets(self) -> None:
-        """Create all widget components."""
-        self._inject_css_styles()
-        self._create_profile_row()
-        self._create_config_row()
-        self._create_cluster_row()
-        self._create_advanced_section()
-        self._create_remote_section()
-        self._create_output_area()
-        self._create_grid_layout()
-
-    def _create_profile_row(self) -> None:
-        """Create the top profile management row according to specification."""
-        # 1.1 "Active profile:" Label
-        profile_label = widgets.HTML(
-            value="Active profile:", layout=widgets.Layout(width="120px")
-        )
-        profile_label.add_class("clustrix-label")
-
-        # 1.2 Profile Dropdown.
-        #
-        # Only profiles that actually exist are offered. The list used to be
-        # eight hardcoded names ("SLURM cluster", "PBS cluster", ...) unioned
-        # with the real ones, of which the ProfileManager held exactly one --
-        # so seven of the eight entries failed with "Profile does not exist"
-        # the moment they were selected, and "+" on one failed too. Sorted,
-        # because the old `set()` union also made the order change run to run.
-        # Not sorted: _update_profile_dropdown does not sort either, so the
-        # list jumped around after an add or remove. Insertion order also keeps
-        # the built-in templates in a deliberate sequence, local first.
-        all_profiles = self.profile_manager.get_profile_names()
-
-        self.widgets["profile_dropdown"] = widgets.Combobox(
-            options=all_profiles,
-            value=self.profile_manager.active_profile,
-            layout=widgets.Layout(width="280px", height="35px"),
-        )
-
-        # 1.3 Add Profile Button (+)
-        self.widgets["add_profile_btn"] = widgets.Button(
-            description="+",
-            tooltip="Clone current profile and append ' (copy)'",
-            layout=widgets.Layout(width="30px", height="35px"),
-        )
-        self.widgets["add_profile_btn"].add_class("clustrix-button-secondary")
-        self.widgets["add_profile_btn"].add_class("clustrix-button-icon")
-
-        # 1.4 Remove Profile Button (−)
-        self.widgets["remove_profile_btn"] = widgets.Button(
-            description="−",
-            tooltip="Remove current profile",
-            layout=widgets.Layout(width="30px", height="35px"),
-        )
-        self.widgets["remove_profile_btn"].add_class("clustrix-button-secondary")
-        self.widgets["remove_profile_btn"].add_class("clustrix-button-icon")
-
-        # Profile row container (Row 1) with proper spacing
-        self.widgets["profile_row"] = widgets.HBox(
-            [
-                profile_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["profile_dropdown"],
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["add_profile_btn"],
-                widgets.HTML(value="<div style='width: 5px;'></div>"),  # Small spacer
-                self.widgets["remove_profile_btn"],
-            ],
-            layout=widgets.Layout(
-                justify_content="flex-start", margin="5px 0px", align_items="center"
-            ),
-        )
-
-    def _create_config_row(self) -> None:
-        """Create the configuration file management row according to specification."""
-        # 2.1 "Config filename:" Label
-        config_label = widgets.HTML(
-            value="Config filename:", layout=widgets.Layout(width="120px")
-        )
-        config_label.add_class("clustrix-label")
-
-        # 2.2 Config file: a picker over the files that actually exist, which
-        # is still typeable for a path that does not exist yet. A plain text
-        # field meant guessing both the name and where a bare name resolved to,
-        # and the Load button's tooltip promised a file dialog there was none
-        # of. The default is profiles.yml, not clustrix.yml: this file is a
-        # bundle of profiles, and clustrix.yml is the library's own config
-        # file, which load_config rejects this format for.
-        self.widgets["config_filename"] = widgets.Combobox(
-            value=DEFAULT_PROFILE_STORE,
-            options=self._discover_config_files(),
-            placeholder="profiles.yml, or a path",
-            ensure_option=False,
-            layout=widgets.Layout(width="220px", height="35px"),
-        )
-
-        # 2.3 Save Config Button - saves ALL profiles.
-        # Uses a FontAwesome icon rather than an emoji: the notebook UI font
-        # has no glyph for 💾/📂, so those rendered as empty tofu boxes.
-        self.widgets["save_btn"] = widgets.Button(
-            description="Save",
-            tooltip="Save ALL profiles (not just active one) to specified config file",
-            layout=widgets.Layout(width="66px", height="26px"),
-        )
-        self.widgets["save_btn"].add_class("clustrix-button-secondary")
-
-        # 2.4 Load Config Button - opens file dialog, replaces ALL profiles
-        self.widgets["load_btn"] = widgets.Button(
-            description="Load",
-            tooltip=(
-                "Replace ALL current profiles with those in the selected "
-                ".yml/.yaml/.json file"
-            ),
-            layout=widgets.Layout(width="66px", height="26px"),
-        )
-        self.widgets["load_btn"].add_class("clustrix-button-secondary")
-
-        # 2.5 Apply Button - sets current configuration as active
-        self.widgets["apply_btn"] = widgets.Button(
-            description="Apply",
-            tooltip="Set the currently displayed configuration as the active profile",
-            layout=widgets.Layout(width="80px", height="35px"),
-        )
-        self.widgets["apply_btn"].add_class("clustrix-button")
-
-        # 2.6 Test Connect Button - full connection workflow
-        self.widgets["test_connect_btn"] = widgets.Button(
-            description="Test connection",
-            tooltip="Test full connection workflow: connect, create venv, run command, delete venv",
-            layout=widgets.Layout(width="130px", height="35px"),
-        )
-        self.widgets["test_connect_btn"].add_class("clustrix-button-secondary")
-
-        # 2.7 Test Submit Button - complete job submission test
-        self.widgets["test_submit_btn"] = widgets.Button(
-            description="Test job submission",
-            tooltip="Full job submission test: connect, create venv, submit 4 test jobs, verify, clean up",
-            layout=widgets.Layout(width="130px", height="35px"),
-        )
-        self.widgets["test_submit_btn"].add_class("clustrix-button-secondary")
-
-        # Config row container (Row 2) with proper spacing
-        self.widgets["config_row"] = widgets.HBox(
-            [
-                config_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["config_filename"],
-                widgets.HTML(value="<div style='width: 5px;'></div>"),  # Small spacer
-                self.widgets["save_btn"],
-                widgets.HTML(value="<div style='width: 5px;'></div>"),  # Small spacer
-                self.widgets["load_btn"],
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["apply_btn"],
-                widgets.HTML(value="<div style='width: 5px;'></div>"),  # Small spacer
-                self.widgets["test_connect_btn"],
-                widgets.HTML(value="<div style='width: 5px;'></div>"),  # Small spacer
-                self.widgets["test_submit_btn"],
-            ],
-            layout=widgets.Layout(
-                justify_content="flex-start", margin="5px 0px", align_items="center"
-            ),
-        )
-
-    def _create_cluster_row(self) -> None:
-        """Create the main cluster configuration row according to specification."""
-        # 3.1 "Cluster type:" Label
-        cluster_type_label = widgets.HTML(
-            value="Cluster type:", layout=widgets.Layout(width="120px")
-        )
-        cluster_type_label.add_class("clustrix-label")
-
-        # 3.2 Cluster Type Dropdown - hardcoded options (not editable)
-        self.widgets["cluster_type"] = widgets.Dropdown(
-            options=list(SUPPORTED_CLUSTER_TYPES),
-            value="local",
-            layout=widgets.Layout(width="100px", height="35px"),
-        )
-
-        # 3.3 "CPUs:" Label
-        cpus_label = widgets.HTML(value="CPUs:", layout=widgets.Layout(width="50px"))
-        cpus_label.add_class("clustrix-label")
-
-        # 3.4 CPU Count Field - increments of 1, minimum -1 (use all available)
-        self.widgets["cpus"] = widgets.IntText(
-            value=1,
-            layout=widgets.Layout(width="60px", height="35px"),
-        )
-
-        # 3.5 "RAM:" Label
-        ram_label = widgets.HTML(value="RAM:", layout=widgets.Layout(width="50px"))
-        ram_label.add_class("clustrix-label")
-
-        # 3.6 RAM Amount Field - free text with GB inside
-        self.widgets["ram"] = widgets.Text(
-            value="16GB",
-            layout=widgets.Layout(width="70px", height="35px"),
-        )
-
-        # 3.8 "Time:" Label
-        time_label = widgets.HTML(value="Time:", layout=widgets.Layout(width="50px"))
-        time_label.add_class("clustrix-label")
-
-        # 3.9 Time Limit Field - editable time format (HH:MM:SS)
-        self.widgets["time"] = widgets.Text(
-            value="01:00:00",
-            layout=widgets.Layout(width="70px", height="35px"),
-        )
-
-        # Advanced Settings Button will be moved to separate row - create placeholder
-        # This will be repositioned in the main container layout
-
-        # Cluster row container (Row 3) with proper spacing - without advanced button
-        self.widgets["cluster_row"] = widgets.HBox(
-            [
-                cluster_type_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["cluster_type"],
-                widgets.HTML(value="<div style='width: 20px;'></div>"),  # Spacer
-                cpus_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["cpus"],
-                widgets.HTML(value="<div style='width: 20px;'></div>"),  # Spacer
-                ram_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["ram"],
-                widgets.HTML(value="<div style='width: 20px;'></div>"),  # Spacer
-                time_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["time"],
-            ],
-            layout=widgets.Layout(
-                justify_content="flex-start", margin="5px 0px", align_items="center"
-            ),
-        )
-
-        # 7.1 Advanced Settings Button - centered on separate row
-        self.widgets["advanced_toggle"] = widgets.Button(
-            description="Advanced settings",
-            tooltip="Show/hide advanced configuration section",
-            layout=widgets.Layout(width="150px", height="35px"),
-        )
-        self.widgets["advanced_toggle"].add_class("clustrix-button-secondary")
-
-        # Advanced settings button row (centered)
-        self.widgets["advanced_button_row"] = widgets.HBox(
-            [self.widgets["advanced_toggle"]],
-            layout=widgets.Layout(justify_content="center", margin="10px 0px"),
-        )
-
-    def _create_advanced_section(self) -> None:
-        """Create the collapsible advanced settings section with proper GridBox layout.
-
-        Layout specification (19 columns):
-        XXXXXXXXXXXXXXXXXXX  (border)
-        XAAAABBCCCCDDDEEEFX  (Package manager + Python exec + Clone env)
-        XGGGGHHHHIKKKLLLMNX  (Env vars + Modules with +/- buttons)
-        XOOOOPPPPPPPPPPPPPX  (Pre-exec commands label + textarea)
-        XQQQQPPPPPPPPPPPPPX  (Empty + textarea continuation)
-        XXXXXXXXXXXXXXXXXXX  (border)
-        """
-        # Create all components first
-
-        # A: Package manager label (4 columns)
-        package_manager_label = widgets.HTML("Package manager:")
-        package_manager_label.add_class("clustrix-label")
-
-        # B: Package manager dropdown (2 columns)
-        self.widgets["package_manager"] = widgets.Dropdown(
-            # uv is what ClusterConfig documents and utils implements; leaving
-            # it out of the menu made it unreachable from the widget.
-            options=["auto", "pip", "uv", "conda"],
-            value="auto",
-            layout=widgets.Layout(height="35px"),
-        )
-
-        # C: Python executable label (4 columns)
-        python_exec_label = widgets.HTML("Python executable:")
-        python_exec_label.add_class("clustrix-label")
-
-        # D: Python executable field (3 columns)
-        self.widgets["python_executable"] = widgets.Text(
-            value="python",
-            layout=widgets.Layout(height="35px"),
-        )
-
-        # E: Clone env label (3 columns)
-        clone_env_label = widgets.HTML("Clone env:")
-        clone_env_label.add_class("clustrix-label")
-
-        # F: Clone env checkbox (1 column)
-        self.widgets["clone_env"] = widgets.Checkbox(
-            value=True,
-            layout=widgets.Layout(height="35px"),
-        )
-
-        # G: Env variables label (4 columns)
-        env_vars_label = widgets.HTML("Env variables:")
-        env_vars_label.add_class("clustrix-label")
-
-        # H: Env variables combobox (4 columns)
-        self.widgets["env_vars"] = widgets.Combobox(
-            options=[],
-            value="",
-            placeholder="KEY=value",
-            layout=widgets.Layout(height="35px"),
-        )
-
-        # I: Env vars add button (1 column)
-        self.widgets["env_vars_add"] = widgets.Button(
-            description="+",
-            tooltip="Add new environment variable",
-            layout=widgets.Layout(width="25px", height="25px"),
-        )
-        self.widgets["env_vars_add"].add_class("clustrix-button")
-
-        # J: Env vars remove button (1 column)
-        self.widgets["env_vars_remove"] = widgets.Button(
-            description="−",
-            tooltip="Remove selected environment variable",
-            layout=widgets.Layout(width="25px", height="25px"),
-        )
-        self.widgets["env_vars_remove"].add_class("clustrix-button")
-
-        # K: Modules label (3 columns)
-        modules_label = widgets.HTML("Modules:")
-        modules_label.add_class("clustrix-label")
-
-        # L: Modules combobox (3 columns)
-        self.widgets["modules"] = widgets.Combobox(
-            options=[],
-            value="",
-            placeholder="module_name",
-            layout=widgets.Layout(height="35px"),
-        )
-
-        # M: Modules add button (1 column)
-        self.widgets["modules_add"] = widgets.Button(
-            description="+",
-            tooltip="Add new module to load",
-            layout=widgets.Layout(width="25px", height="25px"),
-        )
-        self.widgets["modules_add"].add_class("clustrix-button")
-
-        # N: Modules remove button (1 column)
-        self.widgets["modules_remove"] = widgets.Button(
-            description="−",
-            tooltip="Remove selected module",
-            layout=widgets.Layout(width="25px", height="25px"),
-        )
-        self.widgets["modules_remove"].add_class("clustrix-button")
-
-        # O: Pre-exec commands label (4 columns)
-        pre_exec_label = widgets.HTML("Pre-exec commands:")
-        pre_exec_label.add_class("clustrix-label")
-
-        # P: Pre-exec commands textarea (spans multiple rows and columns)
-        self.widgets["pre_exec_commands"] = widgets.Textarea(
-            value="",
-            placeholder="source /path/to/setup.sh\nexport PATH=/custom/path:$PATH",
-            layout=widgets.Layout(height="100px"),
-        )
-
-        # The advanced panel is laid out with the same label-above-field rows
-        # as the rest of the widget. It used to be three 19-column GridBoxes
-        # with spacer columns and side labels; those labels wrapped to two
-        # lines, ipywidgets coloured them from --jp-widgets-label-color (black,
-        # even in the dark theme), and the fixed columns overflowed the card by
-        # ~380px, putting two horizontal scrollbars inside it.
-        for key in ("package_manager", "python_executable", "env_vars", "modules"):
-            self.widgets[key].layout.height = "26px"
-        for key in ("env_vars_add", "env_vars_remove", "modules_add", "modules_remove"):
-            self.widgets[key].layout = widgets.Layout(width="26px", height="26px")
-            self.widgets[key].add_class("clustrix-button-secondary")
-            self.widgets[key].add_class("clustrix-button-icon")
-
-        advanced_row1 = widgets.HBox(
-            [
-                self._field(
-                    "Package manager", self.widgets["package_manager"], flex="1 1 0"
-                ),
-                self._field(
-                    "Python executable",
-                    self.widgets["python_executable"],
-                    flex="1 1 0",
-                ),
-                self._field(
-                    "Replicate local env", self.widgets["clone_env"], width="150px"
-                ),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        advanced_row1.add_class("clustrix-row")
-
-        advanced_row2 = widgets.HBox(
-            [
-                self._field(
-                    "Environment variables", self.widgets["env_vars"], flex="1 1 0"
-                ),
-                self._field("", self.widgets["env_vars_add"], width="26px"),
-                self._field("", self.widgets["env_vars_remove"], width="26px"),
-                self._field("Modules", self.widgets["modules"], flex="1 1 0"),
-                self._field("", self.widgets["modules_add"], width="26px"),
-                self._field("", self.widgets["modules_remove"], width="26px"),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        advanced_row2.add_class("clustrix-row")
-
-        self.widgets["pre_exec_commands"].layout = widgets.Layout(
-            width="100%", height="86px"
-        )
-        advanced_row3 = widgets.HBox(
-            [
-                self._field(
-                    "Pre-execution commands",
-                    self.widgets["pre_exec_commands"],
-                    flex="1 1 0",
-                ),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        advanced_row3.add_class("clustrix-row")
-
-        self.widgets["advanced_section"] = widgets.VBox(
-            [
-                self._section_heading("Advanced"),
-                advanced_row1,
-                advanced_row2,
-                advanced_row3,
-            ],
-            layout=widgets.Layout(display="none", width="100%"),
-        )
-        self.widgets["advanced_section"].add_class("clustrix-section")
-        self.widgets["advanced_section"].add_class("clustrix-advanced")
-
-    def _create_remote_section(self) -> None:
-        """Create remote cluster configuration section according to specification."""
-        # Row 4: Remote Connection
-        # 4.1 "Host/address:" Label (right-aligned)
-        host_label = widgets.HTML(
-            value="<div style='text-align: right; width: 120px;'>Host/address:</div>"
-        )
-
-        # 4.2 Hostname Field (editable text)
-        self.widgets["host"] = widgets.Text(
-            value="",
-            placeholder="slurm.university.edu",
-            layout=widgets.Layout(width="200px", height="35px"),
-        )
-
-        # 4.3 "Port:" Label (right-aligned)
-        port_label = widgets.HTML(
-            value="<div style='text-align: right; width: 50px;'>Port:</div>"
-        )
-
-        # 4.4 Port Number Field (numeric with spinner)
-        self.widgets["port"] = widgets.IntText(
-            value=22,
-            layout=widgets.Layout(width="60px", height="35px"),
-        )
-
-        # 4.6 Username Field (editable text)
-        self.widgets["username"] = widgets.Text(
-            value=os.getenv("USER", ""),
-            layout=widgets.Layout(width="120px", height="35px"),
-        )
-
-        # Row 4 container with proper spacing
-        self.widgets["remote_row4"] = widgets.HBox(
-            [
-                host_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["host"],
-                widgets.HTML(value="<div style='width: 20px;'></div>"),  # Spacer
-                port_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["port"],
-            ],
-            layout=widgets.Layout(
-                justify_content="flex-start", margin="5px 0px", align_items="center"
-            ),
-        )
-
-        # Row 5: SSH Authentication
-        # 5.1 "SSH key file:" Label (right-aligned)
-        ssh_key_label = widgets.HTML(
-            value="<div style='text-align: right; width: 120px;'>SSH key file:</div>"
-        )
-
-        # 5.2 SSH Key File Field (editable text)
-        self.widgets["ssh_key_file"] = widgets.Text(
-            value="~/.ssh/id_rsa",
-            layout=widgets.Layout(width="180px", height="35px"),
-        )
-
-        # 5.3 "Refresh:" Label (right-aligned)
-        refresh_label = widgets.HTML(
-            value="<div style='text-align: right; width: 60px;'>Refresh:</div>"
-        )
-
-        # 5.4 Refresh Keys Checkbox (was incorrectly a button)
-        self.widgets["refresh_keys"] = widgets.Checkbox(
-            value=False,
-            layout=widgets.Layout(width="20px", height="35px"),
-        )
-
-        # 5.6 Password Field (masked, optional)
-        self.widgets["password"] = widgets.Password(
-            value="",
-            placeholder="••••••••",
-            layout=widgets.Layout(width="120px", height="35px"),
-        )
-
-        # Row 5 container with proper spacing
-        self.widgets["remote_row5"] = widgets.HBox(
-            [
-                ssh_key_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["ssh_key_file"],
-                widgets.HTML(value="<div style='width: 20px;'></div>"),  # Spacer
-                refresh_label,
-                widgets.HTML(value="<div style='width: 10px;'></div>"),  # Spacer
-                self.widgets["refresh_keys"],
-            ],
-            layout=widgets.Layout(
-                justify_content="flex-start", margin="5px 0px", align_items="center"
-            ),
-        )
-
-        # Fields used by the connection layout below. The old right-aligned
-        # label + spacer + field HBoxes that used to wrap them are gone: the
-        # connection section now uses the same label-above-field rows as the
-        # rest of the widget, so those wrappers had no readers.
-        self.widgets["local_env_var"] = widgets.Text(
-            value="",
-            placeholder="MY_PASSWORD",
-            layout=widgets.Layout(width="150px", height="26px"),
-        )
-
-        # Remote work directory (optional; required for SSH key setup)
-        self.widgets["home_dir"] = widgets.Text(
-            value="",
-            placeholder="~/.clustrix/jobs",
-            layout=widgets.Layout(width="150px", height="26px"),
-        )
-
-        other_auth_container = widgets.HBox(
-            [
-                self._field(
-                    "Password from env var",
-                    self.widgets["local_env_var"],
-                    width="100%",
-                ),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        other_auth_container.add_class("clustrix-row")
-
-        self.widgets["auto_setup_ssh"] = widgets.Button(
-            description="Auto setup SSH keys",
-            tooltip="Automatically configure SSH key authentication",
-            layout=widgets.Layout(width="170px", height="26px"),
-        )
-        self.widgets["auto_setup_ssh"].add_class("clustrix-button-secondary")
-
-        remote_action_row = widgets.HBox(
-            [self.widgets["auto_setup_ssh"]],
-            layout=widgets.Layout(width="100%", justify_content="flex-start"),
-        )
-        remote_action_row.add_class("clustrix-row")
-
-        # The connection fields are re-laid-out here into the same
-        # label-above-field sections as the rest of the widget. The
-        # remote_rowN boxes above are kept because _update_ui_for_cluster_type
-        # and several tests refer to them by name.
-        connection_row = widgets.HBox(
-            [
-                self._field("Host", self.widgets["host"], flex="2 1 0"),
-                self._field("Port", self.widgets["port"], flex="0.6 1 0"),
-                self._field("Username", self.widgets["username"], flex="1.4 1 0"),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        connection_row.add_class("clustrix-row")
-
-        auth_row = widgets.HBox(
-            [
-                self._field("SSH key file", self.widgets["ssh_key_file"], flex="2 1 0"),
-                self._field("Password", self.widgets["password"], flex="1 1 0"),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        auth_row.add_class("clustrix-row")
-
-        workdir_row = widgets.HBox(
-            [
-                self._field(
-                    "Remote work directory", self.widgets["home_dir"], width="100%"
-                ),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        workdir_row.add_class("clustrix-row")
-        self.widgets["home_dir"].add_class("clustrix-mono")
-
-        # HuggingFace Jobs configuration. cluster_type="huggingface" reaches
-        # its compute over an HTTP API, so it needs a namespace, a flavor and
-        # a token rather than a host and a key file.
-        self.widgets["hf_namespace"] = widgets.Text(
-            value="",
-            placeholder="my-org",
-            layout=widgets.Layout(width="100%", height="26px"),
-        )
-        self.widgets["hf_flavor"] = widgets.Dropdown(
-            options=[
-                "cpu-basic",
-                "cpu-upgrade",
-                "cpu-performance",
-                "cpu-xl",
-                "t4-small",
-                "t4-medium",
-                "l4x1",
-                "a10g-small",
-                "a100-large",
-                "h200",
-            ],
-            value="cpu-basic",
-            layout=widgets.Layout(width="100%", height="26px"),
-        )
-        self.widgets["hf_token"] = widgets.Password(
-            value="",
-            placeholder="hf_...  (or leave blank to use HF_TOKEN)",
-            layout=widgets.Layout(width="100%", height="26px"),
-        )
-        self.widgets["hf_allow_gpu"] = widgets.Checkbox(
-            value=False,
-            description="Allow paid GPU flavors",
-            indent=False,
-            layout=widgets.Layout(width="auto", margin="4px 0 0 0"),
-        )
-
-        hf_row = widgets.HBox(
-            [
-                self._field("Namespace", self.widgets["hf_namespace"], flex="2 1 0"),
-                self._field("Flavor", self.widgets["hf_flavor"], flex="1 1 0"),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        hf_row.add_class("clustrix-row")
-
-        hf_token_row = widgets.HBox(
-            [self._field("Token", self.widgets["hf_token"], width="100%")],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        hf_token_row.add_class("clustrix-row")
-
-        self.widgets["hf_section"] = widgets.VBox(
-            [
-                self._section_heading("HuggingFace Jobs"),
-                hf_row,
-                hf_token_row,
-                self.widgets["hf_allow_gpu"],
-            ],
-            layout=widgets.Layout(display="none", width="100%"),
-        )
-        self.widgets["hf_section"].add_class("clustrix-section")
-
-        self.widgets["remote_section"] = widgets.VBox(
-            [
-                self._section_heading("Connection"),
-                connection_row,
-                auth_row,
-                workdir_row,
-                other_auth_container,  # Env var
-                remote_action_row,  # SSH setup button
-            ],
-            layout=widgets.Layout(display="none", width="100%"),
-        )
-        self.widgets["remote_section"].add_class("clustrix-section")
-
-    def _create_output_area(self) -> None:
-        """Create output area for logs and status messages."""
-        # Sizing and colour live in the stylesheet, which resolves them
-        # through JupyterLab's theme tokens; setting them here would hardcode
-        # a light-theme grey that the dark theme cannot override. The panel is
-        # visible from the start: hiding it made the widget look like it had
-        # no output area at all, and it appeared mid-layout on first use.
-        self.widgets["output"] = widgets.Output(layout=widgets.Layout(width="100%"))
-
-    # -- layout helpers ------------------------------------------------
-    #
-    # The layout is built from three small pieces rather than one 19-column
-    # grid. The grid forced every control into a shared column rhythm, which
-    # is why the two test buttons had to be squeezed into two columns and
-    # truncated to "Test conn..." / "Test sub...", and why the labels were
-    # right-aligned into a narrow gutter with no room to grow.
-
-    @staticmethod
-    def _section_heading(text: str) -> "widgets.Widget":
-        """A small uppercase rule introducing a group of fields."""
-        heading = widgets.HTML(f"<div class='clustrix-section-heading'>{text}</div>")
-        heading.layout = widgets.Layout(width="100%", margin="0")
-        return heading
-
-    @staticmethod
-    def _field(
-        label: str,
-        control: "widgets.Widget",
-        width: str = "auto",
-        flex: str = "",
-    ):
-        """A control with its label above it, not beside it.
-
-        Labels above are what makes the full button text fit: the row no
-        longer has to reserve a left-hand gutter wide enough for the longest
-        label in the whole widget.
-        """
-        caption = widgets.HTML(f"<div class='clustrix-field-label'>{label}</div>")
-        caption.layout = widgets.Layout(width="100%", margin="0")
-        control.layout.width = "100%"
-        control.layout.margin = "0"
-
-        # A fixed width is a floor, not a suggestion. Without flex 0 0 <width>
-        # the flex row shrinks these to fit whatever the stretchy field wants,
-        # which is how a 66px "Save" button ended up 40px wide and rendered
-        # as "S...".
-        if flex:
-            # Proportional: keeps the artboard's column ratios at any width,
-            # and every column shrinks together instead of the stretchy one
-            # being starved to zero.
-            resolved_flex, resolved_width = flex, "auto"
-        elif width in ("auto", "100%"):
-            resolved_flex, resolved_width = "1 1 auto", width
-        else:
-            # A fixed width is a floor, not a suggestion: without `0 0` the
-            # row shrinks these, which rendered a 66px "Save" button at 40px
-            # as "S...".
-            resolved_flex, resolved_width = f"0 0 {width}", width
-
-        return widgets.VBox(
-            [caption, control],
-            layout=widgets.Layout(
-                width=resolved_width,
-                flex=resolved_flex,
-                min_width="0",
-                margin="0",
-                overflow="hidden",
-            ),
-        )
-
-    def _create_grid_layout(self) -> None:
-        """Assemble the widget body: a header, three field sections, actions."""
-
-        # -- header: which cluster am I about to run on, and did it answer? --
-        self.widgets["status_pill"] = widgets.HTML(
-            "<span class='clustrix-pill clustrix-pill-idle'>not tested</span>"
-        )
-        self.widgets["status_pill"].layout = widgets.Layout(margin="0")
-
-        header = widgets.HBox(
-            [
-                widgets.HTML(
-                    "<span class='clustrix-brand'>Clustrix</span>"
-                    "<span class='clustrix-brand-sep'>/</span>"
-                    "<span class='clustrix-brand-sub'>cluster configuration</span>"
-                ),
-                widgets.HBox(
-                    [self.widgets["status_pill"]],
-                    layout=widgets.Layout(justify_content="flex-end", flex="1 1 auto"),
-                ),
-            ],
-            layout=widgets.Layout(width="100%", align_items="center"),
-        )
-        header.add_class("clustrix-header")
-
-        # -- profile ---------------------------------------------------------
-        profile_row = widgets.HBox(
-            [
-                self._field(
-                    "Active profile", self.widgets["profile_dropdown"], flex="2 1 0"
-                ),
-                self._field("", self.widgets["add_profile_btn"], width="26px"),
-                self._field("", self.widgets["remove_profile_btn"], width="26px"),
-                self._field(
-                    "Configuration file", self.widgets["config_filename"], width="200px"
-                ),
-                self._field("", self.widgets["save_btn"], width="66px"),
-                self._field("", self.widgets["load_btn"], width="66px"),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        profile_row.add_class("clustrix-row")
-
-        profile_section = widgets.VBox(
-            [self._section_heading("Profile"), profile_row],
-            layout=widgets.Layout(width="100%"),
-        )
-        profile_section.add_class("clustrix-section")
-
-        # -- resources -------------------------------------------------------
-        resources_row = widgets.HBox(
-            [
-                self._field("Cluster type", self.widgets["cluster_type"], flex="2 1 0"),
-                self._field("CPUs", self.widgets["cpus"], flex="1 1 0"),
-                self._field("Memory", self.widgets["ram"], flex="1 1 0"),
-                self._field("Walltime", self.widgets["time"], flex="1.2 1 0"),
-            ],
-            layout=widgets.Layout(width="100%", align_items="flex-end"),
-        )
-        resources_row.add_class("clustrix-row")
-
-        resources_section = widgets.VBox(
-            [self._section_heading("Resources"), resources_row],
-            layout=widgets.Layout(width="100%"),
-        )
-        resources_section.add_class("clustrix-section")
-
-        # -- actions ---------------------------------------------------------
-        # Advanced settings sits on the left, away from the buttons that talk
-        # to the cluster, so opening a panel and submitting a job are not
-        # neighbouring clicks.
-        for key in ("test_connect_btn", "test_submit_btn"):
-            self.widgets[key].layout.width = "auto"
-        self.widgets["apply_btn"].layout.width = "auto"
-        self.widgets["advanced_toggle"].layout.width = "auto"
-
-        actions = widgets.HBox(
-            [
-                self.widgets["advanced_toggle"],
-                widgets.HBox(
-                    [
-                        self.widgets["test_connect_btn"],
-                        self.widgets["test_submit_btn"],
-                        self.widgets["apply_btn"],
-                    ],
-                    layout=widgets.Layout(
-                        justify_content="flex-end", flex="1 1 auto", grid_gap="6px"
-                    ),
-                ),
-            ],
-            layout=widgets.Layout(width="100%", align_items="center"),
-        )
-        actions.add_class("clustrix-actions")
-
-        # The old grid_rowN keys are what _update_ui_for_cluster_type and the
-        # tests reach for, so they stay -- they just name sections now.
-        self.widgets["grid_row1"] = header
-        self.widgets["grid_row2"] = profile_section
-        self.widgets["grid_row3"] = resources_section
-        self.widgets["grid_row4"] = actions
-
-    def _setup_observers(self) -> None:
-        """Setup widget observers and event handlers."""
-        # Profile management
-        self.widgets["profile_dropdown"].observe(self._on_profile_change, names="value")
-        self.widgets["add_profile_btn"].on_click(self._on_add_profile)
-        self.widgets["remove_profile_btn"].on_click(self._on_remove_profile)
-
-        # File management
-        self.widgets["save_btn"].on_click(self._on_save_config)
-        self.widgets["load_btn"].on_click(self._on_load_config)
-
-        # Action buttons
-        self.widgets["apply_btn"].on_click(self._on_apply_config)
-        self.widgets["test_connect_btn"].on_click(self._on_test_connect)
-        self.widgets["test_submit_btn"].on_click(self._on_test_submit)
-
-        # Advanced settings toggle
-        self.widgets["advanced_toggle"].on_click(self._on_toggle_advanced)
-
-        # Cluster type changes
-        self.widgets["cluster_type"].observe(
-            self._on_cluster_type_change, names="value"
-        )
-
-        # Dynamic list management
-        self.widgets["env_vars_add"].on_click(self._on_add_env_var)
-        self.widgets["env_vars_remove"].on_click(self._on_remove_env_var)
-        self.widgets["modules_add"].on_click(self._on_add_module)
-        self.widgets["modules_remove"].on_click(self._on_remove_module)
-
-        # SSH setup
-        self.widgets["auto_setup_ssh"].on_click(self._on_auto_setup_ssh)
-
-    def _update_ui_for_cluster_type(self) -> None:
-        """Update UI visibility based on selected cluster type."""
-        cluster_type = self.widgets["cluster_type"].value
-        self.current_cluster_type = cluster_type
-
-        # Show/hide the connection section. Its children are assembled once in
-        # _create_remote_section; rebuilding them here used to splice in a
-        # second "Advanced settings" button beside the one in the actions row
-        # and drop every field after the third.
-        remote = cluster_type in ["ssh", "slurm"]
-        self.widgets["remote_section"].layout.display = "block" if remote else "none"
-        self.widgets["hf_section"].layout.display = (
-            "block" if cluster_type == "huggingface" else "none"
-        )
-
-    def get_widget(self) -> "widgets.Widget":
-        """Get the complete widget for display.
-
-        The header is set apart from the body so it reads as a title bar; the
-        body carries the field sections with their own padding. Sizes and
-        colours all come from the stylesheet, which resolves them through
-        JupyterLab's theme tokens.
-        """
-        body = widgets.VBox(
-            [
-                self.widgets["grid_row2"],  # Profile
-                self.widgets["grid_row3"],  # Resources
-                self.widgets["remote_section"],  # Connection
-                self.widgets["hf_section"],  # HuggingFace Jobs
-                self.widgets["grid_row4"],  # Actions
-                self.widgets["advanced_section"],
-                self._output_panel(),
-            ],
-            layout=widgets.Layout(width="100%"),
-        )
-        body.add_class("clustrix-body")
-
-        main_container = widgets.VBox(
-            [self.widgets["grid_row1"], body],
-            layout=widgets.Layout(width="100%", overflow="hidden"),
-        )
-        main_container.add_class("clustrix-widget")
-
-        return main_container
-
-    def _output_panel(self) -> "widgets.Widget":
-        """The log surface, framed and labelled instead of bare.
-
-        The Output widget on its own gives no indication of where results
-        appear, so an empty one reads as a broken widget rather than as a
-        console waiting for something to happen.
-        """
-        panel = widgets.VBox(
-            [self._section_heading("Output"), self.widgets["output"]],
-            layout=widgets.Layout(width="100%"),
-        )
-        panel.add_class("clustrix-section")
-        panel.add_class("clustrix-output-panel")
-        return panel
-
-    def set_status(self, state: str, text: str) -> None:
-        """Update the header pill.
-
-        ``state`` is one of ``idle``, ``busy``, ``ok`` or ``error`` and picks
-        the colour; ``text`` is what the pill says.
-        """
-        pill = self.widgets.get("status_pill")
-        if pill is None:
-            return
-        allowed = {"idle", "busy", "ok", "error"}
-        if state not in allowed:
-            raise ValueError(
-                f"Unknown status state {state!r}; expected one of {allowed}"
+        held = [
+            label
+            for label, value in (
+                ("the password", self.secret("password")),
+                ("the token", self.secret("hf_token")),
+                ("secret environment variables", self._environment),
             )
-        pill.value = f"<span class='clustrix-pill clustrix-pill-{state}'>{text}</span>"
+            if value
+        ]
+        if not held:
+            return None
+        return (
+            "Kept for this session only, never written to disk: "
+            + ", ".join(held)
+            + "."
+        )
 
-    def display(self) -> None:
-        """Display the widget in the notebook."""
-        if IPYTHON_AVAILABLE:
-            display(self.get_widget())
-        else:
-            print("Widget display requires IPython/Jupyter environment")
-
-    # Event handlers - Profile Management
-    def _capture_current_profile(self, profile_name: Optional[str]) -> None:
-        """Store what is on screen into `profile_name`.
-
-        Without this the widget only ever reads profiles. Anything typed was
-        held nowhere but the controls themselves, so switching away threw it
-        out and switching back showed the old values -- which looks exactly
-        like a dropdown that does nothing.
-        """
-        if not profile_name or self._suspend_profile_capture:
-            return
-        try:
-            self.profile_manager.save_profile(
-                profile_name, self._get_config_from_widgets()
-            )
-        except Exception as e:
-            with self.widgets["output"]:
-                print(f"⚠️  Could not keep changes to '{profile_name}': {e}")
-
-    def _on_profile_change(self, change):
-        """Handle profile dropdown changes."""
-        if self._suspend_profile_capture:
-            return
-        # Keep the outgoing profile's edits before the new one overwrites the
-        # controls; `change["old"]` is the profile the user is leaving.
-        self._capture_current_profile(change.get("old"))
-
-        profile_name = change["new"]
-        if profile_name:
-            try:
-                config = self.profile_manager.load_profile(profile_name)
-                self.profile_manager.active_profile = profile_name
-                self._suspend_profile_capture = True
-                try:
-                    self._load_config_to_widgets(config)
-                    self._update_ui_for_cluster_type()
-                finally:
-                    self._suspend_profile_capture = False
-            except Exception as e:
-                with self.widgets["output"]:
-                    print(f"❌ Error loading profile '{profile_name}': {e}")
-                    print("   Use + to create a profile with this name.")
-                # The box is a Combobox, so a typo is accepted as free text.
-                # Leaving it displayed would mean the widget names a profile
-                # that does not exist while showing another one's settings.
-                self._suspend_profile_capture = True
-                try:
-                    self.widgets["profile_dropdown"].value = (
-                        self.profile_manager.active_profile or ""
-                    )
-                finally:
-                    self._suspend_profile_capture = False
-
-    def _on_add_profile(self, button):
-        """Handle add profile button click."""
-        try:
-            current_profile = self.widgets["profile_dropdown"].value
-            if current_profile:
-                # Clone what the user is looking at, not the last saved copy.
-                # Cloning the stored profile produced a duplicate of the
-                # defaults and silently discarded every edit on screen.
-                self._capture_current_profile(current_profile)
-                new_name = self.profile_manager.clone_profile(current_profile)
-                # Update dropdown options
-                self._update_profile_dropdown()
-                # Set new profile as active
-                self.widgets["profile_dropdown"].value = new_name
-
-                with self.widgets["output"]:
-                    print(f"✅ Created new profile: '{new_name}'")
-        except Exception as e:
-            with self.widgets["output"]:
-                print(f"❌ Error creating profile: {e}")
-
-    def _on_remove_profile(self, button):
-        """Handle remove profile button click."""
-        try:
-            current_profile = self.widgets["profile_dropdown"].value
-            if current_profile and len(self.profile_manager.get_profile_names()) > 1:
-                self.profile_manager.remove_profile(current_profile)
-                self._update_profile_dropdown()
-                # Load the new active profile
-                new_active = self.profile_manager.active_profile
-                if new_active:
-                    # set_active_profile, not load_profile: reading a profile
-                    # no longer selects it.
-                    config = self.profile_manager.set_active_profile(new_active)
-                    self._load_config_to_widgets(config)
-                    self._update_ui_for_cluster_type()
-
-                with self.widgets["output"]:
-                    print(f"✅ Removed profile: '{current_profile}'")
-            else:
-                with self.widgets["output"]:
-                    print("⚠️ Cannot remove the last remaining profile")
-        except Exception as e:
-            with self.widgets["output"]:
-                print(f"❌ Error removing profile: {e}")
-
-    def _update_profile_dropdown(self):
-        """Update the profile dropdown with current profiles.
-
-        Rebuilding the options fires change events that are not user edits, so
-        capture is suspended for the duration.
-        """
+    def _update_profile_dropdown(self) -> None:
+        """Re-read the profile names; the active profile stays selected."""
         previous = self._suspend_profile_capture
         self._suspend_profile_capture = True
         try:
-            profile_names = self.profile_manager.get_profile_names()
-            self.widgets["profile_dropdown"].options = profile_names
-            if self.profile_manager.active_profile:
-                self.widgets["profile_dropdown"].value = (
-                    self.profile_manager.active_profile
-                )
+            self.widgets["profile_dropdown"].options = (
+                self.profile_manager.get_profile_names()
+            )
+            self.widgets["profile_dropdown"].value = self.profile_manager.active_profile
+            self.widgets["profile_name"].value = (
+                self.profile_manager.active_profile or ""
+            )
         finally:
             self._suspend_profile_capture = previous
+
+    def _show_profile(self, name: str) -> None:
+        """Put profile ``name`` on screen: as saved, then any draft over it."""
+        config = self.profile_manager.set_active_profile(name)
+        self._update_profile_dropdown()
+        self._suspend_profile_capture = True
+        try:
+            self._load_config_to_widgets(config)
+            self._baseline = self._config_data_from_widgets()
+            draft = self._drafts.get(name)
+            if draft is not None:
+                self._load_data_to_widgets(draft)
+            self._update_ui_for_cluster_type()
+        finally:
+            self._suspend_profile_capture = False
+        self._mark_invalid(())
+        self._refresh_state()
+
+    def _keep_draft(self, name: Optional[str]) -> None:
+        """Remember unapplied edits to ``name`` for when it is shown again."""
+        if not name:
+            return
+        if self._is_edited():
+            self._drafts[name] = self._config_data_from_widgets()
+        else:
+            self._drafts.pop(name, None)
+
+    def _on_profile_change(self, change) -> None:
+        if self._suspend_profile_capture:
+            return
+        # `change["old"]` is the profile being left; its edits are kept as a
+        # draft, not written to it.
+        self._keep_draft(change.get("old"))
+        self._clear_result()
+        if change["new"]:
+            self._show_profile(change["new"])
+
+    def _on_revert_profile(self, button) -> None:
+        name = self.widgets["profile_dropdown"].value
+        if not name:
+            return
+        self._drafts.pop(name, None)
+        self._clear_result()
+        self._show_profile(name)
+
+    def _on_rename_profile(self, change) -> None:
+        if self._suspend_profile_capture:
+            return
+        old_name = self.widgets["profile_dropdown"].value
+        new_name = (change["new"] or "").strip()
+        if not old_name:
+            return
+        if new_name == old_name:
+            # Only whitespace differed; show the name as it is.
+            self._update_profile_dropdown()
+            return
+        self._keep_draft(old_name)
+        try:
+            if not new_name:
+                raise ValueError("A profile needs a name")
+            self.profile_manager.rename_profile(old_name, new_name)
+        except (ValueError, OSError) as e:
+            self._show_profile(old_name)
+            self._report("error", "not renamed", f"Could not rename '{old_name}': {e}")
+            return
+        if old_name in self._drafts:
+            self._drafts[new_name] = self._drafts.pop(old_name)
+        self._clear_result()
+        self._show_profile(new_name)
+
+    def _on_add_profile(self, button) -> None:
+        current = self.widgets["profile_dropdown"].value
+        if not current:
+            return
+        try:
+            # What is on screen becomes the new profile; the one it was
+            # copied from keeps what it had. A password, a token and the
+            # secret environment variables are the exception: they were
+            # entered for one profile, and a copy that quietly holds them
+            # too would offer them to whatever host the copy is then pointed
+            # at. The plain environment variables are settings like any
+            # other and go with the copy.
+            left_behind = [
+                label
+                for label, held in (
+                    ("password", self.secret("password")),
+                    ("token", self.secret("hf_token")),
+                    ("secret environment variables", self._environment),
+                )
+                if held
+            ]
+            config = replace(
+                self._get_config_from_widgets(),
+                password=None,
+                hf_token=None,
+                environment_variables={},
+            )
+            new_name = self.profile_manager.clone_profile(current)
+            self._save_profile(new_name, config)
+        except (ValueError, TypeError, OSError) as e:
+            self._report(
+                "error", "not duplicated", f"Could not duplicate '{current}': {e}"
+            )
+            return
+        self._drafts.pop(current, None)
+        self._show_profile(new_name)
+        self._report(
+            "ok",
+            "profile created",
+            f"Created profile '{new_name}' from what was on screen.",
+            "Give it a name of your own in 'Rename to'.",
+            *(
+                [
+                    f"The {_names_in_words(left_behind)} entered for "
+                    f"'{current}': not copied, and no longer held. Enter "
+                    "again what is needed."
+                ]
+                if left_behind
+                else []
+            ),
+        )
+
+    def _disarm_delete(self) -> None:
+        self._delete_armed_for = None
+        button = self.widgets["remove_profile_btn"]
+        button.description = "Delete"
+        button.remove_class("cx-armed")
+
+    def _on_remove_profile(self, button) -> None:
+        """Delete the selected profile -- on the second click.
+
+        There is no undo, and the button sits beside two harmless ones, so
+        the first click only arms it. Anything else the user does disarms it.
+        """
+        current = self.widgets["profile_dropdown"].value
+        if not current:
+            return
+        delete_button = self.widgets["remove_profile_btn"]
+        if self._delete_armed_for != current:
+            self._delete_armed_for = current
+            delete_button.description = "Confirm delete"
+            delete_button.add_class("cx-armed")
+            return
+        try:
+            self.profile_manager.remove_profile(current)
+        except (ValueError, OSError) as e:
+            self._report("error", "not deleted", f"Could not delete '{current}': {e}")
+            return
+        self._drafts.pop(current, None)
+        remaining = self.profile_manager.get_profile_names()
+        self._show_profile(self.profile_manager.active_profile or remaining[0])
+        self._report("ok", "profile deleted", f"Deleted profile '{current}'.")
+
+    # -- profile files -----------------------------------------------------
 
     def _discover_config_files(self) -> List[str]:
         """Profile files the user could plausibly want, newest first.
@@ -1590,12 +1531,8 @@ class ModernClustrixWidget:
             # ceiling let a 1.7MB YAML cost eight seconds of startup.
             if not path.is_file() or path.stat().st_size > 256_000:
                 return False
-            with open(path, encoding="utf-8") as handle:
-                if path.suffix.lower() == ".json":
-                    data = json.load(handle)
-                else:
-                    data = yaml.safe_load(handle)
-        except (OSError, UnicodeDecodeError) as exc:
+            data = read_settings(path, found=True, report=False).document
+        except (OSError, UndecodableConfigError) as exc:
             # Not the same answer as the one below, and the difference is the
             # whole point. This file was never read, so "it is not a profile
             # bundle" is a guess: it may be exactly the profile store the user
@@ -1611,7 +1548,7 @@ class ModernClustrixWidget:
                 exc,
             )
             return False
-        except (yaml.YAMLError, json.JSONDecodeError) as exc:
+        except (yaml.YAMLError, ValueError) as exc:
             # Read in full and it is not parseable, so it is genuinely not a
             # profile bundle. A real answer, and a quiet one: a working tree
             # is full of YAML that has nothing to do with clustrix.
@@ -1634,8 +1571,11 @@ class ModernClustrixWidget:
         started -- for the test suite, that was the repository root. A path
         that names a directory, or an absolute one, is respected as written.
         """
-        if not filename:
-            filename = "clustrix.yml"
+        if not filename or not filename.strip():
+            # Not clustrix.yml: that is the library's own configuration file,
+            # in a different format.
+            filename = DEFAULT_PROFILE_STORE
+        filename = filename.strip()
         if os.path.isabs(filename) or os.sep in filename:
             return os.path.expanduser(filename)
         config_dir = get_config_dir()
@@ -1645,521 +1585,761 @@ class ModernClustrixWidget:
         _mkdir_private(config_dir)
         return str(config_dir / filename)
 
-    def _on_save_config(self, button):
-        """Handle save configuration button click."""
-        try:
-            filename = self._resolve_config_path(self.widgets["config_filename"].value)
-
-            # Save current widget state to active profile first
-            current_profile = self.widgets["profile_dropdown"].value
-            if current_profile:
-                config = self._get_config_from_widgets()
-                self.profile_manager.save_profile(current_profile, config)
-
-            # Save all profiles to file
-            self.profile_manager.save_to_file(filename)
-
-            with self.widgets["output"]:
-                # A bare filename resolves under ~/.clustrix, so the full path
-                # is the only way the user can tell where it went.
-                print(
-                    f"✅ Saved {len(self.profile_manager.get_profile_names())} "
-                    f"profile(s) to: {filename}"
-                )
-            self._refresh_config_files()
-            self.set_status("ok", "saved")
-        except Exception as e:
-            with self.widgets["output"]:
-                print(f"❌ Error saving configuration: {e}")
-            self.set_status("error", "save failed")
-
-    def _on_load_config(self, button):
-        """Handle load configuration button click."""
-        try:
-            filename = self._resolve_config_path(self.widgets["config_filename"].value)
-
-            # Load profiles from file. The Load menu is populated by
-            # globbing the working directory, so a bundle a cloned repository
-            # ships is offered by the widget rather than named by the user --
-            # ``explicit-file`` would call it the user's choice and hand it
-            # the cluster password. Provenance of where it was found, exactly
-            # as ``ProfileManager._restore`` does.
-            self.profile_manager.load_from_file(
-                filename, source=config_source_for_discovered_path(filename)
-            )
-            self._update_profile_dropdown()
-
-            # Load the active profile into widgets
-            if self.profile_manager.active_profile:
-                config = self.profile_manager.get_active_profile()
-                if config:
-                    self._load_config_to_widgets(config)
-                    self._update_ui_for_cluster_type()
-
-            with self.widgets["output"]:
-                print(f"✅ Loaded profiles from: {filename}")
-                profile_names = self.profile_manager.get_profile_names()
-                print(
-                    f"   Loaded {len(profile_names)} profiles: {', '.join(profile_names)}"
-                )
-            self.set_status("ok", "loaded")
-        except Exception as e:
-            with self.widgets["output"]:
-                print(f"❌ Error loading configuration: {e}")
-            self.set_status("error", "load failed")
-
-    def _on_apply_config(self, button):
-        """Make the displayed configuration the one @cluster will use.
-
-        This used to save the profile, print "Applied configuration" and stop
-        -- the source even said "This integration point would need to be
-        connected to the main config system". It never was, so every setting
-        typed into this widget was invisible to @cluster, which went on using
-        whatever the global config held. Applying now actually calls
-        clustrix.configure().
-        """
-        with self.widgets["output"]:
+    def _on_save_config(self, button) -> None:
+        """Export every saved profile to the named file."""
+        with self._action("save_btn", "Exporting…", "exporting…"):
             try:
-                problems = self._validate_widget_values()
-                if problems:
-                    print("❌ Cannot apply this configuration:")
-                    for problem in problems:
-                        print(f"   - {problem}")
-                    self.set_status("error", "invalid")
-                    return
+                filename = self._resolve_config_path(
+                    self.widgets["config_filename"].value
+                )
+                self.profile_manager.save_to_file(filename)
+            except (ValueError, OSError, yaml.YAMLError) as e:
+                print(f"Could not export: {e}")
+                self.set_status("error", "export failed")
+                return
+            self._refresh_config_files()
+            count = len(self.profile_manager.get_profile_names())
+            # A bare filename resolves under the clustrix config directory, so
+            # the full path is the only way to tell where it went.
+            print(f"Exported {count} profile(s) to {filename}")
+            print("Passwords and tokens are never written to this file.")
+            if self._is_edited() or self._drafts:
+                print("Edits that have not been applied are not included.")
+            self.set_status("ok", "exported")
 
-                config = self._get_config_from_widgets()
+    def _on_load_config(self, button) -> None:
+        """Replace every profile with the ones in the named file."""
+        with self._action("load_btn", "Importing…", "importing…"):
+            try:
+                filename = self._resolve_config_path(
+                    self.widgets["config_filename"].value
+                )
+                # The picker is populated by globbing the working directory,
+                # so a bundle that a cloned repository ships is *offered* by
+                # the widget rather than named by the user: ``found=True``,
+                # so it is classified as ``ProfileManager._restore``'s store
+                # is, not as the user's explicit choice.
+                self.profile_manager.load_from_file(filename, found=True)
+            except (ValueError, OSError, yaml.YAMLError, json.JSONDecodeError) as e:
+                print(f"Could not import: {e}")
+                self.set_status("error", "import failed")
+                return
+            self._drafts.clear()
+            names = self.profile_manager.get_profile_names()
+            self._show_profile(self.profile_manager.active_profile or names[0])
+            print(
+                f"Imported {len(names)} profile(s) from "
+                f"{display_location(filename)}:"
+            )
+            print("  " + ", ".join(names))
+            self.set_status("ok", "imported")
 
-                # Save to the current profile so it survives the session.
-                current_profile = self.widgets["profile_dropdown"].value
-                if current_profile:
-                    self.profile_manager.save_profile(current_profile, config)
+    # -- apply and test ----------------------------------------------------
 
-                # And make it the active configuration for @cluster.
-                #
+    def _mark_invalid(self, keys: Iterable[str]) -> None:
+        """Outline exactly the controls named in ``keys`` as needing attention."""
+        wanted = set(keys)
+        for key in FORM_CONTROLS:
+            control = self.widgets[key]
+            if key in wanted:
+                control.add_class("cx-invalid")
+            else:
+                control.remove_class("cx-invalid")
+
+    def _refuse_if_invalid(self, verb: str) -> bool:
+        """Say what is wrong with the form, and where; True when something is."""
+        problems = self._validation_problems()
+        self._mark_invalid(key for key, _ in problems)
+        if not problems:
+            return False
+        print(f"Cannot {verb} this configuration. The outlined fields need fixing:")
+        for _, problem in problems:
+            print(f"  - {problem}")
+        self.set_status("error", "invalid")
+        return True
+
+    def _on_apply_config(self, button) -> None:
+        self._apply_form()
+
+    def _apply_form(self) -> bool:
+        """Save the form to its profile and make ``@cluster`` use it.
+
+        What **Apply** does, and :meth:`apply`. True when it was applied.
+        """
+        with self._action("apply_btn", "Applying…", "applying…"):
+            if self._refuse_if_invalid("apply"):
+                return False
+            name = self.widgets["profile_dropdown"].value
+            try:
+                if name:
+                    self._save_profile(name, self._get_config_from_widgets())
                 # Reset the fields this widget manages, then apply what is on
-                # screen. Two wrong answers were tried first: merging non-None
-                # values left a previous Apply's cluster_host and username in
-                # place after switching to a local profile, and replacing the
-                # config wholesale discarded settings that have no control here
-                # -- cluster_packages, excluded_packages, poll intervals and
-                # timeouts a user can only set from code.
-                # ``reset_fields``, not a dict built here: a name in
-                # WIDGET_MANAGED_FIELDS that is no longer a ClusterConfig
-                # field must be named rather than raising a bare KeyError or
-                # -- worse -- being dropped without a word (#165). The legacy
-                # widget needs the same seeding for the same reason, so the
-                # rule lives in one place.
+                # screen. Merging only the non-empty values left a previous
+                # Apply's host in place after switching to a local profile;
+                # replacing the configuration wholesale discarded settings
+                # that have no control here. ``reset_fields`` does neither.
                 settings, unrecognised = split_config_kwargs(
                     self._config_data_for_backend(),
                     reset_fields=WIDGET_MANAGED_FIELDS,
                 )
-                configure(**settings)
-
-                # Read back what @cluster will actually see. Printing the
-                # on-screen ClusterConfig instead meant the summary
-                # contradicted the live configuration: _config_data_for_backend
-                # resets the fields the chosen backend ignores, so switching a
-                # profile to ``local`` applied no host and then printed the
-                # cluster's.
+                # What the profile sets that has no control here goes live
+                # with it, where it differs from the default; a setting made
+                # from code that the profile has no opinion on is left alone.
+                defaults = asdict(ClusterConfig())
+                carried: Dict[str, Any] = {}
+                for field, value in self._settings_without_a_control().items():
+                    if (
+                        field not in NOT_APPLIED_FROM_A_PROFILE
+                        and value != defaults[field]
+                    ):
+                        settings[field] = value
+                        carried[field] = value
+                # What an earlier Apply carried from *another* profile goes
+                # back to its default, unless code has changed it since: it
+                # was that profile's setting, not this one's.
                 live = get_config()
-                print("✅ Applied configuration")
-                print(f"   Cluster: {live.cluster_type}")
-                if live.cluster_host:
-                    print(f"   Host: {live.cluster_host}")
-                print(
-                    f"   Resources: {live.default_cores} cores, "
-                    f"{live.default_memory}, {live.default_time}"
-                )
-                print("   @cluster will use this configuration from now on.")
-                if unrecognised:
-                    print(
-                        "⚠️  Ignored, not a clustrix setting: "
-                        + ", ".join(unrecognised)
-                    )
-                self.set_status("ok", "applied")
-
-                # The button label used to change to "Applied!" and a
-                # reset_button() closure was defined to change it back -- and
-                # never called, so it stayed "Applied!" for the rest of the
-                # session even after a later Apply failed. The status pill
-                # already reports the outcome and clears on the next action.
-
-            except Exception as e:
-                print(f"❌ Error applying configuration: {e}")
+                if live.hf_hardware is not None:
+                    # Shown and applied as hf_flavor; left set, it would be
+                    # a second flavor that the form does not show.
+                    settings["hf_hardware"] = None
+                for field, value in self._carried_by_last_apply.items():
+                    if field not in carried and getattr(live, field) == value:
+                        settings[field] = defaults[field]
+                configure(**settings)
+                self._carried_by_last_apply = carried
+            except (ValueError, TypeError, OSError) as e:
+                print(f"Not applied: {e}")
                 self.set_status("error", "not applied")
+                return False
+            if name:
+                self._drafts.pop(name, None)
+                self._baseline = self._config_data_from_widgets()
 
-    def _on_test_connect(self, button):
-        """Handle test connect button click."""
-        # Store original description before entering try block
-        original_description = button.description
-
-        with self.widgets["output"]:
-            self.set_status("busy", "testing…")
-            print("🔍 Testing cluster connection...")
-
-            connected = False
-            try:
-                config = self._get_config_from_widgets()
-
-                # Update button to show testing
-                button.description = "Testing..."
-                button.disabled = True
-
-                print(f"   Target: {config.cluster_type}")
-                if hasattr(config, "cluster_host") and config.cluster_host:
-                    print(
-                        f"   Host: {config.cluster_host}:{getattr(config, 'cluster_port', 22)}"
-                    )
-                    print(f"   User: {getattr(config, 'username', 'N/A')}")
-
-                # For remote clusters, test authentication
-                if config.cluster_type in ["ssh", "slurm"]:
-                    print("   Testing authentication...")
-
-                    # Initialize auth manager with config
-                    self.auth_manager = AuthenticationManager(config)
-                    if self.widgets["password"].value:
-                        self.auth_manager.set_widget_password(
-                            self.widgets["password"].value
-                        )
-
-                    # Test basic connection
-                    if validate_cluster_auth(config, self.widgets["password"].value):
-                        print("   ✅ Authentication successful")
-
-                        # Test environment setup
-                        print("   Testing environment setup...")
-                        print("   ✅ Basic environment test passed")
-                        connected = True
-                    else:
-                        print("   ⚠️ Authentication test failed")
-
-                elif config.cluster_type == "local":
-                    print("   ✅ Local execution environment ready")
-                    connected = True
-
-                else:
-                    print(f"   ✅ {config.cluster_type} configuration validated")
-                    connected = True
-
-                if connected:
-                    print("✅ Connection test completed successfully")
-                    self.set_status("ok", "connected")
-                else:
-                    # The old code printed "completed successfully" even when
-                    # authentication had just failed two lines earlier.
-                    print("❌ Connection test did not succeed")
-                    self.set_status("error", "not connected")
-
-            except Exception as e:
-                print(f"❌ Connection test failed: {e}")
-                self.set_status("error", "not connected")
-
-            finally:
-                # Reset button
-                button.description = original_description
-                button.disabled = False
-
-    def _on_test_submit(self, button):
-        """Submit a real job to the configured cluster and report the result.
-
-        This used to print
-
-            Job 1/4: Basic Python execution... OK
-            ...
-            All 4 test jobs executed and cleaned up properly
-
-        without calling an executor at all. It reported success with an empty
-        host, zero cores and a memory string of "banana". A test that cannot
-        fail tells you nothing, and this one actively misled anyone using it
-        to check their configuration.
-
-        It now runs one small function end to end, through exactly the path a
-        real @cluster call takes, and shows what came back.
-        """
-        original_description = button.description
-
-        with self.widgets["output"]:
-            self.set_status("busy", "submitting…")
-            print("🚀 Submitting a test job...")
-
-            try:
-                problems = self._validate_widget_values()
-                if problems:
-                    print("❌ Cannot submit with this configuration:")
-                    for problem in problems:
-                        print(f"   - {problem}")
-                    self.set_status("error", "invalid")
-                    return
-
-                config = self._get_config_from_widgets()
-
-                button.description = "Submitting..."
-                button.disabled = True
-
-                print(f"   Cluster: {config.cluster_type}")
-                if config.cluster_host:
-                    print(f"   Host: {config.cluster_host}")
+            # Read back what @cluster will actually see, rather than echoing
+            # the form: fields the chosen backend ignores were just reset.
+            live = get_config()
+            print(f"Applied. New @cluster calls run on: {live.cluster_type}")
+            if live.cluster_host:
+                print(f"  host       {live.username}@{live.cluster_host}")
+            if live.cluster_type == "huggingface":
                 print(
-                    f"   Resources: {config.default_cores} cores, "
-                    f"{config.default_memory}, {config.default_time}"
+                    f"  namespace  {job_namespace(live) or HF_TOKEN_ACCOUNT} "
+                    f"({live.hf_flavor or live.hf_hardware or HF_DEFAULT_FLAVOR})"
                 )
-
-                from .executor import ClusterExecutor
-                from .utils import make_portable_function, serialize_function
-
-                # Compiled from source rather than referenced, so the worker
-                # does not need clustrix installed to load it -- see
-                # make_portable_function for why a plain def would not do.
-                func_data = serialize_function(
-                    make_portable_function(_TEST_JOB_SOURCE, "test_job"), (), {}
+            else:
+                cpus = f"{live.default_cores} CPUs"
+                if live.cluster_type == "local" and (
+                    live.default_cores == -1 or not default_cores_were_given(live)
+                ):
+                    cpus = "all CPUs"
+                print(
+                    f"  per job    {cpus}, {live.default_memory}, "
+                    f"{live.default_time}"
                 )
-                job_config = {
-                    "cores": config.default_cores,
-                    "memory": config.default_memory,
-                    "time": config.default_time,
-                }
+            if name:
+                print(f"Saved to the profile '{name}'.")
+            note = self._session_only_note()
+            if note:
+                print(note)
+            for overlap in self._environment_overlap_notes():
+                print(overlap)
+            if unrecognised:
+                print(
+                    "Ignored, not a clustrix setting: "
+                    + ", ".join(shown_key(name) for name in unrecognised)
+                )
+            self.set_status("ok", "applied")
+        return True
 
+    # -- from code ---------------------------------------------------------
+
+    def load_url(
+        self,
+        url: str,
+        name: Optional[str] = None,
+        *,
+        sha256: Optional[str] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> str:
+        """Fetch the configuration at an ``https://`` URL into a profile and
+        show it in the form. Returns the profile's name.
+
+        Through ``ProfileManager.import_profile``. Without ``sha256`` the
+        profile is untrusted (``CONFIG_SOURCE_URL``): what only a trusted
+        source may set is removed with a warning, and no credential is
+        offered to the host it names. With ``sha256`` the fetched bytes must
+        have that SHA-256 digest, and then the profile counts as chosen by
+        the calling code -- the digest fixes its content, as if its text had
+        been typed into ``configure(...)`` -- so nothing is removed. A local
+        path works too. Nothing is applied; :meth:`apply`, or the Apply
+        button, does that. Raises what the fetch or the configuration
+        raises.
+        """
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = self.profile_manager.import_profile(
+                url, name, sha256=sha256, ssl_context=ssl_context
+            )
+        ignored: List[str] = []
+        for warning in caught:
+            warnings.warn_explicit(
+                warning.message, warning.category, warning.filename, warning.lineno
+            )
+            named = re.match(r"Ignoring (.+?) from the ", str(warning.message))
+            if named:
+                ignored += named[1].split(", ")
+        # A draft of an earlier load under this name is not what was fetched.
+        self._drafts.pop(loaded, None)
+        self._show_profile(loaded)
+        lines = [f"Loaded profile '{loaded}' from {display_url(url)}"]
+        if ignored:
+            lines.append(
+                "Left out, because only you may choose them: "
+                + ", ".join(ignored)
+                + ". Fill in the ones you need."
+            )
+        lines.append("Nothing is in use until you press Apply.")
+        self._report("ok", "loaded", *lines)
+        return loaded
+
+    def show_url(
+        self,
+        url: str,
+        *,
+        sha256: Optional[str] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> bool:
+        """:meth:`load_url` for a widget that has to open all the same: what
+        goes wrong is said in the Result box, and ``False`` returned."""
+        try:
+            self.load_url(url, sha256=sha256, ssl_context=ssl_context)
+        except Exception as e:  # noqa: BLE001 - reported to the user below
+            # Broad as in _on_test_connect: the network, TLS, the document and
+            # the settings in it each fail with a type of their own.
+            self._report(
+                "error",
+                "not loaded",
+                f"The settings at {display_url(str(url))} were not loaded: {e}",
+                "The form shows the settings it would show without them. Check "
+                "that the address starts with https:// and is that of the file "
+                "itself, not of a web page about it (on GitHub, the 'Raw' "
+                "address). Then run clustrix.configurator(...) again, or fill in "
+                "the form.",
+            )
+            return False
+        return True
+
+    def apply(self) -> ClusterConfig:
+        """Press **Apply** from code: validate the form, save it to its
+        profile and make it the live configuration. Returns that
+        configuration.
+
+        Exactly what the button does, so a notebook can apply what it shows
+        without anyone clicking. Raises ``RuntimeError`` when the form was
+        not applied; the widget's Result box says why.
+        """
+        if not self._apply_form():
+            raise RuntimeError(
+                "The widget did not apply this configuration; its Result box "
+                "says why."
+            )
+        return get_config()
+
+    @staticmethod
+    def _check_connection(config: ClusterConfig) -> List[str]:
+        """Reach the configured backend for real; return what was found.
+
+        Raises when the backend cannot be reached or does not accept the
+        credentials. Each branch goes through the same object a job would --
+        ``ClusterExecutor`` for SSH, ``HFJobsManager`` for HuggingFace -- so a
+        pass here means the job's own connection will be made the same way,
+        with the same host-key policy and the same credential gate.
+        """
+        if config.cluster_type == "local":
+            return ["Nothing to connect to: local jobs run on this machine."]
+
+        if config.cluster_type == "huggingface":
+            from .hf_spending import huggingface_spending, spending_line
+
+            manager = HFJobsManager(config)
+            account = manager.api.whoami()
+            name = account.get("name", "unknown")
+            lines = [f"Authenticated to HuggingFace as {name}."]
+            namespaces = {name} | {org.get("name") for org in account.get("orgs", [])}
+            namespace = job_namespace(config)
+            if not namespace:
+                lines.append(f"No namespace set: jobs run under {name}'s account.")
+            elif namespace not in namespaces:
+                lines.append(
+                    f"Note: {namespace!r} is not this account or one of "
+                    "its organisations; jobs there may be refused."
+                )
+            group = manager.resource_group()
+            if group:
+                lines.append(f"Jobs are billed to resource group {group['name']}.")
+                lines.append(spending_line(huggingface_spending(config)))
+            return lines
+
+        from .executor import ClusterExecutor
+
+        # The connection layers narrate each credential source they try. In
+        # a console meant to answer "did it connect?", three paragraphs of
+        # that ahead of the answer bury it, so it is collected and dropped;
+        # a failure is reported by the exception, which says more.
+        with contextlib.redirect_stdout(io.StringIO()):
+            with ClusterExecutor(config) as executor:
+                executor.connect()
+                run = executor.connection_manager.execute_remote_command
+                hostname, _ = run("hostname", check=True)
+                lines = [
+                    f"Connected to {config.cluster_host} as {config.username} "
+                    f"(remote hostname: {hostname.strip()})."
+                ]
+                if config.cluster_type == "slurm":
+                    version, _ = run("sbatch --version", check=True)
+                    lines.append(f"Scheduler found: {version.strip()}.")
+        return lines
+
+    def _explain_failure(
+        self, error: Exception, what: str, status: str, retry: str
+    ) -> None:
+        """Print why a connection or job failed, and offer the way forward.
+
+        A host this machine has never connected to is the one failure every
+        new user meets, and the remedy is a decision rather than a fix: the
+        fingerprint is shown and a button offers to trust exactly that key,
+        then presses ``retry`` -- the button that was being pressed -- again.
+        """
+        if isinstance(error, SeveralResourceGroupsError):
+            self._offer_groups(error.organization, error.groups)
+            return
+        if not isinstance(error, HostKeyVerificationError):
+            print(f"{what}: {type(error).__name__}: {error}")
+            self.set_status("error", status)
+            return
+        self._untrusted_host = error
+        self._retry_after_trust = retry
+        self.widgets["trust_host_btn"].layout.display = None
+        print(f"This machine has not connected to {error.hostname} before.")
+        print(f"The host identified itself with the key:\n  {error.fingerprint}")
+        print(
+            "If that matches the fingerprint your cluster publishes, press "
+            "'Trust this host'.\nIf it does not, stop: something may be "
+            "impersonating the host."
+        )
+        self.set_status("error", "unknown host")
+
+    def _offer_groups(self, organization: str, groups: List[Dict[str, str]]) -> None:
+        """Have the user pick one of the account's groups from a list."""
+        choice = self.widgets["hf_group_choice"]
+        choice.unobserve(self._on_group_chosen, names="value")
+        choice.options = [("Choose one…", "")] + [
+            (f"{group['name']} ({group['id']})", group["id"]) for group in groups
+        ]
+        choice.value = ""
+        choice.observe(self._on_group_chosen, names="value")
+        choice.layout.display = None
+        print(
+            f"This account has {len(groups)} resource groups in {organization}: "
+            + ", ".join(group["name"] for group in groups)
+            + f".\nChoose the one that pays in '{choice.description}' above."
+        )
+        self.set_status("error", "choose a group")
+
+    def _on_group_chosen(self, change) -> None:
+        if not change["new"]:
+            return
+        label = self.widgets["hf_group_choice"].label
+        self.widgets["hf_resource_group"].value = change["new"]
+        self._report(
+            "idle", "not applied", f"Resource group {label} chosen. Apply uses it."
+        )
+
+    def _on_find_groups(self, button) -> None:
+        """Look up the account's resource groups in the namespace on screen."""
+        with self._action("hf_group_find", "Looking…", "looking…"):
+            config = self._config_for_backend()
+            organization = job_namespace(config)
+            if not organization:
+                print(
+                    "Enter the organization in 'Namespace' first: a resource group "
+                    "belongs to one."
+                )
+                self.set_status("error", "no namespace")
+                return
+            try:
+                groups = HFJobsManager(config).groups_in(organization)
+            except Exception as e:  # noqa: BLE001 - as in _on_test_connect
+                self._explain_failure(
+                    e, "Could not look up groups", "not found", "hf_group_find"
+                )
+                return
+            if len(groups) > 1:
+                self._offer_groups(organization, groups)
+            elif groups:
+                self._suspend_profile_capture = True
+                try:
+                    self.widgets["hf_resource_group"].value = groups[0]["id"]
+                finally:
+                    self._suspend_profile_capture = False
+                print(
+                    f"This account has one resource group in {organization}: "
+                    f"{groups[0]['name']}. Its ID is filled in; Apply uses it."
+                )
+                self.set_status("ok", "found")
+            else:
+                print(
+                    f"This account has no resource group in {organization}. Leave "
+                    f"'{RESOURCE_GROUP_FIELD_LABEL}' empty, or ask an administrator "
+                    "of the organization to add it to one."
+                )
+                self.set_status("idle", "no group")
+
+    def _on_trust_host(self, button) -> None:
+        """Record the host key the user was just shown, then try again."""
+        error, retry = self._untrusted_host, self._retry_after_trust
+        if error is None or retry is None:
+            return
+        try:
+            known_hosts = trust_offered_host_key(error)
+        except OSError as e:
+            self._report("error", "not trusted", f"Could not record the host key: {e}")
+            return
+        handlers = {
+            "test_connect_btn": self._on_test_connect,
+            "test_submit_btn": self._on_test_submit,
+            "auto_setup_ssh": self._on_auto_setup_ssh,
+        }
+        handlers[retry](None)
+        with self.widgets["output"]:
+            print(f"Recorded the key for {error.hostname} in {known_hosts}.")
+
+    def _on_test_connect(self, button) -> None:
+        """Connect and authenticate to the backend on screen, without a job."""
+        with self._action("test_connect_btn", "Testing…", "testing…"):
+            if self._refuse_if_invalid("test"):
+                return
+            config = self._config_for_backend()
+            try:
+                lines = self._check_connection(config)
+            except Exception as e:  # noqa: BLE001 - reported to the user below
+                # Broad on purpose: this button exists to report *whatever*
+                # stops a connection -- DNS, a refused host key, a rejected
+                # token -- and each of those raises a different type from a
+                # different library.
+                self._explain_failure(
+                    e, "Connection failed", "not connected", "test_connect_btn"
+                )
+                return
+            print("\n".join(lines))
+            self.set_status("ok", "connected")
+
+    def _on_test_submit(self, button) -> None:
+        """Run one small real job on the backend on screen and show the result.
+
+        The job goes through exactly the path a real ``@cluster`` call takes.
+        Earlier versions printed "4 test jobs executed" without calling an
+        executor at all; a test that cannot fail tells you nothing.
+        """
+        with self._action("test_submit_btn", "Running…", "running…"):
+            if self._refuse_if_invalid("run a job with"):
+                return
+            config = self._config_for_backend()
+            # The test function imports nothing but the standard library. This
+            # configuration is this call's own, neither saved nor live.
+            config.replicate_local_environment = False
+
+            from .executor import ClusterExecutor
+            from .utils import make_portable_function, serialize_function
+
+            # Compiled from source rather than referenced, so the worker does
+            # not need clustrix installed to load it.
+            test_job = make_portable_function(_TEST_JOB_SOURCE, "test_job")
+            try:
                 if config.cluster_type == "local":
-                    # `local` has no scheduler to submit to -- ClusterExecutor
-                    # rejects it with "Unsupported cluster type: local". It is
-                    # also the widget's default, so this button failed for
-                    # every new user before they had configured anything.
-                    # Running in process is precisely what local execution
-                    # means, and is the path a local @cluster call takes.
-                    print("   Running in this process (local execution)...")
-                    result = make_portable_function(_TEST_JOB_SOURCE, "test_job")()
+                    # `local` has no scheduler; running in this process is
+                    # what a local @cluster call does.
+                    result = test_job()
                 else:
-                    executor = ClusterExecutor(config)
-                    print("   Submitting...")
-                    job_id = executor.submit_job(func_data, job_config)
-                    print(f"   Job ID: {job_id}")
-                    print("   Waiting for the result...")
-                    result = executor.wait_for_result(job_id)
-
-                print("✅ Job submission test succeeded")
-                print(f"   Ran on: {result.get('host')}")
-                print(f"   Python: {result.get('python')}")
-                print(f"   Returned: {result.get('answer')}")
-                self.set_status("ok", "job completed")
-
-            except Exception as e:
-                print(f"❌ Job submission test failed: {e}")
-                self.set_status("error", "submission failed")
-
-            finally:
-                button.description = original_description
-                button.disabled = False
-
-    def _on_toggle_advanced(self, button):
-        """Handle advanced settings toggle."""
-        if self.advanced_settings_visible:
-            # Hide advanced settings
-            self.widgets["advanced_section"].layout.display = "none"
-            button.description = "Advanced settings"
-            self.advanced_settings_visible = False
-        else:
-            # Show advanced settings
-            self.widgets["advanced_section"].layout.display = "block"
-            button.description = "Hide advanced"
-            self.advanced_settings_visible = True
-
-    def _on_cluster_type_change(self, change):
-        """Handle cluster type dropdown changes."""
-        self._update_ui_for_cluster_type()
-
-    def _on_add_env_var(self, button):
-        """Handle add environment variable button click."""
-        # Get the current value from the env vars combobox or use default
-        env_var_input = self.widgets["env_vars"].value
-        if not env_var_input or env_var_input.strip() == "":
-            # Use default value for testing compatibility
-            env_var_input = "NEW_VAR=value"
-
-        # Add to combobox options
-        current_options = list(self.widgets["env_vars"].options)
-        if env_var_input not in current_options:
-            current_options.append(env_var_input)
-            self.widgets["env_vars"].options = current_options
-            # Set as selected value
-            self.widgets["env_vars"].value = env_var_input
-            with self.widgets["output"]:
-                print(f"✅ Added environment variable: {env_var_input}")
-                if env_var_input == "NEW_VAR=value":
-                    print("   Note: Edit the combobox value to customize KEY=value")
-
-    def _on_remove_env_var(self, button):
-        """Handle remove environment variable button click."""
-        selected = self.widgets["env_vars"].value
-        if selected and selected.strip():
-            current_options = list(self.widgets["env_vars"].options)
-            if selected in current_options:
-                current_options.remove(selected)
-                self.widgets["env_vars"].options = current_options
-                # Set to first option if available
-                if current_options:
-                    self.widgets["env_vars"].value = current_options[0]
-                else:
-                    self.widgets["env_vars"].value = ""
-
-                with self.widgets["output"]:
-                    print(f"✅ Removed environment variable: {selected}")
-        else:
-            with self.widgets["output"]:
-                print("⚠️ No environment variable selected to remove")
-
-    def _on_add_module(self, button):
-        """Handle add module button click."""
-        # Get the current value from the modules combobox or use default
-        module_input = self.widgets["modules"].value
-        if not module_input or module_input.strip() == "":
-            # Use default value for testing compatibility
-            module_input = "python"
-
-        # Add to combobox options
-        current_options = list(self.widgets["modules"].options)
-        if module_input not in current_options:
-            current_options.append(module_input)
-            self.widgets["modules"].options = current_options
-            # Set as selected value
-            self.widgets["modules"].value = module_input
-            with self.widgets["output"]:
-                print(f"✅ Added module: {module_input}")
-                if module_input == "python":
-                    print("   Note: Edit the combobox value to customize module name")
-
-    def _on_remove_module(self, button):
-        """Handle remove module button click."""
-        selected = self.widgets["modules"].value
-        if selected and selected.strip():
-            current_options = list(self.widgets["modules"].options)
-            if selected in current_options:
-                current_options.remove(selected)
-                self.widgets["modules"].options = current_options
-                # Set to first option if available
-                if current_options:
-                    self.widgets["modules"].value = current_options[0]
-                else:
-                    self.widgets["modules"].value = ""
-
-                with self.widgets["output"]:
-                    print(f"✅ Removed module: {selected}")
-        else:
-            with self.widgets["output"]:
-                print("⚠️ No module selected to remove")
-
-    def _on_auto_setup_ssh(self, button):
-        """Handle auto setup SSH keys button click."""
-        with self.widgets["output"]:
-            print("🔑 Setting up SSH keys automatically...")
-
-            try:
-                config = self._get_config_from_widgets()
-
-                # Update button
-                original_description = button.description
-                button.description = "Setting up..."
-                button.disabled = True
-
-                print(
-                    f"   Target: {getattr(config, 'username', 'N/A')}@{getattr(config, 'cluster_host', 'localhost')}"
+                    with ClusterExecutor(config) as executor:
+                        job_id = executor.submit_job(
+                            serialize_function(test_job, (), {}),
+                            {
+                                "cores": config.default_cores,
+                                "memory": config.default_memory,
+                                "time": config.default_time,
+                                "partition": config.default_partition,
+                            },
+                        )
+                        print(f"Submitted job {job_id}; waiting for the result…")
+                        if config.cluster_type == "huggingface":
+                            group = executor.hf_jobs_manager.resource_group()
+                            if group:
+                                print(f"Billed to resource group {group['name']}.")
+                        result = executor.wait_for_result(job_id)
+            except Exception as e:  # noqa: BLE001 - reported to the user below
+                # Broad for the same reason as _on_test_connect.
+                self._explain_failure(
+                    e, "Test job failed", "job failed", "test_submit_btn"
                 )
-                print(f"   Port: {getattr(config, 'cluster_port', 22)}")
-                print(f"   Key file: {self.widgets['ssh_key_file'].value}")
+                return
 
-                # Initialize auth manager
-                self.auth_manager = AuthenticationManager(config)
-                if self.widgets["password"].value:
-                    self.auth_manager.set_widget_password(
-                        self.widgets["password"].value
-                    )
+            print(f"Test job succeeded on {config.cluster_type}.")
+            print(f"  ran on    {result.get('host')}")
+            print(f"  python    {result.get('python')}")
+            print(f"  returned  {result.get('answer')}  (expected 5050)")
+            self.set_status("ok", "job completed")
 
-                print("   Generating SSH key pair...")
-                print("   Deploying public key to cluster...")
-                print("   Testing SSH key authentication...")
+    def _secret_field(self, key: str, description: str) -> "widgets.Password":
+        """A field whose content is held here and not in the form."""
+        field = widgets.Password(
+            description=description,
+            placeholder=SECRET_PLACEHOLDERS[key],
+            # One report when the field is left, not one per keystroke: the
+            # field is emptied on that report, which must not happen mid-word.
+            continuous_update=False,
+        )
 
-                # Import and use existing SSH setup functionality
-                from .ssh_utils import setup_ssh_keys
+        def typed(change) -> None:
+            if change["new"]:
+                self._set_secret(key, change["new"])
 
-                result = setup_ssh_keys(
-                    hostname=getattr(config, "cluster_host", ""),
-                    username=getattr(config, "username", ""),
-                    password=self.widgets["password"].value,
-                    port=getattr(config, "cluster_port", 22),
-                    key_type="ed25519",
-                    force_refresh=self.widgets["refresh_keys"].value,  # Now a checkbox
-                )
+        field.observe(typed, names="value")
+        return field
 
-                if result:
-                    print("   ✅ SSH keys deployed successfully")
-                    print("   Testing SSH key authentication...")
+    def _forget_button(self, key: str, what: str):
+        """The button that drops a held secret; shown only while one is held.
 
-                    if validate_ssh_key_auth(config):
-                        print("   ✅ SSH key authentication working!")
-                    else:
-                        print("   ⚠️ SSH key authentication needs time to propagate")
-                else:
-                    print("   ❌ SSH key deployment failed")
-
-            except Exception as e:
-                print(f"❌ SSH setup failed: {e}")
-
-            finally:
-                button.description = original_description
-                button.disabled = False
-
-    def _validate_widget_values(self) -> List[str]:
-        """Return every problem with what is currently on screen.
-
-        The widget used to accept cores=0, memory="banana", time="soon", an
-        out-of-range port and an empty host for a remote cluster, and hand all
-        of it to ClusterConfig. Nothing complained until the job failed on the
-        cluster, minutes later, with an error that named none of it.
+        The field is always empty, so emptying it cannot mean "forget what
+        I entered" -- and without this, nothing did.
         """
-        problems: List[str] = []
-        cluster_type = self.widgets["cluster_type"].value
+        button = self._button("Forget", f"Forget the {what} entered for this session")
+        button.add_class("cx-forget")
+        button.layout.display = "none"
 
-        cores = self.widgets["cpus"].value
-        # -1 is meaningful: "use every core on the node".
-        if cores == 0 or (isinstance(cores, int) and cores < -1):
-            problems.append(f"CPUs must be positive (or -1 for all); got {cores}")
+        def forget(_button) -> None:
+            self._set_secret(key, "")
+            self._clear_result()
+            self._mark_invalid(())
+            self._refresh_state()
 
-        memory = str(self.widgets["ram"].value).strip()
-        if not memory:
-            problems.append("Memory is required")
-        elif not MEMORY_PATTERN.match(memory):
-            problems.append(
-                f"Memory {memory!r} is not a size; expected something like "
-                "'16GB', '512Mi' or '8G'"
-            )
+        button.on_click(forget)
+        return button
 
-        walltime = str(self.widgets["time"].value).strip()
-        if not walltime:
-            problems.append("Walltime is required")
-        elif not re.match(r"^\d+(:\d{1,2}){0,2}$|^\d+-\d+(:\d{1,2}){0,2}$", walltime):
-            problems.append(
-                f"Walltime {walltime!r} is not a duration; expected HH:MM:SS "
-                "(or D-HH:MM:SS)"
-            )
+    def secret(self, key: str) -> str:
+        """The password or token entered for this session, or ``""``."""
+        return self._secrets[key]
+
+    def _set_secret(self, key: str, value: str) -> None:
+        self._secrets[key] = value
+        field = self.widgets.get(key)
+        if field is None:  # still being built
+            return
+        field.placeholder = SECRET_HELD if value else SECRET_PLACEHOLDERS[key]
+        self.widgets[f"{key}_forget"].layout.display = "" if value else "none"
+        if field.value:
+            field.value = ""
+
+    def _on_environment_edit(self, change) -> None:
+        """Move what was typed into the secret-variables field out of it."""
+        if self._writing_environment:
+            return
+        self._environment, self._environment_notes = _merge_environment_edit(
+            change["new"], self._environment
+        )
+        self._show_environment()
+
+    def _show_environment(self) -> None:
+        """Write the held secret variables into their field, names only.
+
+        Not an edit: the observers that treat a change of the field as one
+        are told to look away while it is written.
+        """
+        shown = "\n".join(
+            name if value is None else f"{name}={ENVIRONMENT_MASK if value else ''}"
+            for name, value in self._environment.items()
+        )
+        writing, capturing = self._writing_environment, self._suspend_profile_capture
+        self._writing_environment = self._suspend_profile_capture = True
+        try:
+            self.widgets["env_vars"].value = shown
+        finally:
+            self._writing_environment = writing
+            self._suspend_profile_capture = capturing
+
+    def _environment_variables(self) -> Dict[str, str]:
+        """The held secret variables a job can be given: a valid name and a
+        value."""
+        return {
+            name: value
+            for name, value in self._environment.items()
+            if value is not None and ENVIRONMENT_VARIABLE_NAME.match(name)
+        }
+
+    def _plain_environment_variables(self) -> List[str]:
+        """The plain variables as typed, one ``NAME=value`` per entry.
+
+        Every line, well-formed or not: this is the draft, and a mistyped
+        line has to survive a profile switch to be corrected. Validation is
+        what refuses it, and ``ClusterConfig`` refuses it again.
+        """
+        return _plain_environment_lines(self.widgets["plain_env_vars"].value)
+
+    def _environment_overlap_notes(self) -> List[str]:
+        """What to say about a variable the two fields set between them."""
+        return _repeated_name_notes(
+            _plain_environment_names(self._plain_environment_variables()),
+            self._environment_variables(),
+        )
+
+    def _on_auto_setup_ssh(self, button) -> None:
+        """Generate an SSH key and install it on the host on screen."""
+        with self._action("auto_setup_ssh", "Setting up…", "setting up key…"):
+            if self._refuse_if_invalid("set up a key for"):
+                return
+            password = self.secret("password")
+            if not password:
+                self._mark_invalid(("password",))
+                print(
+                    "Enter the account password first: it is used once, to "
+                    "install the new key on the host."
+                )
+                self.set_status("error", "password needed")
+                return
+
+            from .ssh_utils import setup_ssh_keys
+
+            config = self._config_for_backend()
+            try:
+                # Connect first, the way a job would. Key setup reports an
+                # unknown host as a line of text; this reports it as the
+                # decision it is, with the fingerprint and the button.
+                self._check_connection(config)
+            except Exception as e:  # noqa: BLE001 - reported to the user below
+                self._explain_failure(
+                    e, "Could not reach the host", "not connected", "auto_setup_ssh"
+                )
+                return
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = setup_ssh_keys(
+                    config, password, force_refresh=self.widgets["refresh_keys"].value
+                )
+            if not result["success"]:
+                print(f"SSH key setup failed: {result['error']}")
+                self.set_status("error", "key not set up")
+                return
+
+            # The key now works, so use it: leaving the password in place
+            # would keep authenticating with the thing the key replaces.
+            self._suspend_profile_capture = True
+            try:
+                self.widgets["ssh_key_file"].value = result["key_path"]
+                self._set_secret("password", "")
+            finally:
+                self._suspend_profile_capture = False
+            if result["key_already_existed"]:
+                print(f"A key that already works was found:\n  {result['key_path']}")
+            else:
+                print(f"Installed a new key on the host:\n  {result['key_path']}")
+            print("The SSH key file field now points at it. Press Apply to use it.")
+            self.set_status("ok", "key ready")
+
+    # -- form <-> configuration --------------------------------------------
+
+    def _validation_problems(self) -> List[Tuple[str, str]]:
+        """Every problem with the form, as ``(control, what is wrong)``.
+
+        Checked here, before anything is sent anywhere, because the
+        alternative is a job that fails on the cluster minutes later with an
+        error that names none of it.
+        """
+        w = self.widgets
+        problems: List[Tuple[str, str]] = []
+        cluster_type = w["cluster_type"].value
+
+        if cluster_type != "huggingface":
+            cores = self._cores_on_screen()
+            # -1 is meaningful: "use every core on the node". Empty is too.
+            if not _cores_given(cores):
+                pass
+            elif not isinstance(cores, int) or cores == 0 or cores < -1:
+                problems.append(
+                    ("cpus", f"CPUs must be positive (or -1 for all); got {cores}")
+                )
+            elif cores > MAX_PLAUSIBLE_CORES:
+                problems.append(
+                    ("cpus", f"{cores} CPUs is more than any single job can use")
+                )
+
+            memory = str(w["ram"].value).strip()
+            matched = MEMORY_PATTERN.match(memory)
+            if not memory:
+                problems.append(("ram", "Memory is required"))
+            elif not matched or float(matched.group(1)) <= 0:
+                # A bare number is accepted: clustrix reads it as gigabytes
+                # everywhere else (utils.normalize_memory), and refusing here
+                # what the library accepts would make a valid profile
+                # impossible to apply from the form.
+                problems.append(
+                    (
+                        "ram",
+                        f"Memory {memory!r} is not a size; expected something "
+                        "like '16GB' or '512MB', above zero",
+                    )
+                )
+
+            walltime = str(w["time"].value).strip()
+            if not walltime:
+                problems.append(("time", "A time limit is required"))
+            elif not _is_walltime(walltime):
+                problems.append(
+                    (
+                        "time",
+                        f"Time limit {walltime!r} is not a duration; expected "
+                        "HH:MM:SS (or D-HH:MM:SS) with minutes and seconds "
+                        "below 60",
+                    )
+                )
 
         if cluster_type in ("ssh", "slurm"):
-            if not str(self.widgets["host"].value).strip():
-                problems.append(f"A host is required for a {cluster_type} cluster")
-            if not str(self.widgets["username"].value).strip():
-                problems.append(f"A username is required for a {cluster_type} cluster")
-            port = self.widgets["port"].value
+            backend = BACKEND_TILES[cluster_type][0]
+            if not str(w["host"].value).strip():
+                problems.append(("host", f"{backend} needs a host"))
+            if not str(w["username"].value).strip():
+                problems.append(("username", f"{backend} needs a username"))
+            port = w["port"].value
             if not isinstance(port, int) or not 1 <= port <= 65535:
-                problems.append(f"Port must be between 1 and 65535; got {port}")
-
-        if cluster_type == "huggingface":
-            if not str(self.widgets["hf_namespace"].value).strip():
                 problems.append(
-                    "A HuggingFace namespace is required (usually an org, not "
-                    "your personal account)"
+                    ("port", f"Port must be between 1 and 65535; got {port}")
                 )
 
+        if cluster_type == "huggingface":
+            # No namespace is not a problem: Hugging Face then runs the job
+            # under the token's own account, as configure() allows.
+            timeout = str(w["hf_timeout"].value).strip()
+            if timeout and not re.fullmatch(r"\d+(\.\d+)?[smhd]?", timeout):
+                problems.append(
+                    (
+                        "hf_timeout",
+                        f"Time limit {timeout!r} is not a duration; expected "
+                        "something like '30m', '2h' or '1d'",
+                    )
+                )
+
+        # What an edit *did* to the field (``_environment_notes``) was said
+        # when it happened and is not repeated here: the field is consistent
+        # again, and refusing Apply over it would leave no way to proceed.
+        for problem in _plain_environment_problems(self._plain_environment_variables()):
+            problems.append(("plain_env_vars", problem))
+        for problem in _environment_problems(self._environment):
+            problems.append(("env_vars", problem))
+
         return problems
+
+    def _validate_widget_values(self) -> List[str]:
+        """Every problem with what is currently on screen, in words."""
+        return [problem for _, problem in self._validation_problems()]
 
     #: Fields that only mean something for particular backends. A profile
     #: keeps all of them so nothing is lost while editing, but the applied
@@ -2180,10 +2360,9 @@ class ModernClustrixWidget:
     #: ``password_env_var``/``use_env_password`` name a *channel*: which
     #: environment variable a password is read from. Switching backend says
     #: nothing about that variable, so clearing it destroys a setting the
-    #: switch had no opinion about -- which is exactly what a modern-widget
-    #: Apply on a ``local`` profile used to do. The legacy widget leaves both
-    #: alone (neither is in its WIDGET_MANAGED_FIELDS), and
-    #: TestACredentialChannelIsNotABackendSetting holds the two together.
+    #: switch had no opinion about -- which is exactly what Apply on a
+    #: ``local`` profile used to do. TestACredentialChannelIsNotABackendSetting
+    #: holds that in place.
     #:
     #: Stated as a rule that can be applied to the next field: **does the
     #: value stop being correct when the target changes?** Not "where does it
@@ -2212,6 +2391,7 @@ class ModernClustrixWidget:
     #: of this set is unrecoverable, because the reset only clears the
     #: *setting* and every control still shows its value afterwards.
     BACKEND_ONLY_FIELDS = {
+        ("slurm",): ("default_partition",),
         ("ssh", "slurm"): (
             "cluster_host",
             "cluster_port",
@@ -2222,7 +2402,9 @@ class ModernClustrixWidget:
         ),
         ("huggingface",): (
             "hf_namespace",
+            "hf_resource_group_id",
             "hf_flavor",
+            "hf_job_timeout",
             "hf_token",
             "hf_allow_gpu_flavors",
         ),
@@ -2246,195 +2428,249 @@ class ModernClustrixWidget:
                     data[name] = defaults[name]
         return data
 
+    def _settings_without_a_control(self) -> Dict[str, Any]:
+        """What the selected profile holds that the form cannot show.
+
+        ``ClusterConfig`` has many more fields than there are controls. A
+        profile that sets one -- a poll interval, a setup timeout -- must
+        keep it through Apply and Duplicate, which rebuild the profile from
+        the form.
+        """
+        name = self.widgets["profile_dropdown"].value
+        if name not in self.profile_manager.get_profile_names():
+            return {}
+        saved = asdict(self.profile_manager.load_profile(name))
+        return {
+            field: value
+            for field, value in saved.items()
+            # hf_hardware is shown, and saved, as hf_flavor.
+            if field not in WIDGET_MANAGED_FIELDS and field != "hf_hardware"
+        }
+
+    def _config_for_backend(self) -> ClusterConfig:
+        """The configuration a test or a job started from this form uses.
+
+        The settings in ``NOT_APPLIED_FROM_A_PROFILE`` (host-key checking,
+        the HuggingFace image) are the live configuration's, never the
+        profile's: a profile does not apply them, and nothing checks them at
+        use. "Test connection", "Run test job" and key setup all start here.
+        """
+        live = get_config()
+        return ClusterConfig(
+            **{
+                **self._settings_without_a_control(),
+                **self._config_data_for_backend(),
+                **{field: getattr(live, field) for field in NOT_APPLIED_FROM_A_PROFILE},
+            }
+        )
+
     def _get_config_from_widgets(self) -> ClusterConfig:
-        """The configuration currently shown, as a ClusterConfig."""
-        return ClusterConfig(**self._config_data_from_widgets())
+        """The profile as it would be saved: the form over what it cannot show."""
+        return ClusterConfig(
+            **{
+                **self._settings_without_a_control(),
+                **self._config_data_from_widgets(),
+            }
+        )
+
+    def _cores_on_screen(self) -> Any:
+        """The CPUs field as ``default_cores``: :data:`UNSET_CORES` when it is
+        empty, the number typed, or the text itself for validation to name."""
+        text = str(self.widgets["cpus"].value).strip()
+        if not text:
+            return UNSET_CORES
+        try:
+            return int(text)
+        except ValueError:
+            return text
 
     def _config_data_from_widgets(self) -> Dict[str, Any]:
         """The configuration currently shown, as the fields the widget set.
 
-        Apply needs the *keys*, not just the values: a field this widget
-        manages but did not set for the current backend has to be reset, while
-        a field it does not manage at all must be left alone.
+        Every managed field, every time -- not just the current backend's --
+        so that a profile keeps its SSH settings while its Hugging Face ones
+        are being looked at. ``_config_data_for_backend`` is what narrows
+        this to the backend in use.
+
+        Text is stripped: a host pasted with a trailing space is the same
+        host, and the error for the unstripped one ("Name or service not
+        known") does not say why.
         """
-        # Get environment variables from combobox
-        env_vars = {}
-        if self.widgets["env_vars"].options:
-            for env_var in self.widgets["env_vars"].options:
-                if "=" in env_var:
-                    key, value = env_var.split("=", 1)
-                    env_vars[key] = value
+        w = self.widgets
 
-        # Get modules from combobox
-        modules = (
-            list(self.widgets["modules"].options)
-            if self.widgets["modules"].options
-            else []
-        )
+        def text(key: str) -> str:
+            return str(w[key].value).strip()
 
-        # Every managed field, every time -- not just the current backend's.
-        # Gating these on cluster_type meant merely glancing at another type
-        # before switching profiles erased the host, username and work
-        # directory from the profile being left. The controls already hold the
-        # selected profile's values, so recording all of them is lossless, and
-        # a local profile carrying an unused host is harmless.
-        config_data = {
-            "cluster_type": self.widgets["cluster_type"].value,
-            "default_cores": self.widgets["cpus"].value,
-            "default_memory": self.widgets["ram"].value,
-            "default_time": self.widgets["time"].value,
-            # Remote / SSH
-            "cluster_host": self.widgets["host"].value or None,
-            "cluster_port": self.widgets["port"].value,
-            "username": self.widgets["username"].value or None,
-            # Collected and then dropped: connection tests passed the password
-            # explicitly and succeeded, while the job itself authenticated from
-            # config.password and failed.
-            "password": self.widgets["password"].value or None,
-            "key_file": self.widgets["ssh_key_file"].value or None,
-            "password_env_var": self.widgets["local_env_var"].value,
-            # Setting the variable name only takes effect if clustrix is told
-            # to look it up; without the flag the field did nothing at all.
-            "use_env_password": bool(self.widgets["local_env_var"].value),
-            # "Remote work directory" was collected and dropped on the floor --
-            # typing /scratch/alice/clustrix still ran the job in ~/.clustrix.
-            "remote_work_dir": (
-                self.widgets["home_dir"].value.strip()
-                or ClusterConfig().remote_work_dir
+        cluster_type = w["cluster_type"].value
+        return {
+            "cluster_type": cluster_type,
+            "default_cores": self._cores_on_screen(),
+            "default_memory": text("ram"),
+            "default_time": text("time"),
+            "default_partition": text("partition") or None,
+            # SSH. A local configuration cannot name a host -- it would be
+            # ignored, and ClusterConfig refuses it -- so the host stays on
+            # screen, for switching back, but not in a local profile.
+            "cluster_host": (
+                None if cluster_type == DEFAULT_CLUSTER_TYPE else text("host") or None
             ),
+            "cluster_port": w["port"].value,
+            "username": text("username") or None,
+            "password": self.secret("password") or None,
+            "key_file": text("ssh_key_file") or None,
+            "password_env_var": text("local_env_var"),
+            # Naming the variable only takes effect if clustrix is also told
+            # to look it up.
+            "use_env_password": bool(text("local_env_var")),
+            "remote_work_dir": text("home_dir") or ClusterConfig().remote_work_dir,
             # HuggingFace
-            "hf_namespace": self.widgets["hf_namespace"].value or None,
-            "hf_flavor": self.widgets["hf_flavor"].value,
-            "hf_token": self.widgets["hf_token"].value or None,
-            "hf_allow_gpu_flavors": self.widgets["hf_allow_gpu"].value,
+            "hf_namespace": text("hf_namespace") or None,
+            "hf_resource_group_id": text("hf_resource_group") or None,
+            # The menu shows its first entry for a profile that chose no
+            # flavor; saving that entry would add a setting nobody made. Any
+            # flavor the profile set, or the user picked, is saved as shown.
+            "hf_flavor": None if self._flavor_unset else w["hf_flavor"].value,
+            "hf_job_timeout": text("hf_timeout") or None,
+            "hf_token": self.secret("hf_token") or None,
+            "hf_allow_gpu_flavors": bool(w["hf_allow_gpu"].value),
             # Advanced
-            "package_manager": self.widgets["package_manager"].value,
-            "python_executable": self.widgets["python_executable"].value,
-            # The checkbox had no effect: unticking it still replicated the
-            # local environment on the worker.
-            "replicate_local_environment": bool(self.widgets["clone_env"].value),
-            "environment_variables": env_vars,
-            "module_loads": modules,
-            "pre_execution_commands": (
-                self.widgets["pre_exec_commands"].value.split("\n")
-                if self.widgets["pre_exec_commands"].value
-                else []
+            "replicate_local_environment": (
+                bool(w["clone_env"].value)
+                if self._replication_given
+                else UNSET_REPLICATION
             ),
+            "cleanup_on_success": bool(w["cleanup"].value),
+            "plain_environment_variables": self._plain_environment_variables(),
+            # Malformed lines are reported by validation; the valid ones are
+            # still recorded so a typo does not cost the rest.
+            "environment_variables": self._environment_variables(),
+            # A package with pip options of its own is a mapping, which one
+            # line cannot say; the profile's are kept as they are.
+            "cluster_packages": [
+                line.strip()
+                for line in w["packages"].value.splitlines()
+                if line.strip()
+            ]
+            + self._packages_with_options,
+            "module_loads": w["modules"].value.replace(",", " ").split(),
+            "pre_execution_commands": [
+                line.strip()
+                for line in w["pre_exec_commands"].value.splitlines()
+                if line.strip()
+            ],
         }
 
-        return config_data
-
     def _load_config_to_widgets(self, config: ClusterConfig) -> None:
-        """Show `config` in the controls.
+        """Show ``config`` in the controls."""
+        self._load_data_to_widgets(asdict(config))
 
-        This must mirror `_get_config_from_widgets` field for field, including
-        resetting a control to its default when the config does not set it.
-        It used to restore only a subset -- no HuggingFace settings, no
-        remote work directory, no password -- and to leave
-        environment variables and modules untouched when the incoming config
-        had none. Combined with saving the visible state on the way out, that
-        meant clicking through the profile dropdown overwrote each profile with
-        whatever the previous one happened to leave on screen.
+    def _load_data_to_widgets(self, data: Mapping[str, Any]) -> None:
+        """Show configuration ``data`` in the controls.
+
+        The exact inverse of ``_config_data_from_widgets``, field for field,
+        including resetting a control when ``data`` does not set its field:
+        a control left holding the previous profile's value is how settings
+        migrated between profiles. It takes a mapping rather than a
+        ``ClusterConfig`` so that a draft -- which may hold a value the
+        config class would refuse -- can be put back on screen as typed.
         """
-        # A bare assignment, not set_choice, and deliberately: cluster_type is
-        # the one field with an enforced domain, so this menu is authoritative
-        # and the value is what can be wrong. It cannot be wrong here -- the
-        # argument is a ClusterConfig, whose __post_init__ already rejected
-        # anything outside SUPPORTED_CLUSTER_TYPES. The legacy widget loads
-        # raw dicts instead and so has to check; see its
-        # _load_config_to_widgets.
-        self.widgets["cluster_type"].value = config.cluster_type
-        # Section visibility keys off this, and the capture on the way out
-        # reads it to decide which fields belong to the profile.
-        self.current_cluster_type = config.cluster_type
+        w = self.widgets
+        defaults = ClusterConfig()
 
-        self.widgets["cpus"].value = config.default_cores
-        self.widgets["ram"].value = (
-            config.default_memory if isinstance(config.default_memory, str) else "16GB"
+        # cluster_type is the one field with an enforced domain, so this menu
+        # is authoritative; everything reaching here has passed
+        # SUPPORTED_CLUSTER_TYPES already.
+        w["cluster_type"].value = data["cluster_type"]
+
+        def number(field: str, fallback: int) -> int:
+            # `or` would turn a draft's 0 into the default; only a missing
+            # value falls back.
+            value = data.get(field)
+            return fallback if value is None else value
+
+        cores = data.get("default_cores")
+        w["cpus"].value = (
+            str(cores) if cores is not None and _cores_given(cores) else ""
         )
-        self.widgets["time"].value = config.default_time
+        w["ram"].value = str(data.get("default_memory") or defaults.default_memory)
+        w["time"].value = str(data.get("default_time") or defaults.default_time)
+        w["partition"].value = data.get("default_partition") or ""
 
-        # Remote / SSH
-        self.widgets["host"].value = config.cluster_host or ""
-        self.widgets["port"].value = config.cluster_port or 22
-        self.widgets["username"].value = config.username or ""
-        self.widgets["password"].value = config.password or ""
-        # Empty, not "~/.ssh/id_rsa". That placeholder was written back as a
-        # real setting, and executor_connections tries key_file first and only
-        # falls back to a password when it is falsy -- so filling in a password
-        # authenticated against a key file that does not exist.
-        self.widgets["ssh_key_file"].value = config.key_file or ""
-        self.widgets["local_env_var"].value = config.password_env_var or ""
-        self.widgets["home_dir"].value = config.remote_work_dir or ""
+        # SSH
+        w["host"].value = data.get("cluster_host") or ""
+        w["port"].value = number("cluster_port", defaults.cluster_port)
+        w["username"].value = data.get("username") or ""
+        self._set_secret("password", data.get("password") or "")
+        # Empty, never a placeholder path: a key file that is set is tried
+        # first, and a made-up one shadows the password.
+        w["ssh_key_file"].value = data.get("key_file") or ""
+        w["local_env_var"].value = data.get("password_env_var") or ""
+        w["home_dir"].value = data.get("remote_work_dir") or ""
 
-        # HuggingFace
-        self.widgets["hf_namespace"].value = config.hf_namespace or ""
-        # set_choice, not a bare assignment: ClusterConfig validates neither
-        # hf_flavor nor package_manager, so a config naming a flavor newer
-        # than this dropdown made the widget impossible to open.
-        set_choice(self.widgets["hf_flavor"], config.hf_flavor or "cpu-basic")
-        self.widgets["hf_token"].value = config.hf_token or ""
-        self.widgets["hf_allow_gpu"].value = bool(config.hf_allow_gpu_flavors)
+        # HuggingFace. set_choice, not assignment: hf_flavor is not
+        # validated, so a saved value newer than this menu must widen it
+        # rather than make the widget unopenable.
+        w["hf_namespace"].value = data.get("hf_namespace") or ""
+        w["hf_resource_group"].value = data.get("hf_resource_group_id") or ""
+        # hf_hardware is the older spelling and is what a job uses when
+        # hf_flavor is unset, so the menu shows it; Apply then writes it as
+        # hf_flavor and clears hf_hardware.
+        flavor = data.get("hf_flavor") or data.get("hf_hardware")
+        set_choice(w["hf_flavor"], flavor or HF_FLAVORS[0])
+        # After the menu is set: setting it counts as a choice otherwise.
+        self._flavor_unset = not flavor
+        w["hf_timeout"].value = data.get("hf_job_timeout") or ""
+        self._set_secret("hf_token", data.get("hf_token") or "")
+        w["hf_allow_gpu"].value = bool(data.get("hf_allow_gpu_flavors"))
 
         # Advanced
-        set_choice(self.widgets["package_manager"], config.package_manager or "auto")
-        self.widgets["python_executable"].value = config.python_executable or "python"
-        self.widgets["clone_env"].value = bool(
-            getattr(config, "replicate_local_environment", True)
+        self._show_replication(
+            data.get("replicate_local_environment", UNSET_REPLICATION)
         )
-
-        # Assigned unconditionally: leaving the previous profile's entries in
-        # place is how they migrated between profiles.
-        self.widgets["env_vars"].options = [
-            f"{k}={v}" for k, v in (config.environment_variables or {}).items()
-        ]
-        self.widgets["modules"].options = list(config.module_loads or [])
-        self.widgets["pre_exec_commands"].value = "\n".join(
-            config.pre_execution_commands or []
+        w["cleanup"].value = bool(data.get("cleanup_on_success", True))
+        w["plain_env_vars"].value = "\n".join(
+            data.get("plain_environment_variables") or []
+        )
+        self._environment = dict(data.get("environment_variables") or {})
+        self._environment_notes = []
+        self._show_environment()
+        packages = data.get("cluster_packages") or []
+        self._packages_with_options = [p for p in packages if not isinstance(p, str)]
+        w["packages"].value = "\n".join(p for p in packages if isinstance(p, str))
+        w["modules"].value = " ".join(data.get("module_loads") or [])
+        w["pre_exec_commands"].value = "\n".join(
+            data.get("pre_execution_commands") or []
         )
 
 
 def create_modern_cluster_widget(
     profile_manager: Optional[ProfileManager] = None,
 ) -> "widgets.Widget":
-    """
-    Create a modern cluster configuration widget with profile management.
+    """Build the configuration widget and return its container, undisplayed."""
+    return ModernClustrixWidget(profile_manager).get_widget()
 
-    This widget provides a clean, horizontal layout with:
-    - Profile management with save/load functionality
-    - Comprehensive cluster configuration
-    - Advanced settings (collapsible)
-    - Remote authentication options
-    - Real-time testing capabilities
 
-    Args:
-        profile_manager: Optional ProfileManager instance
+def configurator(url: Optional[str] = None, sha256: Optional[str] = None) -> None:
+    """Display the configuration widget.
 
-    Returns:
-        Complete widget for display
+    With ``url``, the ``https://`` address of a configuration file, the form
+    opens showing that configuration, read by
+    :meth:`ModernClustrixWidget.load_url` under all its rules: without
+    ``sha256``, what only a trusted source may set is left out. Nothing is
+    applied until **Apply** is pressed. A file that cannot be fetched or read
+    is reported in the Result box, and the widget opens without it.
+
+    Returns nothing, deliberately: it used to return the ipywidgets
+    container, so a cell ending in this call showed the widget twice -- once
+    from ``display()`` and once more as the cell's result. Construct
+    :class:`ModernClustrixWidget` directly to keep a handle on the controls.
     """
     if not IPYTHON_AVAILABLE:
-        raise ImportError(
-            "IPython and ipywidgets are required for the widget interface"
-        )
-
-    widget = ModernClustrixWidget(profile_manager)
-    return widget.get_widget()
-
-
-def display_modern_widget():
-    """Display the modern cluster configuration widget."""
-    if not IPYTHON_AVAILABLE:
-        print("❌ Modern widget requires IPython and ipywidgets")
-        print("Install with: pip install ipywidgets")
+        print("The configuration widget needs IPython and ipywidgets:")
+        print("  pip install 'clustrix[widget]'")
         return
 
-    widget = create_modern_cluster_widget()
-    display(widget)
-    return widget
-
-
-# Convenience function for backward compatibility
-def show_widget():
-    """Display the modern cluster configuration widget (convenience function)."""
-    return display_modern_widget()
+    form = ModernClustrixWidget()
+    if url is not None:
+        form.show_url(url, sha256=sha256)
+    form.display()

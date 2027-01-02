@@ -1,0 +1,48 @@
+Collecting pycairo==1.27.0
+  Installing build dependencies: started
+  Installing build dependencies: finished with status 'done'
+  Getting requirements to build wheel: started
+  Getting requirements to build wheel: finished with status 'done'
+  Installing backend dependencies: started
+  Installing backend dependencies: finished with status 'done'
+  Preparing metadata (pyproject.toml): started
+  Preparing metadata (pyproject.toml): finished with status 'error'
+  error: subprocess-exited-with-error
+  
+  × Preparing metadata (pyproject.toml) did not run successfully.
+  │ exit code: 1
+  ╰─> [20 lines of output]
+      + meson setup /tmp/pip-install-svpwzk3n/pycairo_24c2e99f89514ce8be56253170c6a65f /tmp/pip-install-svpwzk3n/pycairo_24c2e99f89514ce8be56253170c6a65f/.mesonpy-ioefnefu -Dbuildtype=release -Db_ndebug=if-release -Db_vscrt=md -Dwheel=true -Dtests=false --native-file=/tmp/pip-install-svpwzk3n/pycairo_24c2e99f89514ce8be56253170c6a65f/.mesonpy-ioefnefu/meson-python-native-file.ini
+      The Meson build system
+      Version: 1.13.1
+      Source dir: /tmp/pip-install-svpwzk3n/pycairo_24c2e99f89514ce8be56253170c6a65f
+      Build dir: /tmp/pip-install-svpwzk3n/pycairo_24c2e99f89514ce8be56253170c6a65f/.mesonpy-ioefnefu
+      Build type: native build
+      Project name: pycairo
+      Project version: 1.27.0
+      
+      ../meson.build:1:0: ERROR: Unknown compiler(s): [['cc'], ['gcc'], ['clang'], ['nvc'], ['pgcc'], ['icc'], ['icx']]
+      The following exception(s) were encountered:
+      Running `cc --version` gave "[Errno 2] No such file or directory: 'cc'"
+      Running `gcc --version` gave "[Errno 2] No such file or directory: 'gcc'"
+      Running `clang --version` gave "[Errno 2] No such file or directory: 'clang'"
+      Running `nvc --version` gave "[Errno 2] No such file or directory: 'nvc'"
+      Running `pgcc --version` gave "[Errno 2] No such file or directory: 'pgcc'"
+      Running `icc --version` gave "[Errno 2] No such file or directory: 'icc'"
+      Running `icx --version` gave "[Errno 2] No such file or directory: 'icx'"
+      
+      A full log can be found at /tmp/pip-install-svpwzk3n/pycairo_24c2e99f89514ce8be56253170c6a65f/.mesonpy-ioefnefu/meson-logs/meson-log.txt
+      [end of output]
+  
+  note: This error originates from a subprocess, and is likely not a problem with pip.
+error: metadata-generation-failed
+
+× Encountered error while generating package metadata.
+╰─> See above for output.
+
+note: This is an issue with the package mentioned above, not pip.
+hint: See above for details.
+
+[notice] A new release of pip is available: 23.0.1 -> 26.3.1
+[notice] To update, run: pip install --upgrade pip
+clustrix: pip could not install the packages of this job

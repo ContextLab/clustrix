@@ -40,6 +40,8 @@ import yaml
 
 import pytest
 
+from tests.markers import needs_permission_denial
+
 import sys
 import sys
 
@@ -73,16 +75,26 @@ _PROBE = textwrap.dedent(r"""
     HOME = os.environ["HOME"]
     CWD = os.getcwd()
     opened = []
+    # A trusted configuration file is opened relative to its directory's
+    # descriptor (``dir_fd``), and the audit event carries only the name:
+    # it is joined to the directory under $HOME or the cwd opened just
+    # before it, so such a read is recorded like any other.
+    directory = [None]
 
     def _hook(event, args):
         if event != "open":
             return
         try:
             path = str(args[0])
+            flags = int(args[2]) if len(args) > 2 and args[2] is not None else 0
         except Exception:
             return
+        if not os.path.isabs(path) and directory[0] is not None:
+            path = os.path.join(directory[0], path)
         if path.startswith(HOME) or path.startswith(CWD):
             opened.append(path)
+            if flags & getattr(os, "O_DIRECTORY", 0):
+                directory[0] = path
 
     sys.addaudithook(_hook)
 
@@ -179,6 +191,7 @@ def test_import_opens_no_file_in_the_users_home_or_cwd(home, workdir):
     ), result["during_first_use"]
 
 
+@needs_permission_denial
 def test_import_survives_a_config_directory_it_cannot_read(home, workdir):
     """An unreadable ~/.clustrix used to make ``import clustrix`` raise.
 
@@ -198,8 +211,10 @@ def test_import_survives_a_config_directory_it_cannot_read(home, workdir):
 
     assert result["during_import"] == []
     assert result["error"] is None, result["error"]
-    # Fell through to the defaults, having said so in the log.
-    assert result["values"]["cluster_type"] == "slurm"
+    # Fell through to the defaults, having said so in the log. The default
+    # backend is "local"; this asserted "slurm", which it was before the
+    # default changed.
+    assert result["values"]["cluster_type"] == "local"
 
 
 def test_import_survives_a_malformed_config_file(home, workdir):
@@ -226,7 +241,7 @@ def test_import_survives_an_absent_config_directory(home, workdir):
 
     assert result["during_import"] == []
     assert result["error"] is None
-    assert result["values"]["cluster_type"] == "slurm"
+    assert result["values"]["cluster_type"] == "local"
     assert not (home / ".clustrix").exists(), "import created a config directory"
 
 
@@ -247,6 +262,14 @@ def unloaded_config(tmp_path, monkeypatch):
     config_dir = tmp_path / "conf"
     config_dir.mkdir()
     monkeypatch.setenv(CONFIG_DIR_ENV_VAR, str(config_dir))
+    # The test owns this directory, so it lists it as trusted, as
+    # `clustrix trust-config-dir` would.
+    if sys.platform == "win32":
+        pytest.skip(
+            "a listed directory is refused on Windows, "
+            "where its permissions are not evaluated"
+        )
+    config_module.trust_config_dir(config_dir)
     # cwd is part of the search path, so a stray ./clustrix.yml would make
     # these tests depend on where pytest was started from.
     monkeypatch.chdir(tmp_path / "conf")
@@ -320,16 +343,22 @@ def test_a_flat_config_of_pure_typos_still_raises(unloaded_config):
 
 
 def test_a_dict_valued_field_is_not_mistaken_for_a_bundle(unloaded_config):
-    """``environment_variables`` is a legitimate field whose value is a
-    mapping; a flat configuration containing it must still be adopted."""
+    """``gpu_requirements`` is a legitimate field whose value is a mapping; a
+    flat configuration containing it must still be adopted.
+
+    This used ``environment_variables``, which a redirected configuration
+    directory -- the source this fixture is -- may no longer set
+    (``CLUSTER_SETTINGS_ONLY_A_TRUSTED_SOURCE_MAY_SET``); the bundle check
+    being tested does not depend on which mapping field it is.
+    """
     (unloaded_config / "config.yml").write_text(
-        'cluster_type: local\nenvironment_variables:\n  MY_FLAG: "1"\n'
+        'cluster_type: local\ngpu_requirements:\n  MY_FLAG: "1"\n'
     )
 
     config = get_config()
 
     assert config.cluster_type == "local"
-    assert config.environment_variables == {"MY_FLAG": "1"}
+    assert config.gpu_requirements == {"MY_FLAG": "1"}
 
 
 def test_an_unusable_file_keeps_failing_rather_than_failing_once(unloaded_config):
@@ -349,6 +378,7 @@ def test_an_unusable_file_keeps_failing_rather_than_failing_once(unloaded_config
         ), f"the search was marked complete after failing (attempt {attempt})"
 
 
+@needs_permission_denial
 def test_an_unreadable_candidate_is_skipped_and_reported(unloaded_config, caplog):
     """ "I could not look there" is a warning, not an answer of "nothing there"."""
     os.chmod(unloaded_config, 0o000)
@@ -358,7 +388,8 @@ def test_an_unreadable_candidate_is_skipped_and_reported(unloaded_config, caplog
     finally:
         os.chmod(unloaded_config, 0o755)
 
-    assert config.cluster_type == "slurm"
+    # The default; this asserted "slurm", which it was before it changed.
+    assert config.cluster_type == "local"
     messages = [record.getMessage() for record in caplog.records]
     assert any("NOT in effect" in message for message in messages), messages
     # chdir'ing into the directory before revoking access also makes getcwd()
@@ -429,7 +460,7 @@ def test_load_config_detaches_a_held_reference_and_configure_does_not(
 
     # ...and the other half: configure() is seen by a reference held across it.
     still_held = get_config()
-    configure(cluster_host="configured.example")
+    configure(cluster_type="slurm", cluster_host="configured.example")
     assert get_config() is still_held, "configure no longer mutates in place"
     assert still_held.cluster_host == "configured.example"
 
@@ -773,10 +804,43 @@ def test_a_child_process_started_during_the_search_can_read_the_config(
     assert rounds == ["HOST fromhome.example"] * 5, rounds
 
 
+def test_the_search_for_a_configuration_file_imports_nothing(home, workdir):
+    """A child forked while another thread is inside an ``import`` inherits that
+    module's lock, and hangs at the same import. On Linux the search imported
+    ``ctypes.util`` to read the folder's file system, and the probe above
+    reported ``DEADLOCK`` when the fork fell in that import."""
+    folder = home / ".clustrix"
+    folder.mkdir(mode=0o700)
+    (folder / "config.yml").write_text(
+        "cluster_type: slurm\ncluster_host: fromhome.example\n"
+        "default_memory: 8GB\ndefault_time: '02:00:00'\ndefault_cores: 2\n"
+        "max_result_bytes: 1000000\nremote_work_dir: ~/jobs\n"
+    )
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    env.pop(CONFIG_DIR_ENV_VAR, None)
+    env["PYTHONPATH"] = REPO_ROOT
+    program = (
+        "import sys, clustrix.config as c\n"
+        "before = set(sys.modules)\n"
+        "assert c.get_config().cluster_host == 'fromhome.example'\n"
+        "print('@@', sorted(set(sys.modules) - before))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        env=env,
+        cwd=str(workdir),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert "@@ []" in done.stdout, done.stdout + done.stderr
+
+
 #: The keywords the torn-write test applies. More than one, and none of them
 #: equal to what the competing file sets, so a half-applied result is
 #: recognisable as one rather than having to be inferred.
 _CONFIGURE_KEYWORDS = {
+    "cluster_type": "slurm",
     "cluster_host": "configured.example",
     "username": "configured-user",
     "cluster_port": 2222,
@@ -865,11 +929,12 @@ def test_a_configure_is_not_torn_in_half_by_a_concurrent_load(
         return None
 
     def apply_keywords():
+        tracer = sys.gettrace()
         sys.settrace(watch_calls)
         try:
             configure(**_CONFIGURE_KEYWORDS)
         finally:
-            sys.settrace(None)
+            sys.settrace(tracer)
 
     def load_the_file():
         released.wait(timeout=30)
@@ -989,11 +1054,16 @@ def test_configure_is_not_torn_in_half_by_a_reload_on_its_own_thread(
 
     previous_handler = signal.signal(signal.SIGUSR1, reload_on_signal)
     try:
+        # Put back whatever tracer was there. Setting None here removed
+        # coverage's tracer from the main thread, so in a serial run
+        # nothing after this test was measured (#101: 77.9% serial
+        # against 85.1% under xdist, where only one worker lost it).
+        tracer = sys.gettrace()
         sys.settrace(watch_calls)
         try:
             configure(**_CONFIGURE_KEYWORDS)
         finally:
-            sys.settrace(None)
+            sys.settrace(tracer)
     finally:
         signal.signal(signal.SIGUSR1, previous_handler)
 
@@ -1079,13 +1149,14 @@ def test_a_load_config_queues_behind_a_search_instead_of_racing_it(
         return None
 
     def searcher():
+        tracer = sys.gettrace()
         sys.settrace(watch_calls)
         try:
             get_config()
         except BaseException as exc:  # pragma: no cover - reported below
             errors.append(exc)
         finally:
-            sys.settrace(None)
+            sys.settrace(tracer)
 
     def loader():
         try:

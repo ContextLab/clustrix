@@ -20,10 +20,10 @@ on the worker you dereference it to get local paths back::
 
     fit(subjects)
 
-Nothing is inferred. A file moves because it was named, never because it was
-mentioned in the source -- ``dependency_analysis.py`` will happily classify the
-string ``"s3://bucket/notes.log"`` as a data file, and silently uploading on
-that basis is the worst failure mode available here.
+A package is a declaration: its files move because they were named.
+Finding the files a call names *without* being told -- for ssh and slurm --
+is ``clustrix.auto_stage``, which only ever considers paths that exist on
+this machine and are inside the project or were passed as arguments.
 
 Two places the bytes can live
 -----------------------------
@@ -116,8 +116,6 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .credential_release import huggingface_client_kwargs
-
 logger = logging.getLogger(__name__)
 
 #: Repo, under the caller's namespace, holding staged data packages.
@@ -165,12 +163,29 @@ SENSITIVE_PATTERNS: Tuple[str, ...] = (
     "secrets",
     "secrets.*",
     "*.kdbx",
+    # ``prod.env``, ``staging.env``: the same file as ``.env`` with a name.
+    "*.env",
+    ".pgpass",
+    ".my.cnf",
+    ".vault-token",
+    "kaggle.json",
+    # What ``gcloud auth application-default login`` writes. A service-account
+    # key can be called anything, so those are recognised by what they
+    # contain: see ``_is_service_account_key``.
+    "application_default_credentials.json",
+    # A pattern ending in ``/*`` also refuses the directory itself.
     "*/.ssh/*",
     "*/.aws/*",
+    "*/.azure/*",
     "*/.gnupg/*",
     "*/.kube/*",
     "*/.docker/*",
+    "*/.kaggle/*",
     "*/.config/gcloud/*",
+    # ``~/.cache/huggingface/token``, ``$HF_HOME/token`` and the older
+    # ``~/.huggingface/token``.
+    "*huggingface/token",
+    "*huggingface/stored_tokens",
     # A git config carries the remote URL, and a remote URL is one of the
     # commonest places a personal access token ends up on disk.
     "*/.git/config",
@@ -196,8 +211,9 @@ def _digest_bytes(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=32).hexdigest()
 
 
-def _digest_file(path: Union[str, Path]) -> str:
-    hasher = hashlib.blake2b(digest_size=32)
+def _digest_file(path: Union[str, Path], algorithm: str = "") -> str:
+    """Digest of a file's content: BLAKE2b, or the ``hashlib`` name given."""
+    hasher = hashlib.new(algorithm) if algorithm else hashlib.blake2b(digest_size=32)
     with open(path, "rb") as handle:
         while True:
             block = handle.read(_HASH_CHUNK)
@@ -205,6 +221,25 @@ def _digest_file(path: Union[str, Path]) -> str:
                 break
             hasher.update(block)
     return hasher.hexdigest()
+
+
+#: A JSON file this small is opened to see whether it is a Google Cloud
+#: service-account key, which has no telling name. Real ones are about 2 kB.
+_SERVICE_ACCOUNT_KEY_MAX_BYTES = 64 * 1024
+
+_SERVICE_ACCOUNT_KEY_RE = re.compile(rb'"type"\s*:\s*"service_account"')
+
+
+def _is_service_account_key(path: Path) -> bool:
+    """Whether a small ``.json`` file says it is a service-account key."""
+    if path.suffix.lower() != ".json":
+        return False
+    try:
+        if not path.is_file() or path.stat().st_size > _SERVICE_ACCOUNT_KEY_MAX_BYTES:
+            return False
+        return bool(_SERVICE_ACCOUNT_KEY_RE.search(path.read_bytes()))
+    except OSError:
+        return False  # unreadable here: it cannot be uploaded either
 
 
 def _is_sensitive(path: Path) -> bool:
@@ -215,9 +250,12 @@ def _is_sensitive(path: Path) -> bool:
         if "/" in pattern:
             if fnmatch.fnmatch(full, pattern):
                 return True
+            # ``*/.ssh/*`` names what is inside; the directory is no better.
+            if pattern.endswith("/*") and fnmatch.fnmatch(full, pattern[:-2]):
+                return True
         elif fnmatch.fnmatch(name, pattern):
             return True
-    return False
+    return _is_service_account_key(path)
 
 
 def _validate_package_id(package_id: Any) -> str:
@@ -410,16 +448,14 @@ def _format_bytes(count: int) -> str:
 
 
 def _hf_token(config) -> str:
-    """Resolve a HuggingFace token, or say exactly how to supply one.
+    """The HuggingFace token, or exactly how to supply one.
 
-    Same order, and the same CLI-cache reader, as ``hf_jobs.py``: there is one
+    Found and checked by ``hf_jobs.huggingface_token``: there is one
     credential path for HuggingFace in this project, not two.
     """
-    from clustrix.hf_jobs import _token_from_hf_cli_cache
+    from clustrix.hf_jobs import huggingface_token
 
-    token = getattr(config, "hf_token", None) or os.environ.get("HF_TOKEN")
-    if not token:
-        token = _token_from_hf_cli_cache()
+    token = huggingface_token(config)
     if not token:
         raise StagingError(
             "No HuggingFace token configured, so a data package cannot be "
@@ -428,7 +464,7 @@ def _hf_token(config) -> str:
             "must be present in the job environment -- clustrix deliberately "
             "does not pickle your token into the job payload."
         )
-    return str(token)
+    return token
 
 
 def _hf_api(config):
@@ -441,6 +477,9 @@ def _hf_api(config):
             "the remote store. Install it with `pip install huggingface_hub`, "
             "or build packages with force_local=True."
         ) from exc
+    # Imported here, not at the top of the module: see ``_config``.
+    from clustrix.credential_release import huggingface_client_kwargs
+
     return HfApi(token=_hf_token(config), **huggingface_client_kwargs())
 
 
@@ -467,7 +506,11 @@ def _hf_repo(config) -> str:
             "Could not determine a HuggingFace namespace for the data repo. "
             "Set hf_namespace or hf_data_repo in your config."
         )
-    return f"{namespace}/{DATA_REPO_NAME}"
+    # A repo belongs to one resource group, and only its members can use it.
+    from clustrix.hf_jobs import resource_group_id
+
+    group = resource_group_id(config)
+    return f"{namespace}/{DATA_REPO_NAME}" + (f"-{group}" if group else "")
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +696,14 @@ class DataPackage:
             if self._materialised is not None and Path(self._materialised).is_dir():
                 return self._materialised
             dest = str(self._default_dest(config))
+            try:
+                from clustrix.profile_manager import _mkdir_private
+            except ImportError:
+                pass  # a worker, as in _default_dest: below its job directory
+            else:
+                # The mkdir below gives its mode to the last folder only, so
+                # ~/.clustrix itself would be left open to other accounts.
+                _mkdir_private(Path(dest))
         root = Path(dest)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
@@ -667,7 +718,17 @@ class DataPackage:
         return str(root)
 
     def _default_dest(self, config) -> Path:
-        cache = getattr(config or _config(), "local_cache_dir", "~/.clustrix/cache")
+        if config is None:
+            try:
+                config = _config()
+            except ImportError:
+                # A worker: clustrix is not installed here, and the working
+                # directory is the job directory. Unpacking beside the job
+                # means the copy is removed with it by cleanup_on_success,
+                # rather than accumulating in a cache nobody on the cluster
+                # knows to empty.
+                return Path.cwd() / "clustrix-data-packages" / self.package_id
+        cache = getattr(config, "local_cache_dir", "~/.clustrix/cache")
         base = Path(os.path.expanduser(str(cache))) / "data-packages"
         return base / self.package_id
 
@@ -704,8 +765,14 @@ class DataPackage:
                 "huggingface_hub is not installed on this machine, so the "
                 f"data package {self.name!r} cannot be fetched."
             ) from exc
-        cfg = config if config is not None else _config()
-        cached = hf_hub_download(
+        try:
+            from clustrix.credential_release import huggingface_client_kwargs
+
+            cfg = config if config is not None else _config()
+        except ImportError as exc:
+            raise _on_a_worker_without_clustrix(self.name) from exc
+        # bandit B615: every file is SHA-256-checked against the manifest (_fetch).
+        cached = hf_hub_download(  # nosec B615
             repo_id=self.repo_id,
             filename=f"{self.path_in_repo}/files/{entry.relpath}",
             repo_type="dataset",
@@ -864,9 +931,26 @@ def _is_missing(exc: Exception) -> bool:
 
 
 def _config():
+    """The live configuration, imported when asked for rather than at import.
+
+    This module is sent to workers by value (see ``utils._is_local_module``),
+    because a :class:`DataPackage` passed to a job has to be usable on a
+    machine where clustrix itself is not installed. Anything it takes from
+    the rest of clustrix is therefore imported at the point of use, so that
+    merely rebuilding the class on a worker needs none of it.
+    """
     from clustrix.config import get_config
 
     return get_config()
+
+
+def _on_a_worker_without_clustrix(package_name: str) -> "StagingError":
+    return StagingError(
+        f"Data package {package_name!r} is stored in a HuggingFace repo, and "
+        "this machine has no clustrix installation to fetch it with -- which "
+        "is the normal state of an ssh or slurm worker. Build the package "
+        "with force_local=True so that its contents travel with the job."
+    )
 
 
 def _collect(
@@ -968,13 +1052,15 @@ def _is_sensitive_target(path: Path) -> bool:
     """Credential check that a symlink cannot route around.
 
     ``data/notes`` -> ``~/.ssh/id_rsa`` is credential-shaped at the far end and
-    innocuous at the near one, so both ends are tested.
+    innocuous at the near one, so both ends are tested. The link need not be
+    the last component: with ``keys`` -> ``~/.ssh``, ``keys/aws-prod`` is not
+    itself a link and is a private key all the same. So the path is judged as
+    it was spelled and again with every link in it resolved.
     """
     if _is_sensitive(path):
         return True
-    if path.is_symlink():
-        return _is_sensitive(Path(os.path.realpath(str(path))))
-    return False
+    real = Path(os.path.realpath(str(path)))
+    return real != path and _is_sensitive(real)
 
 
 def _dedupe(collected: List[Tuple[str, Path]]) -> List[Tuple[str, Path]]:
@@ -1218,11 +1304,13 @@ def _upload(
     """
     from huggingface_hub import CommitOperationAdd
 
+    from clustrix.hf_jobs import resource_group_id
+
     repo_id = _hf_repo(config)
     prefix = f"{PACKAGE_PREFIX}/{package.package_id}"
     api = _hf_api(config)
 
-    _require_private_repo(api, repo_id)
+    _require_private_repo(api, repo_id, resource_group_id(config))
 
     operations = [
         CommitOperationAdd(
@@ -1289,7 +1377,9 @@ def _upload(
     )
 
 
-def _require_private_repo(api, repo_id: str) -> None:
+def _require_private_repo(
+    api, repo_id: str, resource_group_id: Optional[str] = None
+) -> None:
     """Create the data repo if it is missing, and refuse it if it is public.
 
     ``create_repo(private=True, exist_ok=True)`` creates a private repo but
@@ -1304,7 +1394,11 @@ def _require_private_repo(api, repo_id: str) -> None:
     """
     try:
         api.create_repo(
-            repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True
+            repo_id=repo_id,
+            repo_type="dataset",
+            private=True,
+            exist_ok=True,
+            resource_group_id=resource_group_id,
         )
     except Exception as exc:  # noqa: BLE001
         raise StagingError(
@@ -1444,15 +1538,18 @@ def _read_manifest(api, repo_id: str, path: str, config) -> Dict[str, Any]:
     """
     from huggingface_hub import hf_hub_download
 
+    from clustrix.credential_release import huggingface_client_kwargs
+
     try:
-        local = hf_hub_download(
+        # bandit B615: a manifest read as JSON with a fixed schema, never unpickled.
+        local = hf_hub_download(  # nosec B615
             repo_id=repo_id,
             filename=path,
             repo_type="dataset",
             token=_hf_token(config),
             **huggingface_client_kwargs(),
         )
-        with open(local) as handle:
+        with open(local, encoding="utf-8") as handle:
             raw = json.load(handle)
         if not isinstance(raw, dict):
             raise ValueError("manifest is not an object")

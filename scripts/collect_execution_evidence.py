@@ -15,20 +15,23 @@ Usage::
     python scripts/collect_execution_evidence.py            # all reachable targets
     python scripts/collect_execution_evidence.py slurm gpu  # a subset
 
-Credentials come from ~/.clustrix-dev-credentials (see notes/), or from the
-environment: CLUSTRIX_SLURM_PASSWORD, CLUSTRIX_GPU_PASSWORD, HF_TOKEN.
+Passwords come from the environment only: CLUSTRIX_SLURM_PASSWORD and
+CLUSTRIX_GPU_PASSWORD. The HuggingFace token comes from HF_TOKEN, else
+~/.clustrix-dev-credentials/huggingface_token, else the `hf auth login` cache.
 Cluster hosts are never hardcoded; the SLURM and SSH+GPU targets read their
 hostname from CLUSTRIX_TEST_SLURM_HOST and CLUSTRIX_TEST_SSH_HOST (plus a
 shared CLUSTRIX_TEST_USERNAME). Some hosts are split-DNS internal names, so
 they need a VPN; if a host variable is unset or the host does not resolve,
 that is what a skip means.
+
+The output is committed under ``docs/evidence/``, so hosts and accounts are
+printed only as neutral labels (``scripts/evidence_redaction.py``).
 """
 
 import argparse
 import json
 import os
 import platform
-import re
 import socket
 import sys
 import time
@@ -37,40 +40,32 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dataclasses import asdict  # noqa: E402
 
 from clustrix import cluster, configure  # noqa: E402
 from clustrix.config import ClusterConfig  # noqa: E402
+from evidence_redaction import (  # noqa: E402
+    Redactor,
+    error_summary,
+    install,
+    learn_hf_account,
+    write_if_clean,
+)
 
 CRED_DIR = Path.home() / ".clustrix-dev-credentials"
 
-
-def _op_note(name: str) -> Dict[str, str]:
-    """Parse a 1Password secure note exported to the local credential cache."""
-    path = CRED_DIR / f"op_{name}.json"
-    if not path.exists():
-        return {}
-    doc = json.loads(path.read_text(), strict=False)
-    fields: Dict[str, str] = {}
-    for field in doc.get("fields", []):
-        for line in (field.get("value") or "").splitlines():
-            match = re.match(r"\s*-?\s*(\w+)\s*:\s*(.+)", line)
-            if match:
-                fields.setdefault(match.group(1), match.group(2).strip())
-    return fields
+#: Rewrites every printed line so it names no host and no account.
+REDACT = Redactor()
 
 
 def slurm_password() -> Optional[str]:
-    return os.environ.get("CLUSTRIX_SLURM_PASSWORD") or _op_note(
-        "clustrix-ssh-slurm"
-    ).get("password")
+    return os.environ.get("CLUSTRIX_SLURM_PASSWORD")
 
 
 def gpu_password() -> Optional[str]:
-    return os.environ.get("CLUSTRIX_GPU_PASSWORD") or _op_note("clustrix-ssh-gpu").get(
-        "password"
-    )
+    return os.environ.get("CLUSTRIX_GPU_PASSWORD")
 
 
 def hf_token() -> Optional[str]:
@@ -125,7 +120,6 @@ def probe(n: int) -> Dict[str, Any]:
         "machine": platform.machine(),
         "system": platform.system(),
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
-        "slurm_nodelist": os.environ.get("SLURM_JOB_NODELIST"),
         "gpus": gpus,
     }
 
@@ -142,19 +136,29 @@ def _test_username() -> str:
 
 def configure_slurm() -> str:
     host = os.environ.get("CLUSTRIX_TEST_SLURM_HOST")
+    remote_work_dir = os.environ.get(
+        "CLUSTRIX_TEST_SLURM_REMOTE_DIR", "~/clustrix_evidence"
+    )
+    # Learned before anything below can fail and print one of them.
+    REDACT.target(
+        "SLURM cluster",
+        host=host,
+        username=os.environ.get("CLUSTRIX_TEST_USERNAME"),
+        remote_work_dir=remote_work_dir,
+    )
     if not host:
         raise RuntimeError(
             "CLUSTRIX_TEST_SLURM_HOST is not set; export it to a reachable SLURM host"
         )
     if not host_resolves(host):
-        raise RuntimeError(f"{host} does not resolve (check VPN/network access)")
+        raise RuntimeError(
+            "the host CLUSTRIX_TEST_SLURM_HOST names does not resolve "
+            "(check VPN/network access)"
+        )
     username = _test_username()
     password = slurm_password()
     if not password:
         raise RuntimeError("no SLURM password available")
-    remote_work_dir = os.environ.get(
-        "CLUSTRIX_TEST_SLURM_REMOTE_DIR", "~/clustrix_evidence"
-    )
     configure(
         cluster_type="slurm",
         cluster_host=host,
@@ -163,7 +167,6 @@ def configure_slurm() -> str:
         remote_work_dir=remote_work_dir,
         job_poll_interval=10,
         venv_setup_timeout=1800,
-        auto_parallel=False,
         default_cores=1,
         default_memory="4GB",
         default_time="00:10:00",
@@ -173,12 +176,18 @@ def configure_slurm() -> str:
 
 def configure_gpu() -> str:
     host = os.environ.get("CLUSTRIX_TEST_SSH_HOST")
+    REDACT.target(
+        "ssh GPU host", host=host, username=os.environ.get("CLUSTRIX_TEST_USERNAME")
+    )
     if not host:
         raise RuntimeError(
             "CLUSTRIX_TEST_SSH_HOST is not set; export it to a reachable SSH+GPU host"
         )
     if not host_resolves(host):
-        raise RuntimeError(f"{host} does not resolve (check VPN/network access)")
+        raise RuntimeError(
+            "the host CLUSTRIX_TEST_SSH_HOST names does not resolve "
+            "(check VPN/network access)"
+        )
     username = _test_username()
     key = Path.home() / ".ssh" / f"id_ed25519_clustrix_{username}_test_gpu"
     password = gpu_password()
@@ -193,7 +202,6 @@ def configure_gpu() -> str:
         remote_work_dir="~/.clustrix/evidence",
         job_poll_interval=5,
         venv_setup_timeout=1800,
-        auto_parallel=False,
     )
     return host
 
@@ -202,15 +210,17 @@ def configure_hf() -> str:
     token = hf_token()
     if not token:
         raise RuntimeError("no HuggingFace token available")
+    namespace = os.environ.get("CLUSTRIX_HF_NAMESPACE", "contextlab")
+    REDACT.user(namespace, "<hf namespace>")
+    learn_hf_account(REDACT, token)
     configure(
         cluster_type="huggingface",
         hf_token=token,
-        hf_namespace=os.environ.get("CLUSTRIX_HF_NAMESPACE", "contextlab"),
+        hf_namespace=namespace,
         hf_flavor="cpu-basic",
         hf_job_timeout="15m",
-        auto_parallel=False,
     )
-    return "huggingface-jobs"
+    return "HF Jobs"
 
 
 TARGETS = {
@@ -239,14 +249,19 @@ def run_target(key: str) -> Dict[str, Any]:
     try:
         result = probe(1000)
     except Exception as e:
-        print(f"FAILED: {type(e).__name__}: {e}")
-        traceback.print_exc()
-        return {"target": key, "status": "failed", "error": f"{type(e).__name__}: {e}"}
+        # The frames, and the error without any scheduler log it carries.
+        said = error_summary(e)
+        print("".join(traceback.format_tb(e.__traceback__)), end="")
+        print(f"FAILED: {said}")
+        return {"target": key, "status": "failed", "error": said}
 
     elapsed = time.time() - started
+    # Where the job ran is compared here and not printed.
+    other_host = result.pop("host") != platform.node()
+    result["ran_on_another_host"] = other_host
     print(f"RESULT ({elapsed:.0f}s): {json.dumps(result, indent=2, sort_keys=True)}")
 
-    if result["host"] == platform.node():
+    if not other_host:
         # The whole point is that the work left this machine.
         print("FAILED: the job ran on the caller's own host")
         return {"target": key, "status": "failed", "error": "ran locally"}
@@ -262,7 +277,21 @@ def run_target(key: str) -> Dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="*", choices=list(TARGETS) + [], default=None)
+    parser.add_argument(
+        "--output",
+        help="also write the (redacted) output to this file, and check it",
+    )
     args = parser.parse_args()
+    install(REDACT)
+    try:
+        return _run(args)
+    finally:
+        # On every exit: the output is written only if it names nothing.
+        if write_if_clean(REDACT, args.output):
+            sys.exit(3)
+
+
+def _run(args: argparse.Namespace) -> int:
     chosen = args.targets or list(TARGETS)
 
     print(
@@ -277,7 +306,7 @@ def main() -> int:
         line = f"{entry['target']:6s} {entry['status'].upper()}"
         if entry["status"] == "passed":
             r = entry["result"]
-            line += f"  {r['host']}  python {r['python']}  {entry['seconds']}s"
+            line += f"  another host  python {r['python']}  {entry['seconds']}s"
         elif entry["status"] == "skipped":
             line += f"  {entry['reason']}"
         else:

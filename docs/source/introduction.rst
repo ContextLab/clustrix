@@ -67,14 +67,18 @@ How it works, in one paragraph
 ------------------------------
 
 ``@cluster`` wraps your function. When you call the wrapper, Clustrix decides
-between local and remote execution (no ``cluster_host`` configured means it
-just calls your function in-process). For remote execution it pickles the
+between local and remote execution (the default, ``cluster_type="local"``,
+runs it on this machine; ``ssh`` or ``slurm`` without a ``cluster_host``
+raises). If you mark the function ``parallel=True``, its loop is divided
+among worker processes or jobs (:doc:`parallel_loops`); on ``ssh`` and ``slurm`` the local files the call
+names are staged first (:doc:`input_files`). For remote execution it pickles the
 function *by value* using ``dill(recurse=True)`` with a ``cloudpickle``
 fallback, so closures, nested functions and module-level globals the body
 references all travel with it; the arguments are pickled the same way.
-That payload plus a captured requirements list is uploaded over SFTP, a
-scheduler script is generated for your ``cluster_type``, the job is submitted,
-and Clustrix polls it. On success it downloads ``result.pkl``; on failure it
+That payload plus a captured requirements list is uploaded over SFTP, the
+job's Python environment is built (or reused) under ``remote_work_dir``, a
+job script is generated for your ``cluster_type``, the job is submitted, and
+Clustrix polls it. On success it downloads ``result.pkl``; on failure it
 downloads ``error.pkl`` and re-raises. :doc:`execution_model` describes each
 of those stages in detail.
 
@@ -82,10 +86,8 @@ One consequence is worth stating up front: **serialization does not need your
 function's source code.** In other words, a function you typed into a REPL, a
 notebook cell, or built with ``exec`` serializes and runs correctly, because
 dill and cloudpickle work from the compiled code object rather than from text.
-Only the *source-based* features need ``inspect.getsource()``. Automatic loop
-parallelization, which ``config.auto_parallel`` leaves on, is the one that
-matters here: it parses the function body with ``ast``, and quietly does
-nothing when there is no source to parse.
+Only ``parallel=True`` needs the source, and raises an error when there is
+none.
 
 .. _what-clustrix-is-not:
 
@@ -99,8 +101,10 @@ Clustrix equivalent of a partitioned DataFrame, no lazy graph, no shuffle. The
 unit of work is one Python function call.
 
 **It is not a long-lived cluster runtime.** There is no scheduler daemon, no
-worker pool that stays warm between calls, no actor model, no shared object
-store. Each decorated call is an independent job.
+actor model and no shared object store. On a cluster each call, and each
+piece of a divided loop, is an independent job. Locally, the worker
+subprocesses a divided loop runs in are kept between calls, but they are not
+something your code can address or keep state in.
 
 **It is not a workflow engine.** There are no task dependencies, no DAG, no
 retries-with-backoff policy, no provenance database. If you need "run A, then
@@ -113,25 +117,20 @@ queue time, and a download. That is seconds at best, and on a busy HPC queue
 it is however long the queue is. Sending a millisecond of work through it is
 pure loss.
 
-**It does not stage your data for you.** What travels to the worker is the
-pickled function and its pickled arguments, and nothing else. A dataset your
-function opens by path has to already be reachable from the worker -- on a
-shared filesystem, in object storage it can authenticate to, or somewhere you
-put it yourself with ``scp`` or ``rsync`` beforehand. The
-:doc:`filesystem utilities <tutorials/filesystem_tutorial>` are read-only:
-``cluster_ls``, ``cluster_glob``, ``cluster_stat`` and their siblings let you
-inspect and locate remote data, and they are not a transfer service for bulk
-inputs. Passing a 200 GB array as an *argument* is worse still, since it would
-be pickled into the payload.
+**It is not a data mover.** On ``ssh`` and ``slurm`` the local input files a
+call names are uploaded automatically, up to a size limit, and a
+:func:`clustrix.data_package` carries declared data to any backend. That is
+all. Files a job writes are not brought back; only the return value is. A
+path computed at run time is not found. Nothing staged is deleted for you.
+For hundreds of gigabytes the right answer is data that already lives on the
+cluster. Passing a 200 GB array as an *argument* is worse still, since it
+would be pickled into the payload. See :doc:`input_files` and
+:doc:`data_packages`.
 
-What Clustrix will move is data you *declare*, never data it guesses at.
-:func:`clustrix.data_package` packages the files you name into an object you
-then pass to the function as an ordinary argument; the worker dereferences it
-on demand. Nothing is inferred from your source code, which is the whole point
--- an inferred upload triggered by a string literal is the worst failure mode
-available here. Small packages ride inside the payload; larger ones go to a
-private HuggingFace dataset repo that clustrix creates in your account and
-never deletes, so read :doc:`data_packages` before you stage anything big.
+**It does not find out for you whether a loop can be divided.** With
+``parallel=True`` you say that it can. Clustrix checks what it can and raises
+an error when it finds otherwise. It does not see everything; see
+:ref:`parallel-loops-unseen`.
 
 .. _alternatives:
 
@@ -193,15 +192,14 @@ daemon, that difference is decisive.
 joblib
 ~~~~~~
 
-``joblib.Parallel`` is the closest thing in spirit -- parallelize a loop with
-minimal ceremony -- and for multi-core work on one machine it is the better
-tool by a wide margin. Reach for joblib there. Clustrix's ordinary local path
-does not compete with it: ``@cluster(cores=N)`` with no cluster configured runs
-your function in the calling process, one core, and -- for any ``N`` above one
--- warns that ``cores`` had no effect. The narrow local-parallelization path
-and the pools built by :class:`clustrix.local_executor.LocalExecutor` do use
-multiple workers; see
-:doc:`the local-parallelism notebook <notebooks/local_parallel_comparison>`.
+``joblib.Parallel`` parallelizes a loop that you rewrite as a generator of
+``delayed`` calls. Clustrix divides a plain ``for`` loop in place: with no
+cluster configured, ``@cluster(parallel=True, cores=N)`` runs the passes of the
+function's loop in ``N`` worker processes. In both, you are the one who says
+that the passes are independent. joblib gives you more control (backends, batching, shared
+memory) and works on any expression you can write as a call; Clustrix handles
+only the loop shapes described in :doc:`parallel_loops`, and raises an error
+for any other.
 
 The difference that does favour Clustrix is reach. joblib's backends are
 processes and threads on the current machine, and its distributed backends
@@ -216,8 +214,8 @@ For a one-off, this is fine, and it is what Clustrix does underneath for the
 accumulates, the environment on the far end drifts, and eventually you cannot
 tell whether the number you got came from the code currently in your editor.
 
-Clustrix's version of this is the ``ssh`` cluster type, which is verified
-end to end. It adds serialization of the exact function object you called,
+Clustrix's version of this is the ``ssh`` cluster type
+(:doc:`backends`). It adds serialization of the exact function object you called,
 environment capture, result retrieval, and -- worth calling out -- host key
 verification against your ``known_hosts`` by default, with an unknown key
 rejected rather than silently trusted.
@@ -237,31 +235,15 @@ Do not use it if:
 - **Your workload is a data pipeline over data that already lives on the
   cluster.** Then the cluster's own tooling, or Dask/Spark, is closer to the
   shape of the problem.
-- **You need stateful workers.** Every call starts a fresh process.
-- **You need guaranteed-correct dependency resolution on the remote side.**
-  Clustrix reconstructs an environment from your local requirements. That
-  works well for pure-Python and common scientific stacks, and it can fail for
-  packages with heavy system-level or GPU-driver-specific builds. Pin what
-  matters and check the first job's output.
+- **You need stateful workers.** Every remote call starts a fresh process.
+- **You need packages the cluster cannot install.** Clustrix rebuilds your
+  environment on the cluster from your installed ``name==version`` pins. A
+  pin that has no build for the cluster's platform is skipped and named in a
+  warning, and a job whose own code imports it is refused
+  (:ref:`two-venv`). Nothing the cluster already has installed is used
+  instead.
 - **You need PBS, SGE, Kubernetes or a cloud VM provider.** None of those is
   currently supported; see :ref:`removed-backends`.
-
-.. _maturity:
-
-Backend maturity
-----------------
-
-Clustrix ships exactly four backends, and each one has been exercised against
-the real thing. ``slurm``, ``ssh`` and ``huggingface`` have each submitted a
-real job to real infrastructure and returned its result; ``local`` runs
-in-process. :ref:`supported-cluster-types` on the front page is the
-authoritative list, and ``cluster_type`` accepts nothing outside it.
-
-PBS, SGE, Kubernetes and the AWS / GCP / Azure / Lambda Cloud VM providers are
-**not supported**. Setting ``cluster_type`` to any of them raises a
-``ValueError`` that names the backend and its tracking issue rather than
-failing somewhere deeper. Each is planned for a future release -- see
-:ref:`removed-backends`.
 
 Where to go next
 ----------------
@@ -269,6 +251,7 @@ Where to go next
 - :doc:`installation` -- install it, including the optional extras.
 - :doc:`quickstart` -- a working result in five minutes, starting with a
   backend that needs no cluster at all.
+- :doc:`backends` -- the four backends and what has been run on each.
 - :doc:`execution_model` -- what actually happens between your call and your
   result.
 - :doc:`configuration` -- every setting, where it can be set, and how

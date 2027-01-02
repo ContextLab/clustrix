@@ -17,28 +17,11 @@ import pytest
 import yaml
 
 from clustrix.config import SECRET_FIELDS, ClusterConfig
+from tests.markers import requires_posix_modes
 
 
 def _mode(path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
-
-
-# POSIX permission bits express "only the owner may read this file". Windows
-# has no such bit: readability is governed by NTFS ACLs, ``os.fchmod`` does not
-# exist there before Python 3.13, and ``os.chmod`` only toggles the read-only
-# attribute. So on Windows there is no mode for these tests to assert, because
-# clustrix genuinely does not (and with only stdlib cannot) restrict who may
-# read a saved config file. That gap is documented for users in
-# docs/source/limitations.rst -- it is a real Windows caveat, not a test
-# inconvenience.
-_POSIX_MODE_REASON = (
-    "File permission bits are a POSIX property; on Windows readability is "
-    "governed by NTFS ACLs and chmod only toggles the read-only attribute, so "
-    "'owner-only readable' is not a property that exists to be asserted. See "
-    "docs/source/limitations.rst."
-)
-
-requires_posix_modes = pytest.mark.skipif(os.name == "nt", reason=_POSIX_MODE_REASON)
 
 
 def assert_owner_only_mode(path) -> None:
@@ -46,7 +29,7 @@ def assert_owner_only_mode(path) -> None:
 
     Used by tests whose primary subject is something else (secret redaction,
     round-tripping) but which also check the mode in passing: on Windows the
-    permission property does not exist (see ``_POSIX_MODE_REASON``) while the
+    permission property does not exist (see ``tests.markers.requires_posix_modes``) while the
     rest of the test still applies, so only this check is dropped there.
     """
     if os.name == "nt":
@@ -65,7 +48,6 @@ def secret_bearing_config():
         cluster_host="cluster.example.edu",
         username="researcher",
         password="fake-password-for-this-test",
-        api_key="sk-fake-key-abcdef123456",
         hf_token="hf_thisisasecrettoken",  # nosec
     )
 
@@ -127,7 +109,7 @@ def test_save_to_file_include_secrets_true_writes_plaintext(
 
     raw_text = config_path.read_text()
     assert "fake-password-for-this-test" in raw_text
-    assert "sk-fake-key-abcdef123456" in raw_text
+    assert "hf_thisisasecrettoken" in raw_text
 
     # Even with secrets included, the mode must still be 0600 -- opting into
     # writing secrets must never also opt into a wider file mode.
@@ -147,7 +129,6 @@ def test_load_from_file_round_trips_after_default_save(tmp_path, secret_bearing_
     assert reloaded.cluster_host == "cluster.example.edu"
     assert reloaded.username == "researcher"
     assert reloaded.password is None
-    assert reloaded.api_key is None
     assert reloaded.hf_token is None
 
 
@@ -183,6 +164,7 @@ def test_save_config_module_function_matches_save_to_file(tmp_path, monkeypatch)
     import clustrix.config as config_module
 
     real_config = ClusterConfig(
+        cluster_type="slurm",
         cluster_host="module-level.example.edu",
         username="modtest",
         password="fake-module-password",
@@ -210,9 +192,9 @@ def test_secret_fields_derived_from_dataclass_covers_known_credential_names():
     # Those fields went with the cloud backends (issues #143-#146); the
     # patterns that classified them are still in _SECRET_FIELD_PATTERN, so
     # the derivation is unchanged -- there is simply nothing left to name.
+    # ``api_key`` went the same way: no backend ever read it.
     for expected in (
         "password",
-        "api_key",
         "hf_token",
     ):
         assert expected in SECRET_FIELDS, (
@@ -224,7 +206,7 @@ def test_secret_fields_derived_from_dataclass_covers_known_credential_names():
         "cluster_host",
         "username",
         "cluster_type",
-        "ssh_port",
+        "cluster_port",
         # Not secrets despite matching on name: a boolean flag, and a
         # field holding the NAME of an environment variable rather than
         # its value. Dropping these broke the auth-fallback round trip
@@ -258,6 +240,7 @@ def test_environment_variables_are_not_persisted_by_default(tmp_path):
     writes it.
     """
     config = ClusterConfig(
+        cluster_type="slurm",
         cluster_host="cluster.example.edu",
         username="researcher",
         environment_variables={
@@ -296,6 +279,7 @@ def test_environment_variables_are_not_persisted_by_default(tmp_path):
 def test_environment_variable_secrets_survive_include_secrets(tmp_path):
     """Opting in must write the whole mapping, not the filtered version."""
     config = ClusterConfig(
+        cluster_type="slurm",
         cluster_host="cluster.example.edu",
         environment_variables={
             "OMP_NUM_THREADS": "8",
@@ -320,11 +304,11 @@ def test_repr_masks_credentials_but_keeps_ordinary_fields():
     omitted, so it stays visible that a value is set at all.
     """
     config = ClusterConfig(
+        cluster_type="slurm",
         cluster_host="hpc.example.edu",
         username="researcher",
         password="fake-password-value",
         hf_token="fake-hf-token-value",
-        api_key="sk-fake-api-value",
         environment_variables={
             "OMP_NUM_THREADS": "8",
             "AWS_SECRET_ACCESS_KEY": "fake-aws-value",
@@ -336,7 +320,6 @@ def test_repr_masks_credentials_but_keeps_ordinary_fields():
     for secret in (
         "fake-password-value",
         "fake-hf-token-value",
-        "sk-fake-api-value",
         "fake-aws-value",
     ):
         assert secret not in rendered, f"{secret!r} leaked through repr()"
@@ -346,3 +329,38 @@ def test_repr_masks_credentials_but_keeps_ordinary_fields():
     assert "researcher" in rendered
     assert "OMP_NUM_THREADS" in rendered
     assert "password='***'" in rendered
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize("via", ["method", "module_function"])
+def test_saving_into_a_directory_that_does_not_exist_creates_it_private(
+    tmp_path, monkeypatch, via
+):
+    """``save_config("new/dir/c.yml")`` used to fail with FileNotFoundError.
+
+    The directories clustrix makes are 0700 each, whatever the umask asks
+    for; the one that was already there is left exactly as it was.
+    """
+    import clustrix.config as config_module
+
+    tmp_path.chmod(0o755)
+    destination = tmp_path / "made" / "deeper" / "config.yml"
+    config = ClusterConfig(cluster_type="ssh", cluster_host="login.example.edu")
+
+    previous_umask = os.umask(0o022)
+    try:
+        if via == "method":
+            config.save_to_file(str(destination))
+        else:
+            monkeypatch.setattr(config_module, "_config", config)
+            config_module.save_config(str(destination))
+    finally:
+        os.umask(previous_umask)
+
+    assert ClusterConfig.load_from_file(str(destination)).cluster_host == (
+        "login.example.edu"
+    )
+    assert _mode(destination) == 0o600
+    for made in (destination.parent, destination.parent.parent):
+        assert _mode(made) == 0o700, made
+    assert _mode(tmp_path) == 0o755

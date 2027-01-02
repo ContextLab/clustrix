@@ -12,7 +12,11 @@ import pytest
 
 pytest.importorskip("ipywidgets")
 
-from clustrix.modern_notebook_widget import ModernClustrixWidget  # noqa: E402
+from clustrix.modern_notebook_widget import (  # noqa: E402
+    FORM_CONTROLS,
+    ModernClustrixWidget,
+)
+from tests.widget_console import applied, pill  # noqa: E402
 
 
 def _widget(cluster_type="slurm", **values):
@@ -22,7 +26,7 @@ def _widget(cluster_type="slurm", **values):
 
     # A configuration that is valid, so each test changes exactly one thing.
     defaults = {
-        "cpus": 8,
+        "cpus": "8",
         "ram": "32GB",
         "time": "02:00:00",
         "host": "hpc.example.edu",
@@ -53,20 +57,36 @@ class TestValidConfigurations:
 
     def test_minus_one_cores_means_all_cores(self):
         """-1 is meaningful and must not be rejected as non-positive."""
-        assert _widget("slurm", cpus=-1)._validate_widget_values() == []
+        assert _widget("slurm", cpus="-1")._validate_widget_values() == []
 
-    @pytest.mark.parametrize("memory", ["16GB", "512Mi", "8G", "2TB", "64"])
+    @pytest.mark.parametrize("memory", ["16GB", "512Mi", "8G", "2TB", "1.5GB", "64 GB"])
     def test_recognised_memory_sizes(self, memory):
-        assert "Memory" not in _problems(_widget("slurm", ram=memory))
+        assert _widget("slurm", ram=memory)._validate_widget_values() == []
 
-    @pytest.mark.parametrize("walltime", ["01:00:00", "12:30", "48", "2-04:00:00"])
+    @pytest.mark.parametrize(
+        "walltime", ["01:00:00", "12:30", "48", "2-04:00:00", "2-04", "100:59:59"]
+    )
     def test_recognised_walltimes(self, walltime):
-        assert "Walltime" not in _problems(_widget("slurm", time=walltime))
+        assert _widget("slurm", time=walltime)._validate_widget_values() == []
+
+    def test_huggingface_does_not_read_cpus_memory_or_walltime(self):
+        """That backend takes its size from the hardware choice and its limit
+        from its own timeout, so nonsense in the hidden row must not block."""
+        widget = _widget("huggingface", cpus="0", ram="banana", time="soon")
+
+        assert widget._validate_widget_values() == []
+        assert widget.widgets["resources_row"].layout.display == "none"
+
+    @pytest.mark.parametrize("timeout", ["", "30m", "2h", "1d", "90", "1.5h"])
+    def test_recognised_huggingface_time_limits(self, timeout):
+        widget = _widget("huggingface", hf_timeout=timeout)
+
+        assert widget._validate_widget_values() == []
 
 
 class TestRejectedValues:
     def test_zero_cores_is_rejected(self):
-        assert "CPUs must be positive" in _problems(_widget("slurm", cpus=0))
+        assert "CPUs must be positive" in _problems(_widget("slurm", cpus="0"))
 
     def test_nonsense_memory_is_rejected(self):
         assert "not a size" in _problems(_widget("slurm", ram="banana"))
@@ -77,8 +97,40 @@ class TestRejectedValues:
     def test_nonsense_walltime_is_rejected(self):
         assert "not a duration" in _problems(_widget("slurm", time="soon"))
 
+    @pytest.mark.parametrize("memory", ["0GB", "0", "-4GB", "GB"])
+    def test_a_memory_size_needs_an_amount_above_zero(self, memory):
+        assert "is not a size" in _problems(_widget("slurm", ram=memory))
+
+    def test_a_bare_number_of_memory_is_gigabytes_as_in_the_library(self):
+        """The form briefly demanded a unit. The library does not:
+        ``clustrix.utils.normalize_memory("64", "slurm")`` is ``"64G"``, so
+        refusing ``64`` here made a profile that clustrix accepts impossible
+        to apply from the widget."""
+        from clustrix.utils import normalize_memory
+
+        assert normalize_memory("64", "slurm") == "64G"
+        assert _problems(_widget("slurm", ram="64")) == ""
+
     def test_empty_walltime_is_rejected(self):
-        assert "Walltime is required" in _problems(_widget("slurm", time=""))
+        assert "A time limit is required" in _problems(_widget("slurm", time=""))
+
+    @pytest.mark.parametrize(
+        "walltime", ["01:60:00", "00:00:75", "1:2:3:4", "1-", "-5"]
+    )
+    def test_a_walltime_with_impossible_parts_is_rejected(self, walltime):
+        assert "is not a duration" in _problems(_widget("slurm", time=walltime))
+
+    def test_an_implausible_core_count_is_rejected(self):
+        assert "more than any single job can use" in _problems(
+            _widget("slurm", cpus="4097")
+        )
+        assert _widget("slurm", cpus="4096")._validate_widget_values() == []
+
+    @pytest.mark.parametrize("timeout", ["soon", "2 hours", "h", "-1h"])
+    def test_a_nonsense_huggingface_time_limit_is_rejected(self, timeout):
+        widget = _widget("huggingface", hf_timeout=timeout)
+
+        assert "is not a duration" in _problems(widget)
 
     @pytest.mark.parametrize("port", [0, 99999, -1])
     def test_out_of_range_port_is_rejected(self, port):
@@ -86,20 +138,64 @@ class TestRejectedValues:
 
     @pytest.mark.parametrize("cluster_type", ["ssh", "slurm"])
     def test_remote_cluster_requires_a_host(self, cluster_type):
-        assert "host is required" in _problems(_widget(cluster_type, host=""))
+        assert "needs a host" in _problems(_widget(cluster_type, host="  "))
 
     @pytest.mark.parametrize("cluster_type", ["ssh", "slurm"])
     def test_remote_cluster_requires_a_username(self, cluster_type):
-        assert "username is required" in _problems(_widget(cluster_type, username=""))
+        assert "needs a username" in _problems(_widget(cluster_type, username=""))
 
-    def test_huggingface_requires_a_namespace(self):
-        """The personal account usually cannot run jobs; an org is needed."""
+    def test_the_problem_names_the_backend_the_way_its_tile_does(self):
+        assert "SLURM needs a host" in _problems(_widget("slurm", host=""))
+        assert "SSH needs a username" in _problems(_widget("ssh", username=""))
+
+    def test_huggingface_needs_no_namespace(self, capsys):
+        """configure() accepts a huggingface configuration without
+        hf_namespace, and Hugging Face then runs the job under the token's
+        own account (HfApi.run_job: namespace=None means whoami()["name"]).
+        This test used to assert the opposite -- that the widget refuses such
+        a profile -- which made the widget stricter than the backend."""
+        from clustrix import get_config
+
         widget = _widget("huggingface", hf_namespace="")
-        assert "namespace is required" in _problems(widget)
+        assert widget._validate_widget_values() == []
+        live = widget.apply()
+        assert live.cluster_type == "huggingface"
+        assert live.hf_namespace is None
+        assert get_config().hf_namespace is None
+        printed = capsys.readouterr().out
+        print(printed)
+        assert "the token's own account" in printed
+        assert "None" not in printed
+
+    def test_an_older_hf_username_is_reported_as_where_jobs_go(self, tmp_path, capsys):
+        """With no hf_namespace the backend submits to hf_username
+        (HFJobsManager._namespace), so that, not the token's account, is
+        what the widget must say jobs run and are billed under."""
+        from clustrix.hf_jobs import HFJobsManager, job_namespace
+        from clustrix.config import ClusterConfig
+
+        assert job_namespace(ClusterConfig(hf_username="labuser")) == "labuser"
+        assert HFJobsManager(ClusterConfig(hf_username="labuser"))._namespace() == (
+            "labuser"
+        )
+        profile = tmp_path / "hf_user.yml"
+        profile.write_text(
+            "cluster_type: huggingface\nhf_username: labuser\n", encoding="utf-8"
+        )
+        widget = ModernClustrixWidget()
+        widget.load_url(str(profile))
+        capsys.readouterr()
+        live = widget.apply()
+        assert live.hf_namespace is None and live.hf_username == "labuser"
+        printed = capsys.readouterr().out
+        print(printed)
+        assert "namespace  labuser" in printed
+        assert "the token's own account" not in printed
+        assert "labuser" in widget.widgets["in_use"].value
 
     def test_every_problem_is_reported_not_just_the_first(self):
         """One round-trip should surface everything that is wrong."""
-        widget = _widget("slurm", cpus=0, ram="banana", time="soon", host="", port=0)
+        widget = _widget("slurm", cpus="0", ram="banana", time="soon", host="", port=0)
         problems = widget._validate_widget_values()
         assert len(problems) >= 5
 
@@ -115,13 +211,71 @@ class TestHandlersRefuseInvalidInput:
         widget._on_apply_config(widget.widgets["apply_btn"])
 
         assert clustrix.get_config().cluster_host == before
-        assert "invalid" in widget.widgets["status_pill"].value
+        assert pill(widget) == "invalid"
+        assert applied(widget) == "not applied"
 
     def test_test_submit_does_not_submit_invalid_values(self):
-        widget = _widget("slurm", cpus=0, host="")
+        widget = _widget("slurm", cpus="0", host="")
         widget._on_test_submit(widget.widgets["test_submit_btn"])
 
-        assert "invalid" in widget.widgets["status_pill"].value
+        assert pill(widget) == "invalid"
+
+
+class TestTheOffendingControlsAreOutlined:
+    """Saying what is wrong is half of it; the form also shows where."""
+
+    @staticmethod
+    def _outlined(widget):
+        return sorted(
+            key
+            for key in FORM_CONTROLS
+            if "cx-invalid" in widget.widgets[key]._dom_classes
+        )
+
+    def test_nothing_is_outlined_until_an_action_is_refused(self):
+        widget = _widget("slurm", ram="banana", host="")
+
+        assert self._outlined(widget) == []
+
+    def test_a_refused_action_outlines_exactly_the_controls_at_fault(self):
+        widget = _widget("slurm", cpus="0", ram="banana", host="", port=0)
+        widget.widgets["env_vars"].value = "export NOPE=1"
+
+        widget._on_apply_config(widget.widgets["apply_btn"])
+
+        assert self._outlined(widget) == ["cpus", "env_vars", "host", "port", "ram"]
+        assert {key for key, _ in widget._validation_problems()} == set(
+            self._outlined(widget)
+        )
+
+    def test_the_next_edit_clears_the_outlines_and_the_stale_result(self):
+        widget = _widget("slurm", ram="banana", host="")
+        widget._on_apply_config(widget.widgets["apply_btn"])
+        assert self._outlined(widget) == ["host", "ram"]
+
+        widget.widgets["host"].value = "hpc.example.edu"
+
+        assert self._outlined(widget) == []
+        assert pill(widget) == ""
+
+    def test_fixing_everything_lets_the_action_through(self):
+        widget = _widget("slurm", ram="banana")
+        widget._on_apply_config(widget.widgets["apply_btn"])
+
+        widget.widgets["ram"].value = "32GB"
+        widget._on_apply_config(widget.widgets["apply_btn"])
+
+        assert self._outlined(widget) == []
+        assert pill(widget) == "applied"
+        assert applied(widget) == "in use"
+
+    def test_key_setup_without_a_password_outlines_the_password(self):
+        widget = _widget("ssh")
+
+        widget._on_auto_setup_ssh(widget.widgets["auto_setup_ssh"])
+
+        assert pill(widget) == "password needed"
+        assert self._outlined(widget) == ["password"]
 
 
 class TestBackendSpecificSections:
@@ -130,6 +284,11 @@ class TestBackendSpecificSections:
     SECTIONS = {
         "remote_section": ("ssh", "slurm"),
         "hf_section": ("huggingface",),
+        # CPUs, memory and walltime: not read by HuggingFace Jobs.
+        "resources_row": ("local", "ssh", "slurm"),
+        "partition": ("slurm",),
+        # Nothing to connect to on this machine.
+        "test_connect_btn": ("ssh", "slurm", "huggingface"),
     }
 
     @pytest.mark.parametrize(
@@ -139,10 +298,12 @@ class TestBackendSpecificSections:
     def test_exactly_the_right_sections_are_shown(self, cluster_type):
         widget = _widget(cluster_type)
         for section, applies_to in self.SECTIONS.items():
-            expected = "block" if cluster_type in applies_to else "none"
-            assert (
-                widget.widgets[section].layout.display == expected
-            ), f"{section} should be {expected} for {cluster_type}"
+            # A hidden section has display "none"; a shown one has no
+            # override at all, so the stylesheet lays it out.
+            shown = widget.widgets[section].layout.display != "none"
+            assert shown == (
+                cluster_type in applies_to
+            ), f"{section} shown={shown} for {cluster_type}"
 
     def test_huggingface_settings_reach_the_config(self):
         widget = _widget("huggingface")
@@ -159,7 +320,7 @@ class TestBackendSpecificSections:
         from clustrix.executor_core import ClusterExecutor  # noqa: F401
 
         widget = _widget("local")
-        offered = set(widget.widgets["cluster_type"].options)
+        offered = {value for _, value in widget.widgets["cluster_type"].options}
         assert offered == {
             "local",
             "ssh",

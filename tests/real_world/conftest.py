@@ -2,24 +2,17 @@
 Configuration and fixtures for real-world tests.
 """
 
-import os
 import pytest
 from pathlib import Path
-import tempfile
 import functools
 import socket
 import threading
 import time
 
-from tests.real_world import RealWorldTestManager, TestCredentials, TempResourceManager
 from tests.real_world.credential_manager import (
     HOST_ENV_VARS,
     configured_test_hosts,
-    credential_setup_hint,
 )
-
-# Create global test manager instance
-test_manager = RealWorldTestManager()
 
 _THIS_DIR = Path(__file__).parent.resolve()
 
@@ -99,128 +92,6 @@ def can_reach_configured_cluster():
     return False
 
 
-@pytest.fixture(scope="session")
-def real_world_test_manager():
-    """Global test manager for real-world tests."""
-    return test_manager
-
-
-@pytest.fixture(scope="session")
-def test_credentials():
-    """Test credentials manager."""
-    return TestCredentials()
-
-
-@pytest.fixture
-def temp_resource_manager():
-    """Create temporary resource manager for test."""
-    with TempResourceManager() as manager:
-        yield manager
-
-
-@pytest.fixture
-def ssh_credentials(test_credentials):
-    """SSH credentials for testing."""
-    creds = test_credentials.get_ssh_credentials()
-    if not creds:
-        # This gate could not fire until the localhost/$USER default was
-        # removed from get_ssh_credentials(): the tests below used to run
-        # against the developer's own machine instead of skipping.
-        pytest.skip(f"No SSH credentials configured. {credential_setup_hint()}")
-    return creds
-
-
-@pytest.fixture
-def require_cluster_network():
-    """
-    Fixture that skips the test unless a configured cluster is reachable.
-
-    Usage:
-        def test_something(require_cluster_network):
-            # Skipped unless CLUSTRIX_TEST_*_HOST names a reachable machine
-            pass
-    """
-    if not can_reach_configured_cluster():
-        pytest.skip(
-            "No reachable private test cluster: set one of "
-            f"{CLUSTER_HOST_ENV_VARS} and connect to its network (VPN or "
-            "on-site)"
-        )
-
-
-@pytest.fixture
-def gpu_cluster_credentials(test_credentials, require_cluster_network):
-    """SSH-GPU cluster credentials (requires the cluster network)."""
-    creds = test_credentials.get_gpu_cluster_credentials()
-    if not creds:
-        pytest.skip(f"No SSH-GPU cluster credentials. {credential_setup_hint()}")
-    return creds
-
-
-@pytest.fixture
-def slurm_cluster_credentials(test_credentials, require_cluster_network):
-    """SSH-SLURM cluster credentials (requires the cluster network)."""
-    creds = test_credentials.get_slurm_cluster_credentials()
-    if not creds:
-        pytest.skip(f"No SSH-SLURM cluster credentials. {credential_setup_hint()}")
-    return creds
-
-
-@pytest.fixture
-def screenshots_dir(tmp_path_factory):
-    """Directory for screenshot outputs.
-
-    A tmp directory, not `tests/real_world/screenshots`. Writing generated
-    artefacts back into the source tree meant every test run left the working
-    copy dirty, so a `git status` after running the suite could not be read at
-    a glance -- and the checked-in copies drifted with whoever ran it last.
-    Set CLUSTRIX_SCREENSHOT_DIR to keep them somewhere durable for inspection.
-    """
-    override = os.environ.get("CLUSTRIX_SCREENSHOT_DIR")
-    directory = Path(override) if override else tmp_path_factory.mktemp("screenshots")
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory
-
-
-@pytest.fixture
-def api_rate_limit_check(real_world_test_manager):
-    """Check API rate limits before test."""
-
-    def check_limit(cost=0.01):
-        if not real_world_test_manager.can_make_api_call(cost):
-            pytest.skip("API rate limit or cost limit reached")
-        return True
-
-    return check_limit
-
-
-@pytest.fixture
-def record_api_call(real_world_test_manager):
-    """Record API call after test."""
-
-    def record(cost=0.01):
-        real_world_test_manager.record_api_call(cost)
-
-    return record
-
-
-def pytest_configure(config):
-    """Configure pytest for real-world tests."""
-    # Add custom markers
-    config.addinivalue_line(
-        "markers", "real_world: mark test as using real external resources"
-    )
-    config.addinivalue_line(
-        "markers", "expensive: mark test as potentially expensive (API costs)"
-    )
-    config.addinivalue_line(
-        "markers", "visual: mark test as requiring visual verification"
-    )
-    config.addinivalue_line(
-        "markers", "ssh_required: mark test as requiring SSH access"
-    )
-
-
 def pytest_collection_modifyitems(config, items):
     """Modify test collection for real-world tests.
 
@@ -250,22 +121,6 @@ def pytest_collection_modifyitems(config, items):
         if item_path == _THIS_DIR or _THIS_DIR in item_path.parents:
             item.add_marker(real_world_marker)
 
-    # Skip expensive tests by default unless explicitly requested
-    if not config.getoption("--run-expensive"):
-        skip_expensive = pytest.mark.skip(
-            reason="Expensive tests skipped (use --run-expensive)"
-        )
-        for item in items:
-            if "expensive" in item.keywords:
-                item.add_marker(skip_expensive)
-
-    # Skip visual tests unless requested
-    if not config.getoption("--run-visual"):
-        skip_visual = pytest.mark.skip(reason="Visual tests skipped (use --run-visual)")
-        for item in items:
-            if "visual" in item.keywords:
-                item.add_marker(skip_visual)
-
     # Skip private-cluster tests unless a configured cluster is reachable
     if not can_reach_configured_cluster():
         skip_cluster_network = pytest.mark.skip(
@@ -285,98 +140,4 @@ def pytest_collection_modifyitems(config, items):
             ):
                 item.add_marker(skip_cluster_network)
 
-
-def pytest_addoption(parser):
-    """Add command line options for real-world tests."""
-    parser.addoption(
-        "--run-expensive",
-        action="store_true",
-        default=False,
-        help="Run expensive tests that may incur API costs",
-    )
-    parser.addoption(
-        "--run-visual",
-        action="store_true",
-        default=False,
-        help="Run visual tests that require manual verification",
-    )
-    parser.addoption(
-        "--api-cost-limit",
-        type=float,
-        default=5.0,
-        help="Maximum API cost limit in USD (default: 5.0)",
-    )
-    parser.addoption(
-        "--api-call-limit",
-        type=int,
-        default=100,
-        help="Maximum number of API calls per session (default: 100)",
-    )
-
-
-@pytest.fixture(scope="session", autouse=True)
-def configure_test_limits(request):
-    """Configure test limits from command line options."""
-    cost_limit = request.config.getoption("--api-cost-limit")
-    call_limit = request.config.getoption("--api-call-limit")
-
-    test_manager.cost_limit_usd = cost_limit
-    test_manager.daily_limit = call_limit
-
-    return test_manager
-
-
-@pytest.fixture(scope="session", autouse=True)
-def setup_test_environment():
-    """Set up test environment."""
-    # Screenshots and scratch files go to a temp directory; see screenshots_dir
-    # for why the source tree is not a good place for generated artefacts.
-    temp_dir = Path(tempfile.gettempdir()) / "clustrix-real-world"
-    temp_dir.mkdir(parents=True, exist_ok=True)
-
-    yield
-
     # Cleanup is handled by individual test managers
-
-
-@pytest.fixture
-def cluster_config_template():
-    """Template for cluster configuration."""
-    from clustrix.config import ClusterConfig
-
-    return {
-        "local": ClusterConfig(cluster_type="local"),
-        "slurm": ClusterConfig(
-            cluster_type="slurm",
-            cluster_host="localhost",
-            username=os.getenv("USER", "testuser"),
-            default_cores=1,
-            default_memory="1GB",
-            default_time="00:30:00",
-        ),
-        "ssh": ClusterConfig(
-            cluster_type="ssh",
-            cluster_host="localhost",
-            username=os.getenv("USER", "testuser"),
-            default_cores=1,
-            default_memory="1GB",
-        ),
-    }
-
-
-@pytest.fixture
-def mock_cluster_responses():
-    """Mock responses for cluster operations."""
-    return {
-        "job_submit": {
-            "job_id": "12345",
-            "status": "submitted",
-            "message": "Job submitted successfully",
-        },
-        "job_status": {"job_id": "12345", "status": "completed", "exit_code": 0},
-        "job_output": {
-            "stdout": "Task completed successfully",
-            "stderr": "",
-            "result": {"value": 42},
-        },
-    }

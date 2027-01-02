@@ -215,7 +215,7 @@ class TestNothingIsInferred:
         self, sample_tree, local_config
     ):
         pkg = data_package(sample_tree / "data" / "subjects.csv", config=local_config)
-        # dependency_analysis.py would classify this string as a data file.
+        # A string that merely looks like a path must not become a data file.
         assert "s3://bucket/notes.log" not in pkg.filenames()
         assert len(pkg.files) == 1
 
@@ -957,8 +957,27 @@ class TestDeleteRemovesOnlyWhatClustrixOwns:
 
         pkg.delete(config=config)
 
-        assert Path(pkg.local_root).parent.exists() or True  # nothing raised
         assert (sample_tree / "data" / "subjects.csv").is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_every_folder_made_for_the_default_cache_is_private(sample_tree, tmp_path):
+    """``mkdir(parents=True, mode=0o700)`` gives the mode to the last folder
+    only, so ``~/.clustrix`` was made 0755 here and then complained about by
+    every other part of clustrix."""
+    cache = tmp_path / "home" / ".clustrix" / "cache"
+    (tmp_path / "home").mkdir(mode=0o755)
+    config = ClusterConfig(cluster_type="local", local_cache_dir=str(cache))
+    before = os.umask(0o022)
+    try:
+        root = Path(data_package(sample_tree, config=config).materialize(config=config))
+    finally:
+        os.umask(before)
+    made = [root, *root.parents]
+    made = made[: made.index(tmp_path / "home")]
+    modes = {str(p.relative_to(tmp_path)): p.stat().st_mode & 0o777 for p in made}
+    assert len(modes) == 4
+    assert set(modes.values()) == {0o700}, modes
 
 
 class TestDeleteDataPackageValidatesItsArgument:

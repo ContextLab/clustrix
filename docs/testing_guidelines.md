@@ -13,11 +13,18 @@
 
 ### The Mocking Policy
 
-Clustrix does **not** follow a strict "no mocks ever" rule -- 19 of the
-project's 152 `test_*.py` modules import `unittest.mock`, and pretending
-otherwise would just make this document wrong. Getting that number to zero is
-issue [#117](https://github.com/ContextLab/clustrix/issues/117). The policy in
-the meantime:
+No test module uses `unittest.mock`; the last ones were replaced with tests
+against real files, real subprocesses and real SSH (issue
+[#117](https://github.com/ContextLab/clustrix/issues/117)). The one
+`test_*.py` module that matches `unittest\.mock|Mock\(|MagicMock\(|@patch` is
+`tests/unit/test_no_mocks_in_shipped_code.py`, which spells the names because
+it scans shipped code for them. Recount before quoting a figure:
+
+```bash
+grep -lE "unittest\.mock|Mock\(|MagicMock\(|@patch" $(find tests -name "test_*.py") | wc -l
+```
+
+The policy:
 
 1. **Real first, always.** A capability may not be marked working until it
    has been exercised against the real thing -- a real cluster, a real API,
@@ -33,7 +40,7 @@ the meantime:
    turns a broken feature into a green test.
 4. **Production code must never know it is being tested.** No
    `isinstance(x, Mock)`, no test-only branches, no importable module of
-   fake widgets.
+   fake widgets (issue #116).
 5. **Never weaken a test to make it pass.** If a test fails, fix the code.
    If the test itself asserts wrong behaviour, say so explicitly and
    rewrite the assertion -- do not quietly relax it.
@@ -66,10 +73,9 @@ def test_local_execution():
 
 The backend is chosen by `configure`, not by the decorator: `cluster_type` is
 not a `@cluster` keyword and passing it there is ignored with a warning. On
-the `local` backend `cores=2` is also inert — the function runs in the
-caller's own process, sequentially (issue
-[#152](https://github.com/ContextLab/clustrix/issues/152)). For actual
-in-process parallelism, use `clustrix.local_executor.LocalExecutor` directly.
+the `local` backend `cores=2` is the number of worker processes the loop of a
+function marked `parallel=True` is divided among; any other function runs
+once, in the caller's process, and a warning says so.
 
 ### 2. Integration Tests
 Tests that validate interactions between components using real infrastructure.
@@ -95,12 +101,19 @@ def test_huggingface_integration():
 ### 3. Edge Case Tests
 Tests that validate behavior in unusual or boundary conditions.
 
-An edge-case test has to assert what the code actually does. `@cluster` does
-not validate `cores`, so `cores=0` decorates and runs without complaint; a
-test asserting `pytest.raises(ValueError)` there fails. What *is* validated is
-`cluster_type`:
+An edge-case test has to assert what the code actually does. `@cluster`
+refuses a `cores` that is not a positive integer or `-1` (`cores=0`,
+`cores=True`) and a negative or non-integer `gpus`, with `ValueError` at
+decoration time; `configure` refuses an unsupported `cluster_type`, naming its
+tracking issue:
 
 ```python
+def test_zero_cores_rejected():
+    """cores=0 is a caller error, not a silent fall-back to the default."""
+    with pytest.raises(ValueError, match="not a usable worker count"):
+        cluster(cores=0)
+
+
 def test_unsupported_backend_rejected():
     """An unimplemented backend is rejected by name, with its issue number."""
     with pytest.raises(ValueError, match="#140"):
@@ -136,10 +149,11 @@ Tests that validate error handling and recovery mechanisms.
 
 There is no retry setting on `@cluster` and no `connection_retry_*` field on
 `ClusterConfig`. `@cluster` accepts `cores`, `memory`, `time`, `partition`,
-`queue`, `parallel`, `auto_gpu_parallel`, `environment` and `async_submit`,
-plus the pass-through extras `hf_token`, `hf_username`, `hf_flavor`,
-`hf_timeout`, `hf_namespace` and `key_file`; anything else is logged as
-unrecognised and dropped. So a recovery test drives the failure itself:
+`gpus`, `parallel`, `auto_gpu_parallel` (accepted, warns, does nothing) and
+`async_submit`, plus the extras `hf_flavor`, `hf_timeout`, `data` and
+`no_data`. `environment=...` raises; anything else (including
+`cluster_type`) is reported as having no effect. So a recovery test drives the
+failure itself:
 
 ```python
 def test_unreachable_host_raises():
@@ -172,7 +186,6 @@ without mocks.
 
 import pytest
 from clustrix import cluster, configure
-from clustrix.config import ClusterConfig
 
 
 class TestComponentReal:
@@ -180,11 +193,8 @@ class TestComponentReal:
     
     @pytest.fixture
     def test_config(self):
-        """Create test configuration."""
-        config = ClusterConfig()
-        config.cluster_type = "local"
-        # Configure as needed
-        return config
+        """Settings for configure(); add what the test needs."""
+        return {"cluster_type": "local"}
     
     def test_user_workflow(self, test_config):
         """
@@ -197,7 +207,7 @@ class TestComponentReal:
         """
         # Step 1: Configuration. configure() takes keyword arguments only --
         # passing a ClusterConfig positionally is a TypeError.
-        configure(**vars(test_config))
+        configure(**test_config)
         
         # Step 2: Define function (realistic user code)
         @cluster(cores=2, memory="4GB")
@@ -244,16 +254,12 @@ is `[tool.pytest.ini_options] markers` in `pyproject.toml`:
 @pytest.mark.real_world    # opens real SSH or API connections
 @pytest.mark.slow          # takes a long time
 @pytest.mark.unit          # a unit test
-@pytest.mark.integration   # exercises several components together
-@pytest.mark.expensive     # provisions billable resources
 @pytest.mark.performance   # a benchmark
 ```
 
-Three more are registered from conftest rather than `pyproject.toml`, because
-the suites that use them are routinely excluded from a run:
-`cluster_network` (from `tests/conftest.py`, for tests needing a private host
-named by `CLUSTRIX_TEST_*_HOST`), and `visual` and `ssh_required` (from
-`tests/real_world/conftest.py`).
+One more is registered from `tests/conftest.py` rather than `pyproject.toml`:
+`cluster_network`, for tests needing a private host named by
+`CLUSTRIX_TEST_*_HOST`.
 
 `real_world` is applied automatically to everything under `tests/real_world/`
 by that directory's `conftest.py`, so you do not need to add it by hand — and
@@ -296,7 +302,7 @@ pytest tests/comprehensive/
 pytest -m real_world
 
 # Run specific test file
-pytest tests/test_executor_real.py -v
+pytest tests/test_executor.py -v
 
 # Run with coverage
 pytest --cov=clustrix --cov-report=html
@@ -304,34 +310,37 @@ pytest --cov=clustrix --cov-report=html
 
 ### Using Test Infrastructure
 
+The real-world tests run against a real `sshd` and a single-node SLURM on
+this machine, which one script builds (Ubuntu 24.04, as root):
+
 ```bash
-# Bring the local services up (SSH server, SLURM)
-python tests/infrastructure/setup_test_infrastructure.py setup
+bash scripts/setup_local_slurm.sh
 
-# See what is running
-python tests/infrastructure/setup_test_infrastructure.py status
-
-# Run against them
-pytest tests/real_world/
-
-# Take them down again
-python tests/infrastructure/setup_test_infrastructure.py teardown
+export CLUSTRIX_TEST_SSH_HOST=127.0.0.1 CLUSTRIX_TEST_SSH_PORT=2222
+export CLUSTRIX_TEST_SSH_USER=clx
+export CLUSTRIX_TEST_SSH_KEY=/tmp/clustrix-local-cluster/id_ed25519
+pytest tests/real_world/ -m real_world
 ```
+
+The cluster is shared by everything on the machine that uses it. Cancel the
+job ids and stop the processes you started; never clean up wholesale
+(`scancel -u clx`).
+
+`tests/infrastructure/` holds a separate Docker SSH container
+(`docker-compose.yml`, `setup_test_infrastructure.py`); no test refers to it.
+`tests/comprehensive/` runs on the `local` backend.
 
 ### Running the real-world test runner
 
 ```bash
-# Everything
-python tests/run_real_world_tests.py
-
-# One or more categories: executor, decorator, config, credentials, ssh, notebook
-python tests/run_real_world_tests.py --category executor decorator
-
-# Bring the Docker services up first and take them down afterwards
-python tests/run_real_world_tests.py \
-    --setup-infrastructure \
-    --teardown-infrastructure
+python scripts/run_real_world_tests.py --filesystem   # filesystem helpers, this machine
+python scripts/run_real_world_tests.py --ssh          # @cluster against a real sshd and SLURM
+python scripts/run_real_world_tests.py --all          # everything under tests/real_world
 ```
+
+`--ssh` needs the cluster `scripts/setup_local_slurm.sh` creates, named by
+`CLUSTRIX_TEST_SSH_HOST`, `CLUSTRIX_TEST_SSH_PORT`, `CLUSTRIX_TEST_SSH_USER`
+and `CLUSTRIX_TEST_SSH_KEY`; without them its tests skip and say so.
 
 ## CI/CD Pipeline
 
@@ -341,7 +350,7 @@ There are three workflows in `.github/workflows/`:
 |-|-|-|
 | `fast_ci.yml` | push, pull request | the quick format/lint/type gate |
 | `tests.yml` | push, pull request | the credential-free test suite |
-| `real-world-tests.yml` | `workflow_dispatch`, weekly `schedule` | the real SSH, SLURM and HF Jobs jobs |
+| `real-world-tests.yml` | `workflow_dispatch`; `pull_request` (HF job only, after approval) | the real SSH, SLURM and HF Jobs jobs |
 
 The split matters. Nothing that needs a credential runs on `push` or
 `pull_request`, so a pull request from a fork cannot reach a real cluster or
@@ -357,8 +366,6 @@ What the credential-free run covers, in the order it fails fastest:
    blocks on the published pages, and the Sphinx build runs with `-W`.
 
 There is no cloud-provider stage, because there is no cloud backend to test.
-`tests/integration/` provisions real billable AWS resources through boto3 and
-never runs in CI at all; it refuses to start without `CLUSTRIX_ALLOW_BILLABLE=1`.
 
 ## Best Practices
 
@@ -415,15 +422,12 @@ assert len(result["data"]) == 100
 ```python
 @pytest.fixture
 def cluster_config():
-    """Shared cluster configuration."""
-    config = ClusterConfig()
-    config.cluster_type = "slurm"
-    config.cluster_host = "login.hpc.example.edu"
-    yield config
+    """Shared cluster configuration: a host always comes with its backend."""
+    yield {"cluster_type": "slurm", "cluster_host": "login.hpc.example.edu"}
     # Cleanup if needed
 
 def test_with_config(cluster_config):
-    configure(**vars(cluster_config))
+    configure(**cluster_config)
     # Run test
 ```
 
@@ -530,10 +534,9 @@ for attempt in range(3):
 ### Getting Help
 
 1. Check test output for detailed error messages
-2. Review logs in `tests/infrastructure/*.log`
-3. Run with verbose output: `pytest -vvs`
-4. Check GitHub Actions logs for CI failures
-5. Open an issue with:
+2. Run with verbose output: `pytest -vvs`
+3. Check GitHub Actions logs for CI failures
+4. Open an issue with:
    - Test name and error message
    - Environment details
    - Steps to reproduce

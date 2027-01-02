@@ -25,10 +25,10 @@ separate change -- so the decorator reports it instead of ignoring it.
 
 import inspect
 import logging
+import socket
 
 import pytest
 
-import sys
 import sys
 
 if sys.platform == "win32":
@@ -110,25 +110,28 @@ def test_queue_never_reaches_the_job_config_the_backends_read(monkeypatch):
     """The value the executor is handed carries no ``queue`` key at all.
 
     A real ``ClusterExecutor`` subclass that records its argument and then does
-    the actual submission -- ``cluster_type="local"`` dispatches to
-    ``LocalJobManager``, which runs the function here, so this is a genuine
-    end-to-end submission rather than a stand-in.
+    the actual submission, to a host that does not resolve: the job config is
+    what a backend would have read, and the call fails where a real one to
+    that host would.
     """
     seen = {}
 
     class RecordingExecutor(ClusterExecutor):
-        def submit_job(self, func_data, job_config):
+        def submit_job(self, func_data, job_config, record=None):
             seen.update(job_config)
-            return super().submit_job(func_data, job_config)
+            return super().submit_job(func_data, job_config, record)
 
     monkeypatch.setattr("clustrix.decorator.ClusterExecutor", RecordingExecutor)
     configure(
-        cluster_type="local",
-        cluster_host="host-the-local-manager-ignores",
+        cluster_type="ssh",
+        cluster_host="no-such-host.invalid",
+        username="nobody",
+        auto_stage=False,
         default_queue="gpu",
     )
 
-    assert cluster(queue="gpu")(twice)(21) == 42
+    with pytest.raises(socket.gaierror):
+        cluster(queue="gpu")(twice)(21)
     assert seen, "the executor was never reached"
     assert "queue" not in seen, seen
     assert "partition" in seen, seen
@@ -137,12 +140,18 @@ def test_queue_never_reaches_the_job_config_the_backends_read(monkeypatch):
 def test_a_slurm_script_asks_for_a_partition_and_knows_no_queue(tmp_path):
     """Proof the removed knob had no consumer: only ``partition`` reaches SLURM."""
     config = ClusterConfig(cluster_type="slurm", remote_work_dir=str(tmp_path))
+    # What a submission records once the job's environment is built.
+    venv_info = {
+        "venv1_path": "/w/envs/k/venv1_serialization",
+        "venv2_path": "/w/envs/k/venv2_execution",
+    }
 
     script = create_job_script(
         "slurm",
         {"cores": 2, "memory": "4GB", "time": "01:00:00", "partition": "compute"},
         str(tmp_path),
         config,
+        venv_info=venv_info,
     )
     assert "--partition=compute" in script
 
@@ -153,5 +162,6 @@ def test_a_slurm_script_asks_for_a_partition_and_knows_no_queue(tmp_path):
         {"cores": 2, "memory": "4GB", "time": "01:00:00", "queue": "gpu"},
         str(tmp_path),
         config,
+        venv_info=venv_info,
     )
     assert "gpu" not in stale, stale
