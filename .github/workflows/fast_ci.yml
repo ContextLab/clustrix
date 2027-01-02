@@ -87,16 +87,16 @@ jobs:
           HYPOTHESIS_PROFILE: ci
         run: |
           pytest tests/unit/ -v \
+            -n logical \
             -m "not real_world and not slow" \
-            --timeout=60 \
+            --timeout=300 \
             -x \
             --tb=short \
             --maxfail=3
-        # Sized for the suite as it is now (~1,700 test functions in
-        # tests/unit, several of which execute notebooks and real
-        # subprocesses). 15 minutes cut the run off on 2026-11-28 once the
-        # 0.2.0 review added its tests; 5 minutes had done the same when
-        # tests/unit held ~350 tests.
+        # One worker per CPU. Run one test at a time the suite (5,000 tests)
+        # passed in 21 to 29 minutes and was cut off at 81% on 2027-01-01. A
+        # test shares its machine with others now, so a single one is given
+        # the same 300 s as in tests.yml.
         timeout-minutes: 30
 
   local-integration:

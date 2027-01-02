@@ -89,7 +89,7 @@ clustrix/
 ```bash
 pip install -e ".[dev]"                 # dev env (widget extra needed for widget tests)
 python scripts/pre_push_check.py        # black (repeated until clean), then flake8+mypy+check_claude_md+pytest once — run before EVERY commit
-pytest tests/ -m "not real_world" --ignore=tests/real_world   # what CI runs
+pytest tests/ -n logical -m "not real_world" --ignore=tests/real_world   # what CI runs
 pytest tests/unit/ -q                   # fast loop
 python scripts/collect_execution_evidence.py   # real job per reachable backend; needs credentials
 cd docs && make html                    # docs build

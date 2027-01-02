@@ -394,7 +394,7 @@ flavor that does not start with `cpu-` is refused unless
 
 ```bash
 pip install -e ".[dev]"
-pytest tests/ -m "not real_world" --ignore=tests/real_world
+pytest tests/ -n logical -m "not real_world" --ignore=tests/real_world
 python scripts/pre_push_check.py
 ```
 

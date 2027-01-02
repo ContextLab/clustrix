@@ -112,15 +112,17 @@ jobs:
         # -m "not real_world" alone would already exclude it -- the --ignore
         # is kept anyway as a second, independent guard.
         #
-        # --timeout=300: five times Fast CI's 60s bound on tests/unit, for
-        # the slower runners and the modules outside tests/unit.
+        # -n logical: one worker per CPU. One test at a time came within
+        # minutes of this job's 45-minute limit.
+        #
+        # --timeout=300 bounds any single test.
         #
         # -o faulthandler_timeout=300: a test still running after 300 s gets
         # every thread's stack printed, without the run being stopped. On
         # macOS a thread blocked on a lock is not woken by --timeout's
         # SIGALRM, so --timeout alone can leave a hang unexplained until the
         # job's own limit. --durations=25 lists the slowest tests.
-        pytest tests/ -v --timeout=300 -o faulthandler_timeout=300 --durations=25 --cov-fail-under="$COV_FAIL_UNDER" --cov=clustrix --cov-report=xml --cov-report=html --cov-report=term-missing --cov-report=json -m "not real_world" --ignore=tests/real_world
+        pytest tests/ -v -n logical --timeout=300 -o faulthandler_timeout=300 --durations=25 --cov-fail-under="$COV_FAIL_UNDER" --cov=clustrix --cov-report=xml --cov-report=html --cov-report=term-missing --cov-report=json -m "not real_world" --ignore=tests/real_world
 
     - name: Update coverage badge
       if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' && github.ref == 'refs/heads/master'

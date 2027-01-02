@@ -140,12 +140,13 @@ dev = [
     # exceptions in [tool.bandit], pip-audit over the installed dependencies.
     "bandit[toml]>=1.8",  # [toml]: reads [tool.bandit] on Python 3.10
     "pip-audit>=2.7",
+    # CI runs the suite with `-n logical` (fast_ci.yml, tests.yml).
+    "pytest-xdist>=3.0",
 ]
 test = [
     "pytest>=6.0",
     "pytest-cov>=2.0",
     "coverage>=6.0",
-    "pytest-xdist>=2.0",
 ]
 docs = [
     "sphinx>=4.0",
@@ -227,9 +228,8 @@ python_functions = "test_*"
 # --strict-markers makes an undeclared marker a collection error rather than a
 # warning. Keep it: without it a typo'd marker silently does nothing and the
 # test it decorates stops being selectable with no signal at all.
-# Do NOT add "-n" here without first moving pytest-xdist from the [test] extra
-# into [dev] -- otherwise `pip install -e ".[dev]"` yields an env where pytest
-# cannot start (see #110).
+# No "-n" here: a single test run by name starts faster without workers. CI
+# passes `-n logical` itself.
 addopts = "-v --tb=short --strict-markers"
 # Every marker used anywhere under tests/ must appear here: --strict-markers
 # turns an undeclared marker into a hard collection error. Verify with

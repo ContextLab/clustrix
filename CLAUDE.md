@@ -36,7 +36,7 @@ pip install -e ".[dev]"                 # add ",widget" for the notebook widget
 python scripts/pre_push_check.py        # black (repeated, up to 5 passes), then flake8, mypy, CLAUDE.md claims, docs examples, pytest once each
 python scripts/check_claude_md.py       # this file's checkable claims still hold
 python scripts/check_quality.py         # same checks, once
-pytest tests/ -m "not real_world" --ignore=tests/real_world   # exactly what CI runs
+pytest tests/ -n logical -m "not real_world" --ignore=tests/real_world   # what CI runs
 pytest tests/real_world/ -m real_world  # real SSH/SLURM/HF calls
 python scripts/run_real_world_tests.py --filesystem | --ssh | --all
 bandit -c pyproject.toml -r clustrix    # fast_ci.yml security-scan; exceptions are `# nosec <id>` with a reason above
